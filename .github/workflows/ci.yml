@@ -181,6 +181,124 @@ jobs:
           # PMXSpan actions.
           npm run test:quick
 
+  # The release workflow builds the Linux AppImage on ubuntu-22.04 (so it
+  # needs only glibc 2.35, the oldest LTS still common - see the comment at
+  # the matrix there) and repairs the AppImage that linuxdeploy produces:
+  # AppRun.wrapped mode 0770 and 0700 directories are not executable for
+  # unprivileged users, which failed the AppImage catalog's test of
+  # v1.10.0/v1.11.0 with "Permission denied"
+  # (AppImage/appimage.github.io#11733). Neither was exercised before tag
+  # time: the first surfaced in a published release, the second in the
+  # catalog. This job builds the bundle on the same runner image and runs
+  # the same two repairs, so a regression fails here, on the PR.
+  appimage:
+    name: AppImage (build on 22.04, world-executable)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Node.js (Tauri CLI)
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install JS dependencies
+        run: npm ci
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: 1.98.0
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@63fed3e2fecf6f7b51dc6f043341b79ef82a9ae7 # v2.9.2
+        with:
+          workspaces: src-tauri
+
+      # Same list as the release workflow's Linux leg.
+      - name: Install Linux system dependencies (Tauri)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            desktop-file-utils
+
+      # Build only the AppImage; deb/rpm add minutes and the release job
+      # builds them anyway.
+      - name: Build the AppImage (Tauri)
+        run: npm run dist:linux -- --bundles appimage
+
+      # Same repairs as the release workflow: strip host-owned Wayland
+      # libraries, then make the tree world-readable and its launchers and
+      # directories world-executable. The pinned appimagetool is verified by
+      # SHA-256 before it runs (it is a downloaded binary; see the release
+      # workflow for the full rationale).
+      - name: Unbundle Wayland libs and fix permissions in the AppImage
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          appimages=(src-tauri/target/*/release/bundle/appimage/*.AppImage)
+          if [ ${#appimages[@]} -eq 0 ]; then
+            echo "::error::No AppImage produced."; exit 1
+          fi
+          APPIMAGETOOL_TAG='1.9.0'
+          APPIMAGETOOL_SHA256='46fdd785094c7f6e545b61afcfb0f3d98d8eab243f644b4b17698c01d06083d1'
+          curl -fsSL -o /tmp/appimagetool \
+            "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_TAG}/appimagetool-x86_64.AppImage"
+          echo "${APPIMAGETOOL_SHA256}  /tmp/appimagetool" | sha256sum -c - \
+            || { echo "::error::appimagetool SHA-256 mismatch - refusing to run it."; exit 1; }
+          chmod +x /tmp/appimagetool
+          for img in "${appimages[@]}"; do
+            work="$(mktemp -d)"
+            ( cd "$work" && "$OLDPWD/$img" --appimage-extract >/dev/null )
+            removed=0
+            for lib in "$work"/squashfs-root/usr/lib/libwayland-client.so*; do
+              rm -f "$lib"; removed=$((removed + 1))
+            done
+            echo "Removed $removed bundled libwayland-client file(s) from $(basename "$img")"
+            chmod -R a+rX "$work/squashfs-root"
+            find "$work/squashfs-root" -maxdepth 1 -name 'AppRun*' -exec chmod a+x {} +
+            # The checks read the stored MODE BITS, not access as the current
+            # user: the runner owns the extracted tree and would pass any
+            # `test -x` through its owner/group bits even with world access
+            # missing - the exact v1.10.0/v1.11.0 failure mode.
+            bad="$(find "$work/squashfs-root" -mindepth 1 \
+              \( -type d -o -name 'AppRun*' -o -path '*/bin/*' \) ! -perm -o=x -print -quit)"
+            if [ -n "$bad" ]; then
+              echo "::error::$bad is not world-executable after repack; refusing to ship it."
+              ls -la "$work/squashfs-root"
+              exit 1
+            fi
+            # glibc: a build that silently went back to a newer runner (or
+            # picked up a newer toolchain) must fail HERE, not in the field.
+            # Ubuntu 22.04's glibc is 2.35; anything requiring more is a
+            # binary that refuses to start on that LTS.
+            max_glibc="$(grep -hao 'GLIBC_2\.[0-9]*' "$work"/squashfs-root/usr/bin/* 2>/dev/null \
+              | sort -Vu | tail -n1 | cut -d. -f2 || true)"
+            if [ -n "$max_glibc" ] && [ "$max_glibc" -gt 35 ] 2>/dev/null; then
+              echo "::error::Bundled binaries require GLIBC_2.$max_glibc, but this AppImage must run on Ubuntu 22.04 (glibc 2.35)."
+              exit 1
+            fi
+            rm -f "$img"
+            ARCH=x86_64 /tmp/appimagetool --no-appstream "$work/squashfs-root" "$img"
+            rm -rf "$work"
+          done
+          echo "AppImage repairs OK: world-executable, no bundled libwayland-client, glibc <= 2.35"
+
   cargo-audit:
     name: Dependency advisories
     runs-on: ubuntu-latest
