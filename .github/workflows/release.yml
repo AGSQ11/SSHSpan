@@ -24,7 +24,14 @@ jobs:
             artifacts: |
               src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
               src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
-          - os: ubuntu-latest
+          # The Linux leg builds on the oldest LTS the catalog's test runner
+          # (and plenty of users) still uses, not on ubuntu-latest: a binary
+          # built on 24.04 requires GLIBC_2.39 and refuses to start on Ubuntu
+          # 22.04 (glibc 2.35) - the AppImage catalog's test of v1.10.0 could
+          # not even launch it (AppImage/appimage.github.io#11733). A binary
+          # built on the older host runs on it and everything newer; the
+          # reverse never works.
+          - os: ubuntu-22.04
             platform: Linux
             artifacts: |
               src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb
@@ -158,16 +165,27 @@ jobs:
         run: npm run dist:linux -- --bundles deb,rpm,appimage
         if: runner.os == 'Linux'
 
-      # The AppImage ships its own libwayland-client.so.0. On a Wayland host
-      # that library has to be the compositor's, not ours: when they disagree
-      # the app fails to start at all, and the only way in was
-      #   LD_PRELOAD=/usr/lib64/libwayland-client.so.0 ./SSHSpan.AppImage
-      # libwayland-client is on the official AppImage excludelist for exactly
-      # this reason, but Tauri's bundler does not apply it, so strip the
-      # library back out and repack. Runs before the signing step below so the
-      # signature covers the repacked file, and the filename is preserved so
-      # the artifact glob still matches.
-      - name: Unbundle host-owned Wayland libs from the AppImage
+      # Two repairs happen to the AppImage after `tauri build`, before the
+      # signing step (so the signature covers the repacked file; the filename
+      # is preserved so the artifact glob still matches):
+      #
+      # 1. Unbundle host-owned Wayland libs. The AppImage ships its own
+      #    libwayland-client.so.0. On a Wayland host that library has to be the
+      #    compositor's, not ours: when they disagree the app fails to start at
+      #    all, and the only way in was
+      #      LD_PRELOAD=/usr/lib64/libwayland-client.so.0 ./SSHSpan.AppImage
+      #    libwayland-client is on the official AppImage excludelist for exactly
+      #    this reason, but Tauri's bundler does not apply it, so strip the
+      #    library back out and repack.
+      # 2. Normalize permissions. linuxdeploy writes AppRun.wrapped mode 0770
+      #    and AppDir directories 0700, owned by the runner user; appimagetool
+      #    packs as root, and on the mounted AppImage an unprivileged user
+      #    cannot traverse the 0700 directories or exec the 0770 launcher -
+      #    the "Permission denied" that failed the AppImage catalog's test
+      #    (AppImage/appimage.github.io#11733). chmod -R a+rX plus a+x on the
+      #    launchers makes the whole tree world-readable and the launchers and
+      #    directories world-executable.
+      - name: Unbundle Wayland libs and fix permissions in the AppImage
         if: runner.os == 'Linux'
         shell: bash
         run: |
@@ -199,6 +217,43 @@ jobs:
               rm -f "$lib"; removed=$((removed + 1))
             done
             echo "Removed $removed bundled libwayland-client file(s) from $(basename "$img")"
+            # linuxdeploy writes AppRun.wrapped mode 0770 and leaves the
+            # AppDir directories 0700, owned by the runner user. appimagetool
+            # packs as root, so on the mounted AppImage those modes are what
+            # every other user gets - and an unprivileged user (the AppImage
+            # catalog runs the app inside firejail as one) cannot even
+            # traverse a 0700 directory: bash dies on AppRun with
+            # "Permission denied" before the app ever starts
+            # (AppImage/appimage.github.io#11733, their issue #9822).
+            # chmod -R a+rX adds world read everywhere and world execute
+            # only where it already exists for the owner (dirs and binaries,
+            # never data files); the explicit a+x covers AppRun.wrapped, whose
+            # group-execute-only bit a+rX would leave as 0770+others-read.
+            chmod -R a+rX "$work/squashfs-root"
+            # a+x (not just a+rX) on every top-level AppRun launcher, so the
+            # step keeps working if linuxdeploy ever adds or renames one.
+            find "$work/squashfs-root" -maxdepth 1 -name 'AppRun*' -exec chmod a+x {} +
+            # Refuse to ship the v1.10.0/v1.11.0 failure mode again. The checks
+            # read the stored MODE BITS, not access as the current user: the
+            # runner owns the extracted tree and would pass any `test -x`
+            # through its owner/group bits even with world access missing.
+            bad="$(find "$work/squashfs-root" -mindepth 1 \
+              \( -type d -o -name 'AppRun*' -o -path '*/bin/*' \) ! -perm -o=x -print -quit)"
+            if [ -n "$bad" ]; then
+              echo "::error::$bad is not world-executable after repack; refusing to ship it."
+              ls -la "$work/squashfs-root"
+              exit 1
+            fi
+            # glibc: if the Linux leg ever drifts back to a newer runner (or a
+            # toolchain requiring newer symbols), fail HERE - a binary that
+            # needs more than Ubuntu 22.04's glibc 2.35 refuses to start on
+            # that LTS and on the catalog's test runner.
+            max_glibc="$(grep -hao 'GLIBC_2\.[0-9]*' "$work"/squashfs-root/usr/bin/* 2>/dev/null \
+              | sort -Vu | tail -n1 | cut -d. -f2 || true)"
+            if [ -n "$max_glibc" ] && [ "$max_glibc" -gt 35 ] 2>/dev/null; then
+              echo "::error::Bundled binaries require GLIBC_2.$max_glibc, but this AppImage must run on Ubuntu 22.04 (glibc 2.35)."
+              exit 1
+            fi
             rm -f "$img"
             ARCH=x86_64 /tmp/appimagetool --no-appstream "$work/squashfs-root" "$img"
             rm -rf "$work"

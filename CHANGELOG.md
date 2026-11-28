@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The Linux AppImage could not be run by an unprivileged user** (reported by the AppImage
+  catalog's automated test, [AppImage/appimage.github.io#11733]). linuxdeploy writes the inner
+  launcher `AppRun.wrapped` with mode 0770 and leaves the AppDir's directories 0700, owned by the
+  build user; appimagetool packs the tree as root, so on a mounted AppImage those modes are what
+  everyone else gets. A user without group access - including the catalog's sandboxed test, which
+  runs the app inside firejail as an unprivileged user - cannot traverse the directories or exec
+  the launcher, and bash dies with "Permission denied" before the app starts. The release
+  workflow's repack step now makes the whole tree world-readable and the launchers and
+  directories world-executable (`chmod -R a+rX` plus `chmod a+x` on both launchers), and refuses
+  to ship an AppImage whose stored mode bits are not world-executable. A new `appimage` CI job
+  builds the bundle on every pull request and runs the same repairs and checks, so the failure
+  surfaces on the PR, not in a published release.
+- **The Linux AppImage required glibc 2.39 and refused to start on Ubuntu 22.04.** The Linux
+  release was built on ubuntu-latest (24.04), whose glibc symbols the binary linked against;
+  Ubuntu 22.04 (glibc 2.35) - the AppImage catalog's test runner, and still a common user
+  system - could not launch it at all. The Linux leg of the release workflow now builds on
+  ubuntu-22.04, which keeps the oldest supported LTS working, and the repack step fails the
+  build if the bundled binaries ever require a glibc newer than 2.35 again.
+- **Dependency security bumps.** `cookie` 0.18.2 → 0.18.3 (RUSTSEC-2026-0594: private cookie
+  nonces can repeat in processes that fork) and `url` 2.5.8 → 2.5.9 (RUSTSEC-2026-0592: stack
+  overflow in `Url::origin()` on nested `blob:` URLs), both transitive dependencies; both
+  advisories were published after v1.11.0 shipped.
+
 ## [1.11.0] - 2026-11-17
 
 ### Added
@@ -264,7 +289,7 @@ want to return to 1.9.1.
   server row has a "..." menu that includes it, and only one test runs at a time. (`d5e9d22`;
   A2-04, A2-11, A5-03, A5-20, A5-28, A7-38)
 - **Connect progress.** While a tab connects, its status line reads "Connecting to
-  `<host>:<port>`…" and the terminal header has a Cancel button; each tab keeps its own status
+  `<host>:<port>`..." and the terminal header has a Cancel button; each tab keeps its own status
   line. (`d5e9d22`; A5-10, A2-25, A3-27)
 - **Link and paste review in the terminal.** Every link, OSC 8 or plain, asks first and shows the
   real site on its own line; only http and https open. Pasted text loses control characters and
@@ -449,7 +474,7 @@ want to return to 1.9.1.
   `Could not tell whether the server has everything in <name> (<why>). Stop editing and lose any changes that are not on it?`.
   The page asks that question with Cancel focused, and only a yes sends `force: true`, which closes
   at once. A check that takes more than a second says
-  `Checking <name> for changes that are not on the server…`, a second Stop editing meanwhile sends
+  `Checking <name> for changes that are not on the server...`, a second Stop editing meanwhile sends
   nothing, and an answer that arrives after the vault locked is dropped unasked. Two slow checks
   at once put back the strip's earlier text when the last one answers, not "Checking" the other
   file, and a lock cancels the one-second "Checking" line. Edit while that file's Stop editing is
