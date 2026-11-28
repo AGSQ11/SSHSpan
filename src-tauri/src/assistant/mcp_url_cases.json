@@ -9,7 +9,7 @@
     { "typed": "http://127.1:9999/", "stored": "http://127.0.0.1:9999", "why": "a short IPv4 address written out" },
     { "typed": "https:mcp.example.test/mcp", "stored": "https://mcp.example.test/mcp", "why": "no slashes after the scheme" },
     { "typed": "https://*.Example.test/mcp", "stored": "https://*.example.test/mcp", "why": "a * in the host kept, though Chromium writes %2A" },
-    { "typed": "https://mcp.example.test/a|b^c", "stored": "https://mcp.example.test/a|b^c", "why": "| and ^ in the path kept, though Chromium writes %7C and %5E" },
+    { "typed": "https://mcp.example.test/a|b^c", "stored": "https://mcp.example.test/a|b%5Ec", "why": "| in the path kept, though Chromium writes %7C; ^ written %5E, as Chromium does" },
     { "typed": "https://mcp.example.test/v%2E1/x%2e", "stored": "https://mcp.example.test/v%2E1/x%2e", "why": "a %2E inside a segment kept, though Chromium writes a dot" },
     { "typed": "https://mcp.example.test/a/./b/../c/", "stored": "https://mcp.example.test/a/c", "why": "dot segments resolved" },
     { "typed": "https://mcp.example.test/a/%2e%2E/b/%2e", "stored": "https://mcp.example.test/b", "why": "dot segments written %2e resolved" },
