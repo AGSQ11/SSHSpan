@@ -27,6 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   system - could not launch it at all. The Linux leg of the release workflow now builds on
   ubuntu-22.04, which keeps the oldest supported LTS working, and the repack step fails the
   build if the bundled binaries ever require a glibc newer than 2.35 again.
+- **Dependency security bumps.** `cookie` 0.18.2 → 0.18.3 (RUSTSEC-2026-0594: private cookie
+  nonces can repeat in processes that fork) and `url` 2.5.8 → 2.5.9 (RUSTSEC-2026-0592: stack
+  overflow in `Url::origin()` on nested `blob:` URLs), both transitive dependencies; both
+  advisories were published after v1.11.0 shipped.
 
 ## [1.11.0] - 2026-11-17
 
