@@ -577,6 +577,9 @@ function createTabTerminal(tabId) {
   // nothing by itself: the bellStyle option this relied on no longer exists.
   // The marker first: it redraws the tab strip, which would drop the flash.
   term.onBell(() => {
+    // A closed tab's terminal lives on for a frame or two (destroyTabTerminal
+    // disposes it after its pending output): a bell in that output is not rung.
+    if (!sshTabs.has(tabId)) return;
     const mode = terminalBellMode();
     if (mode === 'silent') return;
     notifyBackgroundTabBell(tabId);
