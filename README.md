@@ -32,6 +32,12 @@ minisign signature before they run and a missing or invalid signature refuses th
 
 ## What's new
 
+- **v1.11.1** - The Linux AppImage works again: it could not be run by an unprivileged user at
+  all (the inner launcher shipped mode 0770 and its directories 0700, root-owned - the AppImage
+  catalog's automated test caught this), and it required glibc 2.39 so Ubuntu 22.04 could not
+  start it; it is now built on Ubuntu 22.04 with world-executable launchers and directories, and
+  CI verifies both on every pull request. Dependency security updates (`cookie`, `url`). See
+  [every change](CHANGELOG.md#1111---2026-11-28).
 - **v1.11.0** - Quick connect (connect to a host without saving it first; tick "Save for future
   reconnects" to keep it), `sshspan://` links and the PMXSpan integration (import servers, host-key
   proposals, "Manage in PMXSpan"), fixes for every confirmed finding of a full security audit, and
@@ -745,7 +751,7 @@ Back up and protect the data directory, not a `~/.sshspan` folder.
 
 ### From a release (recommended)
 Grab the latest installer from [Releases](https://github.com/AGSQ11/SSHSpan/releases). The source
-manifests currently say **1.11.0**; asset names follow these patterns (substitute the release
+manifests currently say **1.11.1**; asset names follow these patterns (substitute the release
 you are downloading):
 
 | Platform | Files |

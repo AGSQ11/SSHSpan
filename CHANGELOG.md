@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.11.1] - 2026-11-28
+
 ### Fixed
 
 - **The Linux AppImage could not be run by an unprivileged user** (reported by the AppImage
