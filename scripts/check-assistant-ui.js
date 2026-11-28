@@ -588,8 +588,9 @@ async function mcpSettingsChecks(browser, server) {
   });
   // The URL the form compares is the one the backend stores (classify_url):
   // an IPv6 address keeps its brackets, and the path is the url crate's -
-  // | and ^ as typed, a %2E inside a segment too, where Chromium writes %7C,
-  // %5E and a dot. Edited and saved unchanged, the server keeps its secret.
+  // | as typed, a %2E inside a segment too, where Chromium writes %7C and a
+  // dot, and ^ written %5E. Edited and saved unchanged, the server keeps its
+  // secret.
   await fixture(browser, server, 'MCP edit keeps the secret of a URL as the backend stores it', async (app) => {
     const { page } = app;
     await settings(page);
@@ -601,7 +602,7 @@ async function mcpSettingsChecks(browser, server) {
     // Read from the form as shown: an isHidden() of the warning's element
     // would also pass if that element were gone.
     const warnsDiscard = async () => /discard/i.test(await page.locator('#mcpFormHost').innerText());
-    for (const url of ['http://[::1]:8080/mcp', 'https://mcp.example.test/a|b', 'https://mcp.example.test/a^b', 'https://mcp.example.test/v%2E1']) {
+    for (const url of ['http://[::1]:8080/mcp', 'https://mcp.example.test/a|b', 'https://mcp.example.test/a%5Eb', 'https://mcp.example.test/v%2E1']) {
       await edit(url);
       ok(url + ': Edit says the stored secret is kept', (await page.locator('#mcpSecretHint').textContent()).trim(), 'A secret is stored - leave this blank to keep it.');
       ok(url + ': no warning that it is discarded', await warnsDiscard(), false);

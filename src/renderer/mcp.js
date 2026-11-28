@@ -551,11 +551,11 @@ function mcpNormalizedUrl(raw) {
 
 /// The path of the URL `text` as classify_url stores it - the url crate's,
 /// without trailing slashes ('' for the root) - and not the browser's, which
-/// differs: Chromium writes | as %7C, ^ as %5E and a %2E inside a segment as a
-/// dot, where the url crate keeps all three as typed. The crate's rules: tabs
+/// differs: Chromium writes | as %7C and a %2E inside a segment as a dot,
+/// where the url crate keeps both as typed. The crate's rules: tabs
 /// and newlines dropped, C0 controls and spaces at either end too, \ read as /,
 /// "." and ".." segments resolved (a dot may be written %2e), and only C0
-/// controls, space, " # < > ? ` { }, DEL and non-ASCII characters
+/// controls, space, " # < > ? ^ ` { }, DEL and non-ASCII characters
 /// percent-encoded, as UTF-8.
 function mcpUrlPath(text) {
   // Both ends in one pass from the start: `[\x00-\x20]+$` would rescan every
@@ -567,7 +567,7 @@ function mcpUrlPath(text) {
   const path = [];
   for (const s of rest.split(/[\/\\]/).slice(1)) {
     if (/^(\.|%2e){2}$/i.test(s)) path.pop();
-    else if (!/^(\.|%2e)$/i.test(s)) path.push(s.replace(/(?:[\x00-\x20\x22#<>?\x60{}\x7f]|[^\x00-\x7f])+/gu, encode));
+    else if (!/^(\.|%2e)$/i.test(s)) path.push(s.replace(/(?:[\x00-\x20\x22#<>?^\x60{}\x7f]|[^\x00-\x7f])+/gu, encode));
   }
   while (path.length && path[path.length - 1] === '') path.pop();
   return path.map((s) => '/' + s).join('');
