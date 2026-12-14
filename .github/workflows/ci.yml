@@ -27,8 +27,9 @@ jobs:
     name: Rust (fmt, clippy, test)
     # The OpenSSH interop step expects this image's OpenSSH 9.6p1, whose only
     # post-quantum key exchange is sntrup761x25519-sha512@openssh.com.
-    # ubuntu-latest is 24.04 today, so the pin changes nothing now; it keeps a
-    # new image from changing what that step expects without anyone noticing.
+    # ubuntu-latest now points to 26.04, whose OpenSSH 10.2 would agree to
+    # mlkem768x25519-sha256 instead, so the job is pinned to 24.04. That also
+    # runs fmt, clippy and the tests on 24.04 rather than 26.04.
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -143,6 +144,9 @@ jobs:
           export SSHSPAN_INTEROP_EXPECT_KEX=sntrup761x25519-sha512@openssh.com
           cargo test --manifest-path src-tauri/Cargo.toml --test integration -- \
             --ignored --exact openssh_server_negotiates_the_expected_key_exchange --nocapture
+          # The server's side of the key exchange, for the job log. sshd logs
+          # this line at DEBUG1 for every key exchange, so the step also fails
+          # when the line is missing.
           sudo grep "kex: algorithm" "$dir/sshd.log"
 
       - name: OpenSSH server log

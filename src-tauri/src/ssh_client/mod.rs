@@ -1101,6 +1101,19 @@ fn connected_banner(
     banner
 }
 
+/// [`connected_banner`] once the handshake is done, with the key exchange
+/// the handler recorded in `host_keys`: what `start_interactive` writes.
+fn connected_banner_for(
+    host_keys: &HostKeyPolicy,
+    host: &str,
+    port: u16,
+    username: &str,
+    server_name: &str,
+) -> String {
+    let kex = lock(&host_keys.negotiated_kex).clone();
+    connected_banner(host, port, username, server_name, kex.as_deref())
+}
+
 /// The post-quantum hybrid key exchanges the client offers, by russh's
 /// names. Each combines a post-quantum KEM (ML-KEM-768 or Streamlined NTRU
 /// Prime 761) with X25519, so a recording of the session stays confidential
@@ -1612,13 +1625,12 @@ pub async fn start_interactive(
     let server_name = params.server.name.clone();
     let reg_session_id = session_id.clone();
     let registry2 = registry.clone();
-    let kex = lock(&params.host_keys.negotiated_kex).clone();
-    let banner = connected_banner(
+    let banner = connected_banner_for(
+        &params.host_keys,
         &target_host,
         target_port,
         &params.username,
         &server_name,
-        kex.as_deref(),
     );
     if let Err(e) = on_data.send(banner) {
         eprintln!("[sshspan-terminal] channel send failed right after connect: {e}");
@@ -3389,6 +3401,25 @@ mod ru4_tests {
         assert_eq!(
             kex_line(kex.as_deref()),
             "\x1b[2mKey exchange: mlkem768x25519-sha256 (post-quantum hybrid)\x1b[0m"
+        );
+    }
+
+    /// `start_interactive` writes its banner through `connected_banner_for`,
+    /// which reads the key exchange from the policy the handshake reported
+    /// into: the line names what this connection negotiated.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_banner_after_the_handshake_carries_the_recorded_key_exchange() {
+        let server = start_server(Behaviour::default()).await;
+        let t = test_db();
+        let (prompt, _) = prompt(true, Duration::ZERO);
+        let params = params(server.port, "password");
+        let host_keys = params.host_keys.clone();
+        let session = open(&t.db, params, prompt).await;
+        assert!(session.is_ok(), "{:?}", session.err());
+        let banner = connected_banner_for(&host_keys, "127.0.0.1", 22, "fixture-user", "fixture");
+        assert_eq!(
+            banner.split("\r\n").nth(2),
+            Some("\x1b[2mKey exchange: mlkem768x25519-sha256 (post-quantum hybrid)\x1b[0m")
         );
     }
 

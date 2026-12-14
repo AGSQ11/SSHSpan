@@ -17,9 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   host authentication still uses classical signatures. The line only informs: no server is
   refused for its key exchange. What it covers and what it does not:
   [SECURITY.md](https://github.com/AGSQ11/SSHSpan/blob/main/docs/SECURITY.md#ssh-key-exchange).
-- **Post-quantum key exchange with OpenSSH 8.5 to 9.8 servers.** `russh` 0.65.4 -> 0.66.1 brings
-  `sntrup761x25519-sha512` (Streamlined NTRU Prime 761 combined with X25519), which the client now
-  offers right after `mlkem768x25519-sha256`, also under its older OpenSSH name
+- **Post-quantum key exchange with OpenSSH 8.5 to 9.8 servers.** `russh` 0.66.1 (the update under
+  Security) brings `sntrup761x25519-sha512` (Streamlined NTRU Prime 761 combined with X25519),
+  which the client now offers right after `mlkem768x25519-sha256`, also under its older OpenSSH name
   `sntrup761x25519-sha512@openssh.com`. OpenSSH 8.9 to 9.8 offer it by default (Ubuntu 22.04 and
   24.04, Debian 12) and 8.5 to 8.8 when it is enabled, so these servers now get a post-quantum
   hybrid instead of `curve25519-sha256`, and the terminal line says so. It is implemented by
@@ -35,7 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 
 - **A server must sign the key exchange with the host-key algorithm it negotiated.** `russh`
-  0.65.2 -> 0.65.4 (GHSA-66vf-xq4p-pg7q). The client accepted a host key and signature of any
+  0.65.2 -> 0.66.1 (GHSA-66vf-xq4p-pg7q). The client accepted a host key and signature of any
   algorithm, whatever the two sides had agreed on: an RSA key when Ed25519 was negotiated, or an
   `ssh-rsa` (SHA-1) signature when `rsa-sha2-512` was. Such a server is now refused, as OpenSSH
   refuses it, and the connection fails with "Wrong server signature". The same releases also
@@ -52,7 +52,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   5.1.0 (RUSTSEC-2026-0620) and `ml-kem` 0.3.2 -> 0.3.7 (constant-time hardening, no advisory).
   The older `curve25519-dalek` 4.1.3, which `ed25519-dalek` 2 requires, has no fixed release; its
   affected AVX-512 code is built only by a nightly compiler, which no SSHSpan build uses, so CI
-  ignores RUSTSEC-2026-0620 for it, with the reasoning in `ci.yml`. The unused direct dependency
+  ignores RUSTSEC-2026-0620, with the reasoning in `ci.yml`. The ignore covers every version of
+  the crate, so russh's copy has to stay at 5.1.0 or later. The unused direct dependency
   `x25519-dalek` is removed.
 
 ## [1.11.1] - 2026-11-28

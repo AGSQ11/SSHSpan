@@ -1164,7 +1164,7 @@ transmitted by SSHSpan.
 - HTTP uses reqwest with rustls/native roots and no OpenSSL dependency.
 - CI runs formatting, clippy correctness, Rust tests, a check of the SSH client against a real
   OpenSSH server (see [SSH key exchange](#ssh-key-exchange)), the renderer syntax, globals,
-  vendor-hash, MCP-contract and comment-hygiene checks, the seven renderer suites, IPC argument
+  vendor-hash, MCP-contract and comment-hygiene checks, the eight renderer suites, IPC argument
   checks, `cargo audit` (with documented ignores for RUSTSEC-2023-0071, RUSTSEC-2026-0459 and
   RUSTSEC-2026-0620), and the Rust tests and static checks on `windows-latest` (a job that passed
   on a runner for the first time on 2026-10-17, at `38e586e`; its next run, at `fd4765d`, failed
@@ -1188,12 +1188,13 @@ transmitted by SSHSpan.
   access to that folder. The fix (`libsqlite3-sys` 0.39) cannot be taken until an `sqlx` release
   accepts it; the ignore is temporary.
 - RUSTSEC-2026-0620 (wrong scalar multiplication results in the AVX-512 backend of
-  `curve25519-dalek`) is ignored for the 4.1.3 copy only: russh's copy is on the fixed 5.1.0. 4.1.3
-  comes in through `ed25519-dalek` 2 (SSHSpan's Ed25519 code and `ssh-key` 0.6), which requires
-  `curve25519-dalek` 4, and no fixed 4.x release exists. In 4.1.3 the AVX-512 backend is compiled
-  only when the build script sees a nightly compiler; CI and release builds pin stable Rust
-  1.98.0, so that code is not in the binary. The reasoning stops holding if a build moves to
-  nightly.
+  `curve25519-dalek`) is ignored because of the 4.1.3 copy. `cargo audit` ignores an advisory for
+  every version of the crate, so the ignore also covers russh's copy, which is on the fixed 5.1.0
+  and has to stay at 5.1.0 or later in `Cargo.lock`. 4.1.3 comes in through `ed25519-dalek` 2
+  (SSHSpan's Ed25519 code and `ssh-key` 0.6), which requires `curve25519-dalek` 4, and no fixed
+  4.x release exists. In 4.1.3 the AVX-512 backend is compiled only when the build script sees a
+  nightly compiler; CI and release builds pin stable Rust 1.98.0, so that code is not in the
+  binary. The reasoning stops holding if a build moves to nightly.
 - The renderer suites run in headless Chromium against stubbed IPC; they do not exercise WebView2
   or WebKitGTK, native dialogs, the tray, screen readers or real SSH, SFTP, Bitwarden or MCP
   servers.
