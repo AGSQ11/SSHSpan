@@ -226,7 +226,8 @@ timeout.
   suites;
 - `ipc-arg-names`: `check-ipc-args.js`;
 - `cargo-audit`: dependency advisories (three advisories are ignored deliberately, each with the
-  reasoning in `ci.yml`);
+  reasoning in `ci.yml`), then a check that `Cargo.lock` holds `curve25519-dalek` only at 4.1.3 or
+  5.1.0 and later, the versions the RUSTSEC-2026-0620 ignore is meant for;
 - `windows`: the static renderer checks (the same list as `renderer`, plus `check-ipc-args.js`),
   then `cargo test` on `windows-latest` (the suites run on Linux only: they drive the same files
   in the same browser). The job is `continue-on-error` - its failure does not fail the workflow -

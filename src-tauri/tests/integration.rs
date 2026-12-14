@@ -1280,16 +1280,25 @@ async fn run_command(
         .await
         .unwrap_or_else(|e| panic!("{command:?} was not started: {e}"));
     let (mut output, mut status) = (Vec::new(), None);
-    loop {
-        let message = tokio::time::timeout(std::time::Duration::from_secs(30), channel.wait())
-            .await
-            .unwrap_or_else(|_| panic!("{command:?}: nothing from the server for 30 seconds"));
-        match message {
-            Some(russh::ChannelMsg::Data { data }) => output.extend_from_slice(&data),
-            Some(russh::ChannelMsg::ExitStatus { exit_status }) => status = Some(exit_status),
-            Some(_) => {}
-            None => break,
+    // A server that keeps sending, a little at a time or without end, must
+    // still fail the test rather than hang it or fill memory: the whole read
+    // has one deadline and the output a size cap.
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while let Some(message) = channel.wait().await {
+            match message {
+                russh::ChannelMsg::Data { data } => {
+                    output.extend_from_slice(&data);
+                    assert!(
+                        output.len() <= 64 * 1024,
+                        "{command:?}: more than 64 KiB of output"
+                    );
+                }
+                russh::ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
+                _ => {}
+            }
         }
-    }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{command:?}: not finished within 30 seconds"));
     (String::from_utf8_lossy(&output).into_owned(), status)
 }

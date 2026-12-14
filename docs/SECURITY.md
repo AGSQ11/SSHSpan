@@ -373,9 +373,11 @@ they offer by default; 8.5 to 8.8 have it too, but only when the server's config
 it. A server whose post-quantum methods are switched off by its configuration or a system-wide
 crypto policy, or that offers only post-quantum methods this client does not (such as the
 NIST-curve hybrids `mlkem768nistp256-sha256` and `mlkem1024nistp384-sha384`), gets a classical
-key exchange. CI connects the client to Ubuntu 24.04's OpenSSH 9.6p1, through the same connect
-code a terminal session uses, and fails unless they agree to `sntrup761x25519-sha512@openssh.com`
-and the connection survives a rekey.
+key exchange if it also offers a classical method SSHSpan has; a server limited to methods SSHSpan
+lacks (for example only `ecdh-sha2-nistp*` and the NIST-curve hybrids) fails to connect, with no
+key exchange in common. CI connects the client to Ubuntu 24.04's OpenSSH 9.6p1, through the same
+connect code a terminal session uses, and fails unless they agree to
+`sntrup761x25519-sha512@openssh.com` and the connection survives a rekey.
 
 Once a terminal session is up, the line under "Connected to ..." names the key exchange it
 negotiated: "Key exchange: mlkem768x25519-sha256 (post-quantum hybrid)", "Key exchange:
@@ -386,7 +388,10 @@ it now and decrypts it later with a quantum computer: the session keys depend on
 post-quantum secret (ML-KEM or sntrup761) and the X25519 secret, so both would have to be
 broken. Host authentication is not post-quantum: host keys and sign-in keys still make classical
 signatures (Ed25519, ECDSA, RSA). The line is informational: SSHSpan never refuses a server for
-its key exchange.
+its key exchange. It describes the key exchange made at connect. A rekey runs the same
+negotiation inside the encrypted connection, so an outside party cannot change the method, and
+OpenSSH offers the same list at every rekey; a server that picked a different method at a rekey
+would not be shown.
 
 An active attacker cannot strip the post-quantum method from a connection to a pinned host: the
 exchange hash H covers both sides' KEXINIT messages (the lists of methods each side offered), and
@@ -1189,12 +1194,13 @@ transmitted by SSHSpan.
   accepts it; the ignore is temporary.
 - RUSTSEC-2026-0620 (wrong scalar multiplication results in the AVX-512 backend of
   `curve25519-dalek`) is ignored because of the 4.1.3 copy. `cargo audit` ignores an advisory for
-  every version of the crate, so the ignore also covers russh's copy, which is on the fixed 5.1.0
-  and has to stay at 5.1.0 or later in `Cargo.lock`. 4.1.3 comes in through `ed25519-dalek` 2
-  (SSHSpan's Ed25519 code and `ssh-key` 0.6), which requires `curve25519-dalek` 4, and no fixed
-  4.x release exists. In 4.1.3 the AVX-512 backend is compiled only when the build script sees a
-  nightly compiler; CI and release builds pin stable Rust 1.98.0, so that code is not in the
-  binary. The reasoning stops holding if a build moves to nightly.
+  every version of the crate, so the ignore also covers russh's copy, which is on the fixed 5.1.0;
+  a CI step fails when `Cargo.lock` holds any version other than 4.1.3 or 5.1.0 and later. 4.1.3
+  comes in through `ed25519-dalek` 2 (SSHSpan's Ed25519 code and `ssh-key` 0.6), which requires
+  `curve25519-dalek` 4, and no fixed 4.x release exists. In 4.1.3 the AVX-512 backend is compiled
+  only when the build script sees a nightly compiler; CI and release builds pin stable Rust
+  1.98.0, so that code is not in the binary. The reasoning stops holding if a build moves to
+  nightly.
 - The renderer suites run in headless Chromium against stubbed IPC; they do not exercise WebView2
   or WebKitGTK, native dialogs, the tray, screen readers or real SSH, SFTP, Bitwarden or MCP
   servers.

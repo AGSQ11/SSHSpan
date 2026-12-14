@@ -426,14 +426,28 @@ jobs:
       #   the binary; the advisory itself names "compile on stable" as the
       #   workaround for 4.0.0 to 4.1.3.
       #
-      # An ignore covers every version of the crate, so keep russh's copy at
-      # 5.1.0 or later in Cargo.lock. Remove this ignore once curve25519-dalek 4
-      # leaves the tree; it no longer holds if a build ever moves to nightly.
+      # An ignore covers every version of the crate, so the last step of this
+      # job fails on any other copy older than 5.1.0. Remove this ignore once
+      # curve25519-dalek 4 leaves the tree; it no longer holds if a build ever
+      # moves to nightly.
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked
 
       - name: Audit dependencies
         run: cargo audit --file src-tauri/Cargo.lock --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0459 --ignore RUSTSEC-2026-0620
+
+      # The RUSTSEC-2026-0620 ignore covers every curve25519-dalek version, not just 4.1.3.
+      - name: curve25519-dalek is 4.1.3 or 5.1.0 and later
+        run: |
+          set -euo pipefail
+          found="$(awk '$0 == "name = \"curve25519-dalek\"" { getline; split($0, f, "\""); print f[2] }' src-tauri/Cargo.lock)"
+          echo "curve25519-dalek in Cargo.lock: ${found//$'\n'/ }"
+          for v in $found; do
+            [ "$v" = 4.1.3 ] && continue
+            case "$v" in *-*) ;; *) [ "$(printf '5.1.0\n%s\n' "$v" | sort -V | head -n1)" = 5.1.0 ] && continue ;; esac
+            echo "::error::curve25519-dalek $v is neither 4.1.3 nor 5.1.0 or later; the RUSTSEC-2026-0620 ignore must not hide it."
+            exit 1
+          done
 
   ipc-arg-names:
     name: IPC argument names

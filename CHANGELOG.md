@@ -53,8 +53,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The older `curve25519-dalek` 4.1.3, which `ed25519-dalek` 2 requires, has no fixed release; its
   affected AVX-512 code is built only by a nightly compiler, which no SSHSpan build uses, so CI
   ignores RUSTSEC-2026-0620, with the reasoning in `ci.yml`. The ignore covers every version of
-  the crate, so russh's copy has to stay at 5.1.0 or later. The unused direct dependency
-  `x25519-dalek` is removed.
+  the crate, so CI also checks that `Cargo.lock` holds no version other than 4.1.3 or 5.1.0 and
+  later. The unused direct dependency `x25519-dalek` is removed.
 
 ## [1.11.1] - 2026-11-28
 
