@@ -17,7 +17,9 @@ Treat all of the following as attacker-controlled:
 
 - **A remote SSH/SFTP server the user connects to.** Terminal output, remote file names and metadata, SFTP directory
   listings and file contents, server banners, keyboard-interactive prompts, and the host key it presents. A malicious
-  or compromised server is explicitly in scope.
+  or compromised server is explicitly in scope. Its key exchange reply is parsed, and for sntrup761 decapsulated by
+  `sntrup-kem` 0.1.0-rc.0 (an unaudited release candidate that russh pins), before the host key's signature is
+  checked, so anyone on the network path can send one.
 - **Key and vault files the user imports.** OpenSSH, PEM/PKCS#8 (encrypted and unencrypted), PuTTY `.ppk` v2/v3,
   `authorized_keys` lines, SSHSpan vault backups, and `~/.ssh/config`. These go through hand-written or wrapped
   parsers (`crypto/keys.rs`, `crypto/pkcs8.rs`, `crypto/putty.rs`, `config/mod.rs`, `db/mod.rs`).

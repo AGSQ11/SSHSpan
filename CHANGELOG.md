@@ -17,6 +17,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   host authentication still uses classical signatures. The line only informs: no server is
   refused for its key exchange. What it covers and what it does not:
   [SECURITY.md](https://github.com/AGSQ11/SSHSpan/blob/main/docs/SECURITY.md#ssh-key-exchange).
+- **Post-quantum key exchange with OpenSSH 8.5 to 9.8 servers.** `russh` 0.65.4 -> 0.66.1 brings
+  `sntrup761x25519-sha512` (Streamlined NTRU Prime 761 combined with X25519), which the client now
+  offers right after `mlkem768x25519-sha256`, also under its older OpenSSH name
+  `sntrup761x25519-sha512@openssh.com`. OpenSSH 8.9 to 9.8 offer it by default (Ubuntu 22.04 and
+  24.04, Debian 12) and 8.5 to 8.8 when it is enabled, so these servers now get a post-quantum
+  hybrid instead of `curve25519-sha256`, and the terminal line says so. It is implemented by
+  `sntrup-kem` 0.1.0-rc.0, an unaudited release candidate; what that risks is listed under
+  [Accepted risks and limitations](https://github.com/AGSQ11/SSHSpan/blob/main/docs/SECURITY.md#accepted-risks-and-limitations).
+  russh 0.66 builds only the algorithms its cargo features name: every algorithm the client
+  offered before is still offered, in the same order, as the test that pins the lists shows, and
+  a new test signs in with a PuTTY key file, which needs one of those features. CI now connects
+  the client to Ubuntu 24.04's OpenSSH 9.6p1 on every pull request, through the app's own connect
+  code, and fails unless the two agree to `sntrup761x25519-sha512@openssh.com`, run a command,
+  rekey and run another.
 
 ### Security
 

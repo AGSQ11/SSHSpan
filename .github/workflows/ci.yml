@@ -25,7 +25,11 @@ permissions:
 jobs:
   rust:
     name: Rust (fmt, clippy, test)
-    runs-on: ubuntu-latest
+    # The OpenSSH interop step expects this image's OpenSSH 9.6p1, whose only
+    # post-quantum key exchange is sntrup761x25519-sha512@openssh.com.
+    # ubuntu-latest is 24.04 today, so the pin changes nothing now; it keeps a
+    # new image from changing what that step expects without anyone noticing.
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       # Third-party actions pinned to full commit SHAs, same rule as the
@@ -74,6 +78,76 @@ jobs:
 
       - name: Tests
         run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      # The client against a real OpenSSH server through the app's own connect
+      # path (open_authenticated): key exchange, host-key check, public-key
+      # sign-in, a command, a rekey and a second command. The unit tests use
+      # an in-process russh server, which shares its code with the client;
+      # this shows that the client also agrees with OpenSSH. Ubuntu 24.04's
+      # OpenSSH 9.6p1 knows no ML-KEM, so the post-quantum method it must
+      # agree to is sntrup761, and the step fails if the client stops offering
+      # it. The server listens on 127.0.0.1 only, with a host key and a client
+      # key made for this run.
+      #
+      # UsePAM yes: without PAM, sshd refuses an account whose password is
+      # locked, as the runner account's may be; the key alone still decides
+      # the sign-in, since password and keyboard-interactive sign-in are off.
+      # StrictModes no: sshd refuses a key file when a directory above it is
+      # writable by group or others, and the directories above $RUNNER_TEMP
+      # belong to the runner image, not to this job; the key is a throwaway
+      # made in this step.
+      - name: Start an OpenSSH server for the interop check
+        id: openssh-server
+        run: |
+          set -euo pipefail
+          # The image's package lists can be older than the archive.
+          sudo apt-get update -q
+          sudo apt-get install -y openssh-server
+          dir="$RUNNER_TEMP/openssh-interop"
+          mkdir -p "$dir"
+          ssh-keygen -q -t ed25519 -N '' -C interop-host -f "$dir/host_ed25519"
+          ssh-keygen -q -t ed25519 -N '' -C interop-client -f "$dir/client_ed25519"
+          cat > "$dir/sshd_config" <<EOF
+          ListenAddress 127.0.0.1
+          Port 22022
+          HostKey $dir/host_ed25519
+          AuthorizedKeysFile $dir/client_ed25519.pub
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          UsePAM yes
+          StrictModes no
+          PidFile $dir/sshd.pid
+          LogLevel DEBUG1
+          EOF
+          sudo mkdir -p /run/sshd
+          sudo /usr/sbin/sshd -f "$dir/sshd_config" -E "$dir/sshd.log"
+          # sshd writes its pid file once it is listening.
+          for _ in $(seq 100); do
+            [ -s "$dir/sshd.pid" ] && break
+            sleep 0.1
+          done
+          [ -s "$dir/sshd.pid" ] || { echo "::error::sshd did not start."; exit 1; }
+
+      # Same profile and features as the Tests step, so this reuses the test
+      # executable built there.
+      - name: OpenSSH interop check
+        id: openssh-interop
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/openssh-interop"
+          user="$(id -un)"
+          export SSHSPAN_INTEROP_HOST=127.0.0.1
+          export SSHSPAN_INTEROP_PORT=22022
+          export SSHSPAN_INTEROP_USER="$user"
+          export SSHSPAN_INTEROP_KEY="$dir/client_ed25519"
+          export SSHSPAN_INTEROP_EXPECT_KEX=sntrup761x25519-sha512@openssh.com
+          cargo test --manifest-path src-tauri/Cargo.toml --test integration -- \
+            --ignored --exact openssh_server_negotiates_the_expected_key_exchange --nocapture
+          sudo grep "kex: algorithm" "$dir/sshd.log"
+
+      - name: OpenSSH server log
+        if: failure() && (steps.openssh-server.outcome == 'failure' || steps.openssh-interop.outcome == 'failure')
+        run: sudo cat "$RUNNER_TEMP/openssh-interop/sshd.log" || true
 
   renderer:
     name: Renderer (syntax, behaviour)
@@ -310,17 +384,19 @@ jobs:
       # RUSTSEC-2023-0071 (Marvin attack) is ignored DELIBERATELY, and this is
       # the reasoning so nobody has to re-derive it:
       #
-      #   `rsa` appears twice in the tree - 0.9.10 under our own ssh-key 0.6.7,
-      #   and 0.10.0-rc.18 under russh's ssh-key 0.7.0-rc.11. Neither has a
-      #   patched release; upstream has none to offer. The advisory is a timing
-      #   sidechannel in PKCS#1 v1.5 *decryption*. SSH public-key auth uses
-      #   RSASSA-PKCS1-v1_5 *signing*, so the attack does not map onto how this
-      #   app uses the crate.
+      #   `rsa` appears twice in the tree - 0.9.10 (our own RSA code in
+      #   crypto/keys.rs and crypto/pkcs8.rs, and our ssh-key 0.6.7) and 0.10.0
+      #   (russh and its ssh-key 0.7.0-rc.13). The advisory lists 0.10.0 as
+      #   patched, so only the 0.9.10 copy is flagged, and the 0.9 series has
+      #   no patched release. The advisory is a timing sidechannel in PKCS#1
+      #   v1.5 *decryption*. SSH public-key auth uses RSASSA-PKCS1-v1_5
+      #   *signing*, so the attack does not map onto how this app uses the
+      #   crate.
       #
       # Without the ignore this job is permanently red, which teaches people to
       # ignore it - the same reasoning as scoping clippy to `correctness`. Every
       # OTHER advisory, including a future one on rsa itself, still fails here.
-      # Revisit when rsa 0.10 ships a stable release.
+      # Remove the ignore once rsa 0.9 leaves the tree.
       # RUSTSEC-2026-0459 (libsqlite3-sys 0.30.1, SQLite CVE-2026-119375) is
       # ignored TEMPORARILY, for this reason:
       #

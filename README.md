@@ -250,9 +250,11 @@ which lists every accepted risk; the status of every audit finding is in the
   proposals are machine-local and not in backups. An origin (`origin_*` columns) is stored as
   PMXSpan named it, is in backups, and is not synced to Bitwarden.
 - **What the tests do not exercise.** The renderer suites run in headless Chromium against stubbed
-  IPC. Native dialogs, the tray, WebView2 and WebKitGTK rendering, screen readers, and real SSH,
-  SFTP, Bitwarden and MCP servers were not exercised. The Rust library and integration tests have
-  also run natively on Windows 11, from test executables cross-built in WSL (see
+  IPC. Native dialogs, the tray, WebView2 and WebKitGTK rendering, screen readers, and real SFTP,
+  Bitwarden and MCP servers were not exercised. A real SSH server is exercised by one CI check
+  only, which connects to OpenSSH, runs a command and rekeys (see
+  [docs/SECURITY.md](docs/SECURITY.md#ssh-key-exchange)). The Rust library and integration tests
+  have also run natively on Windows 11, from test executables cross-built in WSL (see
   [CONTRIBUTING.md](CONTRIBUTING.md)). The `windows-latest` CI job passed on a runner for the
   first time on 2026-10-17, at `38e586e` (743 library, 47 integration and 20 MCP integration tests,
   natively); its first run had failed five tests that assumed Unix paths or a single ACL entry,

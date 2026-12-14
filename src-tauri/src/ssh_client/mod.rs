@@ -1102,9 +1102,15 @@ fn connected_banner(
 }
 
 /// The post-quantum hybrid key exchanges the client offers, by russh's
-/// names. Each combines a post-quantum KEM with X25519, so a recording of the
-/// session stays confidential unless both are broken.
-const POST_QUANTUM_KEX: &[russh::kex::Name] = &[russh::kex::MLKEM768X25519_SHA256];
+/// names. Each combines a post-quantum KEM (ML-KEM-768 or Streamlined NTRU
+/// Prime 761) with X25519, so a recording of the session stays confidential
+/// unless both are broken. sntrup761 has two names for the same method: the
+/// standard one and the vendor name OpenSSH used for it before 9.9.
+const POST_QUANTUM_KEX: &[russh::kex::Name] = &[
+    russh::kex::MLKEM768X25519_SHA256,
+    russh::kex::SNTRUP761X25519_SHA512,
+    russh::kex::SNTRUP761X25519_SHA512_OPENSSH,
+];
 
 /// Whether the key exchange `name` is one of [`POST_QUANTUM_KEX`]. Names are
 /// compared exactly: a name not on the list is never counted as
@@ -1976,12 +1982,19 @@ mod tests {
         );
     }
 
-    /// Only the names on the list count as post-quantum, compared exactly: a
-    /// classical method, an old hybrid this client does not offer, a name in
-    /// another case and an empty name are all "not post-quantum".
+    /// Only the names on the list count as post-quantum, compared exactly:
+    /// the ML-KEM hybrid and sntrup761 under both its names do; a classical
+    /// method, an old hybrid this client does not offer, a name in another
+    /// case and an empty name are all "not post-quantum".
     #[test]
     fn only_the_listed_hybrids_count_as_post_quantum() {
-        assert!(is_post_quantum_kex("mlkem768x25519-sha256"));
+        for name in [
+            "mlkem768x25519-sha256",
+            "sntrup761x25519-sha512",
+            "sntrup761x25519-sha512@openssh.com",
+        ] {
+            assert!(is_post_quantum_kex(name), "{name:?}");
+        }
         for name in [
             "curve25519-sha256",
             "diffie-hellman-group14-sha256",
@@ -2118,6 +2131,8 @@ mod tests {
             names(&preferred.kex[..]),
             [
                 "mlkem768x25519-sha256",
+                "sntrup761x25519-sha512",
+                "sntrup761x25519-sha512@openssh.com",
                 "curve25519-sha256",
                 "curve25519-sha256@libssh.org",
                 "diffie-hellman-group-exchange-sha256",
@@ -3156,6 +3171,40 @@ mod ru4_tests {
         assert!(session.is_ok(), "{:?}", session.err());
     }
 
+    /// A PuTTY key file without a passphrase decodes to the same key as its
+    /// OpenSSH form and signs in. russh reads PuTTY files only with its
+    /// `key-encryption` feature, also those without a passphrase; without
+    /// it a connect with this file fails with "Could not decode the selected
+    /// private key". The key is ECDSA because the PuTTY export of an Ed25519
+    /// key writes its seed as an mpint, which russh does not read whenever
+    /// that adds or drops a byte (about half of all keys), a separate defect.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_putty_key_file_without_a_passphrase_signs_in() {
+        let key = generate_key_pair(KeyType::EcdsaP256, None, "putty-plain".into()).unwrap();
+        let putty = export_private_key(&key, KeyFormat::Putty, None).unwrap();
+        let openssh = export_private_key(&key, KeyFormat::OpenSsh, None).unwrap();
+        assert!(!key_needs_passphrase(&putty));
+        let decoded = decode_key_for_connect(&putty).unwrap_or_else(|e| panic!("{e}"));
+        let reference = decode_key_for_connect(&openssh).unwrap();
+        assert_eq!(decoded.public_key(), reference.public_key());
+
+        let server = start_server(Behaviour {
+            accept_keys: true,
+            ..Behaviour::default()
+        })
+        .await;
+        let t = test_db();
+        pin(&t.db, server.port, &server.blob_b64);
+        let params = ConnectParams {
+            key_pem: Some(Zeroizing::new(putty)),
+            password: None,
+            ..params(server.port, "publickey")
+        };
+        let (no_prompt, _) = prompt(true, Duration::ZERO);
+        let session = open(&t.db, params, no_prompt).await;
+        assert!(session.is_ok(), "{:?}", session.err());
+    }
+
     /// A refused sign-in names the user spelled out ([`spell_out`]), for a
     /// password and for a key: a zero-width space in the user name shows as
     /// `<U+200B>`, so "ro<U+200B>ot" cannot read as "root".
@@ -3358,6 +3407,47 @@ mod ru4_tests {
             "\x1b[2mKey exchange: curve25519-sha256 - not post-quantum (no post-quantum method \
              in common with this server)\x1b[0m"
         );
+    }
+
+    /// A server whose only key exchange is `name`, beside the ext-info and
+    /// strict-kex markers a server sends.
+    fn server_offering_only(name: kex::Name) -> Preferred {
+        Preferred {
+            kex: Cow::Owned(vec![
+                name,
+                kex::EXTENSION_SUPPORT_AS_SERVER,
+                kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
+            ]),
+            ..Preferred::default()
+        }
+    }
+
+    /// The session agrees to `name` with a server that offers nothing else,
+    /// and the terminal calls it a post-quantum hybrid.
+    async fn agrees_to_the_only_hybrid_offered(name: kex::Name) {
+        let server =
+            start_server_preferring(Behaviour::default(), None, server_offering_only(name)).await;
+        let kex = recorded_kex(&server).await;
+        assert_eq!(kex.as_deref(), Some(name.as_ref()));
+        assert_eq!(
+            kex_line(kex.as_deref()),
+            format!(
+                "\x1b[2mKey exchange: {} (post-quantum hybrid)\x1b[0m",
+                name.as_ref()
+            )
+        );
+    }
+
+    /// OpenSSH 8.5 to 9.8 know sntrup761 under its vendor name only, and no
+    /// ML-KEM.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_server_with_only_the_openssh_name_of_sntrup761_gets_a_post_quantum_hybrid() {
+        agrees_to_the_only_hybrid_offered(kex::SNTRUP761X25519_SHA512_OPENSSH).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_server_with_only_the_standard_name_of_sntrup761_gets_a_post_quantum_hybrid() {
+        agrees_to_the_only_hybrid_offered(kex::SNTRUP761X25519_SHA512).await;
     }
 
     /// russh reports the key exchange only after the host key was accepted:

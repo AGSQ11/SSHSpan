@@ -1161,13 +1161,15 @@ use std::fs;
 
 use sshspan::db::ServerRecord;
 use sshspan::ssh_client::{
-    open_authenticated, ConnectParams, Deadlines, HostKeyPolicy, HostTrustPrompt,
+    open_authenticated, ConnectParams, Deadlines, HostKeyPolicy, HostTrustPrompt, TerminalHandler,
 };
 
 /// The real connect path - key exchange, host-key check and public-key
 /// sign-in through `open_authenticated` - against an OpenSSH server run for
-/// the purpose, and the key exchange it recorded for the terminal. Ignored
-/// unless asked for (`--ignored`); it reads:
+/// the purpose, and the key exchange it recorded for the terminal; then a
+/// command, a rekey and a second command on the same connection. Ignored
+/// unless asked for (`--ignored`), and it fails when one of these is not
+/// set:
 ///
 /// - `SSHSPAN_INTEROP_HOST` and `SSHSPAN_INTEROP_PORT`: the server;
 /// - `SSHSPAN_INTEROP_USER`: an account that accepts the key below;
@@ -1232,7 +1234,62 @@ async fn openssh_server_negotiates_the_expected_key_exchange() {
     drop(db);
     let _ = fs::remove_file(&db_path);
 
-    let _session = outcome.unwrap_or_else(|e| panic!("the connect failed: {e}"));
+    let session = outcome.unwrap_or_else(|e| panic!("the connect failed: {e}"));
     eprintln!("negotiated key exchange: {negotiated:?}");
     assert_eq!(negotiated.as_deref(), Some(expected.as_str()));
+    assert_eq!(
+        run_command(&session, "echo ok").await,
+        ("ok\n".to_string(), Some(0))
+    );
+
+    // A rekey runs the key exchange again and records it again: the slot
+    // holds a stand-in until then. The same method is agreed, and the
+    // connection still carries traffic afterwards.
+    let recorded = params.host_keys.negotiated_kex.clone();
+    *recorded.lock().unwrap() = Some("before-rekey".into());
+    session.rekey_soon().await.expect("the rekey was not sent");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while recorded.lock().unwrap().as_deref() == Some("before-rekey") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no key exchange completed within 20 seconds of the rekey"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let after_rekey = recorded.lock().unwrap().clone();
+    eprintln!("key exchange after the rekey: {after_rekey:?}");
+    assert_eq!(after_rekey.as_deref(), Some(expected.as_str()));
+    assert_eq!(
+        run_command(&session, "echo ok").await,
+        ("ok\n".to_string(), Some(0))
+    );
+}
+
+/// Run `command` in a new session channel and return what it wrote to
+/// standard output and its exit status.
+async fn run_command(
+    session: &russh::client::Handle<TerminalHandler>,
+    command: &str,
+) -> (String, Option<u32>) {
+    let mut channel = session
+        .channel_open_session()
+        .await
+        .unwrap_or_else(|e| panic!("no channel for {command:?}: {e}"));
+    channel
+        .exec(true, command)
+        .await
+        .unwrap_or_else(|e| panic!("{command:?} was not started: {e}"));
+    let (mut output, mut status) = (Vec::new(), None);
+    loop {
+        let message = tokio::time::timeout(std::time::Duration::from_secs(30), channel.wait())
+            .await
+            .unwrap_or_else(|_| panic!("{command:?}: nothing from the server for 30 seconds"));
+        match message {
+            Some(russh::ChannelMsg::Data { data }) => output.extend_from_slice(&data),
+            Some(russh::ChannelMsg::ExitStatus { exit_status }) => status = Some(exit_status),
+            Some(_) => {}
+            None => break,
+        }
+    }
+    (String::from_utf8_lossy(&output).into_owned(), status)
 }

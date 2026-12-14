@@ -219,7 +219,9 @@ Do not quote an 80% figure or any other number unless a coverage tool produced i
 `.github/workflows/ci.yml` runs on every pull request and every push to `main`; every job has a
 timeout.
 
-- `rust`: `cargo fmt --check`, Clippy (correctness group) and `cargo test` on Linux;
+- `rust`: `cargo fmt --check`, Clippy (correctness group) and `cargo test` on Linux, then the
+  ignored test `openssh_server_negotiates_the_expected_key_exchange` against Ubuntu 24.04's
+  OpenSSH server, started in the job (the test's comment lists the variables it reads);
 - `renderer`: the syntax, globals, vendor, MCP-contract and comment-hygiene checks and the eight
   suites;
 - `ipc-arg-names`: `check-ipc-args.js`;

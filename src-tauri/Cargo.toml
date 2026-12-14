@@ -160,7 +160,41 @@ urlencoding = "2"                 # URL-encode cipher IDs for Bitwarden API
 russh-sftp = "2"                  # SFTP client subsystem over russh channels
 notify = "7"                       # file watching (SFTP open-with-editor sync-back)
 semver = "1"                    # Release version comparison (update check)
-russh = { version = "0.65.4", default-features = false, features = ["ring", "rsa"] }
+# SSH client. russh 0.66 gates algorithms behind cargo features, and with
+# default-features = false every algorithm the client offers has to be named
+# here: a feature left out still compiles and the client silently stops
+# offering what it gated. The unit test
+# client_offers_exactly_these_algorithms_in_this_order (src/ssh_client/mod.rs)
+# pins every list the client offers, in order, so such a change fails there.
+#
+# - ring: the backend for chacha20-poly1305 and aes-gcm, as before.
+# - key-rsa, key-ecdsa: RSA and ECDSA host keys and sign-in keys (Ed25519
+#   needs no feature).
+# - key-encryption: PuTTY .ppk key files, also those without a passphrase,
+#   and the passphrase-protected formats.
+# - kex-mlkem, kex-sntrup: the post-quantum hybrids mlkem768x25519-sha256
+#   (OpenSSH 9.9 and later) and sntrup761x25519-sha512, also under the name
+#   OpenSSH used for it before 9.9, sntrup761x25519-sha512@openssh.com
+#   (OpenSSH 8.5 and later).
+# - kex-dh: the Diffie-Hellman groups, for servers without Curve25519.
+# - cipher-aes-gcm, cipher-aes-ctr: aes256-gcm and the aes-ctr ciphers.
+#
+# Off on purpose: aws-lc-rs (ring stays the one crypto backend, as for
+# rustls), key-mldsa (ML-DSA host keys are still an Internet-Draft), flate2
+# (the client offers no compression), and kex-ecdh, kex-mlkem-nistp,
+# cipher-aes-cbc, cipher-3des and hash-sha1, whose algorithms are not on the
+# list the client offers.
+russh = { version = "0.66.1", default-features = false, features = [
+    "ring",
+    "key-rsa",
+    "key-ecdsa",
+    "key-encryption",
+    "kex-mlkem",
+    "kex-sntrup",
+    "kex-dh",
+    "cipher-aes-gcm",
+    "cipher-aes-ctr",
+] }
 log = "0.4"                        # surfaces russh-sftp's internal warn!() (dev tooling)
 env_logger = "0.11"                # used by examples/dev-sshd.rs + examples/sftp-smoke.rs (dev tooling only)
 

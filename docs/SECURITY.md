@@ -362,19 +362,31 @@ is opened. On Linux and macOS this rule does not apply.
 
 ### SSH key exchange
 
-The client offers the post-quantum hybrid `mlkem768x25519-sha256` (ML-KEM-768 combined with
-X25519) first, then the classical methods (Curve25519, then the Diffie-Hellman groups); a unit
-test pins the whole list in order. SSH picks the first method on the client's list that the
-server also supports, so a server that has a post-quantum method in common with SSHSpan gets it.
+The client offers two post-quantum hybrids first: `mlkem768x25519-sha256` (ML-KEM-768 combined
+with X25519), then `sntrup761x25519-sha512` (Streamlined NTRU Prime 761 combined with X25519),
+also under the name OpenSSH used for it before 9.9, `sntrup761x25519-sha512@openssh.com`. The
+classical methods follow (Curve25519, then the Diffie-Hellman groups); a unit test pins the whole
+list in order. SSH picks the first method on the client's list that the server also supports, so
+a server that has a post-quantum method in common with SSHSpan gets it: OpenSSH 9.9 and later
+agree to ML-KEM, and OpenSSH 8.9 to 9.8 (Ubuntu 22.04 and 24.04, Debian 12) to sntrup761, which
+they offer by default; 8.5 to 8.8 have it too, but only when the server's configuration enables
+it. A server whose post-quantum methods are switched off by its configuration or a system-wide
+crypto policy, or that offers only post-quantum methods this client does not (such as the
+NIST-curve hybrids `mlkem768nistp256-sha256` and `mlkem1024nistp384-sha384`), gets a classical
+key exchange. CI connects the client to Ubuntu 24.04's OpenSSH 9.6p1, through the same connect
+code a terminal session uses, and fails unless they agree to `sntrup761x25519-sha512@openssh.com`
+and the connection survives a rekey.
 
 Once a terminal session is up, the line under "Connected to ..." names the key exchange it
-negotiated: "Key exchange: mlkem768x25519-sha256 (post-quantum hybrid)", or for example "Key
-exchange: curve25519-sha256 - not post-quantum (no post-quantum method in common with this
-server)". A post-quantum hybrid protects the confidentiality of the session against an attacker
-who records it now and decrypts it later with a quantum computer: the session keys depend on both
-the ML-KEM and the X25519 secret, so both would have to be broken. Host authentication is not
-post-quantum: host keys and sign-in keys still make classical signatures (Ed25519, ECDSA, RSA).
-The line is informational: SSHSpan never refuses a server for its key exchange.
+negotiated: "Key exchange: mlkem768x25519-sha256 (post-quantum hybrid)", "Key exchange:
+sntrup761x25519-sha512@openssh.com (post-quantum hybrid)", or for example "Key exchange:
+curve25519-sha256 - not post-quantum (no post-quantum method in common with this server)". A
+post-quantum hybrid protects the confidentiality of the session against an attacker who records
+it now and decrypts it later with a quantum computer: the session keys depend on both the
+post-quantum secret (ML-KEM or sntrup761) and the X25519 secret, so both would have to be
+broken. Host authentication is not post-quantum: host keys and sign-in keys still make classical
+signatures (Ed25519, ECDSA, RSA). The line is informational: SSHSpan never refuses a server for
+its key exchange.
 
 An active attacker cannot strip the post-quantum method from a connection to a pinned host: the
 exchange hash H covers both sides' KEXINIT messages (the lists of methods each side offered), and
@@ -997,6 +1009,15 @@ Each is a known, deliberate state, with the reason it was left.
   `String` it takes, but builds the `USERAUTH_REQUEST` and `USERAUTH_INFO_RESPONSE` packets in a
   cleartext buffer it clears without wiping, and frees keyboard-interactive answers unwiped; SSHSpan
   wipes its own copies but cannot fix this without an upstream change.
+- **sntrup761 comes from a release candidate.** russh implements the sntrup761 key exchange with
+  `sntrup-kem` 0.1.0-rc.0, a pre-release that russh pins exactly (`=0.1.0-rc.0`) and whose README
+  says it has not been audited. Any network attacker, not only the server, can make the client
+  decapsulate a ciphertext of its choosing: the client decapsulates the server's reply before it
+  checks the host key's signature over the exchange. A defect there would cost availability (a
+  failed connection) or the post-quantum half of the key exchange, while X25519 still protects the
+  session. The crate is pure Rust without a build script, and the `force-scalar` feature russh
+  turns on compiles out its only unsafe code (the AVX2 and NEON paths). Revisit when `sntrup-kem`
+  has a stable release or russh moves the pin.
 - **The verified installer is re-opened by path.** After the digest and signature checks the
   installer is started by path from the user's temp folder (an AppImage update, from beside the
   running AppImage), so code running as the same user could swap it in that window; UAC is not a
@@ -1141,17 +1162,26 @@ transmitted by SSHSpan.
 - Renderer CSP keeps scripts self-hosted; xterm and addons are vendored and hash-checked.
 - Release builds omit Tauri's `devtools` feature.
 - HTTP uses reqwest with rustls/native roots and no OpenSSL dependency.
-- CI runs formatting, clippy correctness, Rust tests, the renderer syntax, globals, vendor-hash,
-  MCP-contract and comment-hygiene checks, the seven renderer suites, IPC argument checks,
-  `cargo audit` (with documented ignores for RUSTSEC-2023-0071, RUSTSEC-2026-0459 and
+- CI runs formatting, clippy correctness, Rust tests, a check of the SSH client against a real
+  OpenSSH server (see [SSH key exchange](#ssh-key-exchange)), the renderer syntax, globals,
+  vendor-hash, MCP-contract and comment-hygiene checks, the seven renderer suites, IPC argument
+  checks, `cargo audit` (with documented ignores for RUSTSEC-2023-0071, RUSTSEC-2026-0459 and
   RUSTSEC-2026-0620), and the Rust tests and static checks on `windows-latest` (a job that passed
   on a runner for the first time on 2026-10-17, at `38e586e`; its next run, at `fd4765d`, failed
   one test, because a database read gave up behind a run of writes on the loaded runner, since
   fixed; it stays `continue-on-error`, so its failure does not fail the workflow, until it passes
   consistently).
 - RUSTSEC-2023-0071 affects RSA PKCS#1 v1.5 decryption. SSHSpan uses RSA for signatures/auth, not
-  attacker-controlled RSA decryption; there is no patched upstream version, so the risk is
-  documented and monitored rather than described as eliminated.
+  attacker-controlled RSA decryption. russh uses the patched `rsa` 0.10; SSHSpan's own key code
+  and `ssh-key` 0.6 still use 0.9, which has no patched release, so the risk is documented and
+  monitored rather than described as eliminated.
+- From 0.66 on, russh compiles only the algorithms named by its cargo features (listed, with the
+  reason for each, in `src-tauri/Cargo.toml`), so the ones the client never offered are no longer
+  built: the `ecdh-sha2-nistp*` key exchanges, the `aes*-cbc` ciphers, `hmac-sha1` (and its
+  `-etm` form) and the SHA-1 Diffie-Hellman groups. Nothing a user can see changes. New in the
+  build is `sntrup-kem` with its dependency `rand_chacha` 0.10 (see [Accepted risks and
+  limitations](#accepted-risks-and-limitations)); `ml-dsa` appears in `Cargo.lock` but is not
+  compiled.
 - RUSTSEC-2026-0459 (SQLite in `libsqlite3-sys` 0.30.1) needs a crafted database file opened
   together with a sibling `-wal` file of another page size. SSHSpan opens only its own vault
   database in its own data folder (backups are JSON), so planting that pair already takes write
