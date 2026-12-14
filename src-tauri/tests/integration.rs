@@ -1154,3 +1154,85 @@ Host existing-server
 }
 
 use std::fs;
+
+// ═════════════════════════════════════════════════════════════════════════════
+//  Key exchange with a real OpenSSH server
+// ═════════════════════════════════════════════════════════════════════════════
+
+use sshspan::db::ServerRecord;
+use sshspan::ssh_client::{
+    open_authenticated, ConnectParams, Deadlines, HostKeyPolicy, HostTrustPrompt,
+};
+
+/// The real connect path - key exchange, host-key check and public-key
+/// sign-in through `open_authenticated` - against an OpenSSH server run for
+/// the purpose, and the key exchange it recorded for the terminal. Ignored
+/// unless asked for (`--ignored`); it reads:
+///
+/// - `SSHSPAN_INTEROP_HOST` and `SSHSPAN_INTEROP_PORT`: the server;
+/// - `SSHSPAN_INTEROP_USER`: an account that accepts the key below;
+/// - `SSHSPAN_INTEROP_KEY`: the path of that key, an OpenSSH private key
+///   without a passphrase;
+/// - `SSHSPAN_INTEROP_EXPECT_KEX`: the key exchange the server must agree
+///   to, for example `mlkem768x25519-sha256`.
+///
+/// The server's host key is trusted on first use in a throwaway database, as
+/// a user's "Trust" in the dialog would do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a real OpenSSH server: set the SSHSPAN_INTEROP_* variables"]
+async fn openssh_server_negotiates_the_expected_key_exchange() {
+    fn var(name: &str) -> String {
+        std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"))
+    }
+    let host = var("SSHSPAN_INTEROP_HOST");
+    let port: u16 = var("SSHSPAN_INTEROP_PORT")
+        .parse()
+        .expect("SSHSPAN_INTEROP_PORT is not a port number");
+    let username = var("SSHSPAN_INTEROP_USER");
+    let key_path = var("SSHSPAN_INTEROP_KEY");
+    let key_pem = fs::read_to_string(&key_path)
+        .unwrap_or_else(|e| panic!("SSHSPAN_INTEROP_KEY ({key_path}) cannot be read: {e}"));
+    let expected = var("SSHSPAN_INTEROP_EXPECT_KEX");
+
+    let db_path = std::env::temp_dir().join(format!(
+        "sshspan-interop-{}.db",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let db = Database::open_at(db_path.clone()).unwrap();
+    let now = chrono::Utc::now();
+    let params = ConnectParams {
+        server: ServerRecord {
+            id: "interop".into(),
+            name: "interop".into(),
+            host,
+            port,
+            username: username.clone(),
+            key_id: None,
+            pem_path: None,
+            auth_method: "publickey".into(),
+            saved_password: None,
+            category_id: None,
+            color: None,
+            last_connected_at: None,
+            created_at: now,
+            updated_at: now,
+            bitwarden_id: None,
+            bitwarden_revision_ts: None,
+            bitwarden_updated_at: None,
+        },
+        username,
+        auth_method: "publickey".into(),
+        key_pem: Some(zeroize::Zeroizing::new(key_pem)),
+        password: None,
+        host_keys: HostKeyPolicy::default(),
+    };
+    let trust: HostTrustPrompt = std::sync::Arc::new(|_: &str, _: u16, _: &str, _: bool| true);
+    let outcome = open_authenticated(&params, &db, trust, Deadlines::INTERACTIVE).await;
+    let negotiated = params.host_keys.negotiated_kex.lock().unwrap().clone();
+    drop(db);
+    let _ = fs::remove_file(&db_path);
+
+    let _session = outcome.unwrap_or_else(|e| panic!("the connect failed: {e}"));
+    eprintln!("negotiated key exchange: {negotiated:?}");
+    assert_eq!(negotiated.as_deref(), Some(expected.as_str()));
+}

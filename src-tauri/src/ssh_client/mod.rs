@@ -224,8 +224,9 @@ pub type RotationPrompt = Arc<dyn Fn(&str, u16, &str, &str, i64) -> bool + Send 
 
 /// What one connection brings to the host-key check besides the store:
 /// proposals from PMXSpan, whether to set them aside (the explicit second
-/// step after a [`HostKeyRefusal::ProposalMismatch`]), the rotation question
-/// and where to say that the key was verified against PMXSpan.
+/// step after a [`HostKeyRefusal::ProposalMismatch`]), the rotation question,
+/// and where the handler reports back that the key was verified against
+/// PMXSpan and which key exchange the connection negotiated.
 #[derive(Clone, Default)]
 pub struct HostKeyPolicy {
     /// In-memory proposals (an unsaved Quick connect from a link). The
@@ -239,6 +240,11 @@ pub struct HostKeyPolicy {
     pub rotation_prompt: Option<RotationPrompt>,
     /// Set when the presented key was pinned because it matched a proposal.
     pub verified: Arc<std::sync::atomic::AtomicBool>,
+    /// The key exchange the connection negotiated, by russh's name for it:
+    /// recorded after the handshake and again after every rekey (the latest
+    /// is kept). `None` while no key exchange has completed with an accepted
+    /// host key.
+    pub negotiated_kex: Arc<Mutex<Option<String>>>,
 }
 
 impl HostKeyRefusal {
@@ -344,8 +350,9 @@ impl HandshakeWatch {
     }
 }
 
-/// The russh client handler. Its only job is host-key verification; the
-/// interactive I/O runs on the channel side in the spawned task.
+/// The russh client handler. It verifies the host key, records the key
+/// exchange the connection negotiated and refuses channels the server opens;
+/// the interactive I/O runs on the channel side in the spawned task.
 ///
 /// Host-key policy:
 /// - a pinned `host:port` learned from a real connection must match exactly,
@@ -430,6 +437,21 @@ impl client::Handler for TerminalHandler {
                 Ok(false)
             }
         }
+    }
+
+    // russh calls this when a key exchange completes: the first one only
+    // after `check_server_key` accepted the host key, then every rekey. Only
+    // the algorithm's name is kept, for the line the terminal shows; the
+    // shared secret is neither kept nor logged, and an error here would end
+    // the connection, so there is none.
+    async fn kex_done(
+        &mut self,
+        _shared_secret: Option<&[u8]>,
+        names: &Names,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        *lock(&self.policy.negotiated_kex) = Some(names.kex.as_ref().to_string());
+        Ok(())
     }
 
     // SSHSpan asks for no port forwarding, agent forwarding, X11 or reverse
@@ -1044,13 +1066,51 @@ pub(crate) fn connecting_banner(
 /// each is spelled out ([`spell_out`]), so the app never becomes the origin
 /// of an escape sequence a server smuggled into its own identity, and a
 /// direction override or a zero-width character shows as `<U+XXXX>`.
-fn connected_banner(host: &str, port: u16, username: &str, server_name: &str) -> String {
-    format!(
+///
+/// Under it, dimmed, the key exchange the session negotiated (`kex`, when one
+/// was recorded) and whether it is post-quantum. The name always comes from
+/// the client's own list, and is spelled out all the same. The line only
+/// informs: no server is refused for its key exchange. The client offers its
+/// post-quantum methods first and SSH picks the first method on the client's
+/// list that the server also supports (RFC 4253, section 7.1), so a
+/// classical result means the server supports none of them.
+fn connected_banner(
+    host: &str,
+    port: u16,
+    username: &str,
+    server_name: &str,
+    kex: Option<&str>,
+) -> String {
+    let mut banner = format!(
         "\r\n\x1b[1;32mConnected to {}:{port} as {} ({})\x1b[0m\r\n",
         spell_out(host),
         spell_out(username),
         spell_out(server_name)
-    )
+    );
+    if let Some(kex) = kex {
+        let verdict = if is_post_quantum_kex(kex) {
+            " (post-quantum hybrid)"
+        } else {
+            " - not post-quantum (no post-quantum method in common with this server)"
+        };
+        banner.push_str(&format!(
+            "\x1b[2mKey exchange: {}{verdict}\x1b[0m\r\n",
+            spell_out(kex)
+        ));
+    }
+    banner
+}
+
+/// The post-quantum hybrid key exchanges the client offers, by russh's
+/// names. Each combines a post-quantum KEM with X25519, so a recording of the
+/// session stays confidential unless both are broken.
+const POST_QUANTUM_KEX: &[russh::kex::Name] = &[russh::kex::MLKEM768X25519_SHA256];
+
+/// Whether the key exchange `name` is one of [`POST_QUANTUM_KEX`]. Names are
+/// compared exactly: a name not on the list is never counted as
+/// post-quantum.
+fn is_post_quantum_kex(name: &str) -> bool {
+    POST_QUANTUM_KEX.iter().any(|known| known.as_ref() == name)
 }
 
 /// Everything needed to open one connection.
@@ -1546,7 +1606,14 @@ pub async fn start_interactive(
     let server_name = params.server.name.clone();
     let reg_session_id = session_id.clone();
     let registry2 = registry.clone();
-    let banner = connected_banner(&target_host, target_port, &params.username, &server_name);
+    let kex = lock(&params.host_keys.negotiated_kex).clone();
+    let banner = connected_banner(
+        &target_host,
+        target_port,
+        &params.username,
+        &server_name,
+        kex.as_deref(),
+    );
     if let Err(e) = on_data.send(banner) {
         eprintln!("[sshspan-terminal] channel send failed right after connect: {e}");
     }
@@ -1855,7 +1922,7 @@ mod tests {
                 .contains("Connecting to db-<U+202E>1-dorp:22 as ro<U+200B>ot (auth=password)"),
             "{connecting:?}"
         );
-        let connected = connected_banner(OVERRIDE_HOST, 22, ZERO_WIDTH_USER, "web\u{200B}-1");
+        let connected = connected_banner(OVERRIDE_HOST, 22, ZERO_WIDTH_USER, "web\u{200B}-1", None);
         assert!(
             connected.contains("Connected to db-<U+202E>1-dorp:22 as ro<U+200B>ot (web<U+200B>-1)"),
             "{connected:?}"
@@ -1880,7 +1947,7 @@ mod tests {
         let value = "x\u{1b}]0;owned\u{7}\u{9b}2J\r\n";
         for line in [
             connecting_banner(value, 22, value, value),
-            connected_banner(value, 22, value, value),
+            connected_banner(value, 22, value, value, None),
             first_trust_notice(None, value, value).unwrap(),
         ] {
             let controls: Vec<char> = line.chars().filter(|c| c.is_control()).collect();
@@ -1894,6 +1961,74 @@ mod tests {
                 "{line:?}"
             );
         }
+        // The key exchange line adds its own style, reset and line break,
+        // and nothing of the name it quotes.
+        let banner = connected_banner(value, 22, value, value, Some(value));
+        let controls: Vec<char> = banner.chars().filter(|c| c.is_control()).collect();
+        assert_eq!(
+            controls,
+            ['\r', '\n', '\u{1b}', '\u{1b}', '\r', '\n', '\u{1b}', '\u{1b}', '\r', '\n'],
+            "{banner:?}"
+        );
+        assert!(
+            banner.contains(r"Key exchange: x<U+001B>]0;owned<U+0007><U+009B>2J\r\n - not"),
+            "{banner:?}"
+        );
+    }
+
+    /// Only the names on the list count as post-quantum, compared exactly: a
+    /// classical method, an old hybrid this client does not offer, a name in
+    /// another case and an empty name are all "not post-quantum".
+    #[test]
+    fn only_the_listed_hybrids_count_as_post_quantum() {
+        assert!(is_post_quantum_kex("mlkem768x25519-sha256"));
+        for name in [
+            "curve25519-sha256",
+            "diffie-hellman-group14-sha256",
+            "sntrup4591761x25519-sha512@tinyssh.org",
+            "MLKEM768X25519-SHA256",
+            "mlkem768x25519-sha256 ",
+            "",
+        ] {
+            assert!(!is_post_quantum_kex(name), "{name:?}");
+        }
+    }
+
+    /// Under "Connected to ..." the terminal names the key exchange and says
+    /// whether it is post-quantum, dimmed rather than in a warning colour;
+    /// with no key exchange recorded there is no such line.
+    #[test]
+    fn the_connected_banner_names_the_key_exchange_on_the_next_line() {
+        let connected = "\r\n\x1b[1;32mConnected to prod.example:22 as root (web-1)\x1b[0m\r\n";
+        assert_eq!(
+            connected_banner(
+                "prod.example",
+                22,
+                "root",
+                "web-1",
+                Some("mlkem768x25519-sha256")
+            ),
+            format!(
+                "{connected}\x1b[2mKey exchange: mlkem768x25519-sha256 (post-quantum hybrid)\x1b[0m\r\n"
+            )
+        );
+        assert_eq!(
+            connected_banner(
+                "prod.example",
+                22,
+                "root",
+                "web-1",
+                Some("curve25519-sha256")
+            ),
+            format!(
+                "{connected}\x1b[2mKey exchange: curve25519-sha256 - not post-quantum (no \
+                 post-quantum method in common with this server)\x1b[0m\r\n"
+            )
+        );
+        assert_eq!(
+            connected_banner("prod.example", 22, "root", "web-1", None),
+            connected
+        );
     }
 
     /// A connect error that quotes the host spells it out too, and an IPv6
@@ -2038,9 +2173,10 @@ mod tests {
 
 /// UTF-8 decoding of terminal output (A7-08), the one fingerprint format
 /// (A7-46), host-key outcomes (A7-14), connect/auth deadlines (A7-15),
-/// keyboard-interactive answers (A6-11) and disconnect safety (A2-12) -
-/// against an in-process russh server on 127.0.0.1 with a throwaway host key
-/// and a scripted trust prompt: no real host, account or credential.
+/// keyboard-interactive answers (A6-11), disconnect safety (A2-12) and the
+/// key exchange recorded for the terminal - against an in-process russh
+/// server on 127.0.0.1 with a throwaway host key and a scripted trust prompt:
+/// no real host, account or credential.
 #[cfg(test)]
 mod ru4_tests {
     use super::*;
@@ -2319,6 +2455,18 @@ mod ru4_tests {
             })
         }
 
+        /// A session channel the client asks for is opened (nothing runs in
+        /// it): a test can show that a connection still carries traffic.
+        async fn channel_open_session(
+            &mut self,
+            _channel: russh::Channel<russh::server::Msg>,
+            reply: russh::server::ChannelOpenHandle,
+            _session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+
         async fn auth_succeeded(
             &mut self,
             session: &mut russh::server::Session,
@@ -2378,6 +2526,15 @@ mod ru4_tests {
         behaviour: Behaviour,
         opens: Option<ServerOpens>,
     ) -> FixtureServer {
+        start_server_preferring(behaviour, opens, Preferred::default()).await
+    }
+
+    /// The fixture server with algorithm preferences of the test's choosing.
+    async fn start_server_preferring(
+        behaviour: Behaviour,
+        opens: Option<ServerOpens>,
+        preferred: Preferred,
+    ) -> FixtureServer {
         let key = generate_key_pair(KeyType::Ed25519, None, "ru4-fixture-host".into()).unwrap();
         let pem = export_private_key(&key, KeyFormat::OpenSsh, None).unwrap();
         let host_key = russh::keys::decode_secret_key(&pem, None).unwrap();
@@ -2388,6 +2545,7 @@ mod ru4_tests {
             keys: vec![host_key],
             auth_rejection_time: Duration::ZERO,
             auth_rejection_time_initial: Some(Duration::ZERO),
+            preferred,
             ..Default::default()
         });
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
@@ -3136,6 +3294,118 @@ mod ru4_tests {
         assert!(asked < at(connect, "path.is_file()"));
         assert!(asked < at(connect, "connect.pem_path_used"));
         assert!(asked < at(connect, "read_to_string(&p)"));
+    }
+
+    // ── The key exchange shown in the terminal ──────────────────────────────
+
+    /// The fixture server's default preferences without any post-quantum
+    /// key exchange: what a server too old for one offers.
+    fn server_without_post_quantum_kex() -> Preferred {
+        let classical: Vec<kex::Name> = Preferred::DEFAULT
+            .kex
+            .iter()
+            .copied()
+            .filter(|name| !POST_QUANTUM_KEX.contains(name))
+            .collect();
+        Preferred {
+            kex: Cow::Owned(classical),
+            ..Preferred::default()
+        }
+    }
+
+    /// Connect to `server` the way a terminal session does and return the
+    /// key exchange recorded for it.
+    async fn recorded_kex(server: &FixtureServer) -> Option<String> {
+        let t = test_db();
+        let (prompt, _) = prompt(true, Duration::ZERO);
+        let params = params(server.port, "password");
+        let recorded = params.host_keys.negotiated_kex.clone();
+        let session = open(&t.db, params, prompt).await;
+        assert!(session.is_ok(), "{:?}", session.err());
+        let kex = lock(&recorded).clone();
+        kex
+    }
+
+    /// The line under "Connected to ..." for a key exchange.
+    fn kex_line(kex: Option<&str>) -> String {
+        let banner = connected_banner("127.0.0.1", 22, "fixture-user", "fixture", kex);
+        banner.split("\r\n").nth(2).unwrap_or_default().to_string()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_default_server_agrees_to_the_hybrid_and_the_terminal_says_so() {
+        let server = start_server(Behaviour::default()).await;
+        let kex = recorded_kex(&server).await;
+        assert_eq!(kex.as_deref(), Some("mlkem768x25519-sha256"));
+        assert_eq!(
+            kex_line(kex.as_deref()),
+            "\x1b[2mKey exchange: mlkem768x25519-sha256 (post-quantum hybrid)\x1b[0m"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_server_without_a_hybrid_gets_a_classical_kex_shown_as_not_post_quantum() {
+        let server = start_server_preferring(
+            Behaviour::default(),
+            None,
+            server_without_post_quantum_kex(),
+        )
+        .await;
+        let kex = recorded_kex(&server).await;
+        assert_eq!(kex.as_deref(), Some("curve25519-sha256"));
+        assert_eq!(
+            kex_line(kex.as_deref()),
+            "\x1b[2mKey exchange: curve25519-sha256 - not post-quantum (no post-quantum method \
+             in common with this server)\x1b[0m"
+        );
+    }
+
+    /// russh reports the key exchange only after the host key was accepted:
+    /// a refused key leaves nothing recorded.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn no_key_exchange_is_recorded_when_the_host_key_is_refused() {
+        let server = start_server(Behaviour::default()).await;
+        let t = test_db();
+        let (prompt, shown) = prompt(false, Duration::ZERO);
+        let params = params(server.port, "password");
+        let recorded = params.host_keys.negotiated_kex.clone();
+        let err = open(&t.db, params, prompt).await.err().unwrap();
+        assert_eq!(err, "Connection cancelled: host key not trusted.");
+        assert_eq!(shown.lock().unwrap().len(), 1);
+        assert_eq!(lock(&recorded).clone(), None);
+    }
+
+    /// A rekey records the key exchange again (the latest wins), and the
+    /// connection still carries traffic afterwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rekey_records_the_key_exchange_again_and_the_session_still_works() {
+        let server = start_server(Behaviour::default()).await;
+        let t = test_db();
+        let (prompt, _) = prompt(true, Duration::ZERO);
+        let params = params(server.port, "password");
+        let recorded = params.host_keys.negotiated_kex.clone();
+        let session = open(&t.db, params, prompt)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            lock(&recorded).clone().as_deref(),
+            Some("mlkem768x25519-sha256")
+        );
+        // A stand-in the rekey must overwrite.
+        *lock(&recorded) = Some("before-rekey".into());
+        session.rekey_soon().await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while lock(&recorded).as_deref() == Some("before-rekey") && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            lock(&recorded).clone().as_deref(),
+            Some("mlkem768x25519-sha256")
+        );
+        let channel = tokio::time::timeout(GUARD, session.channel_open_session())
+            .await
+            .expect("test guard: the channel open was not answered");
+        assert!(channel.is_ok(), "{:?}", channel.err());
     }
 
     // ── PMXSpan host-key proposals (INTEGRATION-SPEC 2.1) ───────────────────

@@ -360,6 +360,31 @@ key files only from this computer's drives (like C:\...). Copy the key to a loca
 import it under Keys.", and Connect and Test connection refuse with the same text before the path
 is opened. On Linux and macOS this rule does not apply.
 
+### SSH key exchange
+
+The client offers the post-quantum hybrid `mlkem768x25519-sha256` (ML-KEM-768 combined with
+X25519) first, then the classical methods (Curve25519, then the Diffie-Hellman groups); a unit
+test pins the whole list in order. SSH picks the first method on the client's list that the
+server also supports, so a server that has a post-quantum method in common with SSHSpan gets it.
+
+Once a terminal session is up, the line under "Connected to ..." names the key exchange it
+negotiated: "Key exchange: mlkem768x25519-sha256 (post-quantum hybrid)", or for example "Key
+exchange: curve25519-sha256 - not post-quantum (no post-quantum method in common with this
+server)". A post-quantum hybrid protects the confidentiality of the session against an attacker
+who records it now and decrypts it later with a quantum computer: the session keys depend on both
+the ML-KEM and the X25519 secret, so both would have to be broken. Host authentication is not
+post-quantum: host keys and sign-in keys still make classical signatures (Ed25519, ECDSA, RSA).
+The line is informational: SSHSpan never refuses a server for its key exchange.
+
+An active attacker cannot strip the post-quantum method from a connection to a pinned host: the
+exchange hash H covers both sides' KEXINIT messages (the lists of methods each side offered), and
+the server's host key signs H, so a list changed in transit makes the signature check fail. This
+does not hold on first contact (trust on first use): before a host key is pinned, whoever answers
+in the server's place also chooses the key exchange.
+
+Over HTTPS, the Bitwarden sync, the AI provider, MCP and the updater use rustls with the ring
+provider, whose TLS key exchange groups are X25519, P-256 and P-384: classical, not post-quantum.
+
 ### PuTTY session import
 
 On Windows the Servers view can import the sessions saved in PuTTY: `putty_list_sessions` lists

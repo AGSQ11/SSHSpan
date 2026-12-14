@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **The terminal names the key exchange each session uses.** A dimmed line under "Connected to
+  ..." says which key exchange the session negotiated and whether it is post-quantum: "Key
+  exchange: mlkem768x25519-sha256 (post-quantum hybrid)", or for example "Key exchange:
+  curve25519-sha256 - not post-quantum (no post-quantum method in common with this server)". A
+  post-quantum hybrid keeps a recorded session confidential against a future quantum computer;
+  host authentication still uses classical signatures. The line only informs: no server is
+  refused for its key exchange. What it covers and what it does not:
+  [SECURITY.md](https://github.com/AGSQ11/SSHSpan/blob/main/docs/SECURITY.md#ssh-key-exchange).
+
 ### Security
 
 - **A server must sign the key exchange with the host-key algorithm it negotiated.** `russh`

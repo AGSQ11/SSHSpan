@@ -426,7 +426,8 @@ two shots no longer match a view you can navigate to.
   (time spent in the host-key dialog does not count); a changed host key and a declined
   first-trust prompt have different messages; closing or cancelling a tab mid-connect
   disconnects the session that arrives late; Reconnect and Restart keep the tab's key and
-  scrollback.
+  scrollback. Once connected, the terminal names the key exchange the session uses and whether
+  it is post-quantum ([docs/SECURITY.md](docs/SECURITY.md#ssh-key-exchange)).
 - **Links and paste** - every link in the terminal asks first and shows the real site; links
   that hide their address behind a user name or password are refused; only http and https open.
   Pasted text is stripped of control characters (a tab, carriage return and line feed stay) and
