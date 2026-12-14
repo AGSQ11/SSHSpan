@@ -1967,6 +1967,73 @@ mod tests {
         registry.kill_all();
         assert!(registry.live_server_sessions().is_empty());
     }
+
+    /// Every algorithm the client offers, in the order it offers them. russh
+    /// gates algorithms behind cargo features, so a dependency change - a
+    /// version bump, or a feature list that still compiles - can silently
+    /// shrink what the client offers. Any change to these lists must show up
+    /// in this test.
+    #[test]
+    fn client_offers_exactly_these_algorithms_in_this_order() {
+        fn names<T: AsRef<str>>(list: &[T]) -> Vec<&str> {
+            list.iter().map(|name| name.as_ref()).collect()
+        }
+        let preferred = base_client_config().preferred;
+        assert_eq!(
+            names(&preferred.kex[..]),
+            [
+                "mlkem768x25519-sha256",
+                "curve25519-sha256",
+                "curve25519-sha256@libssh.org",
+                "diffie-hellman-group-exchange-sha256",
+                "diffie-hellman-group18-sha512",
+                "diffie-hellman-group17-sha512",
+                "diffie-hellman-group16-sha512",
+                "diffie-hellman-group15-sha512",
+                "diffie-hellman-group14-sha256",
+                "ext-info-c",
+                "ext-info-s",
+                "kex-strict-c-v00@openssh.com",
+                "kex-strict-s-v00@openssh.com",
+            ]
+        );
+        assert_eq!(
+            names(&preferred.key[..]),
+            [
+                "ssh-ed25519",
+                "ecdsa-sha2-nistp256",
+                "ecdsa-sha2-nistp384",
+                "ecdsa-sha2-nistp521",
+                "rsa-sha2-512",
+                "rsa-sha2-256",
+                "ssh-rsa",
+            ]
+        );
+        assert_eq!(
+            names(&preferred.host_key_certificates[..]),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            names(&preferred.cipher[..]),
+            [
+                "chacha20-poly1305@openssh.com",
+                "aes256-gcm@openssh.com",
+                "aes256-ctr",
+                "aes192-ctr",
+                "aes128-ctr",
+            ]
+        );
+        assert_eq!(
+            names(&preferred.mac[..]),
+            [
+                "hmac-sha2-512-etm@openssh.com",
+                "hmac-sha2-256-etm@openssh.com",
+                "hmac-sha2-512",
+                "hmac-sha2-256",
+            ]
+        );
+        assert_eq!(names(&preferred.compression[..]), ["none"]);
+    }
 }
 
 /// UTF-8 decoding of terminal output (A7-08), the one fingerprint format

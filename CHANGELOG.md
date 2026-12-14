@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **A server must sign the key exchange with the host-key algorithm it negotiated.** `russh`
+  0.65.2 -> 0.65.4 (GHSA-66vf-xq4p-pg7q). The client accepted a host key and signature of any
+  algorithm, whatever the two sides had agreed on: an RSA key when Ed25519 was negotiated, or an
+  `ssh-rsa` (SHA-1) signature when `rsa-sha2-512` was. Such a server is now refused, as OpenSSH
+  refuses it, and the connection fails with "Wrong server signature". The same releases also
+  refuse an authentication failure that answers no request and a channel-open reply for a channel
+  that is not being opened. A new test pins every algorithm list the client offers, in order:
+  russh gates algorithms behind cargo features, so a dependency change could otherwise shrink
+  them without anyone noticing.
+- **Dependency advisories (December).** `ecdsa` 0.17.0 -> 0.17.1 (RUSTSEC-2026-0675) and `p521`
+  0.14.0 -> 0.14.1 (RUSTSEC-2026-0662): ECDSA P-521 signing over a prehash of 66 bytes or more
+  could reuse a nonce and give away the private key. SSHSpan signs with a P-521 key only to log in
+  to a server, and russh does that with ordinary SHA-512 signing (a 64-byte digest), which both
+  advisories name as unaffected, so P-521 keys used with SSHSpan do not need to be rotated. Also
+  `serde_json` 1.0.151 -> 1.0.157 (RUSTSEC-2026-0649, -0650, -0659), `curve25519-dalek` 5.0.0 ->
+  5.1.0 (RUSTSEC-2026-0620) and `ml-kem` 0.3.2 -> 0.3.7 (constant-time hardening, no advisory).
+  The older `curve25519-dalek` 4.1.3, which `ed25519-dalek` 2 requires, has no fixed release; its
+  affected AVX-512 code is built only by a nightly compiler, which no SSHSpan build uses, so CI
+  ignores RUSTSEC-2026-0620 for it, with the reasoning in `ci.yml`. The unused direct dependency
+  `x25519-dalek` is removed.
+
 ## [1.11.1] - 2026-11-28
 
 ### Fixed

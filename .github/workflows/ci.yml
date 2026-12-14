@@ -334,11 +334,26 @@ jobs:
       #   so planting that pair already takes write access to that folder.
       #
       # Remove this ignore as soon as an sqlx release allows libsqlite3-sys >= 0.39.
+      # RUSTSEC-2026-0620 (curve25519-dalek: wrong scalar multiplication results
+      # in the AVX-512 backend) is ignored for the 4.1.3 copy, for this reason:
+      #
+      #   russh's copy is on the fixed 5.1.0. 4.1.3 comes in through
+      #   ed25519-dalek 2 (our own Ed25519 code and ssh-key 0.6.7), which
+      #   requires curve25519-dalek 4, and no fixed 4.x release exists. In 4.1.3
+      #   the AVX-512 backend is compiled only under cfg(nightly), which its
+      #   build script sets only when rustc reports the nightly channel. CI and
+      #   release builds pin stable Rust 1.98.0, so the affected code is not in
+      #   the binary; the advisory itself names "compile on stable" as the
+      #   workaround for 4.0.0 to 4.1.3.
+      #
+      # An ignore covers every version of the crate, so keep russh's copy at
+      # 5.1.0 or later in Cargo.lock. Remove this ignore once curve25519-dalek 4
+      # leaves the tree; it no longer holds if a build ever moves to nightly.
       - name: Install cargo-audit
         run: cargo install cargo-audit --locked
 
       - name: Audit dependencies
-        run: cargo audit --file src-tauri/Cargo.lock --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0459
+        run: cargo audit --file src-tauri/Cargo.lock --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0459 --ignore RUSTSEC-2026-0620
 
   ipc-arg-names:
     name: IPC argument names

@@ -223,8 +223,8 @@ timeout.
 - `renderer`: the syntax, globals, vendor, MCP-contract and comment-hygiene checks and the eight
   suites;
 - `ipc-arg-names`: `check-ipc-args.js`;
-- `cargo-audit`: dependency advisories (one advisory is ignored deliberately, with the reasoning in
-  the workflow);
+- `cargo-audit`: dependency advisories (three advisories are ignored deliberately, each with the
+  reasoning in `ci.yml`);
 - `windows`: the static renderer checks (the same list as `renderer`, plus `check-ipc-args.js`),
   then `cargo test` on `windows-latest` (the suites run on Linux only: they drive the same files
   in the same browser). The job is `continue-on-error` - its failure does not fail the workflow -
