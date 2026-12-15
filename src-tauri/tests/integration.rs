@@ -1271,19 +1271,20 @@ async fn run_command(
     session: &russh::client::Handle<TerminalHandler>,
     command: &str,
 ) -> (String, Option<u32>) {
-    let mut channel = session
-        .channel_open_session()
-        .await
-        .unwrap_or_else(|e| panic!("no channel for {command:?}: {e}"));
-    channel
-        .exec(true, command)
-        .await
-        .unwrap_or_else(|e| panic!("{command:?} was not started: {e}"));
-    let (mut output, mut status) = (Vec::new(), None);
-    // A server that keeps sending, a little at a time or without end, must
-    // still fail the test rather than hang it or fill memory: the whole read
-    // has one deadline and the output a size cap.
+    // A server that never confirms the channel, or keeps sending a little at
+    // a time or without end, must still fail the test rather than hang it or
+    // fill memory: opening the channel, starting the command and the whole
+    // read share one deadline, and the output has a size cap.
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let mut channel = session
+            .channel_open_session()
+            .await
+            .unwrap_or_else(|e| panic!("no channel for {command:?}: {e}"));
+        channel
+            .exec(true, command)
+            .await
+            .unwrap_or_else(|e| panic!("{command:?} was not started: {e}"));
+        let (mut output, mut status) = (Vec::new(), None);
         while let Some(message) = channel.wait().await {
             match message {
                 russh::ChannelMsg::Data { data } => {
@@ -1297,8 +1298,10 @@ async fn run_command(
                 _ => {}
             }
         }
+        (String::from_utf8_lossy(&output).into_owned(), status)
     })
     .await
-    .unwrap_or_else(|_| panic!("{command:?}: not finished within 30 seconds"));
-    (String::from_utf8_lossy(&output).into_owned(), status)
+    .unwrap_or_else(|_| {
+        panic!("{command:?}: opening the channel, starting it and reading its output took over 30 seconds")
+    })
 }

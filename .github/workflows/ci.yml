@@ -437,17 +437,23 @@ jobs:
         run: cargo audit --file src-tauri/Cargo.lock --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0459 --ignore RUSTSEC-2026-0620
 
       # The RUSTSEC-2026-0620 ignore covers every curve25519-dalek version, not just 4.1.3.
+      # Cargo.lock is read with a TOML parser, which finds an entry however its fields are written.
       - name: curve25519-dalek is 4.1.3 or 5.1.0 and later
         run: |
-          set -euo pipefail
-          found="$(awk '$0 == "name = \"curve25519-dalek\"" { getline; split($0, f, "\""); print f[2] }' src-tauri/Cargo.lock)"
-          echo "curve25519-dalek in Cargo.lock: ${found//$'\n'/ }"
-          for v in $found; do
-            [ "$v" = 4.1.3 ] && continue
-            case "$v" in *-*) ;; *) [ "$(printf '5.1.0\n%s\n' "$v" | sort -V | head -n1)" = 5.1.0 ] && continue ;; esac
-            echo "::error::curve25519-dalek $v is neither 4.1.3 nor 5.1.0 or later; the RUSTSEC-2026-0620 ignore must not hide it."
-            exit 1
-          done
+          python3 - <<'EOF'
+          import re, sys, tomllib
+          with open("src-tauri/Cargo.lock", "rb") as f:
+              found = [p["version"] for p in tomllib.load(f).get("package", []) if p.get("name") == "curve25519-dalek"]
+          print("curve25519-dalek in Cargo.lock:", " ".join(found))
+          bad = False
+          for v in found:
+              # A pre-release (5.1.0-rc.1) is refused; build metadata (5.1.0+x) does not change the release, so it passes.
+              m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(\+.*)?", v)
+              if v != "4.1.3" and not (m and tuple(map(int, m.group(1, 2, 3))) >= (5, 1, 0)):
+                  print(f"::error::curve25519-dalek {v} is neither 4.1.3 nor 5.1.0 or later; the RUSTSEC-2026-0620 ignore must not hide it.")
+                  bad = True
+          sys.exit(bad)
+          EOF
 
   ipc-arg-names:
     name: IPC argument names
