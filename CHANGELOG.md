@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **The terminal names the key exchange each session uses.** A dimmed line under "Connected to
+- **The terminal names the key exchange agreed at connect.** A dimmed line under "Connected to
   ..." says which key exchange the session negotiated and whether it is post-quantum: "Key
   exchange: mlkem768x25519-sha256 (post-quantum hybrid)", or for example "Key exchange:
   curve25519-sha256 - not post-quantum (no post-quantum method in common with this server)". A
