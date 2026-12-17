@@ -7,6 +7,75 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **The terminal names the key exchange agreed at connect.** A dimmed line under "Connected to
+  ..." says which key exchange the session negotiated and whether it is post-quantum: "Key
+  exchange: mlkem768x25519-sha256 (post-quantum hybrid)", or for example "Key exchange:
+  curve25519-sha256 - not post-quantum (no post-quantum method in common with this server)". A
+  post-quantum hybrid keeps a recorded session confidential against a future quantum computer;
+  host authentication still uses classical signatures. The line only informs: no server is
+  refused for its key exchange. What it covers and what it does not:
+  [SECURITY.md](https://github.com/AGSQ11/SSHSpan/blob/main/docs/SECURITY.md#ssh-key-exchange).
+- **Post-quantum key exchange with OpenSSH 8.5 to 9.8 servers.** `russh` 0.66.1 (the update under
+  Security) brings `sntrup761x25519-sha512` (Streamlined NTRU Prime 761 combined with X25519),
+  which the client now offers right after `mlkem768x25519-sha256`, also under its older OpenSSH name
+  `sntrup761x25519-sha512@openssh.com`. OpenSSH 8.9 to 9.8 offer it by default (Ubuntu 22.04 and
+  24.04, Debian 12) and 8.5 to 8.8 when it is enabled, so these servers now get a post-quantum
+  hybrid instead of `curve25519-sha256`, and the terminal line says so. It is implemented by
+  `sntrup-kem` 0.1.0-rc.0, an unaudited release candidate; what that risks is listed under
+  [Accepted risks and limitations](https://github.com/AGSQ11/SSHSpan/blob/main/docs/SECURITY.md#accepted-risks-and-limitations).
+  russh 0.66 builds only the algorithms its cargo features name: every algorithm the client
+  offered before is still offered, in the same order, as the test that pins the lists shows, and
+  a new test signs in with a PuTTY key file, which needs one of those features. CI now connects
+  the client to Ubuntu 24.04's OpenSSH 9.6p1 on every pull request, through the app's own connect
+  code, and fails unless the two agree to `sntrup761x25519-sha512@openssh.com`, run a command,
+  rekey and run another.
+
+### Changed
+
+- **A changed host key asks instead of refusing.** When a pinned host presents another key - a
+  reinstalled server, or one whose key was replaced - Connect and Test now show a native warning,
+  as PuTTY does, instead of refusing until the pin was removed under Settings > Known hosts. The
+  warning, "SSHSpan - Possible security breach", names the host and port and shows the stored key
+  and the key presented now, each with its type and SHA-256 fingerprint; when PMXSpan proposed keys
+  for the host and the presented key is none of them, it lists those as well. "Don't connect" and
+  "Cancel" keep the stored key. Only "Accept new key" replaces it, and only while the pin is still
+  the one the warning showed, so a pin changed meanwhile is never overwritten; after Connect, the
+  terminal names the key that replaced the stored one. An answer given across a vault lock does not
+  count, and one warning per host and port is open at a time. Without someone to ask, the key is
+  still refused, now with "Host key mismatch for {host} - possible man-in-the-middle. Connect again
+  to see the stored and the presented key before deciding." Every outcome is audited as
+  `known_hosts.mismatch_accepted` or `known_hosts.mismatch_rejected`, with both keys. This covers
+  every pin, including one restored from a backup: the 1.7.3 promise that a key differing from a
+  stored pin always hard-fails no longer holds, because the user can now accept it. A rotation
+  PMXSpan announced keeps its own question, and an unpinned host whose key differs from PMXSpan's
+  proposal is still refused.
+
+### Security
+
+- **A server must sign the key exchange with the host-key algorithm it negotiated.** `russh`
+  0.65.2 -> 0.66.1 (GHSA-66vf-xq4p-pg7q). The client accepted a host key and signature of any
+  algorithm, whatever the two sides had agreed on: an RSA key when Ed25519 was negotiated, or an
+  `ssh-rsa` (SHA-1) signature when `rsa-sha2-512` was. Such a server is now refused, as OpenSSH
+  refuses it, and the connection fails with "Wrong server signature". The same releases also
+  refuse an authentication failure that answers no request and a channel-open reply for a channel
+  that is not being opened. A new test pins every algorithm list the client offers, in order:
+  russh gates algorithms behind cargo features, so a dependency change could otherwise shrink
+  them without anyone noticing.
+- **Dependency advisories (December).** `ecdsa` 0.17.0 -> 0.17.1 (RUSTSEC-2026-0675) and `p521`
+  0.14.0 -> 0.14.1 (RUSTSEC-2026-0662): ECDSA P-521 signing over a prehash of 66 bytes or more
+  could reuse a nonce and give away the private key. SSHSpan signs with a P-521 key only to log in
+  to a server, and russh does that with ordinary SHA-512 signing (a 64-byte digest), which both
+  advisories name as unaffected, so P-521 keys used with SSHSpan do not need to be rotated. Also
+  `serde_json` 1.0.151 -> 1.0.157 (RUSTSEC-2026-0649, -0650, -0659), `curve25519-dalek` 5.0.0 ->
+  5.1.0 (RUSTSEC-2026-0620) and `ml-kem` 0.3.2 -> 0.3.7 (constant-time hardening, no advisory).
+  The older `curve25519-dalek` 4.1.3, which `ed25519-dalek` 2 requires, has no fixed release; its
+  affected AVX-512 code is built only by a nightly compiler, which no SSHSpan build uses, so CI
+  ignores RUSTSEC-2026-0620, with the reasoning in `ci.yml`. The ignore covers every version of
+  the crate, so CI also checks that `Cargo.lock` holds no version other than 4.1.3 or 5.1.0 and
+  later. The unused direct dependency `x25519-dalek` is removed.
+
 ## [1.11.1] - 2026-11-28
 
 ### Fixed

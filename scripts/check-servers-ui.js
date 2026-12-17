@@ -54,7 +54,7 @@ const RENDERER = rendererDir();
 
 // The backend's own texts (RU4 / RU5 contracts): the renderer shows them as
 // they are, never prefixed or reworded.
-const MISMATCH = 'Host key mismatch for 10.0.0.1:22 - possible man-in-the-middle. If the server\'s key really changed, forget it under Settings > Known hosts and reconnect.';
+const MISMATCH = 'Host key mismatch for 10.0.0.1:22 - possible man-in-the-middle. Connect again to see the stored and the presented key before deciding.';
 const DECLINED = 'Connection cancelled: host key not trusted.';
 const TIMEOUT = 'Timed out connecting to 10.0.0.1:22.';
 const UAC = 'Update cancelled - Windows did not get permission to run the installer.';

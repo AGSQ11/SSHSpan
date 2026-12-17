@@ -226,7 +226,7 @@ async fn resolve_on_blocking_pool(
     skip_proposals: bool,
 ) -> super::CmdResult<ResolvedConnection> {
     let app = app.clone();
-    let rotation_app = app.clone();
+    let prompt_app = app.clone();
     super::run_blocking(move || {
         resolve_connection_with(
             &app.state::<AppState>().db,
@@ -238,9 +238,12 @@ async fn resolve_on_blocking_pool(
     })
     .await
     .map(|mut resolved| {
+        // Connect and Test start from a click, so someone is there to answer
+        // the native host-key questions.
         resolved.host_keys.skip_proposals = skip_proposals;
-        resolved.host_keys.rotation_prompt =
-            Some(ssh_client::native_rotation_prompt(&rotation_app));
+        resolved.host_keys.rotation_prompt = Some(ssh_client::native_rotation_prompt(&prompt_app));
+        resolved.host_keys.changed_key_prompt =
+            Some(ssh_client::native_changed_key_prompt(&prompt_app));
         resolved
     })
 }
@@ -314,8 +317,9 @@ pub async fn terminal_connect(
         })?;
 
     // Host-key consent is backend-owned: when the host is unpinned (or a
-    // backup-imported pin is unconfirmed), the russh handler raises a native
-    // dialog with the fingerprint. The renderer has no consent flag to forge.
+    // backup-imported pin is unconfirmed, or the pinned key changed), the
+    // russh handler raises a native dialog with the fingerprints. The
+    // renderer has no consent flag to forge.
     // A refused key, a declined dialog and a timeout already come back as
     // the message to show (A7-14, A7-15): nothing is guessed from russh's
     // error text here.
@@ -574,6 +578,38 @@ mod ru4_tests {
         );
         assert!(!production.contains("contains(\"unknown key\")"));
         assert!(!production.contains("contains(\"key exchange\")"));
+    }
+
+    /// Connect and Test - the two commands a person starts - install the
+    /// changed-key warning; without it a changed host key is refused.
+    #[test]
+    fn connect_and_test_install_the_changed_key_warning() {
+        let source: String = include_str!("terminal.rs")
+            .split("#[cfg(test)]\nmod ")
+            .next()
+            .unwrap()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let resolve = source
+            .split("asyncfnresolve_on_blocking_pool(")
+            .nth(1)
+            .and_then(|rest| rest.split("//───Commands").next())
+            .unwrap();
+        assert!(
+            resolve.contains(
+                "resolved.host_keys.changed_key_prompt=Some(ssh_client::native_changed_key_prompt("
+            ),
+            "resolve_on_blocking_pool installs the changed-key warning"
+        );
+        for command in ["pubasyncfnterminal_connect(", "pubasyncfnserver_test("] {
+            let rest = source.split(command).nth(1).unwrap();
+            let end = rest.find("#[tauri::command").unwrap_or(rest.len());
+            assert!(
+                rest[..end].contains("resolve_on_blocking_pool("),
+                "{command} resolves through resolve_on_blocking_pool"
+            );
+        }
     }
 }
 

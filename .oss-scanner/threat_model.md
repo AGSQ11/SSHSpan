@@ -17,7 +17,9 @@ Treat all of the following as attacker-controlled:
 
 - **A remote SSH/SFTP server the user connects to.** Terminal output, remote file names and metadata, SFTP directory
   listings and file contents, server banners, keyboard-interactive prompts, and the host key it presents. A malicious
-  or compromised server is explicitly in scope.
+  or compromised server is explicitly in scope. Its key exchange reply is parsed, and for sntrup761 decapsulated by
+  `sntrup-kem` 0.1.0-rc.0 (an unaudited release candidate that russh pins), before the host key's signature is
+  checked, so anyone on the network path can send one.
 - **Key and vault files the user imports.** OpenSSH, PEM/PKCS#8 (encrypted and unencrypted), PuTTY `.ppk` v2/v3,
   `authorized_keys` lines, SSHSpan vault backups, and `~/.ssh/config`. These go through hand-written or wrapped
   parsers (`crypto/keys.rs`, `crypto/pkcs8.rs`, `crypto/putty.rs`, `config/mod.rs`, `db/mod.rs`).
@@ -134,6 +136,10 @@ vulnerabilities, but do report a way to make them worse than documented:
 - Assistant "yolo" level runs commands without asking, and the user chooses a model-provider and MCP base URL, so the
   app contacts those hosts. Both are by design. Prompt-injection resistance is documented as probabilistic.
 - SSH and SFTP sessions carry the credentials the user selected to the hosts the user chose. That is the feature.
+- A pinned host that presents another key gets a native warning with both fingerprints, and "Accept new key" replaces
+  the pin. A user who accepts a key they did not expect trusts whoever presented it; that is by design. Do report a
+  pin replaced without that click, a pin replaced with a key other than the one the warning showed, or an accept that
+  overwrites a pin changed while the warning was open.
 - The Bitwarden sync does not support accounts with two-factor authentication, and the SSRF guard deliberately rejects
   private-range server addresses, so a self-hosted vault needs a public hostname. Both are documented.
 
