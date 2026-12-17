@@ -322,13 +322,31 @@ in a native dialog the page cannot answer; "Don't allow" writes nothing.
 First-use trust is decided in a native Rust dialog that shows the fingerprint. A backup-imported
 pin is marked untrusted and must be confirmed against a live connection; a pin whose `source`
 cannot be read falls back to "imported", which asks again, never to a trusting state. Pins are
-keyed by `host:port`; a later mismatch is a hard refusal and is audited, and a changed host key
-and a declined first-trust prompt are different errors. Fingerprints are shown as `SHA256:` base64
-without padding, the form `ssh-keygen -lf` prints. Connecting has a 20-second limit and
-authentication a 30-second limit (the time spent in the trust dialog is excluded) and a timed-out
-handshake shuts its socket down. After an accepted first-use dialog the connection goes on only if
-the store pins exactly that key (a pin made meanwhile is a mismatch refusal). SSHSpan opens no
-forwarding, agent, X11 or reverse channels, so every channel a server opens to it is refused.
+keyed by `host:port`. Fingerprints are shown as `SHA256:` base64 without padding, the form
+`ssh-keygen -lf` prints. Connecting has a 20-second limit and authentication a 30-second limit
+(the time spent in a host-key dialog is excluded) and a timed-out handshake shuts its socket down.
+After an accepted first-use dialog the connection goes on only if the store pins exactly that key
+(a pin made meanwhile is a mismatch refusal). SSHSpan opens no forwarding, agent, X11 or reverse
+channels, so every channel a server opens to it is refused.
+
+When a pinned host presents another key, Connect and Test - the only two commands that open an
+SSH connection, and both start from a click - show a native warning (an error dialog, parented to
+the main window) with the stored and the presented key, each with its type and `SHA256:`
+fingerprint, and the keys PMXSpan proposed for the host when the presented key is none of them.
+Every pin source gets it: `connection`, `imported` and `imported:pmxspan`. Its buttons are "Don't
+connect" (the default on Windows and macOS, which Enter answers; GTK on Linux sets no default),
+"Accept new key", and "Cancel" (what Esc and closing the dialog answer). Only the "Accept new key"
+button itself replaces the pin, and only while the pin is still the key the warning showed (a
+compare-and-swap; if another connection stored the presented key meanwhile, the connection goes
+on, and any other change is a mismatch refusal that leaves the pin alone). Any other answer
+writes nothing to Known hosts. The warning is not shown while the vault is locked, an answer given
+after a lock does not count, and while a warning for a `host:port` is open a second connect to it
+is refused without a dialog ("A host key warning for ... is already open."). A connect that
+installs no warning - none in the app today - is refused as a possible man-in-the-middle. Every
+outcome is audited with both keys: `known_hosts.mismatch_accepted`, or
+`known_hosts.mismatch_rejected` with the reason. A changed key refused without a question and a
+declined dialog are different errors. A PMXSpan-reported rotation keeps its own question (see
+[Quick connect and PMXSpan links](#quick-connect-and-pmxspan-links)).
 
 A saved SSH password is unsealed only to use it, and is wiped on every return path. Editing a
 server keeps the saved password unless the user replaces or removes it. A saved password stays
@@ -397,7 +415,9 @@ An active attacker cannot strip the post-quantum method from a connection to a p
 exchange hash H covers both sides' KEXINIT messages (the lists of methods each side offered), and
 the server's host key signs H, so a list changed in transit makes the signature check fail. This
 does not hold on first contact (trust on first use): before a host key is pinned, whoever answers
-in the server's place also chooses the key exchange.
+in the server's place also chooses the key exchange. Nor does it hold when the user accepts a
+changed host key in the warning: whoever presented that key chose the key exchange too (see
+[Accepted risks and limitations](#accepted-risks-and-limitations)).
 
 Over HTTPS, the Bitwarden sync, the AI provider, MCP and the updater use rustls with the ring
 provider, whose TLS key exchange groups are X25519, P-256 and P-384: classical, not post-quantum.
@@ -463,9 +483,12 @@ program running as the user can write, so the listing treats every one as untrus
   presents inside the native host-key check (`ssh_client::verify_host_key`): a match on an
   unpinned host is pinned as `imported:pmxspan`; any other key on an unpinned host is refused with
   both fingerprints, and the first-use dialog is only reachable by a separate reconnect with the
-  proposals set aside; a pinned host's key is replaced only after a native question that shows
-  both fingerprints and the reported rebuild time, and only when the presented key is a proposed
-  one. A backup restore never writes `imported:pmxspan`: restored pins stay `imported`.
+  proposals set aside. On a pinned host, a rotation PMXSpan reports to the presented key gets a
+  native question that shows both fingerprints and the reported rebuild time; any other changed
+  key gets the changed-key warning (see [SSH host keys and
+  connections](#ssh-host-keys-and-connections)), which lists PMXSpan's keys when the presented
+  key is none of them and replaces the pin only on "Accept new key". A backup restore never writes
+  `imported:pmxspan`: restored pins stay `imported`.
 - **What goes to PMXSpan is public and built in Rust.** `pmxspan://guest|node` carry the stored
   origin's ids; `pmxspan://add-key` carries `keys::sanitize_public_line` of the public key. The
   executable path is either chosen in a native file dialog (`pmxspan_pick_path`) or discovered and
@@ -731,8 +754,9 @@ in a way of their own:
 
 - the Bitwarden sync's approval list strips them (see
   [Bitwarden / Vaultwarden](#bitwarden--vaultwarden));
-- the backend's own texts - the native host-key question, the lines it writes into the terminal
-  as it connects ("Connecting to", "Connected to ... as ...", "Trusted new host key for") and a
+- the backend's own texts - the native host-key questions, the lines it writes into the terminal
+  as it connects ("Connecting to", "Connected to ... as ...", "Trusted new host key for",
+  "Replaced the stored host key for") and a
   connect error that quotes the host or the user name (a timeout, a refused host key, a refused
   sign-in) - spell out the host, the user name and the server's name in Rust by the renderer's
   rule (`<U+202E>`, a line break as `\n`), without an isolate: they are plain text. Control
@@ -984,11 +1008,24 @@ Each is a known, deliberate state, with the reason it was left.
 - **A local program can send SSHSpan links.** Any program running as the user can start
   `sshspan "sshspan://..."` or open such a link; SSHSpan cannot tell PMXSpan from another sender.
   The consequences are bounded to a prefilled dialog: proposed host keys are verified against the
-  live key and refused when they differ, nothing is saved or connected without the user, and a host key is pinned without the first-use
+  live key and never trusted when they differ (an unpinned host is refused; on a pinned host the
+  changed-key warning lists them), nothing is saved or connected without the user, and a host key
+  is pinned without the first-use
   dialog only when the host presents exactly a key the link proposed (a local program can send such
   a link),
   and a bundle path is opened only under the checks above. A stored proposal applies to its
   `host:port` until the host is pinned; Settings > Known hosts does not list proposals.
+- **A user can accept a changed host key.** The changed-key warning shows both keys, and neither
+  Esc nor Enter (on Windows and macOS) accepts the new key, but a user who habitually clicks
+  "Accept new key" can trust a real man-in-the-middle: that server then gets the saved password or
+  a key signature for the session, sees the session, and stays pinned for later connections. It
+  also chooses the key exchange, which defeats the protection described under [SSH key
+  exchange](#ssh-key-exchange): an attacker cannot strip the post-quantum method from a connection
+  to a pinned host only while the pin is the real server's. It is accepted because the step it
+  replaces was no safer: a changed key used to be refused, and the user forgot the pin under
+  Settings > Known hosts and reconnected, after which the first-use dialog asked about whatever
+  key came next without showing the old one. Every accepted key is audited with both fingerprints
+  (`known_hosts.mismatch_accepted`).
 - **Renderer-attested approvals gate actions only.** A compromised renderer can claim that a
   human clicked Approve for an AI command, an MCP tool call or an update. Rust cannot observe the
   click. Destinations for secrets are therefore bound in Rust where that matters (native
@@ -1141,7 +1178,9 @@ Each is a known, deliberate state, with the reason it was left.
 The audit log is local and retained to the newest 10,000 rows. It records vault create, unlock
 (failed attempts too), lock and master-password changes, key create, import, export, rename, delete
 and deploy, category create and delete and a key's category assignment (renames, moves and reorders
-write no row), server saves, deletes and tests, connections, host-key trust and forgetting, backups
+write no row), server saves, deletes and tests, connections, host-key trust, changed host keys
+accepted or refused (`known_hosts.mismatch_accepted`, `known_hosts.mismatch_rejected`) and
+forgetting, backups
 and restores, Bitwarden and assistant settings saves, sync runs, errors and key renames (`sync.run`,
 `sync.error`, `sync.key_renamed`), assistant execution and typing, MCP server additions, changes and
 removals, tool calls, approvals and definition changes, and the clearing of the log itself

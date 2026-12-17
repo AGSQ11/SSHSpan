@@ -8597,9 +8597,10 @@ async function runServerTest(srv) {
   // (A2-25). The header's Test shows that a test runs, whichever started it.
   await withBusy(el('termTestBtn'), 'Testing…', async () => {
     try {
-      // Host-key consent is backend-owned: if the host is unpinned, the native
-      // trust dialog (with the fingerprint) is raised by the Rust handler
-      // during the handshake. The renderer deliberately passes no consent flag.
+      // Host-key consent is backend-owned: if the host is unpinned or its
+      // pinned key changed, a native dialog (with the fingerprints) is raised
+      // by the Rust handler during the handshake. The renderer deliberately
+      // passes no consent flag.
       const result = await call('server_test', { serverId: srv.id, promptPassword });
       if (result && result.ok === false) throw new Error(result.error || 'Connection test failed.');
       const ms = result && result.latencyMs != null ? ` (${result.latencyMs} ms)` : '';
@@ -9393,7 +9394,7 @@ function pmxHostKeyText(hk) {
   if (s === 'new') return 'host key: new - verified at the first connect';
   if (s === 'unchanged') return 'host key: unchanged';
   if (s === 'rotated') return `host key: rotated: ${hk.old} -> ${hk.new} - you are asked at the next connect`;
-  if (s === 'conflict') return `host key: differs from the pinned ${hk.old} - the connect refuses until the pin is forgotten`;
+  if (s === 'conflict') return `host key: differs from the pinned ${hk.old} - a different key at the connect shows a warning before it can replace the pin`;
   return 'host key: none reported - the usual first-use check applies';
 }
 

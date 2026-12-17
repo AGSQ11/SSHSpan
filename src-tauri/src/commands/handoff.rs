@@ -230,8 +230,8 @@ fn connect_offer(
 /// host:port: `none` (PMXSpan has no key for it), `new` (no pin yet),
 /// `unchanged` (the pin is a proposed key), `rotated` (a different pin and
 /// PMXSpan reports a rebuild: the connect will ask to replace it) or
-/// `conflict` (a different pin and no rotation: the connect refuses as for
-/// any changed key).
+/// `conflict` (a different pin and no rotation: a different key at the
+/// connect gets the changed-key warning, as any changed key does).
 pub(crate) fn host_key_status(db: &db::Database, row: &handoff::BundleHost) -> serde_json::Value {
     if row.host_keys.is_empty() {
         return serde_json::json!({ "status": "none" });

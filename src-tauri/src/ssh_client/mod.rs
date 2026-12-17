@@ -189,9 +189,12 @@ pub fn native_host_trust_prompt(app: &AppHandle) -> HostTrustPrompt {
 /// anyone guessing it from russh's Display text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostKeyRefusal {
-    /// The presented key differs from the one pinned for this host:port.
+    /// The presented key differs from the one pinned for this host:port and
+    /// no one could be asked (no changed-key warning installed), or the pin
+    /// changed while a question was open.
     Mismatch,
-    /// The user refused (or closed) the trust dialog.
+    /// The user refused (or closed) a host-key dialog, or the changed-key
+    /// warning's answer could not count ([`ChangedKeyAnswer`]).
     Declined,
     /// The known-hosts store could not be read or updated, so nothing could
     /// be verified or recorded.
@@ -222,11 +225,78 @@ pub struct HostKeyProposal {
 /// `(host, port, old fingerprint, new fingerprint, rotated at) -> replace`.
 pub type RotationPrompt = Arc<dyn Fn(&str, u16, &str, &str, i64) -> bool + Send + Sync>;
 
+/// One host key as the changed-key warning shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShownKey {
+    /// The algorithm name ([`crate::handoff::key_type_of`]) spelled out, or
+    /// "unknown type" for a key that does not parse.
+    pub key_type: String,
+    /// `SHA256:...` ([`hostkey_fingerprint_display`]).
+    pub fingerprint: String,
+}
+
+impl ShownKey {
+    /// The type and fingerprint of the base64 wire-format key `blob_b64`.
+    pub fn of(blob_b64: &str) -> Self {
+        let key_type = spell_out(&crate::handoff::key_type_of(blob_b64));
+        Self {
+            key_type: if key_type.is_empty() {
+                "unknown type".to_string()
+            } else {
+                key_type
+            },
+            fingerprint: hostkey_fingerprint_display(blob_b64),
+        }
+    }
+}
+
+impl std::fmt::Display for ShownKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}", self.key_type, self.fingerprint)
+    }
+}
+
+/// What the changed-key warning shows about a pinned host that presented
+/// another key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedHostKey {
+    /// The key SSHSpan stored for the host.
+    pub stored: ShownKey,
+    /// The key the host presented now: the one "Accept new key" stores.
+    pub presented: ShownKey,
+    /// The keys PMXSpan proposed for the host when the presented key is none
+    /// of them; empty otherwise.
+    pub pmxspan: Vec<ShownKey>,
+}
+
+/// The answer to the changed-key warning ([`changed_key_flow`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangedKeyAnswer {
+    /// "Accept new key": the presented key replaces the stored one.
+    Accept,
+    /// "Don't connect", "Cancel", Esc, closing the warning or any other
+    /// result.
+    Cancel,
+    /// The vault was locked before the warning, which was then not shown,
+    /// or while it was open, so the answer does not count.
+    VaultLocked,
+    /// A warning for the same host and port was already open, so this one
+    /// was not shown.
+    AlreadyOpen,
+}
+
+/// Raises the changed-key warning: `(host, port, keys) -> answer`.
+/// Production uses the native dialog ([`native_changed_key_prompt`]); tests
+/// answer without a GUI. Like the dialog, it blocks until there is an answer.
+pub type ChangedKeyPrompt =
+    Arc<dyn Fn(&str, u16, &ChangedHostKey) -> ChangedKeyAnswer + Send + Sync>;
+
 /// What one connection brings to the host-key check besides the store:
 /// proposals from PMXSpan, whether to set them aside (the explicit second
 /// step after a [`HostKeyRefusal::ProposalMismatch`]), the rotation question,
-/// and where the handler reports back that the key was verified against
-/// PMXSpan and which key exchange the connection negotiated.
+/// the changed-key warning, and where the handler reports back that the key
+/// was verified against PMXSpan or replaced in the warning and which key
+/// exchange the connection negotiated.
 #[derive(Clone, Default)]
 pub struct HostKeyPolicy {
     /// In-memory proposals (an unsaved Quick connect from a link). The
@@ -238,6 +308,14 @@ pub struct HostKeyPolicy {
     /// Without it no rotation question is asked: a claimed rotation is refused
     /// as declined (the pin is left as it was).
     pub rotation_prompt: Option<RotationPrompt>,
+    /// The changed-key warning. Only a connect a person started installs it:
+    /// without it a pinned host that presents another key is refused
+    /// ([`HostKeyRefusal::Mismatch`]).
+    pub changed_key_prompt: Option<ChangedKeyPrompt>,
+    /// The fingerprint of the presented key, set when the user accepted it
+    /// in the changed-key warning and it replaced the stored one: what the
+    /// terminal's notice names ([`replaced_key_notice`]).
+    pub replaced_key: Arc<Mutex<Option<String>>>,
     /// Set when the presented key was pinned because it matched a proposal.
     pub verified: Arc<std::sync::atomic::AtomicBool>,
     /// The key exchange the connection negotiated, by russh's name for it:
@@ -253,8 +331,8 @@ impl HostKeyRefusal {
         let target = display_target(host, port);
         match self {
             Self::Mismatch => format!(
-                "Host key mismatch for {target} - possible man-in-the-middle. If the server's key \
-                 really changed, forget it under Settings > Known hosts and reconnect."
+                "Host key mismatch for {target} - possible man-in-the-middle. Connect again to \
+                 see the stored and the presented key before deciding."
             ),
             Self::Declined => "Connection cancelled: host key not trusted.".to_string(),
             Self::StoreUnavailable => format!(
@@ -355,8 +433,11 @@ impl HandshakeWatch {
 /// the interactive I/O runs on the channel side in the spawned task.
 ///
 /// Host-key policy:
-/// - a pinned `host:port` learned from a real connection must match exactly,
-///   else the connection is refused;
+/// - a pinned `host:port` must match exactly. Another key gets the NATIVE
+///   changed-key warning when a person started the connect
+///   ([`HostKeyPolicy::changed_key_prompt`]): it shows the stored and the
+///   presented key, and only a click on "Accept new key" replaces the pin.
+///   Without the warning the connection is refused;
 /// - an UNPINNED host is accepted only after the user accepts a NATIVE
 ///   backend dialog raised here, at the moment the key arrives, showing the
 ///   fingerprint BEFORE the decision. Consent never travels through the
@@ -368,8 +449,8 @@ impl HandshakeWatch {
 ///   upgraded to `connection` (see `confirm_imported_known_host`).
 ///
 /// A refusal is recorded in the shared [`HandshakeWatch`] with its reason,
-/// so a changed key and a click on "Refuse" reach the user as different
-/// messages (A7-14).
+/// so a changed key no one was asked about and a refusal in a dialog reach
+/// the user as different messages (A7-14).
 pub struct TerminalHandler {
     /// host used as the key in the known_hosts table
     host: String,
@@ -403,6 +484,7 @@ impl client::Handler for TerminalHandler {
         };
         let (host, port, prompt, watch) = (&self.host, self.port, &self.prompt, &self.watch);
         let rotation = self.policy.rotation_prompt.clone();
+        let changed = self.policy.changed_key_prompt.clone();
         let verdict = verify_host_key(
             &self.db,
             host,
@@ -420,12 +502,23 @@ impl client::Handler for TerminalHandler {
                 }
                 None => false,
             },
+            |keys| {
+                changed.as_ref().map(|ask| {
+                    let _open = watch.dialog_open();
+                    ask(host, port, keys)
+                })
+            },
         );
         match verdict {
             Ok(HostKeyVerdict::VerifiedByProposal) => {
                 self.policy
                     .verified
                     .store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(true)
+            }
+            Ok(HostKeyVerdict::ReplacedByUser) => {
+                *lock(&self.policy.replaced_key) =
+                    Some(hostkey_fingerprint_display(&presented_b64));
                 Ok(true)
             }
             Ok(_) => Ok(true),
@@ -560,6 +653,9 @@ pub enum HostKeyVerdict {
     /// The host was not pinned and the key equals a key PMXSpan proposed:
     /// pinned with source [`crate::handoff::PIN_SOURCE_PMXSPAN`].
     VerifiedByProposal,
+    /// It differs from the pin and the user accepted it in the changed-key
+    /// warning: it replaced the pin.
+    ReplacedByUser,
 }
 
 /// A refusal and, when it carries more than its kind, its full message.
@@ -578,10 +674,16 @@ type Refusal = (HostKeyRefusal, Option<String>);
 ///   key is one it proposed: the rotation question with the old and new
 ///   fingerprints and the time - "yes" replaces the pin;
 /// - host pinned, live key differs and no rotation claimed (or the live
-///   key is not a proposed one): the changed-key refusal, unchanged.
+///   key is not a proposed one): the changed-key warning with the stored
+///   and the presented key, and PMXSpan's keys when the live key is none of
+///   them - "Accept new key" replaces the pin, any other answer refuses, and
+///   with no one to ask the connection is refused as a mismatch
+///   ([`answer_changed_key`]).
 ///
 /// `ask(fingerprint, imported)` raises the trust dialog,
-/// `ask_rotation(old, new, rotated_at)` the rotation question.
+/// `ask_rotation(old, new, rotated_at)` the rotation question and
+/// `ask_changed(keys)` the changed-key warning (`None`: no one to ask).
+#[allow(clippy::too_many_arguments)] // each question is a closure, so tests answer it without a GUI
 pub fn verify_host_key(
     db: &Database,
     host: &str,
@@ -590,6 +692,7 @@ pub fn verify_host_key(
     policy: &HostKeyPolicy,
     mut ask: impl FnMut(&str, bool) -> bool,
     mut ask_rotation: impl FnMut(&str, &str, i64) -> bool,
+    ask_changed: impl FnMut(&ChangedHostKey) -> Option<ChangedKeyAnswer>,
 ) -> Result<HostKeyVerdict, Refusal> {
     let host_key = known_host_key(host, port);
     let presented_fp = fingerprint_of_blob(presented_b64).unwrap_or_default();
@@ -645,21 +748,23 @@ pub fn verify_host_key(
                     }
                     return Err((HostKeyRefusal::StoreUnavailable, None));
                 }
-                // Mismatch is hard-failed - for a confirmed pin AND for an
-                // imported one (a key that differs from any stored anchor is
-                // an attack signal, never an upgrade). No dialog is offered.
-                // Leave an audit trail so a silent MITM attempt is visible
-                // after the fact.
-                let _ = db.add_audit(
-                    "known_hosts.mismatch_rejected",
-                    None,
-                    &format!(
-                        "{} (expected {})",
-                        &host_key,
-                        hostkey_fingerprint_display(&known.host_key)
-                    ),
+                // Any other changed key - whatever the pin's source - gets the
+                // changed-key warning: a reinstalled server is the usual cause,
+                // a man-in-the-middle the one to rule out, and only the user
+                // can tell them apart, from both keys.
+                let pmxspan: &[String] = match &proposal {
+                    Some(p) if !proposed(presented_b64) => &p.keys,
+                    _ => &[],
+                };
+                return answer_changed_key(
+                    db,
+                    host,
+                    port,
+                    &known.host_key,
+                    presented_b64,
+                    pmxspan,
+                    ask_changed,
                 );
-                return Err((HostKeyRefusal::Mismatch, None));
             }
             if known.source == "connection" || known.source == crate::handoff::PIN_SOURCE_PMXSPAN {
                 if proposal.is_some() && policy.proposal.is_none() {
@@ -794,6 +899,110 @@ pub fn verify_host_key(
     }
 }
 
+/// [`verify_host_key`] for a pinned host that presented another key, when no
+/// rotation PMXSpan reported applies: the changed-key warning (`ask_changed`)
+/// with the stored and the presented key, and `pmxspan`'s keys when PMXSpan
+/// proposed keys that are not the presented one. "Accept new key" replaces
+/// exactly the stored key shown with exactly the presented one; any other
+/// answer refuses; with no one to ask (`None`) the connection is refused as a
+/// mismatch. Every outcome is audited with both keys, so a man-in-the-middle
+/// attempt is visible after the fact.
+fn answer_changed_key(
+    db: &Database,
+    host: &str,
+    port: u16,
+    stored_b64: &str,
+    presented_b64: &str,
+    pmxspan: &[String],
+    mut ask_changed: impl FnMut(&ChangedHostKey) -> Option<ChangedKeyAnswer>,
+) -> Result<HostKeyVerdict, Refusal> {
+    let host_key = known_host_key(host, port);
+    let keys = ChangedHostKey {
+        stored: ShownKey::of(stored_b64),
+        presented: ShownKey::of(presented_b64),
+        pmxspan: pmxspan.iter().map(|k| ShownKey::of(k)).collect(),
+    };
+    let both = format!(
+        "{} (stored {}, presented {}){}",
+        host_key,
+        keys.stored,
+        keys.presented,
+        if keys.pmxspan.is_empty() {
+            ""
+        } else {
+            "; PMXSpan proposed other keys"
+        }
+    );
+    let audit = |action: &str, why: Option<&str>| {
+        let details = match why {
+            Some(why) => format!("{both}; {why}"),
+            None => both.clone(),
+        };
+        let _ = db.add_audit(action, None, &details);
+    };
+    let rejected = |why: &str| audit("known_hosts.mismatch_rejected", Some(why));
+    match ask_changed(&keys) {
+        None => {
+            rejected("no one to ask");
+            Err((HostKeyRefusal::Mismatch, None))
+        }
+        Some(ChangedKeyAnswer::Cancel) => {
+            rejected("refused in the warning");
+            Err((HostKeyRefusal::Declined, None))
+        }
+        Some(ChangedKeyAnswer::VaultLocked) => {
+            rejected("the vault was locked");
+            Err((HostKeyRefusal::Declined, None))
+        }
+        Some(ChangedKeyAnswer::AlreadyOpen) => {
+            rejected("a warning was already open");
+            Err((
+                HostKeyRefusal::Declined,
+                Some(warning_open_message(host, port)),
+            ))
+        }
+        Some(ChangedKeyAnswer::Accept) => {
+            // A store error after the click is audited too: the audit row may
+            // still be written when the pin update was not.
+            let unstored = || -> Result<HostKeyVerdict, Refusal> {
+                rejected("the stored key could not be replaced");
+                Err((HostKeyRefusal::StoreUnavailable, None))
+            };
+            let presented_fp = fingerprint_of_blob(presented_b64).unwrap_or_default();
+            match db.replace_known_host(
+                &host_key,
+                stored_b64,
+                presented_b64,
+                &presented_fp,
+                "connection",
+            ) {
+                Ok(true) => {
+                    audit("known_hosts.mismatch_accepted", None);
+                    Ok(HostKeyVerdict::ReplacedByUser)
+                }
+                // The pin changed while the warning was open. Another
+                // connection may have stored this very key; anything else is
+                // left alone.
+                Ok(false) => match db.get_known_host(&host_key) {
+                    Ok(Some(now)) if now.host_key == presented_b64 => {
+                        audit(
+                            "known_hosts.mismatch_accepted",
+                            Some("already stored by another connection"),
+                        );
+                        Ok(HostKeyVerdict::ReplacedByUser)
+                    }
+                    Ok(_) => {
+                        rejected("the stored key changed while the warning was open");
+                        Err((HostKeyRefusal::Mismatch, None))
+                    }
+                    Err(_) => unstored(),
+                },
+                Err(_) => unstored(),
+            }
+        }
+    }
+}
+
 /// The refusal of a key PMXSpan did not propose: both fingerprints, and
 /// what the second step is.
 pub fn proposal_mismatch_message(
@@ -844,6 +1053,198 @@ pub fn rotation_message(host: &str, port: u16, old: &str, new: &str, rotated_at:
          New fingerprint (reported by PMXSpan and presented now):\n{new}\n\n\
          Replace the pinned key and connect?",
         spell_out(host)
+    )
+}
+
+/// The title of the changed-key warning.
+pub const CHANGED_KEY_TITLE: &str = "SSHSpan - Possible security breach";
+const CHANGED_KEY_DONT_CONNECT: &str = "Don't connect";
+const CHANGED_KEY_ACCEPT: &str = "Accept new key";
+const CHANGED_KEY_CANCEL: &str = "Cancel";
+
+/// The changed-key warning's buttons, in the order the dialog shows them:
+/// "Don't connect" first - on Windows and macOS the default button, which
+/// Enter answers; GTK on Linux sets none - then "Accept new key", then
+/// "Cancel", which Esc and closing the dialog answer (tauri-plugin-dialog
+/// reports both as the third label). So neither Enter on Windows and macOS
+/// nor Esc answers "Accept new key": it takes a deliberate click.
+fn changed_key_buttons() -> tauri_plugin_dialog::MessageDialogButtons {
+    tauri_plugin_dialog::MessageDialogButtons::YesNoCancelCustom(
+        CHANGED_KEY_DONT_CONNECT.to_string(),
+        CHANGED_KEY_ACCEPT.to_string(),
+        CHANGED_KEY_CANCEL.to_string(),
+    )
+}
+
+/// The `host:port` values a changed-key warning is open for: one warning
+/// per host and port at a time ([`changed_key_flow`]), so a Reconnect or a
+/// second tab cannot stack identical warnings that one reflexive click
+/// answers.
+#[derive(Default)]
+pub struct OpenWarnings(Mutex<std::collections::BTreeSet<String>>);
+
+/// The app's [`OpenWarnings`].
+static OPEN_WARNINGS: OpenWarnings = OpenWarnings(Mutex::new(std::collections::BTreeSet::new()));
+
+/// A warning marked open until dropped (also on a panic or an early return).
+struct OpenWarning<'a> {
+    open: &'a OpenWarnings,
+    target: String,
+}
+
+impl Drop for OpenWarning<'_> {
+    fn drop(&mut self) {
+        lock(&self.open.0).remove(&self.target);
+    }
+}
+
+impl OpenWarnings {
+    /// Mark a warning for `host:port` open; `None` when one already is.
+    fn claim(&self, host: &str, port: u16) -> Option<OpenWarning<'_>> {
+        let target = known_host_key(host, port);
+        // The set's lock is released before a guard exists: a guard dropped
+        // under it would wait for itself.
+        if !lock(&self.0).insert(target.clone()) {
+            return None;
+        }
+        Some(OpenWarning { open: self, target })
+    }
+
+    #[cfg(test)]
+    fn is_open(&self, host: &str, port: u16) -> bool {
+        lock(&self.0).contains(&known_host_key(host, port))
+    }
+}
+
+/// Who shows the changed-key warning: `(title, message, kind, buttons) ->
+/// result`, the plugin's own result.
+pub type ShowDialog<'a> = &'a mut dyn FnMut(
+    &str,
+    &str,
+    tauri_plugin_dialog::MessageDialogKind,
+    tauri_plugin_dialog::MessageDialogButtons,
+) -> tauri_plugin_dialog::MessageDialogResult;
+
+/// The changed-key warning for `host:port`, from the checks before it to
+/// what its answer means. `show` puts it on screen (the native dialog in
+/// the app, a script in tests).
+/// - One warning per host and port (`open`): while one is open, another is
+///   not shown ([`ChangedKeyAnswer::AlreadyOpen`]).
+/// - Not shown while the vault is locked, and an answer given after a lock
+///   does not count, even if the vault was unlocked again
+///   ([`ChangedKeyAnswer::VaultLocked`]): replacing a pin changes policy,
+///   and Forget is refused while locked too. `vault` gives the vault's
+///   generation while it is unlocked, `None` while it is locked.
+/// - Only the "Accept new key" button accepts: every other result - the
+///   other buttons, Esc, closing the dialog, a plain OK, Yes, No or Cancel,
+///   any other label - is [`ChangedKeyAnswer::Cancel`].
+pub fn changed_key_flow(
+    open: &OpenWarnings,
+    vault: &dyn Fn() -> Option<u64>,
+    show: ShowDialog<'_>,
+    host: &str,
+    port: u16,
+    keys: &ChangedHostKey,
+) -> ChangedKeyAnswer {
+    let Some(_open) = open.claim(host, port) else {
+        return ChangedKeyAnswer::AlreadyOpen;
+    };
+    let Some(generation) = vault() else {
+        return ChangedKeyAnswer::VaultLocked;
+    };
+    let result = show(
+        CHANGED_KEY_TITLE,
+        &changed_key_message(host, port, keys),
+        tauri_plugin_dialog::MessageDialogKind::Error,
+        changed_key_buttons(),
+    );
+    if vault() != Some(generation) {
+        return ChangedKeyAnswer::VaultLocked;
+    }
+    match result {
+        tauri_plugin_dialog::MessageDialogResult::Custom(label) if label == CHANGED_KEY_ACCEPT => {
+            ChangedKeyAnswer::Accept
+        }
+        _ => ChangedKeyAnswer::Cancel,
+    }
+}
+
+/// What the changed-key warning says: both keys, PMXSpan's keys when it
+/// proposed others, and what each button does. The host is spelled out and
+/// an IPv6 address bracketed ([`display_target`]).
+pub fn changed_key_message(host: &str, port: u16, keys: &ChangedHostKey) -> String {
+    let mut text = format!(
+        "WARNING - POSSIBLE SECURITY BREACH\n\n\
+         The host key presented by {} does not match the key SSHSpan stored for it. Either \
+         the server was reinstalled or its key was replaced, or another computer is pretending \
+         to be the server to capture your password or your session.\n\n\
+         Stored key:\n{}\n\n\
+         Key presented now:\n{}\n\n",
+        display_target(host, port),
+        keys.stored,
+        keys.presented
+    );
+    if !keys.pmxspan.is_empty() {
+        text.push_str("PMXSpan reported a different key for this host:\n");
+        for key in &keys.pmxspan {
+            text.push_str(&format!("{key}\n"));
+        }
+        text.push_str("The key presented now matches none of them.\n\n");
+    }
+    text.push_str(
+        "Don't connect: do not connect, and keep the stored key.\n\
+         Accept new key: replace the stored key with the key presented now, and connect.\n\
+         Cancel: do not connect, and keep the stored key.\n\n\
+         Do not accept the new key if you did not expect it to change.",
+    );
+    text
+}
+
+/// The native changed-key warning ([`ChangedKeyPrompt`]): [`changed_key_flow`]
+/// with the app's vault and the plugin's dialog, parented to the main
+/// window. Like the other host-key questions it is raised from the backend
+/// while the key is presented, and it waits for the answer.
+pub fn native_changed_key_prompt(app: &AppHandle) -> ChangedKeyPrompt {
+    let app = app.clone();
+    Arc::new(move |host, port, keys| {
+        use crate::commands::dialog_message_safe;
+        use tauri::Manager;
+        use tauri_plugin_dialog::DialogExt;
+        let vault = || crate::commands::capture_vault_generation(&app).ok();
+        let mut show = |title: &str, message: &str, kind, buttons| {
+            let mut dialog = app
+                .dialog()
+                .message(message)
+                .title(dialog_message_safe(title))
+                .kind(kind)
+                .buttons(buttons);
+            if let Some(main) = app.get_webview_window("main") {
+                dialog = dialog.parent(&main);
+            }
+            dialog.blocking_show_with_result()
+        };
+        changed_key_flow(&OPEN_WARNINGS, &vault, &mut show, host, port, keys)
+    })
+}
+
+/// The refusal of a second connect to a host and port whose changed-key
+/// warning is open.
+pub fn warning_open_message(host: &str, port: u16) -> String {
+    format!(
+        "A host key warning for {} is already open.",
+        display_target(host, port)
+    )
+}
+
+/// The line the terminal shows after the user accepted a changed host key
+/// in the warning: the host, and the fingerprint of the key that replaced
+/// the stored one, spelled out ([`spell_out`]).
+pub fn replaced_key_notice(host: &str, port: u16, fingerprint: &str) -> String {
+    format!(
+        "\r\n\x1b[1;33mReplaced the stored host key for {} with {} - manage it under \
+         Settings > Known hosts.\x1b[0m\r\n",
+        display_target(host, port),
+        spell_out(fingerprint)
     )
 }
 
@@ -1636,17 +2037,23 @@ pub async fn start_interactive(
         eprintln!("[sshspan-terminal] channel send failed right after connect: {e}");
     }
 
-    // First-time trust: the TOFU handler stored a new host key during this
+    // A changed host key the user accepted in the warning: name the key
+    // that replaced the stored one, as the handler recorded it. Otherwise
+    // first-time trust: the TOFU handler stored a new host key during this
     // handshake - tell the user what fingerprint they now trust.
-    if let Some(notice) = db
-        .get_known_host(&known_host_lookup)
-        .ok()
-        .flatten()
-        .map(|kh| kh.fingerprint_sha256)
-        .and_then(|fp| first_trust_notice(pre_connect_known_host.as_ref(), &target_host, &fp))
-    {
+    let replaced = lock(&params.host_keys.replaced_key).clone();
+    let notice = match replaced {
+        Some(fp) => Some(replaced_key_notice(&target_host, target_port, &fp)),
+        None => db
+            .get_known_host(&known_host_lookup)
+            .ok()
+            .flatten()
+            .map(|kh| kh.fingerprint_sha256)
+            .and_then(|fp| first_trust_notice(pre_connect_known_host.as_ref(), &target_host, &fp)),
+    };
+    if let Some(notice) = notice {
         if let Err(e) = on_data.send(notice) {
-            eprintln!("[sshspan-terminal] first-trust notice send failed: {e}");
+            eprintln!("[sshspan-terminal] host-key notice send failed: {e}");
         }
     }
 
@@ -2069,6 +2476,298 @@ mod tests {
         }
         assert_eq!(display_target(OVERRIDE_HOST, 22), "db-<U+202E>1-dorp:22");
         assert_eq!(display_target("2001:db8::1", 22), "[2001:db8::1]:22");
+    }
+
+    /// A refusal no one was asked about says how to see both keys: connect
+    /// again, which shows the changed-key warning.
+    #[test]
+    fn the_mismatch_message_says_how_to_review_the_change() {
+        assert_eq!(
+            HostKeyRefusal::Mismatch.message("10.0.0.1", 22),
+            "Host key mismatch for 10.0.0.1:22 - possible man-in-the-middle. Connect again to \
+             see the stored and the presented key before deciding."
+        );
+        assert_eq!(
+            warning_open_message(OVERRIDE_HOST, 22),
+            "A host key warning for db-<U+202E>1-dorp:22 is already open."
+        );
+    }
+
+    fn changed(pmxspan: Vec<ShownKey>) -> ChangedHostKey {
+        use crate::handoff::tests::host_key;
+        ChangedHostKey {
+            stored: ShownKey::of(&host_key(1)),
+            presented: ShownKey::of(&host_key(2)),
+            pmxspan,
+        }
+    }
+
+    /// The changed-key warning names the host, spelled out and an IPv6
+    /// address bracketed, and both keys with their type and fingerprint; it
+    /// says what each button does; PMXSpan's keys appear only when it
+    /// proposed others.
+    #[test]
+    fn the_changed_key_warning_names_both_keys_and_spells_out_the_host() {
+        use crate::handoff::tests::host_key;
+        let keys = changed(Vec::new());
+        let text = changed_key_message(OVERRIDE_HOST, 22, &keys);
+        assert!(
+            text.starts_with("WARNING - POSSIBLE SECURITY BREACH\n\n"),
+            "{text:?}"
+        );
+        assert!(
+            text.contains(" db-<U+202E>1-dorp:22 does not match the key SSHSpan stored for it."),
+            "{text:?}"
+        );
+        assert!(!has_disguise(&text), "{text:?}");
+        let stored_fp = hostkey_fingerprint_display(&host_key(1));
+        let presented_fp = hostkey_fingerprint_display(&host_key(2));
+        assert!(
+            text.contains(&format!("Stored key:\nssh-ed25519 {stored_fp}\n")),
+            "{text:?}"
+        );
+        assert!(
+            text.contains(&format!("Key presented now:\nssh-ed25519 {presented_fp}\n")),
+            "{text:?}"
+        );
+        for line in [
+            "Don't connect: do not connect, and keep the stored key.",
+            "Accept new key: replace the stored key with the key presented now, and connect.",
+            "Cancel: do not connect, and keep the stored key.",
+            "Do not accept the new key if you did not expect it to change.",
+        ] {
+            assert!(text.contains(line), "{line:?} in {text:?}");
+        }
+        assert!(!text.contains("PMXSpan"), "{text:?}");
+        assert!(!text.contains(['\u{2014}', '\u{2013}']), "{text:?}");
+        // A forged host adds no line of its own.
+        let plain = changed_key_message("prod.example", 22, &keys);
+        let forged = changed_key_message("evil\n\nApproved by IT.", 22, &keys);
+        assert_eq!(forged.lines().count(), plain.lines().count(), "{forged:?}");
+        assert!(
+            changed_key_message("2001:db8::1", 22, &keys).contains(" [2001:db8::1]:22 "),
+            "an IPv6 address is bracketed"
+        );
+        // A stored key that does not parse still shows its fingerprint.
+        let unparsed = ShownKey::of(&base64ct::Base64::encode_string(b"not a key"));
+        assert_eq!(unparsed.key_type, "unknown type");
+        assert!(unparsed.fingerprint.starts_with("SHA256:"));
+        // PMXSpan's keys, when it proposed others.
+        let with_pmxspan = changed_key_message(
+            "prod.example",
+            22,
+            &changed(vec![ShownKey::of(&host_key(5)), ShownKey::of(&host_key(6))]),
+        );
+        assert!(
+            with_pmxspan.contains(&format!(
+                "PMXSpan reported a different key for this host:\nssh-ed25519 {}\nssh-ed25519 {}\n\
+                 The key presented now matches none of them.\n",
+                hostkey_fingerprint_display(&host_key(5)),
+                hostkey_fingerprint_display(&host_key(6))
+            )),
+            "{with_pmxspan:?}"
+        );
+    }
+
+    /// After "Accept new key" the terminal names the host and the key that
+    /// replaced the stored one, spelled out.
+    #[test]
+    fn the_replaced_key_notice_names_the_host_and_the_new_key() {
+        assert_eq!(
+            replaced_key_notice("prod.example", 22, "SHA256:abc"),
+            "\r\n\x1b[1;33mReplaced the stored host key for prod.example:22 with SHA256:abc - \
+             manage it under Settings > Known hosts.\x1b[0m\r\n"
+        );
+        let notice = replaced_key_notice(OVERRIDE_HOST, 22, "SHA256:abc");
+        assert!(
+            notice.contains("for db-<U+202E>1-dorp:22 with SHA256:abc"),
+            "{notice:?}"
+        );
+        assert!(!has_disguise(&notice), "{notice:?}");
+    }
+
+    /// What a scripted dialog was asked to show: title, message, kind and
+    /// button labels.
+    type Shown = Vec<(
+        String,
+        String,
+        tauri_plugin_dialog::MessageDialogKind,
+        Vec<String>,
+    )>;
+
+    /// A scripted dialog: records what it was asked to show and answers
+    /// `result`.
+    fn scripted(
+        result: tauri_plugin_dialog::MessageDialogResult,
+        shown: &mut Shown,
+    ) -> impl FnMut(
+        &str,
+        &str,
+        tauri_plugin_dialog::MessageDialogKind,
+        tauri_plugin_dialog::MessageDialogButtons,
+    ) -> tauri_plugin_dialog::MessageDialogResult
+           + '_ {
+        move |title, message, kind, buttons| {
+            let labels = match buttons {
+                tauri_plugin_dialog::MessageDialogButtons::YesNoCancelCustom(a, b, c) => {
+                    vec![a, b, c]
+                }
+                other => vec![format!("{other:?}")],
+            };
+            shown.push((title.to_string(), message.to_string(), kind, labels));
+            result.clone()
+        }
+    }
+
+    /// The warning is an error dialog whose first button - the default on
+    /// Windows and macOS, which Enter answers - is "Don't connect", and whose
+    /// third - what Esc and closing it answer - is "Cancel".
+    #[test]
+    fn the_changed_key_warning_defaults_to_dont_connect() {
+        use tauri_plugin_dialog::{MessageDialogKind, MessageDialogResult};
+        let open = OpenWarnings::default();
+        let keys = changed(Vec::new());
+        let mut shown = Shown::new();
+        let answer = changed_key_flow(
+            &open,
+            &|| Some(1),
+            &mut scripted(
+                MessageDialogResult::Custom("Don't connect".into()),
+                &mut shown,
+            ),
+            "prod.example",
+            22,
+            &keys,
+        );
+        assert_eq!(answer, ChangedKeyAnswer::Cancel);
+        assert_eq!(shown.len(), 1);
+        let (title, message, kind, labels) = &shown[0];
+        assert_eq!(title, "SSHSpan - Possible security breach");
+        assert_eq!(*message, changed_key_message("prod.example", 22, &keys));
+        assert_eq!(*kind, MessageDialogKind::Error);
+        assert_eq!(labels, &["Don't connect", "Accept new key", "Cancel"]);
+    }
+
+    /// Only the "Accept new key" button accepts: the other buttons, Esc or
+    /// closing the dialog (reported as the third label, or as a plain
+    /// Cancel), a plain OK, Yes or No and any other label do not.
+    #[test]
+    fn only_accept_new_key_accepts_the_changed_key() {
+        use tauri_plugin_dialog::MessageDialogResult as Result;
+        let keys = changed(Vec::new());
+        for (result, want) in [
+            (
+                Result::Custom("Accept new key".into()),
+                ChangedKeyAnswer::Accept,
+            ),
+            (
+                Result::Custom("Don't connect".into()),
+                ChangedKeyAnswer::Cancel,
+            ),
+            (Result::Custom("Cancel".into()), ChangedKeyAnswer::Cancel),
+            (
+                Result::Custom("accept new key".into()),
+                ChangedKeyAnswer::Cancel,
+            ),
+            (Result::Custom("Accept".into()), ChangedKeyAnswer::Cancel),
+            (Result::Cancel, ChangedKeyAnswer::Cancel),
+            (Result::Ok, ChangedKeyAnswer::Cancel),
+            (Result::Yes, ChangedKeyAnswer::Cancel),
+            (Result::No, ChangedKeyAnswer::Cancel),
+        ] {
+            let mut shown = Shown::new();
+            let answer = changed_key_flow(
+                &OpenWarnings::default(),
+                &|| Some(7),
+                &mut scripted(result.clone(), &mut shown),
+                "prod.example",
+                22,
+                &keys,
+            );
+            assert_eq!(answer, want, "{result:?}");
+            assert_eq!(shown.len(), 1, "{result:?}");
+        }
+    }
+
+    /// While the vault is locked the warning is not shown, and an answer
+    /// given after the vault was locked - even if it was unlocked again -
+    /// does not count.
+    #[test]
+    fn the_changed_key_warning_does_not_count_across_a_vault_lock() {
+        use tauri_plugin_dialog::MessageDialogResult;
+        let keys = changed(Vec::new());
+        let accept = || MessageDialogResult::Custom("Accept new key".into());
+        // Locked before: nothing is shown.
+        let mut shown = Shown::new();
+        let answer = changed_key_flow(
+            &OpenWarnings::default(),
+            &|| None,
+            &mut scripted(accept(), &mut shown),
+            "prod.example",
+            22,
+            &keys,
+        );
+        assert_eq!(answer, ChangedKeyAnswer::VaultLocked);
+        assert!(shown.is_empty());
+        // Locked while the warning was open; locked and unlocked again
+        // (a new generation); unchanged.
+        for (after, want) in [
+            (None, ChangedKeyAnswer::VaultLocked),
+            (Some(4), ChangedKeyAnswer::VaultLocked),
+            (Some(3), ChangedKeyAnswer::Accept),
+        ] {
+            let reads = std::cell::Cell::new(0);
+            let vault = || {
+                reads.set(reads.get() + 1);
+                if reads.get() == 1 {
+                    Some(3)
+                } else {
+                    after
+                }
+            };
+            let mut shown = Shown::new();
+            let answer = changed_key_flow(
+                &OpenWarnings::default(),
+                &vault,
+                &mut scripted(accept(), &mut shown),
+                "prod.example",
+                22,
+                &keys,
+            );
+            assert_eq!(answer, want, "{after:?}");
+            assert_eq!(shown.len(), 1);
+        }
+    }
+
+    /// The one-warning guard is released however the warning ends, a panic
+    /// included.
+    #[test]
+    fn the_changed_key_warning_guard_is_released_on_a_panic() {
+        let open = OpenWarnings::default();
+        let keys = changed(Vec::new());
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            changed_key_flow(
+                &open,
+                &|| Some(1),
+                &mut |_, _, _, _| panic!("the dialog failed"),
+                "prod.example",
+                22,
+                &keys,
+            )
+        }));
+        assert!(panicked.is_err());
+        assert!(!open.is_open("prod.example", 22));
+        let mut shown = Shown::new();
+        changed_key_flow(
+            &open,
+            &|| Some(1),
+            &mut scripted(tauri_plugin_dialog::MessageDialogResult::Cancel, &mut shown),
+            "prod.example",
+            22,
+            &keys,
+        );
+        assert_eq!(shown.len(), 1, "shown again after the panic");
+        assert!(!open.is_open("prod.example", 22));
     }
 
     fn session(session_id: &str, server_id: &str, started_at_ms: i64) -> SessionHandle {
@@ -2822,22 +3521,24 @@ mod ru4_tests {
 
     // ── A7-14: mismatch vs declined ─────────────────────────────────────────
 
+    /// A changed key with no one to ask - no changed-key warning installed,
+    /// as for any connect a person did not start - is refused as a possible
+    /// man-in-the-middle, offers no trust prompt and keeps the pin.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn ru4_pinned_key_mismatch_is_a_possible_mitm_and_never_prompts() {
+    async fn ru4_pinned_key_mismatch_with_no_one_to_ask_is_refused() {
         let server = start_server(Behaviour::default()).await;
         let t = test_db();
         let other = base64ct::Base64::encode_string(b"a different pinned key");
         pin(&t.db, server.port, &other);
         let (prompt, shown) = prompt(true, Duration::ZERO);
-        let err = open(&t.db, params(server.port, "password"), prompt)
-            .await
-            .err()
-            .unwrap();
+        let params = params(server.port, "password");
+        assert!(params.host_keys.changed_key_prompt.is_none());
+        let err = open(&t.db, params, prompt).await.err().unwrap();
         assert_eq!(
             err,
             format!(
-                "Host key mismatch for 127.0.0.1:{} - possible man-in-the-middle. If the server's \
-                 key really changed, forget it under Settings > Known hosts and reconnect.",
+                "Host key mismatch for 127.0.0.1:{} - possible man-in-the-middle. Connect again \
+                 to see the stored and the presented key before deciding.",
                 server.port
             )
         );
@@ -2850,12 +3551,119 @@ mod ru4_tests {
                 .unwrap()
                 .unwrap();
         assert_eq!(kept.host_key, other, "the pin is unchanged");
-        assert!(t
-            .db
-            .list_audit(20)
-            .unwrap()
-            .iter()
-            .any(|a| a.action == "known_hosts.mismatch_rejected"));
+        assert!(t.db.list_audit(20).unwrap().iter().any(|a| {
+            a.action == "known_hosts.mismatch_rejected" && a.details.ends_with("; no one to ask")
+        }));
+    }
+
+    /// What a scripted changed-key warning was shown: `(host:port, keys)`.
+    type Warned = Arc<Mutex<Vec<(String, ChangedHostKey)>>>;
+
+    /// A scripted changed-key warning that records what it was shown and
+    /// answers after `delay` (blocking, like the native dialog).
+    fn warning(answer: ChangedKeyAnswer, delay: Duration) -> (ChangedKeyPrompt, Warned) {
+        let warned = Arc::new(Mutex::new(Vec::new()));
+        let seen = warned.clone();
+        let prompt: ChangedKeyPrompt =
+            Arc::new(move |host: &str, port: u16, keys: &ChangedHostKey| {
+                seen.lock()
+                    .unwrap()
+                    .push((format!("{host}:{port}"), keys.clone()));
+                std::thread::sleep(delay);
+                answer
+            });
+        (prompt, warned)
+    }
+
+    /// "Accept new key" in the changed-key warning: the connection goes on,
+    /// the pin becomes exactly the key the warning showed, and the terminal's
+    /// notice gets that key's fingerprint. The next connect asks nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ru4_changed_key_accepted_connects_and_replaces_the_pin() {
+        let server = start_server(Behaviour::default()).await;
+        let t = test_db();
+        let other = base64ct::Base64::encode_string(b"a different pinned key");
+        pin(&t.db, server.port, &other);
+        let (prompt, shown) = prompt(true, Duration::ZERO);
+        let (changed, warned) = warning(ChangedKeyAnswer::Accept, Duration::ZERO);
+        let with_warning = || {
+            let mut params = params(server.port, "password");
+            params.host_keys.changed_key_prompt = Some(changed.clone());
+            params
+        };
+        let first = with_warning();
+        let replaced = first.host_keys.replaced_key.clone();
+        let session = open(&t.db, first, prompt.clone()).await;
+        assert!(session.is_ok(), "{:?}", session.err());
+        assert!(shown.lock().unwrap().is_empty(), "no first-use prompt");
+        let server_fp = fingerprint_of_blob(&server.blob_b64).unwrap();
+        {
+            let warned = warned.lock().unwrap();
+            assert_eq!(warned.len(), 1);
+            let (target, keys) = &warned[0];
+            assert_eq!(*target, format!("127.0.0.1:{}", server.port));
+            assert_eq!(keys.stored, ShownKey::of(&other));
+            assert_eq!(keys.stored.key_type, "unknown type");
+            assert_eq!(keys.presented.fingerprint, server_fp);
+            assert_eq!(keys.presented.key_type, "ssh-ed25519");
+            assert!(keys.pmxspan.is_empty());
+        }
+        let pin =
+            t.db.get_known_host(&known_host_key("127.0.0.1", server.port))
+                .unwrap()
+                .unwrap();
+        assert_eq!(pin.host_key, server.blob_b64);
+        assert_eq!(pin.source, "connection");
+        assert_eq!(pin.fingerprint_sha256, server_fp);
+        assert_eq!(*replaced.lock().unwrap(), Some(server_fp));
+        // The next connect matches the new pin.
+        let session = open(&t.db, with_warning(), prompt).await;
+        assert!(session.is_ok(), "{:?}", session.err());
+        assert_eq!(warned.lock().unwrap().len(), 1, "asked once only");
+    }
+
+    /// Any answer but "Accept new key" cancels the connection with the
+    /// declined text and keeps the pin.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ru4_changed_key_refused_in_the_warning_is_a_cancellation() {
+        let server = start_server(Behaviour::default()).await;
+        let t = test_db();
+        let other = base64ct::Base64::encode_string(b"a different pinned key");
+        pin(&t.db, server.port, &other);
+        let (prompt, _) = prompt(true, Duration::ZERO);
+        let (changed, warned) = warning(ChangedKeyAnswer::Cancel, Duration::ZERO);
+        let mut params = params(server.port, "password");
+        params.host_keys.changed_key_prompt = Some(changed);
+        let replaced = params.host_keys.replaced_key.clone();
+        let err = open(&t.db, params, prompt).await.err().unwrap();
+        assert_eq!(err, "Connection cancelled: host key not trusted.");
+        assert_eq!(warned.lock().unwrap().len(), 1);
+        assert_eq!(
+            t.db.get_known_host(&known_host_key("127.0.0.1", server.port))
+                .unwrap()
+                .unwrap()
+                .host_key,
+            other
+        );
+        assert_eq!(*replaced.lock().unwrap(), None);
+    }
+
+    /// The user reading the changed-key warning for longer than the whole
+    /// connect deadline is not a stalled network either.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ru4_changed_key_warning_time_does_not_count_against_the_connect_deadline() {
+        let server = start_server(Behaviour::default()).await;
+        let t = test_db();
+        let other = base64ct::Base64::encode_string(b"a different pinned key");
+        pin(&t.db, server.port, &other);
+        let (prompt, _) = prompt(true, Duration::ZERO);
+        let in_dialog = DIALOG_TEST_DEADLINES.connect + Duration::from_secs(1);
+        let (changed, warned) = warning(ChangedKeyAnswer::Accept, in_dialog);
+        let mut params = params(server.port, "password");
+        params.host_keys.changed_key_prompt = Some(changed);
+        let session = open_within(&t.db, params, prompt, DIALOG_TEST_DEADLINES).await;
+        assert!(session.is_ok(), "{:?}", session.err());
+        assert_eq!(warned.lock().unwrap().len(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2916,6 +3724,7 @@ mod ru4_tests {
         let path = std::env::temp_dir().join(format!("sshspan-first-{}.db", uuid::Uuid::new_v4()));
         let db = Database::open_at(path.clone()).unwrap();
         let host = known_host_key("10.0.2.9", 22);
+        let mut warned = 0;
         let out = verify_host_key(
             &db,
             "10.0.2.9",
@@ -2928,6 +3737,14 @@ mod ru4_tests {
                 true
             },
             |_, _, _| false,
+            |_| {
+                warned += 1;
+                Some(ChangedKeyAnswer::Accept)
+            },
+        );
+        assert_eq!(
+            warned, 0,
+            "no changed-key warning right after the first-use question"
         );
         assert_eq!(out.unwrap_err(), (HostKeyRefusal::Mismatch, None));
         assert_eq!(
@@ -2948,6 +3765,7 @@ mod ru4_tests {
             &HostKeyPolicy::default(),
             |_, _| true,
             |_, _, _| false,
+            |_| None,
         );
         assert_eq!(out.unwrap(), HostKeyVerdict::TrustedByUser);
         let _ = std::fs::remove_file(path);
@@ -3564,7 +4382,31 @@ mod ru4_tests {
             usize,
             usize,
         ) {
-            let (mut asked, mut rotations) = (0, 0);
+            let checked = check_with(db, presented, policy, trust, rotate, None);
+            (checked.out, checked.asked, checked.rotations)
+        }
+
+        /// What one check did: its outcome, how often the trust and the
+        /// rotation questions were asked, and what each changed-key warning
+        /// showed.
+        struct Checked {
+            out: Result<HostKeyVerdict, (HostKeyRefusal, Option<String>)>,
+            asked: usize,
+            rotations: usize,
+            warnings: Vec<ChangedHostKey>,
+        }
+
+        /// [`check`] with the changed-key warning answered `changed`
+        /// (`None`: no one to ask, and nothing is recorded).
+        fn check_with(
+            db: &Database,
+            presented: &str,
+            policy: &HostKeyPolicy,
+            trust: bool,
+            rotate: bool,
+            changed: Option<ChangedKeyAnswer>,
+        ) -> Checked {
+            let (mut asked, mut rotations, mut warnings) = (0, 0, Vec::new());
             let out = verify_host_key(
                 db,
                 HOST,
@@ -3579,8 +4421,40 @@ mod ru4_tests {
                     rotations += 1;
                     rotate
                 },
+                |keys| {
+                    if changed.is_some() {
+                        warnings.push(keys.clone());
+                    }
+                    changed
+                },
             );
-            (out, asked, rotations)
+            Checked {
+                out,
+                asked,
+                rotations,
+                warnings,
+            }
+        }
+
+        /// The details of the audit rows of `action`, newest first.
+        fn audit(db: &Database, action: &str) -> Vec<String> {
+            db.list_audit(50)
+                .unwrap()
+                .into_iter()
+                .filter(|a| a.action == action)
+                .map(|a| a.details)
+                .collect()
+        }
+
+        /// How the audit rows name both keys: `host:port (stored <type>
+        /// <fingerprint>, presented <type> <fingerprint>)`.
+        fn both(stored: &str, presented: &str) -> String {
+            format!(
+                "{} (stored ssh-ed25519 {}, presented ssh-ed25519 {})",
+                known_host_key(HOST, 22),
+                hostkey_fingerprint_display(stored),
+                hostkey_fingerprint_display(presented)
+            )
         }
 
         #[test]
@@ -3611,7 +4485,18 @@ mod ru4_tests {
         #[test]
         fn unknown_host_and_another_key_is_refused_with_both_fingerprints() {
             let (db, path) = db();
-            let (out, asked, _) = check(&db, &key(3), &policy(vec![key(1)], None), true, false);
+            // An unpinned host never gets the changed-key warning: there is no
+            // stored key to replace.
+            let checked = check_with(
+                &db,
+                &key(3),
+                &policy(vec![key(1)], None),
+                true,
+                false,
+                Some(ChangedKeyAnswer::Accept),
+            );
+            assert!(checked.warnings.is_empty());
+            let (out, asked) = (checked.out, checked.asked);
             let (why, detail) = out.unwrap_err();
             assert_eq!(why, HostKeyRefusal::ProposalMismatch);
             let detail = detail.unwrap();
@@ -3647,53 +4532,452 @@ mod ru4_tests {
             let _ = std::fs::remove_file(path);
         }
 
+        /// A rotation PMXSpan claims for the key presented gets the rotation
+        /// question as before, and never the changed-key warning.
         #[test]
         fn known_host_with_a_claimed_rotation_to_a_proposed_key_asks_to_replace() {
             let (db, path) = db();
             let host = known_host_key(HOST, 22);
             db.add_known_host(&host, &key(1), "fp").unwrap();
             // Refused: the pin stays.
-            let (out, _, rotations) = check(
+            let checked = check_with(
                 &db,
                 &key(2),
                 &policy(vec![key(2)], Some(1_762_600_000)),
                 false,
                 false,
+                Some(ChangedKeyAnswer::Accept),
             );
-            assert_eq!(out.unwrap_err().0, HostKeyRefusal::Declined);
-            assert_eq!(rotations, 1);
+            assert_eq!(checked.out.unwrap_err().0, HostKeyRefusal::Declined);
+            assert_eq!(checked.rotations, 1);
+            assert!(checked.warnings.is_empty(), "no changed-key warning");
             assert_eq!(db.get_known_host(&host).unwrap().unwrap().host_key, key(1));
             // Accepted: the pin is replaced.
-            let (out, _, _) = check(
+            let checked = check_with(
                 &db,
                 &key(2),
                 &policy(vec![key(2)], Some(1_762_600_000)),
                 false,
                 true,
+                Some(ChangedKeyAnswer::Cancel),
             );
-            assert_eq!(out.unwrap(), HostKeyVerdict::TrustedByUser);
+            assert_eq!(checked.out.unwrap(), HostKeyVerdict::TrustedByUser);
+            assert!(checked.warnings.is_empty(), "no changed-key warning");
             let pin = db.get_known_host(&host).unwrap().unwrap();
             assert_eq!(pin.host_key, key(2));
             assert_eq!(pin.source, crate::handoff::PIN_SOURCE_PMXSPAN);
             let _ = std::fs::remove_file(path);
         }
 
+        /// Any other changed key on a pinned host gets the changed-key
+        /// warning - with PMXSpan's keys when the presented key is none of
+        /// them - and with no one to ask it is refused as a mismatch.
         #[test]
-        fn known_host_and_a_changed_key_without_rotation_is_the_old_refusal() {
+        fn known_host_and_a_changed_key_without_rotation_gets_the_warning() {
             let (db, path) = db();
             let host = known_host_key(HOST, 22);
             db.add_known_host(&host, &key(1), "fp").unwrap();
-            for p in [
-                policy(vec![key(2)], None),
+            for (p, pmxspan) in [
+                // PMXSpan proposed the presented key but claims no rotation.
+                (policy(vec![key(2)], None), Vec::new()),
                 // A rotation claimed for a key that is not the presented one.
-                policy(vec![key(5)], Some(1_762_600_000)),
-                HostKeyPolicy::default(),
+                (
+                    policy(vec![key(5)], Some(1_762_600_000)),
+                    vec![ShownKey::of(&key(5))],
+                ),
+                (HostKeyPolicy::default(), Vec::new()),
             ] {
-                let (out, asked, rotations) = check(&db, &key(2), &p, true, true);
-                assert_eq!(out.unwrap_err(), (HostKeyRefusal::Mismatch, None));
-                assert_eq!((asked, rotations), (0, 0));
+                let checked = check_with(&db, &key(2), &p, true, true, None);
+                assert_eq!(checked.out.unwrap_err(), (HostKeyRefusal::Mismatch, None));
+                assert_eq!((checked.asked, checked.rotations), (0, 0));
+                let checked =
+                    check_with(&db, &key(2), &p, true, true, Some(ChangedKeyAnswer::Cancel));
+                assert_eq!(checked.out.unwrap_err(), (HostKeyRefusal::Declined, None));
+                assert_eq!((checked.asked, checked.rotations), (0, 0));
+                assert_eq!(
+                    checked.warnings,
+                    vec![ChangedHostKey {
+                        stored: ShownKey::of(&key(1)),
+                        presented: ShownKey::of(&key(2)),
+                        pmxspan,
+                    }]
+                );
             }
             assert_eq!(db.get_known_host(&host).unwrap().unwrap().host_key, key(1));
+            let _ = std::fs::remove_file(path);
+        }
+
+        /// PMXSpan's stored keys disagree with the key a pinned host
+        /// presents: the warning shows them, the audit rows say so, and
+        /// "Accept new key" still replaces the pin. (An unpinned host in the
+        /// same case is refused: see
+        /// `unknown_host_and_another_key_is_refused_with_both_fingerprints`.)
+        #[test]
+        fn pmxspan_keys_that_disagree_with_a_pinned_host_are_shown_in_the_warning() {
+            let (db, path) = db();
+            let host = known_host_key(HOST, 22);
+            db.add_known_host(&host, &key(1), "fp").unwrap();
+            db.replace_proposed_host_keys(&host, &[key(5), key(6)], None, "pmxspan")
+                .unwrap();
+            let checked = check_with(
+                &db,
+                &key(2),
+                &HostKeyPolicy::default(),
+                false,
+                false,
+                Some(ChangedKeyAnswer::Cancel),
+            );
+            assert_eq!(checked.out.unwrap_err(), (HostKeyRefusal::Declined, None));
+            assert_eq!(
+                checked.warnings[0].pmxspan,
+                vec![ShownKey::of(&key(5)), ShownKey::of(&key(6))]
+            );
+            assert_eq!(
+                audit(&db, "known_hosts.mismatch_rejected")[0],
+                format!(
+                    "{}; PMXSpan proposed other keys; refused in the warning",
+                    both(&key(1), &key(2))
+                )
+            );
+            let checked = check_with(
+                &db,
+                &key(2),
+                &HostKeyPolicy::default(),
+                false,
+                false,
+                Some(ChangedKeyAnswer::Accept),
+            );
+            assert_eq!(checked.out.unwrap(), HostKeyVerdict::ReplacedByUser);
+            assert_eq!(checked.warnings.len(), 1);
+            assert_eq!(db.get_known_host(&host).unwrap().unwrap().host_key, key(2));
+            assert_eq!(
+                audit(&db, "known_hosts.mismatch_accepted")[0],
+                format!("{}; PMXSpan proposed other keys", both(&key(1), &key(2)))
+            );
+            let _ = std::fs::remove_file(path);
+        }
+
+        /// No changed-key warning installed (the default policy): refused,
+        /// the pin kept, and the refusal audited with both keys.
+        #[test]
+        fn a_changed_key_with_no_one_to_ask_is_refused_and_audited() {
+            let (db, path) = db();
+            let host = known_host_key(HOST, 22);
+            db.add_known_host(&host, &key(1), "fp").unwrap();
+            let policy = HostKeyPolicy::default();
+            assert!(policy.changed_key_prompt.is_none());
+            let checked = check_with(&db, &key(2), &policy, true, true, None);
+            assert_eq!(checked.out.unwrap_err(), (HostKeyRefusal::Mismatch, None));
+            assert_eq!(db.get_known_host(&host).unwrap().unwrap().host_key, key(1));
+            assert_eq!(
+                audit(&db, "known_hosts.mismatch_rejected"),
+                vec![format!("{}; no one to ask", both(&key(1), &key(2)))]
+            );
+            let _ = std::fs::remove_file(path);
+        }
+
+        /// Refused in the warning, or an answer that does not count: the
+        /// connection is cancelled, the pin row is untouched and the reason
+        /// is audited.
+        #[test]
+        fn a_changed_key_not_accepted_keeps_the_pin_and_is_audited() {
+            let (db, path) = db();
+            let host = known_host_key(HOST, 22);
+            db.add_known_host(&host, &key(1), "fp").unwrap();
+            let before = db.get_known_host(&host).unwrap().unwrap();
+            for (answer, detail, reason) in [
+                (ChangedKeyAnswer::Cancel, None, "refused in the warning"),
+                (ChangedKeyAnswer::VaultLocked, None, "the vault was locked"),
+                (
+                    ChangedKeyAnswer::AlreadyOpen,
+                    Some(warning_open_message(HOST, 22)),
+                    "a warning was already open",
+                ),
+            ] {
+                let checked = check_with(
+                    &db,
+                    &key(2),
+                    &HostKeyPolicy::default(),
+                    true,
+                    true,
+                    Some(answer),
+                );
+                assert_eq!(
+                    checked.out.unwrap_err(),
+                    (HostKeyRefusal::Declined, detail),
+                    "{answer:?}"
+                );
+                assert_eq!(checked.warnings.len(), 1);
+                let after = db.get_known_host(&host).unwrap().unwrap();
+                assert_eq!(
+                    (&after.host_key, &after.source, after.first_seen),
+                    (&before.host_key, &before.source, before.first_seen),
+                    "{answer:?}"
+                );
+                assert_eq!(
+                    audit(&db, "known_hosts.mismatch_rejected")[0],
+                    format!("{}; {reason}", both(&key(1), &key(2)))
+                );
+            }
+            assert!(audit(&db, "known_hosts.mismatch_accepted").is_empty());
+            let _ = std::fs::remove_file(path);
+        }
+
+        /// "Accept new key" replaces exactly the stored key the warning
+        /// showed with exactly the presented one, as a confirmed pin.
+        #[test]
+        fn accepting_a_changed_key_replaces_exactly_the_shown_key() {
+            let (db, path) = db();
+            let host = known_host_key(HOST, 22);
+            db.add_known_host(&host, &key(1), "fp").unwrap();
+            let checked = check_with(
+                &db,
+                &key(2),
+                &HostKeyPolicy::default(),
+                false,
+                false,
+                Some(ChangedKeyAnswer::Accept),
+            );
+            assert_eq!(checked.out.unwrap(), HostKeyVerdict::ReplacedByUser);
+            assert_eq!((checked.asked, checked.rotations), (0, 0));
+            let pin = db.get_known_host(&host).unwrap().unwrap();
+            assert_eq!(pin.host_key, key(2));
+            assert_eq!(pin.source, "connection");
+            assert_eq!(
+                pin.fingerprint_sha256,
+                fingerprint_of_blob(&key(2)).unwrap()
+            );
+            assert_eq!(
+                audit(&db, "known_hosts.mismatch_accepted"),
+                vec![both(&key(1), &key(2))]
+            );
+            // The next connect matches the new pin and asks nothing.
+            let checked = check_with(
+                &db,
+                &key(2),
+                &HostKeyPolicy::default(),
+                false,
+                false,
+                Some(ChangedKeyAnswer::Accept),
+            );
+            assert_eq!(checked.out.unwrap(), HostKeyVerdict::Pinned);
+            assert!(checked.warnings.is_empty());
+            let _ = std::fs::remove_file(path);
+        }
+
+        /// The pin changed while the warning was open: "Accept new key" does
+        /// not overwrite it - unless another connection stored the very key
+        /// this one presented.
+        #[test]
+        fn accept_does_not_overwrite_a_pin_changed_while_the_warning_was_open() {
+            let host = known_host_key(HOST, 22);
+            for (meanwhile, want, pin_after) in [
+                (key(3), Err((HostKeyRefusal::Mismatch, None)), key(3)),
+                (key(2), Ok(HostKeyVerdict::ReplacedByUser), key(2)),
+            ] {
+                let (db, path) = db();
+                db.add_known_host(&host, &key(1), "fp").unwrap();
+                let out = verify_host_key(
+                    &db,
+                    HOST,
+                    22,
+                    &key(2),
+                    &HostKeyPolicy::default(),
+                    |_, _| true,
+                    |_, _, _| true,
+                    |_| {
+                        assert!(db
+                            .replace_known_host(&host, &key(1), &meanwhile, "fp", "connection")
+                            .unwrap());
+                        Some(ChangedKeyAnswer::Accept)
+                    },
+                );
+                assert_eq!(out, want);
+                assert_eq!(
+                    db.get_known_host(&host).unwrap().unwrap().host_key,
+                    pin_after
+                );
+                if want.is_ok() {
+                    assert_eq!(
+                        audit(&db, "known_hosts.mismatch_accepted"),
+                        vec![format!(
+                            "{}; already stored by another connection",
+                            both(&key(1), &key(2))
+                        )]
+                    );
+                } else {
+                    assert_eq!(
+                        audit(&db, "known_hosts.mismatch_rejected"),
+                        vec![format!(
+                            "{}; the stored key changed while the warning was open",
+                            both(&key(1), &key(2))
+                        )]
+                    );
+                }
+                let _ = std::fs::remove_file(path);
+            }
+        }
+
+        /// "Accept new key" whose pin write fails: the store error is the
+        /// refusal, the pin stays, and the attempt is still audited with
+        /// both keys, because every outcome of the warning is.
+        #[test]
+        fn an_accepted_key_the_store_cannot_write_is_still_audited() {
+            let (db, path) = db();
+            let host = known_host_key(HOST, 22);
+            db.add_known_host(&host, &key(1), "fp").unwrap();
+            crate::db::test_support::execute(
+                &db,
+                "CREATE TRIGGER refuse_pin_update BEFORE UPDATE ON known_hosts \
+                 BEGIN SELECT RAISE(ABORT, 'refused by the test'); END",
+            );
+            let checked = check_with(
+                &db,
+                &key(2),
+                &HostKeyPolicy::default(),
+                false,
+                false,
+                Some(ChangedKeyAnswer::Accept),
+            );
+            assert_eq!(
+                checked.out.unwrap_err(),
+                (HostKeyRefusal::StoreUnavailable, None)
+            );
+            assert_eq!(checked.warnings.len(), 1);
+            assert_eq!(db.get_known_host(&host).unwrap().unwrap().host_key, key(1));
+            assert_eq!(
+                audit(&db, "known_hosts.mismatch_rejected"),
+                vec![format!(
+                    "{}; the stored key could not be replaced",
+                    both(&key(1), &key(2))
+                )]
+            );
+            assert!(audit(&db, "known_hosts.mismatch_accepted").is_empty());
+            let _ = std::fs::remove_file(path);
+        }
+
+        /// A pin from a connection, from a backup restore and from PMXSpan
+        /// all get the warning, and an accepted key is a confirmed pin.
+        #[test]
+        fn every_pin_source_gets_the_changed_key_warning() {
+            let host = known_host_key(HOST, 22);
+            for source in ["connection", "imported", crate::handoff::PIN_SOURCE_PMXSPAN] {
+                let (db, path) = db();
+                assert!(db
+                    .add_known_host_from(&host, &key(1), "fp", source)
+                    .unwrap());
+                let checked = check_with(
+                    &db,
+                    &key(2),
+                    &HostKeyPolicy::default(),
+                    false,
+                    false,
+                    Some(ChangedKeyAnswer::Accept),
+                );
+                assert_eq!(
+                    checked.out.unwrap(),
+                    HostKeyVerdict::ReplacedByUser,
+                    "{source}"
+                );
+                assert_eq!(checked.warnings.len(), 1, "{source}");
+                assert_eq!(checked.asked, 0, "{source}");
+                let pin = db.get_known_host(&host).unwrap().unwrap();
+                assert_eq!(
+                    (pin.host_key, pin.source),
+                    (key(2), "connection".to_string())
+                );
+                let _ = std::fs::remove_file(path);
+            }
+        }
+
+        /// One changed-key warning per host and port: a second check for the
+        /// same host and port while one is open is refused without a dialog
+        /// and changes nothing; another port still gets its own warning; and
+        /// once the first is answered the guard is gone.
+        #[test]
+        fn one_changed_key_warning_per_host_and_port() {
+            use std::sync::mpsc;
+            use tauri_plugin_dialog::MessageDialogResult;
+            let (db, path) = db();
+            let host = known_host_key(HOST, 22);
+            db.add_known_host(&host, &key(1), "fp").unwrap();
+            db.add_known_host(&known_host_key(HOST, 23), &key(1), "fp")
+                .unwrap();
+            let open = OpenWarnings::default();
+            let check_through = |port: u16, show: ShowDialog<'_>| {
+                verify_host_key(
+                    &db,
+                    HOST,
+                    port,
+                    &key(2),
+                    &HostKeyPolicy::default(),
+                    |_, _| true,
+                    |_, _, _| true,
+                    |keys| Some(changed_key_flow(&open, &|| Some(1), show, HOST, port, keys)),
+                )
+            };
+            let (opened_tx, opened) = mpsc::channel();
+            let (answer_tx, answer) = mpsc::channel::<MessageDialogResult>();
+            let check_through = &check_through;
+            // Everything is observed first and asserted after the scope: a
+            // failed assertion inside it would leave the first check waiting
+            // for its answer forever.
+            let (first, open_meanwhile, second, pin_meanwhile, rejected, other_port, shown) =
+                std::thread::scope(|scope| {
+                    let first = scope.spawn(move || {
+                        check_through(22, &mut |_, _, _, _| {
+                            opened_tx.send(()).unwrap();
+                            answer.recv().unwrap()
+                        })
+                    });
+                    let opened = opened.recv();
+                    let open_meanwhile = open.is_open(HOST, 22);
+                    let mut shown = 0;
+                    let second = check_through(22, &mut |_, _, _, _| {
+                        shown += 1;
+                        MessageDialogResult::Custom("Accept new key".into())
+                    });
+                    let pin_meanwhile = db.get_known_host(&host).unwrap().unwrap().host_key;
+                    let rejected = audit(&db, "known_hosts.mismatch_rejected");
+                    // Another port is another warning.
+                    let other_port = check_through(23, &mut |_, _, _, _| {
+                        shown += 1;
+                        MessageDialogResult::Custom("Don't connect".into())
+                    });
+                    let _ = answer_tx.send(MessageDialogResult::Custom("Accept new key".into()));
+                    let first = first.join().unwrap();
+                    opened.unwrap();
+                    (
+                        first,
+                        open_meanwhile,
+                        second,
+                        pin_meanwhile,
+                        rejected,
+                        other_port,
+                        shown,
+                    )
+                });
+            assert!(open_meanwhile, "the first warning is open");
+            assert_eq!(
+                second,
+                Err((
+                    HostKeyRefusal::Declined,
+                    Some("A host key warning for 10.0.1.5:22 is already open.".to_string())
+                ))
+            );
+            assert_eq!(pin_meanwhile, key(1), "nothing is written");
+            assert_eq!(
+                rejected,
+                vec![format!(
+                    "{}; a warning was already open",
+                    both(&key(1), &key(2))
+                )]
+            );
+            assert_eq!(other_port, Err((HostKeyRefusal::Declined, None)));
+            assert_eq!(shown, 1, "only the other port's warning was shown");
+            assert_eq!(first, Ok(HostKeyVerdict::ReplacedByUser));
+            assert!(!open.is_open(HOST, 22), "released after the answer");
+            assert_eq!(db.get_known_host(&host).unwrap().unwrap().host_key, key(2));
             let _ = std::fs::remove_file(path);
         }
 

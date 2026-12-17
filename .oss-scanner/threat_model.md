@@ -136,6 +136,10 @@ vulnerabilities, but do report a way to make them worse than documented:
 - Assistant "yolo" level runs commands without asking, and the user chooses a model-provider and MCP base URL, so the
   app contacts those hosts. Both are by design. Prompt-injection resistance is documented as probabilistic.
 - SSH and SFTP sessions carry the credentials the user selected to the hosts the user chose. That is the feature.
+- A pinned host that presents another key gets a native warning with both fingerprints, and "Accept new key" replaces
+  the pin. A user who accepts a key they did not expect trusts whoever presented it; that is by design. Do report a
+  pin replaced without that click, a pin replaced with a key other than the one the warning showed, or an accept that
+  overwrites a pin changed while the warning was open.
 - The Bitwarden sync does not support accounts with two-factor authentication, and the SSRF guard deliberately rejects
   private-range server addresses, so a self-hosted vault needs a public hostname. Both are documented.
 

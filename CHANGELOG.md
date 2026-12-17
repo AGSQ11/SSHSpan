@@ -32,6 +32,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   code, and fails unless the two agree to `sntrup761x25519-sha512@openssh.com`, run a command,
   rekey and run another.
 
+### Changed
+
+- **A changed host key asks instead of refusing.** When a pinned host presents another key - a
+  reinstalled server, or one whose key was replaced - Connect and Test now show a native warning,
+  as PuTTY does, instead of refusing until the pin was removed under Settings > Known hosts. The
+  warning, "SSHSpan - Possible security breach", names the host and port and shows the stored key
+  and the key presented now, each with its type and SHA-256 fingerprint; when PMXSpan proposed keys
+  for the host and the presented key is none of them, it lists those as well. "Don't connect" and
+  "Cancel" keep the stored key. Only "Accept new key" replaces it, and only while the pin is still
+  the one the warning showed, so a pin changed meanwhile is never overwritten; after Connect, the
+  terminal names the key that replaced the stored one. An answer given across a vault lock does not
+  count, and one warning per host and port is open at a time. Without someone to ask, the key is
+  still refused, now with "Host key mismatch for {host} - possible man-in-the-middle. Connect again
+  to see the stored and the presented key before deciding." Every outcome is audited as
+  `known_hosts.mismatch_accepted` or `known_hosts.mismatch_rejected`, with both keys. This covers
+  every pin, including one restored from a backup: the 1.7.3 promise that a key differing from a
+  stored pin always hard-fails no longer holds, because the user can now accept it. A rotation
+  PMXSpan announced keeps its own question, and an unpinned host whose key differs from PMXSpan's
+  proposal is still refused.
+
 ### Security
 
 - **A server must sign the key exchange with the host-key algorithm it negotiated.** `russh`
