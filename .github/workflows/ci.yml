@@ -445,6 +445,9 @@ jobs:
           with open("src-tauri/Cargo.lock", "rb") as f:
               found = [p["version"] for p in tomllib.load(f).get("package", []) if p.get("name") == "curve25519-dalek"]
           print("curve25519-dalek in Cargo.lock:", " ".join(found))
+          if not found:
+              print("::error::Cargo.lock lists no curve25519-dalek package, so this step checks nothing. If the crate left the tree, remove the RUSTSEC-2026-0620 ignore and this step. Otherwise, fix how this step reads Cargo.lock.")
+              sys.exit(1)
           bad = False
           for v in found:
               # A pre-release (5.1.0-rc.1) is refused; build metadata (5.1.0+x) does not change the release, so it passes.
