@@ -74,8 +74,11 @@ jobs:
       # them would mean a CI that fails on its first run, which teaches people
       # to ignore it. Correctness is clean today, so this gate bites only on a
       # genuine regression. Style lints still print.
+      #
+      # --locked fails the job on a stale Cargo.lock. Without it, cargo updates
+      # the file here, and this job builds versions the audit job never checks.
       - name: Clippy
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D clippy::correctness
+        run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D clippy::correctness
 
       - name: Tests
         run: cargo test --manifest-path src-tauri/Cargo.toml
