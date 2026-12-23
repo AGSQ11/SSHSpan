@@ -721,7 +721,8 @@ pub fn verify_host_key(
                 ) {
                     let old_fp = hostkey_fingerprint_display(&known.host_key);
                     if !ask_rotation(&old_fp, &shown_fp, rotated_at) {
-                        let _ = db.add_audit(
+                        crate::commands::audit_or_log(
+                            db,
                             "known_hosts.rotation_refused",
                             None,
                             &format!("{} ({} -> {})", &host_key, old_fp, shown_fp),
@@ -739,7 +740,8 @@ pub fn verify_host_key(
                         .unwrap_or(false)
                     {
                         let _ = db.delete_proposed_host_keys(&host_key);
-                        let _ = db.add_audit(
+                        crate::commands::audit_or_log(
+                            db,
                             "known_hosts.rotation_accepted",
                             None,
                             &format!("{} ({} -> {})", &host_key, old_fp, shown_fp),
@@ -780,7 +782,8 @@ pub fn verify_host_key(
             // already upgraded) refuse rather than trust something
             // unrecorded.
             if !ask(&shown_fp, true) {
-                let _ = db.add_audit(
+                crate::commands::audit_or_log(
+                    db,
                     "known_hosts.imported_refused",
                     None,
                     &format!("{} ({})", &host_key, shown_fp),
@@ -789,7 +792,8 @@ pub fn verify_host_key(
             }
             match db.confirm_imported_known_host(&host_key, presented_b64) {
                 Ok(true) => {
-                    let _ = db.add_audit(
+                    crate::commands::audit_or_log(
+                        db,
                         "known_hosts.imported_confirmed",
                         None,
                         &format!("{} ({})", &host_key, shown_fp),
@@ -797,7 +801,8 @@ pub fn verify_host_key(
                     Ok(HostKeyVerdict::TrustedByUser)
                 }
                 _ => {
-                    let _ = db.add_audit(
+                    crate::commands::audit_or_log(
+                        db,
                         "known_hosts.imported_confirm_failed",
                         None,
                         &format!("{} ({})", &host_key, shown_fp),
@@ -819,7 +824,8 @@ pub fn verify_host_key(
                     ) {
                         Ok(true) => {
                             let _ = db.delete_proposed_host_keys(&host_key);
-                            let _ = db.add_audit(
+                            crate::commands::audit_or_log(
+                                db,
                                 "known_hosts.verified_pmxspan",
                                 None,
                                 &format!("{} ({})", &host_key, shown_fp),
@@ -834,7 +840,8 @@ pub fn verify_host_key(
                     .iter()
                     .map(|k| hostkey_fingerprint_display(k))
                     .collect();
-                let _ = db.add_audit(
+                crate::commands::audit_or_log(
+                    db,
                     "known_hosts.pmxspan_mismatch",
                     None,
                     &format!(
@@ -859,7 +866,8 @@ pub fn verify_host_key(
             // is refused and nothing is stored.
             if !ask(&shown_fp, false) {
                 // Refuse without storing anything, but record the attempt.
-                let _ = db.add_audit(
+                crate::commands::audit_or_log(
+                    db,
                     "known_hosts.unknown_refused",
                     None,
                     &format!("{} (presented {})", &host_key, shown_fp),
@@ -875,7 +883,8 @@ pub fn verify_host_key(
             match db.add_known_host(&host_key, presented_b64, &presented_fp) {
                 Ok(true) => {}
                 Ok(false) => {
-                    let _ = db.add_audit(
+                    crate::commands::audit_or_log(
+                        db,
                         "known_hosts.mismatch_rejected",
                         None,
                         &format!(
@@ -888,7 +897,8 @@ pub fn verify_host_key(
                 Err(_) => return Err((HostKeyRefusal::StoreUnavailable, None)),
             }
             let _ = db.delete_proposed_host_keys(&host_key);
-            let _ = db.add_audit(
+            crate::commands::audit_or_log(
+                db,
                 "known_hosts.trust_on_first_use",
                 None,
                 &format!("{} ({})", &host_key, shown_fp),
@@ -938,7 +948,7 @@ fn answer_changed_key(
             Some(why) => format!("{both}; {why}"),
             None => both.clone(),
         };
-        let _ = db.add_audit(action, None, &details);
+        crate::commands::audit_or_log(db, action, None, &details);
     };
     let rejected = |why: &str| audit("known_hosts.mismatch_rejected", Some(why));
     match ask_changed(&keys) {
@@ -4854,6 +4864,55 @@ mod ru4_tests {
             );
             assert!(audit(&db, "known_hosts.mismatch_accepted").is_empty());
             let _ = std::fs::remove_file(path);
+        }
+
+        /// The audit row decides nothing: when it cannot be written, a refused
+        /// key is still refused and keeps the pin, and an accepted key still
+        /// replaces the pin and connects.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_changed_key_is_settled_without_its_audit_row() {
+            use super::{open, params, pin, prompt, start_server, test_db, warning, Behaviour};
+            let server = start_server(Behaviour::default()).await;
+            let t = test_db();
+            let host = known_host_key("127.0.0.1", server.port);
+            pin(&t.db, server.port, &key(1));
+            crate::assistant::test_support::refuse_audit_rows(&t.db);
+            let connect = |answer| {
+                let mut params = params(server.port, "password");
+                params.host_keys.changed_key_prompt = Some(warning(answer, Duration::ZERO).0);
+                open(&t.db, params, prompt(true, Duration::ZERO).0)
+            };
+            let pinned = || t.db.get_known_host(&host).unwrap().unwrap().host_key;
+
+            let refused = connect(ChangedKeyAnswer::Cancel).await.err().unwrap();
+            assert_eq!(refused, "Connection cancelled: host key not trusted.");
+            assert_eq!(pinned(), key(1));
+
+            let session = connect(ChangedKeyAnswer::Accept).await;
+            assert!(session.is_ok(), "{:?}", session.err());
+            assert_eq!(pinned(), server.blob_b64);
+
+            assert!(
+                t.db.list_audit(50).unwrap().is_empty(),
+                "every audit row was refused"
+            );
+        }
+
+        /// Host-key audit rows are written only through `audit_or_log`, which
+        /// logs a row it cannot write. A direct `add_audit` call can drop that
+        /// error. The scan reads this file without its test modules.
+        #[test]
+        fn host_key_audit_rows_are_written_only_through_audit_or_log() {
+            let mut parts = include_str!("mod.rs").split("\n#[cfg(test)]\nmod ");
+            let mut production = parts.next().unwrap().to_string();
+            for module in parts {
+                let (_, after) = module.split_once("\n}\n").unwrap();
+                production.push_str(after);
+            }
+            assert!(production.contains("fn verify_host_key("));
+            assert!(production.contains("fn answer_changed_key("));
+            let direct = production.matches("add_audit").count();
+            assert_eq!(direct, 0, "direct add_audit calls in production code");
         }
 
         /// A pin from a connection, from a backup restore and from PMXSpan
