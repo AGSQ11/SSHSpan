@@ -171,8 +171,8 @@ and say so; `test:assistant` refuses to run.
   `confirm(`, and the second click of a double-click is no yes), the idle auto-lock on a fake
   clock, vault dialogs and secret hygiene, native paste review, backups through Rust, settings
   and lock gates, the audit export's busy state;
-- `npm run test:sftp` (`check-sftp-ui.js`): the file browser - navigation, selection, the local
-  list (keyboard, "..", sorting, sending the selection, links, 20,000 files), the transfer
+- `npm run test:sftp` (`check-sftp-ui.js`): the file browser - navigation, selection, both
+  file lists (keyboard, "..", sorting, sending the selection, links, 20,000 files), the transfer
   queue, conflicts, chmod, shortcuts, drops, edit conflicts (one question per file, vault locks
   and closed tabs), the layout at 880x560, 1100x720 and 1600x1000 (the More menu, the transfer
   panel's height, the splitters, table cells), spelled-out names, pointer-based drag and drop with

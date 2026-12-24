@@ -41,26 +41,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stay until the new ones are there.
 - **An empty folder says so.** A folder with only hidden items gives their number, and a type filter
   that matches nothing says that.
-- **The local file list works with the keyboard.** The arrow keys, Home, End, Page Up and Page Down
+- **Both file lists work with the keyboard.** The arrow keys, Home, End, Page Up and Page Down
   move, with Shift they select a range, and with Ctrl they move without selecting; Ctrl+Space then
-  adds or removes a row, and Ctrl+A selects all. Enter opens a folder or uploads what is selected,
-  Backspace and Alt+Up go to the parent folder, F2 renames, and the Menu key or Shift+F10 opens the
-  menu. Delete deletes and always asks first. The list is one Tab stop, and the row the keyboard is
-  on is framed and told to screen readers.
-- **".." is the first row of a local folder.** Enter or a double-click on it goes up. It is not an
-  entry, so it is never counted, selected, dragged or uploaded. After going up, the list shows the
-  folder you came from.
-- **The local list sorts.** Click Name, Size or Modified, and click again to reverse; another column
+  adds or removes a row, and Ctrl+A selects all. Enter opens a folder or sends what is selected to
+  the other side, Backspace and Alt+Up go to the parent folder, F2 renames, and the Menu key or
+  Shift+F10 opens the menu. Delete deletes and always asks first. Typing still filters the remote
+  list, and the keys then work on the rows shown; Backspace goes up when no filter is on. Each list
+  is one Tab stop, and the row the keyboard is on is framed and told to screen readers.
+- **F7 goes to the other file list, and F6 to the path boxes in turn.** Both work in Files, and in
+  Split when the focus is not in the terminal.
+- **".." is the first row of a folder**, on both sides. Enter or a double-click on it goes up. It is
+  not an entry, so it is never counted, selected, dragged, sent or filtered away. After going up,
+  also with the Up button or a part of the path, the list shows the folder you came from.
+- **Both lists sort the same way.** Click a column title, and click again to reverse; another column
   keeps the direction. Names sort with numbers in order (image2 before image10) and without regard
-  to case. Folders come first, and last when the order is reversed.
+  to case. Folders come first, and last when the order is reversed. The local list could not be
+  sorted, and the remote one kept folders first and put image10 before image2.
 
 ### Changed
 
-- **Enter and a double-click upload everything selected in the local list**, folders included, in
-  one batch and with one question about files that exist. A double-click uploaded one file. One
-  selected folder still opens, and a double-click on a row that is not selected acts on that row
-  alone.
-- **"Don't ask again" for local deletes covers the menu only.** The Delete key asks every time.
+- **Enter and a double-click send everything selected**, folders included, in one batch and with one
+  question about files that exist. They sent one file. One selected folder still opens, and a
+  double-click on a row that is not selected acts on that row alone.
+- **Links on the server stand with the folders.** The listing does not say what a link leads to, so
+  each may be a folder.
+- **"Don't ask again" for deletes covers the menu only.** The Delete key asks every time.
 - **A changed host key asks instead of refusing.** When a pinned host presents another key - a
   reinstalled server, or one whose key was replaced - Connect and Test now show a native warning,
   as PuTTY does, instead of refusing until the pin was removed under Settings > Known hosts. The
@@ -138,14 +143,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a quick folder and too short for a slow one, which gave an error.
 - **A local rename stays in its folder.** If another folder opened while the prompt was up, the
   rename looked for the file there. A new folder was made there, too.
-- **The menu of the local list stays with its folder.** If another folder opened while the menu was
-  up, Delete, Upload and the others took the file of the same name there. They now do nothing and
-  say so.
+- **A menu stays with the folder it was opened in.** If another folder opened while the menu was up,
+  items took the file of the same name there: in the local list Delete, Upload and the others, in
+  the remote one Rename, Move to, Calculate size and the items of the folder menu. The local menu
+  now does nothing and says so. The remote one acts on the file it was opened on.
+- **A slow link no longer takes you back.** A remote link that was still being looked up opened after
+  the folder you went to meanwhile. So did a folder with synchronized browsing on. A file it leads to
+  goes to the local folder that was open when you chose it.
+- **A reconnected tab shows no old files.** The files of the session before stayed on screen until
+  the folder of the new one was listed, and an action took the file of the same name there.
+- **Tab leaves the remote list with one press.** Each file was a stop.
+- **A click beside the files clears the selection in the remote list**, as in the local one.
+- **Escape clears a type filter and nothing else.** It left Maximize as well.
+- **A type filter stays when the folder is listed again.** A finished transfer took it off, also
+  while you were typing.
 - **A bookmark leaves no old files in the local pane.** If the pane was closed, the files of the
   folder before stayed on screen until the new folder was listed, and an action took the file of
   the same name in the new folder.
 - **Up in the local pane goes to the right folder.** A Linux or macOS folder name with a backslash
-  was split there. At the root, Up still moved the remote side with synchronized browsing on.
+  was split there.
+- **At the root, Up does nothing.** With synchronized browsing on, it still moved the other side.
 - **A remote folder opens at its top**, not where the folder before it was scrolled to.
 
 ### Security

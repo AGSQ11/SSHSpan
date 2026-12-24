@@ -1,11 +1,11 @@
 /**
  * sftp-list.js - the rows of a file list.
  * ---------------------------------------------------------------------------
- * One list (sftpListCreate): it sorts and draws the entries it is given, keeps
- * the selection and the current row, and turns keys and clicks into calls of
- * the pane that owns it. It calls no backend and knows no tab: what opening,
- * renaming or deleting an entry means is the pane's (sftp.js). Above it, what
- * both panes use: the windowed drawing of long lists, and sftpPlacer.
+ * One list (sftpListCreate), which both panes use: it sorts and draws the
+ * entries it is given, keeps the selection and the current row, and turns keys
+ * and clicks into calls of the pane that owns it. It calls no backend and knows
+ * no tab: what opening, renaming or deleting an entry means is the pane's
+ * (sftp.js). Above it, the windowed drawing of long lists, and sftpPlacer.
  *
  * Loaded dynamically by app.js just before sftp.js.
  */
@@ -179,7 +179,23 @@ const sftpNameCollator = new Intl.Collator(undefined, { numeric: true, sensitivi
 
 /// Names as people order them: image2 before image10, without regard to case.
 /// Two that differ in nothing else still have one order.
+///
+/// The Collator is slow for numbers: it doubled the time to open 20,000 files.
+/// So two names that first differ inside a number are compared by it here. Not
+/// next to a character other than printable ASCII: it may be a digit as well.
 function sftpCompareNames(a, b) {
+  const digit = (s, i) => { const c = s.charCodeAt(i); return c > 47 && c < 58; };
+  const odd = (s, i) => { const c = s.charCodeAt(i); return c < 32 || c > 126; }; // not past the end: NaN
+  let at = 0;
+  while (at < a.length && a[at] === b[at]) at++;
+  let from = at, endA = at, endB = at;
+  while (digit(a, from - 1)) from--;
+  while (digit(a, endA)) endA++;
+  while (digit(b, endB)) endB++;
+  if (endA > from && endB > from && Math.max(endA, endB) > at && !odd(a, from - 1) && !odd(a, endA) && !odd(b, endB)) {
+    if (endA === endB) return a.charCodeAt(at) - b.charCodeAt(at);
+    if (a[from] !== '0' && b[from] !== '0') return endA - endB; // the longer number is the larger
+  }
   return sftpNameCollator.compare(a, b) || (a < b ? -1 : a > b ? 1 : 0);
 }
 
@@ -187,13 +203,19 @@ function sftpCompareNames(a, b) {
 /// `tbody` its id before the first entries (the rows' ids are made from it).
 ///
 ///   o.label          what assistive tools call it
-///   o.columns        [{ key, label, cell(entry) -> <td>, compare(a, b) }];
-///                    "name" comes first and needs no compare
+///   o.columns        [{ key, label, cell(entry) -> <td>, compare(a, b),
+///                    className }]; "name" comes first and needs no compare
+///   o.sort           { key, desc }, shared with the pane: the order
+///   o.withFolders(e) whether an entry sorts with the folders
 ///   o.selected       a Set, shared with the pane: the names selected
 ///   o.hasUp()        whether the folder has a parent, and so a ".." row
 ///   o.emptyText()    what a list with no entry says
 ///   o.rowClass(e), o.rowTitle(e)   a class and a tooltip for a row, or ''
-///   o.onOpen(entries)       Enter or a double-click: what it is about
+///   o.onKey(ev)             optional: a key the pane has a use for, ahead of
+///                           the list's own; true when it took it
+///   o.onOpen(entries, chosen)   Enter or a double-click: what it is about, and
+///                           whether the user chose it, by a selection or a
+///                           click, or the keyboard is merely on it
 ///   o.onUp()                the way up: ".." opened, Backspace, Alt+Up
 ///   o.onMenu(x, y, entry)   the menu, of an entry or (null) of the folder
 ///   o.onRename(entry), o.onDelete(entries)   F2, Delete
@@ -226,19 +248,21 @@ function sftpListCreate(o) {
     th.setAttribute('role', 'columnheader');
     th.dataset.sort = c.key;
     th.textContent = c.label;
+    if (c.className) th.className = c.className;
     headRow.appendChild(th);
   }
   thead.appendChild(headRow);
   table.append(thead, tbody);
   wrap.appendChild(table);
 
-  const selected = o.selected;
+  const { selected, sort } = o;
   let entries = []; // as the pane gave them
   let rows = [];    // as drawn: '..' first, then the entries in order
   let current = -1; // the index in `rows` of the current row
   let anchor = -1;  // ...and of the row a Shift range starts from
-  let sortKey = o.columns[0].key;
-  let sortDesc = false;
+  let found = false; // whether typing put the keyboard there (toFirst), not the user
+  let left = null;  // the row the keyboard was on before it was on none
+  let ranks = new Map(); // name -> its place in the order of names
 
   /// What tells a row from the others, also after a refresh has replaced them.
   const keyOf = (row) => (row === SFTP_UP_ROW ? row : row.name);
@@ -248,8 +272,10 @@ function sftpListCreate(o) {
   const chosen = () => (selected.size ? picked() : entryAt(current) ? [entryAt(current)] : []);
   /// What Enter is about: the selection, or a folder or link the keyboard is on.
   /// Not a file: the row it is on may have come there by itself, in the place
-  /// of one that is gone, and a file nobody chose must not be sent.
-  const opened = () => (selected.size ? picked() : chosen().filter((e) => e.isDir || e.isLink));
+  /// of one that is gone, and a file nobody chose must not be sent. A selection
+  /// made before typing found another row does not count either.
+  const bySelection = () => selected.size > 0 && (!found || selected.has((entryAt(current) || {}).name));
+  const opened = () => (bySelection() ? picked() : [entryAt(current)].filter((e) => e && (e.isDir || e.isLink)));
 
   // ── drawing ──
   function buildRow(row, i) {
@@ -303,6 +329,7 @@ function sftpListCreate(o) {
 
   /// The selection changed, not the current row.
   function changed() {
+    found = false;
     paint();
     o.onChange();
   }
@@ -313,21 +340,27 @@ function sftpListCreate(o) {
   }
 
   /// Put the entries in order. Descending is ascending the other way round, so
-  /// the folders, first in one, are last in the other; ".." stays first.
+  /// the folders, first in one, are last in the other; ".." stays first. The
+  /// order of the names is kept: most draws are of names there were before.
   function arrange() {
-    const col = o.columns.find((c) => c.key === sortKey);
-    const dir = sortDesc ? -1 : 1;
-    const sorted = [...entries].sort((a, b) => dir * (
-      (!!b.isDir - !!a.isDir) || (col.compare ? col.compare(a, b) : 0) || sftpCompareNames(a.name, b.name)));
+    if (entries.some((e) => !ranks.has(e.name))) {
+      ranks = new Map(entries.map((e) => e.name).sort(sftpCompareNames).map((name, i) => [name, i]));
+    }
+    const col = o.columns.find((c) => c.key === sort.key);
+    const dir = sort.desc ? -1 : 1;
+    const sorted = entries.map((e) => ({ e, folder: !!o.withFolders(e), rank: ranks.get(e.name) }))
+      .sort((a, b) => dir * (
+        (b.folder - a.folder) || (col.compare ? col.compare(a.e, b.e) : 0) || a.rank - b.rank))
+      .map((x) => x.e);
     rows = o.hasUp() ? [SFTP_UP_ROW, ...sorted] : sorted;
   }
 
   function paintHead() {
     for (const th of headRow.children) {
-      const on = th.dataset.sort === sortKey;
+      const on = th.dataset.sort === sort.key;
       th.classList.toggle('sorted', on);
-      th.classList.toggle('desc', on && sortDesc);
-      if (on) th.setAttribute('aria-sort', sortDesc ? 'descending' : 'ascending');
+      th.classList.toggle('desc', on && sort.desc);
+      if (on) th.setAttribute('aria-sort', sort.desc ? 'descending' : 'ascending');
       else th.removeAttribute('aria-sort');
     }
   }
@@ -444,7 +477,7 @@ function sftpListCreate(o) {
     }
     if (ev.shiftKey) return false;
     const act = ev.altKey ? { ArrowUp: o.onUp }[ev.key] : {
-      Enter: () => { if (rows[current] === SFTP_UP_ROW) o.onUp(); else if (opened().length) o.onOpen(opened()); },
+      Enter: () => { if (rows[current] === SFTP_UP_ROW) o.onUp(); else if (opened().length) o.onOpen(opened(), bySelection()); },
       Backspace: o.onUp,
       F2: () => { if (entryAt(current)) o.onRename(entryAt(current)); },
       Delete: () => { if (chosen().length) o.onDelete(chosen()); },
@@ -456,7 +489,7 @@ function sftpListCreate(o) {
   }
   wrap.addEventListener('keydown', (ev) => {
     // Typed ahead of a dialog that has yet to take the focus: not for the list.
-    if (o.covered() || !useKey(ev)) return;
+    if (o.covered() || !((o.onKey && o.onKey(ev)) || useKey(ev))) return;
     ev.preventDefault();
     ev.stopPropagation(); // the page has uses of its own for keys (Escape, Ctrl+A)
   });
@@ -500,7 +533,7 @@ function sftpListCreate(o) {
       for (const e of entries) if (click.before.has(e.name)) selected.add(e.name);
       changed();
     }
-    o.onOpen(selected.has(row.name) ? picked() : [row]);
+    o.onOpen(selected.has(row.name) ? picked() : [row], true);
   });
   wrap.addEventListener('contextmenu', (ev) => {
     ev.preventDefault(); // no webview menu anywhere in the list
@@ -509,8 +542,8 @@ function sftpListCreate(o) {
 
   // ── sorting ──
   function sortBy(key) {
-    if (key === sortKey) sortDesc = !sortDesc; // another column keeps the direction
-    else sortKey = key;
+    if (key === sort.key) sort.desc = !sort.desc; // another column keeps the direction
+    else sort.key = key;
     paintHead();
     const on = rows[current];
     const from = rows[anchor];
@@ -522,24 +555,31 @@ function sftpListCreate(o) {
   }
 
   // ── what the pane calls ──
-  /// Show the entries of the folder listed before, read again. The current
-  /// row, the start of a range, the selection and the scroll position stay; a
-  /// current row that is gone passes to the next one that is not, and is
-  /// brought into view only if it was in view.
+  /// Show the entries of the folder listed before, read again, or others of
+  /// them. The current row, the start of a range, the selection and the scroll
+  /// position stay; a current row that is gone passes to the next one that is
+  /// not, and is brought into view only if it was in view. True when the
+  /// keyboard was on no row (toFirst): it is back on the one it was on before.
   function update(next) {
-    const seen = inView(current);
+    const none = !!left && current < 0;
+    const seen = none || inView(current);
     const from = rows[anchor];
-    // The current row, then those below it, then those above it, nearest first.
-    const wanted = current < 0 ? [] : [...rows.slice(current), ...rows.slice(0, current).reverse()];
+    left = rows[current] || left;
+    const was = none ? [left] : rows;
     entries = next;
     arrange();
     const at = new Map(rows.map((row, i) => [keyOf(row), i]));
     for (const n of [...selected]) if (!at.has(n)) selected.delete(n);
-    const on = wanted.find((row) => at.has(keyOf(row)));
-    current = on ? at.get(keyOf(on)) : 0;
+    // The current row, then those below it, then those above it, nearest first.
+    // If all are gone the first entry: nobody chose the way up.
+    const kept = (row) => at.has(keyOf(row));
+    const here = Math.max(0, current);
+    const on = was.slice(here).find(kept) || was.slice(0, here).reverse().find((row) => row !== SFTP_UP_ROW && kept(row));
+    current = on ? at.get(keyOf(on)) : was.length && entries.length ? rows.length - entries.length : 0;
     anchor = from && at.has(keyOf(from)) ? at.get(keyOf(from)) : -1;
     draw();
     if (seen) reveal(current);
+    return none;
   }
 
   /// Show the entries of another folder: nothing is selected, and the current
@@ -555,6 +595,17 @@ function sftpListCreate(o) {
     place();
   }
 
+  /// Put the keyboard on the first entry, not on "..", or on no row when there
+  /// is none: nobody chose the way up. For entries the user finds by typing.
+  /// Nothing is selected by it.
+  function toFirst() {
+    current = entries.length ? rows.length - entries.length : -1;
+    anchor = -1;
+    found = true;
+    place();
+    paint();
+  }
+
   /// Scroll a folder just opened to its top, then to its current row.
   const place = sftpPlacer(wrap, () => {
     wrap.scrollTop = 0;
@@ -562,5 +613,5 @@ function sftpListCreate(o) {
   });
 
   paintHead();
-  return { wrap, tbody, open, update, selectAll };
+  return { wrap, tbody, open, update, toFirst, selectAll };
 }

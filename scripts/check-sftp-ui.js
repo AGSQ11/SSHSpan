@@ -30,9 +30,10 @@
  *     Windows - A3-23), Escape to cancel, and the menu alternatives;
  *   - one sftp_open per tab, the edit-conflict prompt, settings that revert
  *     when they cannot be saved, caches dropped for the folder that changed;
- * and the local list (sftp-list.js), with real keys, clicks and drags: moving
+ * and both file lists (sftp-list.js), with real keys, clicks and drags: moving
  * and selecting, the '..' row, sorting, sending the selection, links, a folder
- * of 20,000 files, and what assistive tools are told.
+ * of 20,000 files, and what assistive tools are told. What both lists do is
+ * checked by one scenario that runs on either side (PANES).
  *
  * Run with `npm run test:sftp`. Needs playwright (see check-renderer-ui.js);
  * without it this skips with exit 0. `--only <text>` runs the scenarios whose
@@ -393,7 +394,7 @@ async function scenarioSelection(browser, server) {
     await page.click('#sftpTbody-t1 tr.sftp-entry[data-name="b.txt"]');
     await rowEvent(page, 'contextmenu', 'b.txt');
     await clickMenuItem(page, 'Select all');
-    await page.focus('#sftpTbody-t1 tr.sftp-entry[data-name="b.txt"]');
+    await page.focus('#sftpPanel-t1 .sftp-remote .sftp-tablewrap');
     await page.keyboard.type('a');
     await settle(page);
     check('quick-find shows the matching row', await rowNames(page), ['a.txt']);
@@ -421,12 +422,8 @@ async function scenarioFocus(browser, server) {
   await withFiles(browser, server, { remote, local: HOME_ONLY }, 'A3-07 focus', async (app) => {
     const { page } = app;
     await openFilesTab(page);
-    const focusedRow = () => page.evaluate(() => {
-      const a = document.activeElement;
-      return a && a.matches && a.matches('tr.sftp-entry') ? a.dataset.name : null;
-    });
     await page.click('#sftpTbody-t1 tr.sftp-entry[data-name="a.txt"]');
-    check('a clicked row takes the focus', await focusedRow(), 'a.txt');
+    check('a click puts the focus in the list, on that row', await focusedName(page), 'a.txt');
     await page.evaluate(() => editRemotePath('t1'));
     await focusIs(page, 'sftpPath-t1');
     await page.evaluate(() => refreshSftpPanel('t1', { forceFresh: true }));
@@ -452,7 +449,7 @@ async function scenarioFocus(browser, server) {
     await page.click('#sftpTbody-t1 tr.sftp-entry[data-name="b.txt"]');
     await page.evaluate(() => refreshSftpPanel('t1', { forceFresh: true }));
     await settle(page);
-    check('a keyboard user in the list keeps their row across a refresh', await focusedRow(), 'b.txt');
+    check('a keyboard user in the list keeps their row across a refresh', await focusedName(page), 'b.txt');
     check('no page errors', app.errors, []);
   });
 }
@@ -2077,7 +2074,7 @@ const layoutOf = (page, tabId) => page.evaluate((t) => {
   const wr = R(wrap);
   const head = wrap.querySelector('thead');
   const headH = head ? R(head).height : 0;
-  const rows = [...wrap.querySelectorAll('tr.sftp-entry')].map(R);
+  const rows = [...wrap.querySelectorAll('tr.sftp-up, tr.sftp-entry')].map(R);
   const body = document.getElementById('sftpBody');
   const q = document.getElementById('sftpQueuePanel');
   const list = document.getElementById('sftpQueueList');
@@ -4273,7 +4270,7 @@ async function scenarioMenusKeyboard(browser, server) {
   await withFiles(browser, server, spec, 'A2-50 the SFTP menus take the keyboard', async (app) => {
     const { page } = app;
     await openFilesTab(page);
-    await page.focus('#sftpTbody-t1 tr.sftp-entry[data-name="notes.txt"]');
+    await page.click('#sftpTbody-t1 tr.sftp-entry[data-name="notes.txt"]');
     await page.keyboard.press('Shift+F10');
     await settle(page, 80);
     const m1 = await menu(page);
@@ -4284,7 +4281,7 @@ async function scenarioMenusKeyboard(browser, server) {
     await page.keyboard.press('Escape');
     await settle(page, 60);
     check('Escape closes it and the focus goes back to the file',
-      [await menu(page), await page.evaluate(() => document.activeElement && document.activeElement.dataset && document.activeElement.dataset.name)], [null, 'notes.txt']);
+      [await menu(page), await focusedName(page)], [null, 'notes.txt']);
     await page.evaluate(() => {
       const wrap = document.getElementById('sftpTbody-t1').closest('.sftp-tablewrap');
       const r = wrap.getBoundingClientRect();
@@ -4295,6 +4292,16 @@ async function scenarioMenusKeyboard(browser, server) {
     check('the folder menu (empty space) is a menu too, focused', m2 && [m2.role, m2.focus], ['menu', 'Upload...']);
     await page.keyboard.press('Escape');
     check('and Escape closes it', await menu(page), null);
+    for (const item of ['Rename...', 'File permissions...', 'Delete']) {
+      await page.click(remoteRow('notes.txt'));
+      await page.keyboard.press('Shift+F10');
+      await clickMenuItem(page, item);
+      await settle(page);
+      yes(`${item} opens its dialog, with the focus in it`, await page.evaluate(() => !!document.activeElement.closest('.modal-backdrop')));
+      await page.keyboard.press('Escape');
+      await settle(page);
+      check('which goes back to the file when it closes', await focusedName(page), 'notes.txt');
+    }
     await openDual(page);
     await rowEvent(page, 'contextmenu', 'l1.txt', { local: true });
     await settle(page, 80);
@@ -4495,9 +4502,10 @@ const paneSel = (side) => (side === 'local' ? '#sftpLocalPane-t1' : '#sftpPanel-
 /// Put a pane's list at `top`, and read where it is.
 const scrollList = (page, side, top) => page.evaluate(({ s, t }) => { document.querySelector(s + ' .sftp-tablewrap').scrollTop = t; }, { s: paneSel(side), t: top });
 const scrollOf = (page, side) => page.evaluate((s) => Math.round(document.querySelector(s + ' .sftp-tablewrap').scrollTop), paneSel(side));
+/// The file the keyboard is on in the list that has the focus.
 const focusedName = (page) => page.evaluate(() => {
-  const a = document.activeElement;
-  return a && a.matches && a.matches('tr.sftp-entry') ? a.dataset.name : null;
+  const row = document.activeElement.matches('.sftp-tablewrap') && document.getElementById(document.activeElement.getAttribute('aria-activedescendant') || '');
+  return row && row.dataset.name ? row.dataset.name : null;
 });
 /// How often each side was listed since `from` (an earlier answer of this).
 const listCounts = async (app, from = { remote: 0, local: 0 }) => ({
@@ -4639,7 +4647,9 @@ async function scenarioRefreshKey(browser, server) {
       await settle(page, 100);
       check('Escape still takes the filter off', (await place()).filter, '');
 
-      // Halfway down a filtered list.
+      // Halfway down a filtered list. The row that was found stays in view.
+      await scrollList(page, 'remote', 0);
+      await settle(page, 100);
       await page.click(remoteRow('file-00.txt'));
       await page.keyboard.type('file');
       await scrollList(page, 'remote', 700);
@@ -4673,13 +4683,98 @@ async function scenarioRefreshKey(browser, server) {
     await page.keyboard.type('9');
     await settle(page, 80);
     check('so the next key extends it', await rowNames(page), ['file-19.txt']);
-    await page.evaluate(() => { window.__fs.remote['/home/u'].push(window.__fs.entry('made/')); return refreshSftpPanel('t1', { forceFresh: true }); });
+    await liveDisk(page);
+    /// Answer the prompt that `open` opens with `name`.
+    const answer = async (open, name) => {
+      await open();
+      await waitVisible(page, '#promptModal');
+      await page.fill('#promptInput', name);
+      await page.keyboard.press('Enter');
+      await settle(page);
+    };
+    const fromMenu = (item) => async () => { await page.click(REMOTE.up, { button: 'right' }); await clickMenuItem(page, item); };
+    await answer(fromMenu('New folder...'), 'made');
     check('the refresh after a change does, so what is new shows', [await tabField(page, '_quickFind'), (await rowNames(page)).includes('made')], ['', true]);
+    await page.focus(REMOTE.list);
+    await page.keyboard.type('19');
+    await answer(fromMenu('New file...'), 'made.txt');
+    check('a new file shows too', [await tabField(page, '_quickFind'), (await rowNames(page)).includes('made.txt')], ['', true]);
+    await page.focus(REMOTE.list);
+    await page.keyboard.type('19');
+    await answer(() => page.keyboard.press('F2'), 'zebra.txt');
+    check('and a new name, with the keyboard on it', [await tabField(page, '_quickFind'), await listNow(page, REMOTE)], ['', ['zebra.txt', []]]);
+    // Typed while the server was making the change: that one is about what comes next.
+    await page.evaluate(() => {
+      const make = window.__replies.sftp_mkdir;
+      window.__replies.sftp_mkdir = async (a) => { await new Promise((r) => { window.__letMake = r; }); return make(a); };
+    });
+    await page.keyboard.type('fi');
+    await answer(fromMenu('New folder...'), 'late');
+    await page.focus(REMOTE.list);
+    await page.keyboard.type('le-1');
+    await page.evaluate(() => window.__letMake());
+    await settle(page);
+    check('one typed since the change was asked for stays', [await tabField(page, '_quickFind'), (await rowNames(page)).length], ['file-1', 9]);
+    await press(page, 'Delete');
+    await settle(page);
+    check('(set-up) typing chose nothing, and Delete asks about the row the keyboard is on', plain(await page.textContent('#deleteMessage')), 'Are you sure you want to delete "file-10.txt"?');
+    await page.click('#deleteYesBtn');
+    await settle(page, 250);
+    check('a delete leaves it on', [await tabField(page, '_quickFind'), (await rowNames(page)).length], ['file-1', 8]);
+    await press(page, 'Escape');
     await page.click(remoteRow('sub'));
     await page.keyboard.type('sub');
     await page.keyboard.press('Enter');
     await settle(page);
     check('and so does another folder', [await tabField(page, '_quickFind'), await rowNames(page)], ['', ['file-01.txt']]);
+    await page.keyboard.type('9');
+    await REMOTE.go(page, '/home/u/sub');
+    check('or the same one, opened again by a search result', [await tabField(page, '_quickFind'), await rowNames(page)], ['', ['file-01.txt']]);
+    check('no page errors', app.errors, []);
+  });
+
+  // Lists read again for another reason than the user's. Backspace, meant for
+  // the filter, left the folder, and Ctrl+A took all of it.
+  await withFiles(browser, server, { remote: { '/home': ['u/'], '/home/u': ['data/', 'abc.txt', 'abd.txt', 'x.txt'], '/home/u/data': [] }, local: HOME_ONLY }, 'refreshes that come while a filter is typed', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    await openDual(page);
+    const lists = () => app.count('sftp_list_dir');
+    const at = async () => [await tabField(page, 'sftpPath'), await tabField(page, '_quickFind')];
+    const typed = async (text) => { await page.focus(REMOTE.list); await press(page, 'Escape'); await page.keyboard.type(text); };
+    const finish = (id) => emitJobs(page, [JOB(id, 'z.bin', 'done')]);
+
+    await typed('abx');
+    let before = await lists();
+    await finish(71);
+    await page.waitForTimeout(1900); // longer than the transfer-done ticker
+    check('(set-up) a finished transfer lists the folder again', (await lists()) - before, 1);
+    await press(page, 'Backspace');
+    await settle(page);
+    check('Backspace then takes a character off, and the folder stays', await at(), ['/home/u', 'ab']);
+    await press(page, 'Control+A', 'Enter');
+    await settle(page, 300);
+    check('and Ctrl+A and Enter are about the rows shown', await REMOTE.sent(app), [['/home/u/abc.txt', '/home/u/abd.txt']]);
+
+    await typed('ab');
+    await openFilesTab(page, { tabId: 't2', tab: { mode: 'ssh' } });
+    await finish(72);
+    before = await lists();
+    await page.evaluate(() => activateSessionSurface('t1'));
+    await settle(page, 250);
+    check('a tab shown again after a transfer keeps it', [(await lists()) - before, await at()], [1, ['/home/u', 'ab']]);
+
+    // A refresh that waits for a folder on its way, which then does not open.
+    await typed('d');
+    await page.evaluate(() => { window.__fs.errors['/home/u/data'] = 'List failed: Permission denied'; });
+    await holdPath(page, '/home/u/data');
+    await press(page, 'Enter');
+    await page.evaluate(() => { refreshSftpPanel('t1', { forceFresh: true }); });
+    await page.keyboard.type('a');
+    before = await lists();
+    await letPath(page, '/home/u/data');
+    await settle(page, 250);
+    check('so does one that had to wait', [(await lists()) - before, await at()], [1, ['/home/u', 'da']]);
     check('no page errors', app.errors, []);
   });
 
@@ -5046,10 +5141,9 @@ async function scenarioEmptyFolder(browser, server) {
     }, emptyRow('remote')), [-1, 0]);
     const calls = await app.count();
     await page.dblclick(emptyRow('remote'));
-    await page.keyboard.press('Enter');
     await page.keyboard.press('F2');
     await settle(page, 100);
-    check('a double-click, Enter and F2 do nothing', (await app.count()) - calls, 0);
+    check('a double-click and F2 do nothing', (await app.count()) - calls, 0);
     await page.click(emptyRow('remote'), { button: 'right' });
     check('a right click opens the menu of the folder', await menuItems(page), ['Upload...', 'New folder...', 'New file...', 'Refresh']);
     await page.keyboard.press('Escape');
@@ -5368,15 +5462,78 @@ async function scenarioSearchRows(browser, server) {
   });
 }
 
-// ─── the local list: keyboard, '..', sorting, sending, long folders ─────────
+// ─── the file lists: keyboard, '..', sorting, sending, long folders ─────────
 
-const LOCAL_LIST = '#sftpLocalPane-t1 .sftp-tablewrap';
-const UP_ROW = '#sftpLocalTbody-t1 tr.sftp-up';
-const localHead = (key) => `#sftpLocalPane-t1 th[data-sort="${key}"]`;
-/// The local list as the user and assistive tools have it: the row the keyboard
-/// is on ('..' for the way up), whether all of that row is in view, what is
-/// selected, and whether the list has the focus.
-const localAt = (page) => page.evaluate((sel) => {
+/// Each list, for the checks of what both do. They run on either side with the
+/// same folders, keys and clicks, and want the same answers. What only one side
+/// has, its commands and its words, is here.
+const PANES = ['local', 'remote'].map((side) => {
+  const local = side === 'local';
+  const tbody = local ? '#sftpLocalTbody-t1' : '#sftpTbody-t1';
+  const args = async (app, cmd, of) => (await app.calls((local ? 'sftp_local_' : 'sftp_') + cmd)).map((c) => of(c.args));
+  return {
+    side, tbody, other: local ? 'remote' : 'local', otherHome: local ? '/home/u' : '/home/me',
+    list: `${paneSel(side)} .sftp-tablewrap`,
+    up: `${tbody} tr.sftp-up`,
+    row: local ? localRow : remoteRow,
+    otherRow: local ? remoteRow : localRow,
+    head: (key) => `${paneSel(side)} th[data-sort="${key}"]`,
+    /// The control before the list, the Up button and the path box of the side.
+    before: local ? '#sftpLocalPane-t1 .sftp-panehead button[title^="Set as default"]' : '#sftpPanel-t1 .sftp-remote .sftp-pathcopy',
+    upButton: (local ? '#sftpLocalPane-t1 .sftp-panehead' : '#sftpPanel-t1 .sftp-toolbar') + ' button[title="Parent directory"]',
+    names: (page) => (local ? localRowNames : rowNames)(page),
+    folder: (page) => tabField(page, local ? 'localPath' : 'sftpPath'),
+    selected: (page) => tabField(page, local ? 'localSelected' : 'sftpSelected'),
+    /// Open a folder, and list the one shown again, as the app does.
+    go: (page, path) => page.evaluate(({ l, p }) => (l ? sftpLocalNavigate('t1', p) : refreshSftpPanel('t1', { path: p })), { l: local, p: path }),
+    refresh: (page) => page.evaluate((l) => (l ? refreshLocalPane('t1') : refreshSftpPanel('t1', { forceFresh: true })), local),
+    typePath: async (page, path) => {
+      if (!local) { await typePath(page, path); return; }
+      await page.fill('#sftpLocalPath-t1', path);
+      await page.press('#sftpLocalPath-t1', 'Enter');
+    },
+    lists: (app) => app.count(local ? 'sftp_local_list' : 'sftp_list_dir'),
+    removed: (app) => args(app, 'remove', (a) => [a.path, a.isDir]),
+    renamed: (app) => args(app, 'rename', (a) => [a.from, a.to]),
+    made: (app) => args(app, 'mkdir', (a) => a.path),
+    /// Each batch sent to the other side: [from, to] of its files, or from only.
+    pairs: async (app) => (await queueAdds(app)).map((a) => a.items.map((i) => (local ? [i.local, i.remote] : [i.remote, `${a.destDir}/${i.localName || i.remote.split('/').pop()}`]))),
+    sent: async (app) => (await queueAdds(app)).map((a) => a.items.map((i) => (local ? i.local : i.remote))),
+    /// What the status line says of `total` entries, `selected` of them selected.
+    counts: (total, selected) => new RegExp(local
+      ? `local: ${total} items?${selected ? `, ${selected} selected` : ''}$`
+      : `^${total} items?${selected ? ` · ${selected} selected` : '(?! · \\d+ selected)'}`),
+    /// The question before a delete.
+    asks: (names, isDir) => {
+      const list = names.map((n) => `"${n}"`).join(', ');
+      if (local) {
+        return names.length > 1 ? `Delete these ${names.length} local items (${list})? This cannot be undone.`
+          : `Delete the local ${isDir ? `folder ${list} and everything inside it` : `file ${list}`}? This cannot be undone.`;
+      }
+      return `Are you sure you want to delete ${names.length > 1 ? `these ${names.length} items: ${list}` : isDir ? `the folder ${list} and everything inside it` : list}?`;
+    },
+    send: local ? 'Upload' : 'Download',
+    menuOf: (name) => (local ? 'Local file ' : 'File ') + name,
+    folderMenu: local ? ['Parent directory', 'Copy current path', 'Set as default local directory', 'New folder...', 'Refresh'] : ['Upload...', 'New folder...', 'New file...', 'Refresh'],
+    label: local ? 'Local files' : 'Remote files',
+    columns: local ? 3 : 5,
+  };
+});
+const [LOCAL, REMOTE] = PANES;
+/// Run a scenario on each of the two lists.
+const onBoth = (fn) => async (browser, server) => {
+  for (const P of PANES) {
+    console.log(`  the ${P.side} list`);
+    await part(`the ${P.side} list`, () => fn(browser, server, P));
+  }
+};
+/// `tree` on the side of `P`, `other` (or a file) on the other side.
+const specFor = (P, tree, other, more) => Object.assign({ [P.side]: tree, [P.other]: other || { [P.otherHome]: ['x.txt'] } }, more);
+
+/// A list as the user and assistive tools have it: the row the keyboard is on
+/// ('..' for the way up), whether all of that row is in view, what is selected,
+/// and whether the list has the focus.
+const listAt = async (page, P) => Object.assign(await page.evaluate((sel) => {
   const wrap = document.querySelector(sel);
   const row = document.getElementById(wrap.getAttribute('aria-activedescendant') || '');
   const r = row && row.getBoundingClientRect();
@@ -5384,90 +5541,101 @@ const localAt = (page) => page.evaluate((sel) => {
   return {
     on: !row ? null : row.matches('tr.sftp-up') ? '..' : row.dataset.name,
     seen: !!r && r.top >= top - 1 && r.bottom <= wrap.getBoundingClientRect().top + wrap.clientHeight + 1,
-    selected: [...state.sessions.get('t1').localSelected].sort(),
+    selected: null,
     focus: document.activeElement === wrap,
   };
-}, LOCAL_LIST);
+}, P.list), { selected: await P.selected(page) });
 /// The same in short: the current row and the selection, or 'out of view'.
-const localNow = async (page) => {
-  const at = await localAt(page);
+const listNow = async (page, P) => {
+  const at = await listAt(page, P);
   return [at.seen ? at.on : 'out of view: ' + at.on, at.selected];
 };
-/// Every row the local list shows, '..' and the text of an empty folder too.
-const localRows = (page) => page.evaluate(() => [...document.querySelectorAll('#sftpLocalTbody-t1 tr')].map((r) =>
-  (r.matches('.sftp-up') ? '..' : r.matches('.sftp-emptyrow') ? '(empty)' : r.dataset.name)));
+/// Every row a list shows, '..' and the text of an empty folder too.
+const listRows = (page, P) => page.evaluate((t) => [...document.querySelectorAll(t + ' tr')].map((r) =>
+  (r.matches('.sftp-up') ? '..' : r.matches('.sftp-emptyrow') ? '(empty)' : r.dataset.name)), P.tbody);
 const press = async (page, ...keys) => { for (const k of keys) await page.keyboard.press(k); };
 const fileNo = (from, to) => MANY(to + 1).slice(from);
-const openLocalList = async (page) => {
-  await openFilesTab(page);
+/// Both panes open, the remote one at `path`, and the focus in the list of `P`.
+const openList = async (page, P, path) => {
+  await openFilesTab(page, { tab: { sftpPath: path || (P === REMOTE ? '/home/me' : '/home/u') } });
   await openDual(page);
-  await page.focus(LOCAL_LIST);
+  await page.focus(P.list);
 };
-/// Renames and deletes on this computer that change the fake disk as well.
-const liveLocalDisk = (page) => page.evaluate(() => {
-  const at = (path) => { const i = path.lastIndexOf('/'); return [window.__fs.local[path.slice(0, i)], path.slice(i + 1)]; };
-  window.__replies.sftp_local_remove = (a) => { const [list, name] = at(a.path); list.splice(list.findIndex((e) => e.name === name), 1); return { ok: true }; };
-  window.__replies.sftp_local_rename = (a) => { const [list, name] = at(a.from); list.find((e) => e.name === name).name = at(a.to)[1]; return { ok: true }; };
+/// Changes that are made in the fake file system of their side as well.
+const liveDisk = (page) => page.evaluate(() => {
+  const at = (side, path) => { const i = path.lastIndexOf('/'); return [window.__fs[side][path.slice(0, i) || '/'], path.slice(i + 1)]; };
+  for (const side of ['local', 'remote']) {
+    const cmd = side === 'local' ? 'sftp_local_' : 'sftp_';
+    window.__replies[cmd + 'remove'] = (a) => { const [list, name] = at(side, a.path); list.splice(list.findIndex((e) => e.name === name), 1); return { ok: true }; };
+    window.__replies[cmd + 'rename'] = (a) => { const [list, name] = at(side, a.from); list.find((e) => e.name === name).name = at(side, a.to)[1]; return { ok: true }; };
+  }
+  for (const [cmd, kind] of [['sftp_mkdir', '/'], ['sftp_touch', '']]) {
+    window.__replies[cmd] = (a) => { const [list, name] = at('remote', a.path); list.push(window.__fs.entry(name + kind)); return { ok: true }; };
+  }
 });
+/// Change the fake listing of a folder on the side of `P`: take out names, add
+/// entries.
+const relist = (page, P, path, { without = [], add = [] }) => page.evaluate(({ side, p, out, more }) => {
+  const list = window.__fs[side][p].filter((e) => !out.includes(e.name));
+  window.__fs[side][p] = [...list, ...more.map(window.__fs.entry)];
+}, { side: P.side, p: path, out: without, more: add });
+const statusOf = (page) => page.textContent('#sftpStatusLeft-t1');
 
-const KEYS_SPEC = {
-  remote: { '/home/u': ['a.txt'] },
-  local: { '/home/me': ['docs/', ...MANY(60)], '/home/me/docs': ['in-docs.txt'], '/home': ['alex/', 'me/', 'zoe/'], '/': ['etc/', 'home/', 'usr/'] },
-};
+const KEYS_TREE = { '/home/me': ['docs/', ...MANY(60)], '/home/me/docs': ['in-docs.txt'], '/home': ['alex/', 'me/', 'zoe/'], '/': ['etc/', 'home/', 'usr/'] };
 
 /// Moving, extending and toggling with the keyboard.
-async function scenarioLocalKeys(browser, server) {
-  await withFiles(browser, server, KEYS_SPEC, 'moving in the local list', async (app) => {
+async function scenarioListKeys(browser, server, P) {
+  await withFiles(browser, server, specFor(P, KEYS_TREE), 'moving in the list', async (app) => {
     const { page } = app;
-    await openFilesTab(page);
-    await openDual(page);
-    await page.focus('#sftpLocalPane-t1 .sftp-panehead button[title^="Set as default"]');
+    await openList(page, P);
+    await page.focus(P.before);
     await press(page, 'Tab');
-    check('Tab reaches the list, on its first row, with nothing selected', await localAt(page), { on: '..', seen: true, selected: [], focus: true });
+    check('Tab reaches the list, on its first row, with nothing selected', await listAt(page, P), { on: '..', seen: true, selected: [], focus: true });
     await press(page, 'Tab');
-    check('the next Tab leaves it: one stop for the whole list', await page.evaluate(() => document.activeElement.id), 'sftpSplitter-t1');
+    check('the next Tab leaves it: one stop for the whole list', await page.evaluate((s) => !document.activeElement.closest(s), P.list), true);
     await press(page, 'Shift+Tab');
-    check('and Shift+Tab comes back', (await localAt(page)).focus, true);
-    const sent = { list: await app.count('sftp_local_list'), add: await app.count('sftp_queue_add') };
+    check('and Shift+Tab comes back', (await listAt(page, P)).focus, true);
+    const asked = async () => [await P.lists(app), await app.count('sftp_queue_add')];
+    const before = await asked();
 
     await press(page, 'ArrowDown');
-    check('Down selects the next row', await localNow(page), ['docs', ['docs']]);
+    check('Down selects the next row', await listNow(page, P), ['docs', ['docs']]);
     await press(page, 'ArrowDown', 'ArrowDown');
-    check('and only that', await localNow(page), ['file-01.txt', ['file-01.txt']]);
+    check('and only that', await listNow(page, P), ['file-01.txt', ['file-01.txt']]);
     await press(page, 'ArrowUp');
-    check('Up goes back', await localNow(page), ['file-00.txt', ['file-00.txt']]);
+    check('Up goes back', await listNow(page, P), ['file-00.txt', ['file-00.txt']]);
     await press(page, 'End');
-    check('End is the last row, scrolled into view', await localNow(page), ['file-59.txt', ['file-59.txt']]);
+    check('End is the last row, scrolled into view', await listNow(page, P), ['file-59.txt', ['file-59.txt']]);
     await press(page, 'ArrowDown');
-    check('Down stops there', await localNow(page), ['file-59.txt', ['file-59.txt']]);
+    check('Down stops there', await listNow(page, P), ['file-59.txt', ['file-59.txt']]);
     await press(page, 'Home');
-    check('Home is the first row, which is never selected', await localNow(page), ['..', []]);
+    check('Home is the first row, which is never selected', await listNow(page, P), ['..', []]);
     await press(page, 'ArrowUp');
-    check('Up stops there', await localNow(page), ['..', []]);
+    check('Up stops there', await listNow(page, P), ['..', []]);
 
     const rows = ['..', 'docs', ...MANY(60)];
     const visible = await page.evaluate((s) => {
       const wrap = document.querySelector(s);
       return Math.floor((wrap.clientHeight - wrap.querySelector('thead').offsetHeight) / wrap.querySelector('tbody tr').getBoundingClientRect().height);
-    }, LOCAL_LIST);
+    }, P.list);
     await press(page, 'PageDown');
-    const page1 = await localAt(page);
+    const page1 = await listAt(page, P);
     const step = rows.indexOf(page1.on);
     yes('PageDown goes one screen of rows down', step >= visible - 2 && step <= visible && page1.seen, `${step} of ${visible} visible, ${JSON.stringify(page1)}`);
     check('and selects the row it lands on', page1.selected, [page1.on]);
     await press(page, 'PageDown', 'PageUp');
-    check('PageUp goes the same way back', (await localNow(page))[0], page1.on);
+    check('PageUp goes the same way back', (await listNow(page, P))[0], page1.on);
     await press(page, 'End', 'PageUp');
-    check('PageUp from the end', (await localNow(page))[0], rows[rows.length - 1 - step]);
+    check('PageUp from the end', (await listNow(page, P))[0], rows[rows.length - 1 - step]);
     await press(page, 'PageDown', 'PageDown');
-    check('PageDown stops at the last row', (await localNow(page))[0], 'file-59.txt');
+    check('PageDown stops at the last row', (await listNow(page, P))[0], 'file-59.txt');
 
     await press(page, 'Home');
     const lost = [];
     for (const [key, times] of [['ArrowDown', 61], ['ArrowUp', 61]]) {
       for (let i = 0; i < times; i++) {
         await press(page, key);
-        const at = await localAt(page);
+        const at = await listAt(page, P);
         const want = rows[key === 'ArrowDown' ? i + 1 : 60 - i];
         if (at.on !== want || !at.seen) lost.push([key, want, at.on, at.seen]);
       }
@@ -5475,136 +5643,139 @@ async function scenarioLocalKeys(browser, server) {
     check('the current row is in view after every single step, down and up', lost, []);
 
     // Shift
-    await page.click(localRow('file-05.txt'));
+    await page.click(P.row('file-05.txt'));
     await press(page, 'Shift+ArrowDown', 'Shift+ArrowDown', 'Shift+ArrowDown');
-    check('Shift+Down extends the selection', await localNow(page), ['file-08.txt', fileNo(5, 8)]);
+    check('Shift+Down extends the selection', await listNow(page, P), ['file-08.txt', fileNo(5, 8)]);
     await press(page, 'Shift+ArrowUp');
-    check('Shift+Up takes the last row back out', await localNow(page), ['file-07.txt', fileNo(5, 7)]);
+    check('Shift+Up takes the last row back out', await listNow(page, P), ['file-07.txt', fileNo(5, 7)]);
     await press(page, 'Shift+ArrowUp', 'Shift+ArrowUp', 'Shift+ArrowUp', 'Shift+ArrowUp');
-    check('and past the start it extends the other way', await localNow(page), ['file-03.txt', fileNo(3, 5)]);
+    check('and past the start it extends the other way', await listNow(page, P), ['file-03.txt', fileNo(3, 5)]);
     await press(page, 'Shift+End');
-    check('Shift+End selects to the end', await localNow(page), ['file-59.txt', fileNo(5, 59)]);
+    check('Shift+End selects to the end', await listNow(page, P), ['file-59.txt', fileNo(5, 59)]);
     await press(page, 'Shift+Home');
-    check('Shift+Home to the top, without the way up', await localNow(page), ['docs', ['docs', ...fileNo(0, 5)]]);
+    check('Shift+Home to the top, without the way up', await listNow(page, P), ['docs', ['docs', ...fileNo(0, 5)]]);
     await press(page, 'Shift+PageDown');
-    check('Shift+PageDown selects a screen of rows', [(await localAt(page)).selected.length, (await localAt(page)).seen], [Math.abs(step + 1 - 7) + 1, true]);
+    check('Shift+PageDown selects a screen of rows', [(await listAt(page, P)).selected.length, (await listAt(page, P)).seen], [Math.abs(step + 1 - 7) + 1, true]);
     await press(page, 'Home', 'Shift+ArrowDown', 'Shift+ArrowDown');
-    check('a range begun on ".." does not hold it', await localNow(page), ['file-00.txt', ['docs', 'file-00.txt']]);
+    check('a range begun on ".." does not hold it', await listNow(page, P), ['file-00.txt', ['docs', 'file-00.txt']]);
     await press(page, 'Shift+ArrowUp', 'Shift+ArrowUp');
-    check('and taken back it ends there, with nothing selected', await localNow(page), ['..', []]);
+    check('and taken back it ends there, with nothing selected', await listNow(page, P), ['..', []]);
     await press(page, 'Shift+ArrowUp', 'Shift+Home');
-    check('above which there is nothing to select', await localNow(page), ['..', []]);
+    check('above which there is nothing to select', await listNow(page, P), ['..', []]);
 
     // Ctrl
-    await page.click(localRow('file-05.txt'));
+    await page.click(P.row('file-05.txt'));
     await press(page, 'Control+ArrowDown', 'Control+ArrowDown');
-    check('Ctrl+Down moves the current row and selects nothing', await localNow(page), ['file-07.txt', ['file-05.txt']]);
+    check('Ctrl+Down moves the current row and selects nothing', await listNow(page, P), ['file-07.txt', ['file-05.txt']]);
     await press(page, 'Control+Space');
-    check('Ctrl+Space adds it', await localNow(page), ['file-07.txt', ['file-05.txt', 'file-07.txt']]);
+    check('Ctrl+Space adds it', await listNow(page, P), ['file-07.txt', ['file-05.txt', 'file-07.txt']]);
     await press(page, 'Control+ArrowUp', 'Control+ArrowUp', 'Control+Space');
-    check('Ctrl+Space on a selected row takes it out', await localNow(page), ['file-05.txt', ['file-07.txt']]);
+    check('Ctrl+Space on a selected row takes it out', await listNow(page, P), ['file-05.txt', ['file-07.txt']]);
     await press(page, 'Control+End');
-    check('Ctrl+End moves too', await localNow(page), ['file-59.txt', ['file-07.txt']]);
+    check('Ctrl+End moves too', await listNow(page, P), ['file-59.txt', ['file-07.txt']]);
     await press(page, 'Control+PageUp');
-    check('so does Ctrl+PageUp', await localNow(page), [rows[rows.length - 1 - step], ['file-07.txt']]);
+    check('so does Ctrl+PageUp', await listNow(page, P), [rows[rows.length - 1 - step], ['file-07.txt']]);
     await press(page, 'Control+Home', 'Control+Space');
-    check('Ctrl+Home reaches "..", which Ctrl+Space does not select', await localNow(page), ['..', ['file-07.txt']]);
+    check('Ctrl+Home reaches "..", which Ctrl+Space does not select', await listNow(page, P), ['..', ['file-07.txt']]);
 
     await press(page, 'Control+A');
-    const all = await localAt(page);
+    const all = await listAt(page, P);
     check('Ctrl+A selects every entry, not the way up, and moves nothing', [all.selected.length, all.on, all.seen], [61, '..', true]);
-    yes('the status line counts them', /local: 61 items, 61 selected/.test(await page.textContent('#sftpStatusLeft-t1')), await page.textContent('#sftpStatusLeft-t1'));
-    check('they are drawn as selected, and ".." is not', await page.evaluate(() => [
-      document.querySelectorAll('#sftpLocalTbody-t1 tr.selected').length, document.querySelectorAll('#sftpLocalTbody-t1 tr.sftp-up.selected').length]), [61, 0]);
-    check('the remote side is left alone', await tabField(page, 'sftpSelected'), []);
-    check('none of these keys listed or sent anything', { list: await app.count('sftp_local_list'), add: await app.count('sftp_queue_add') }, sent);
+    yes('the status line counts them', P.counts(61, 61).test(await statusOf(page)), await statusOf(page));
+    check('they are drawn as selected, and ".." is not', await page.evaluate((t) => [
+      document.querySelectorAll(t + ' tr.selected').length, document.querySelectorAll(t + ' tr.sftp-up.selected').length], P.tbody), [61, 0]);
+    check('the other side is left alone', await PANES.find((o) => o !== P).selected(page), []);
+    check('none of these keys listed or sent anything', await asked(), before);
 
     // The mouse and the keyboard share the current row and the start of a range.
-    await page.click(localRow('file-04.txt'));
-    await page.click(localRow('file-06.txt'), { modifiers: ['Shift'] });
-    check('Shift+click selects a range', await localNow(page), ['file-06.txt', fileNo(4, 6)]);
+    await page.click(P.row('file-04.txt'));
+    await page.click(P.row('file-06.txt'), { modifiers: ['Shift'] });
+    check('Shift+click selects a range', await listNow(page, P), ['file-06.txt', fileNo(4, 6)]);
     await press(page, 'Shift+ArrowDown');
-    check('which Shift+Down goes on with', await localNow(page), ['file-07.txt', fileNo(4, 7)]);
-    await page.click(localRow('file-02.txt'), { modifiers: ['Control'] });
-    check('Ctrl+click adds a row and moves there', await localNow(page), ['file-02.txt', ['file-02.txt', ...fileNo(4, 7)]]);
-    await page.click(localRow('file-02.txt'), { modifiers: ['Control'] });
-    check('and takes it out again', await localNow(page), ['file-02.txt', fileNo(4, 7)]);
+    check('which Shift+Down goes on with', await listNow(page, P), ['file-07.txt', fileNo(4, 7)]);
+    await page.click(P.row('file-02.txt'), { modifiers: ['Control'] });
+    check('Ctrl+click adds a row and moves there', await listNow(page, P), ['file-02.txt', ['file-02.txt', ...fileNo(4, 7)]]);
+    await page.click(P.row('file-02.txt'), { modifiers: ['Control'] });
+    check('and takes it out again', await listNow(page, P), ['file-02.txt', fileNo(4, 7)]);
     check('no page errors', app.errors, []);
   });
 
-  await withFiles(browser, server, { remote: { '/home/u': ['a.txt'] }, local: { '/home/me': [], '/home': ['me/'] } }, 'the keys in an empty folder', async (app) => {
+  await withFiles(browser, server, specFor(P, { '/home/me': [], '/home': ['me/'] }), 'the keys in an empty folder', async (app) => {
     const { page } = app;
-    await openLocalList(page);
+    await openList(page, P);
     await press(page, 'ArrowDown', 'Shift+End', 'Control+A', 'Control+Space', 'Delete', 'F2');
-    check('there is only ".." to stand on', [await localNow(page), await app.openIds()], [['..', []], []]);
+    check('there is only ".." to stand on', [await listNow(page, P), await app.openIds()], [['..', []], []]);
     await press(page, 'Enter');
     await settle(page);
-    check('and Enter goes up', await tabField(page, 'localPath'), '/home');
+    check('and Enter goes up', await P.folder(page), '/home');
     check('no page errors', app.errors, []);
   });
 }
 
 /// Keys that open, rename, delete and show the menu.
-async function scenarioLocalActKeys(browser, server) {
-  await withFiles(browser, server, KEYS_SPEC, 'opening and going up by key', async (app) => {
+async function scenarioListActKeys(browser, server, P) {
+  await withFiles(browser, server, specFor(P, KEYS_TREE), 'opening and going up by key', async (app) => {
     const { page } = app;
-    await openLocalList(page);
+    await openList(page, P);
     await press(page, 'ArrowDown', 'Enter');
     await settle(page);
-    check('Enter opens a folder', [await tabField(page, 'localPath'), await localRows(page)], ['/home/me/docs', ['..', 'in-docs.txt']]);
-    check('and stands on its first row, nothing selected', await localAt(page), { on: '..', seen: true, selected: [], focus: true });
+    check('Enter opens a folder', [await P.folder(page), await listRows(page, P)], ['/home/me/docs', ['..', 'in-docs.txt']]);
+    check('and stands on its first row, nothing selected', await listAt(page, P), { on: '..', seen: true, selected: [], focus: true });
     await press(page, 'Backspace');
     await settle(page);
-    check('Backspace goes to the parent folder, back on the folder left', [await tabField(page, 'localPath'), await localAt(page)],
+    check('Backspace goes to the parent folder, back on the folder left', [await P.folder(page), await listAt(page, P)],
       ['/home/me', { on: 'docs', seen: true, selected: [], focus: true }]);
     await press(page, 'Enter');
     await settle(page);
-    check('Enter opens the current row when nothing is selected', await tabField(page, 'localPath'), '/home/me/docs');
+    check('Enter opens the current row when nothing is selected', await P.folder(page), '/home/me/docs');
     await press(page, 'Alt+ArrowUp');
     await settle(page);
-    check('Alt+Up goes up as well', [await tabField(page, 'localPath'), (await localAt(page)).on], ['/home/me', 'docs']);
+    check('Alt+Up goes up as well', [await P.folder(page), (await listAt(page, P)).on], ['/home/me', 'docs']);
     await press(page, 'Home', 'Enter');
     await settle(page);
-    check('Enter on ".." goes up', [await tabField(page, 'localPath'), (await localAt(page)).on], ['/home', 'me']);
+    check('Enter on ".." goes up', [await P.folder(page), (await listAt(page, P)).on], ['/home', 'me']);
     await press(page, 'Backspace', 'Backspace');
     await settle(page);
-    check('up to the root, which has no ".."', [await tabField(page, 'localPath'), await localRows(page), (await localAt(page)).on], ['/', ['etc', 'home', 'usr'], 'home']);
-    const lists = await app.count('sftp_local_list');
+    check('up to the root, which has no ".."', [await P.folder(page), await listRows(page, P), (await listAt(page, P)).on], ['/', ['etc', 'home', 'usr'], 'home']);
+    const lists = await P.lists(app);
     await press(page, 'Backspace', 'Alt+ArrowUp');
+    await page.click(P.upButton);
     await settle(page);
-    check('where Backspace has nowhere to go', [await tabField(page, 'localPath'), (await app.count('sftp_local_list')) - lists], ['/', 0]);
+    check('where Backspace, Alt+Up and the Up button have nowhere to go', [await P.folder(page), (await P.lists(app)) - lists], ['/', 0]);
 
     // A key held down repeats: open the folder, not the folder and then "..".
-    await page.evaluate(() => sftpLocalNavigate('t1', '/home/me'));
+    await P.go(page, '/home/me');
+    await page.focus(P.list);
+    await page.evaluate(() => { const t = state.sessions.get('t1'); if (t._dirCache) t._dirCache.clear(); });
     await press(page, 'ArrowDown');
-    const opened = await app.count('sftp_local_list');
+    const opened = await P.lists(app);
     await page.keyboard.down('Enter');
     for (let i = 0; i < 4; i++) { await settle(page, 60); await page.keyboard.down('Enter'); }
     await page.keyboard.up('Enter');
     await settle(page);
-    check('a held Enter opens one folder', [await tabField(page, 'localPath'), (await app.count('sftp_local_list')) - opened], ['/home/me/docs', 1]);
-    check('nothing was sent to the server', await queueAdds(app), []);
+    check('a held Enter opens one folder', [await P.folder(page), (await P.lists(app)) - opened], ['/home/me/docs', 1]);
+    check('nothing was sent to the other side', await queueAdds(app), []);
     check('no page errors', app.errors, []);
   });
 
-  await withFiles(browser, server, KEYS_SPEC, 'F2 in the local list', async (app) => {
+  await withFiles(browser, server, specFor(P, KEYS_TREE), 'F2', async (app) => {
     const { page } = app;
-    await openLocalList(page);
-    await liveLocalDisk(page);
-    await page.click(localRow('file-03.txt'));
+    await openList(page, P);
+    await liveDisk(page);
+    await page.click(P.row('file-03.txt'));
     await press(page, 'F2');
     yes('F2 opens the rename prompt', await waitVisible(page, '#promptModal'));
     check('with the name in it', await page.inputValue('#promptInput'), 'file-03.txt');
     await press(page, 'Escape');
     await settle(page);
-    check('Escape renames nothing, and the list has the focus again', [await app.count('sftp_local_rename'), (await localAt(page)).focus], [0, true]);
+    check('Escape renames nothing, and the list has the focus again', [await P.renamed(app), (await listAt(page, P)).focus], [[], true]);
     await press(page, 'F2');
     await waitVisible(page, '#promptModal');
     await page.fill('#promptInput', 'file-55-b.txt');
     await press(page, 'Enter');
     await settle(page);
-    check('a new name renames it', (await app.calls('sftp_local_rename')).map((c) => c.args), [{ from: '/home/me/file-03.txt', to: '/home/me/file-55-b.txt' }]);
-    check('and the current row follows the file to its new place', [(await localNow(page))[0], (await localAt(page)).focus], ['file-55-b.txt', true]);
+    check('a new name renames it', await P.renamed(app), [['/home/me/file-03.txt', '/home/me/file-55-b.txt']]);
+    check('and the current row follows the file to its new place', [(await listNow(page, P))[0], (await listAt(page, P)).focus], ['file-55-b.txt', true]);
     await press(page, 'Home', 'F2');
     await settle(page);
     check('F2 on ".." does nothing', await app.openIds(), []);
@@ -5614,69 +5785,70 @@ async function scenarioLocalActKeys(browser, server) {
     await press(page, 'ArrowDown', 'Enter', 'ArrowDown', 'F2');
     await waitVisible(page, '#promptModal');
     await settle(page, 600);
-    check('another folder opened under the prompt', await tabField(page, 'localPath'), '/home/me/docs');
+    check('another folder opened under the prompt', await P.folder(page), '/home/me/docs');
     await page.fill('#promptInput', 'late.txt');
     await press(page, 'Enter');
     await settle(page);
-    check('the rename is of the file it named', (await app.calls('sftp_local_rename')).pop().args, { from: '/home/me/file-00.txt', to: '/home/me/late.txt' });
-    await page.evaluate(() => { window.__fs.delays = {}; return sftpLocalNavigate('t1', '/home/me'); });
+    check('the rename is of the file it named', (await P.renamed(app)).pop(), ['/home/me/file-00.txt', '/home/me/late.txt']);
+    await page.evaluate(() => { window.__fs.delays = {}; });
+    await P.go(page, '/home/me');
+    await page.evaluate(() => { const t = state.sessions.get('t1'); if (t._dirCache) t._dirCache.clear(); });
     await holdPath(page, '/home/me/docs');
     await press(page, 'Enter', 'Home', 'Shift+F10');
     await clickMenuItem(page, 'New folder...');
     await waitVisible(page, '#promptModal');
     await letPath(page, '/home/me/docs');
     await settle(page);
-    check('another folder opened under the New folder prompt', await tabField(page, 'localPath'), '/home/me/docs');
+    check('another folder opened under the New folder prompt', await P.folder(page), '/home/me/docs');
     await page.fill('#promptInput', 'made-here');
     await press(page, 'Enter');
     await settle(page);
-    check('the new folder is made where it was asked for', (await app.calls('sftp_local_mkdir')).map((c) => c.args.path), ['/home/me/made-here']);
+    check('the new folder is made where it was asked for', await P.made(app), ['/home/me/made-here']);
 
     // A slow rename leaves alone what the user went on to meanwhile.
-    await page.evaluate(async () => {
-      await sftpLocalNavigate('t1', '/home/me');
-      const rename = window.__replies.sftp_local_rename;
-      window.__replies.sftp_local_rename = async (a) => { await new Promise((r) => { window.__letRename = r; }); return rename(a); };
-    });
-    await page.click(localRow('file-10.txt'));
+    await P.go(page, '/home/me');
+    await page.evaluate((cmd) => {
+      const rename = window.__replies[cmd];
+      window.__replies[cmd] = async (a) => { await new Promise((r) => { window.__letRename = r; }); return rename(a); };
+    }, P === LOCAL ? 'sftp_local_rename' : 'sftp_rename');
+    await page.click(P.row('file-10.txt'));
     await press(page, 'F2');
     await waitVisible(page, '#promptModal');
     await page.fill('#promptInput', 'zz.txt');
     await press(page, 'Enter');
-    await page.click(localRow('file-08.txt'));
+    await page.click(P.row('file-08.txt'));
     await page.evaluate(() => window.__letRename());
     await settle(page);
-    yes('a slow rename is done in the end', (await localRowNames(page)).includes('zz.txt'));
+    yes('a slow rename is done in the end', (await P.names(page)).includes('zz.txt'));
     await press(page, 'Shift+ArrowUp');
-    check('and the keyboard is still where the user went meanwhile', await localNow(page), ['file-07.txt', fileNo(7, 8)]);
+    check('and the keyboard is still where the user went meanwhile', await listNow(page, P), ['file-07.txt', fileNo(7, 8)]);
     check('no page errors', app.errors, []);
   });
 
-  await withFiles(browser, server, KEYS_SPEC, 'Delete in the local list', async (app) => {
+  await withFiles(browser, server, specFor(P, KEYS_TREE), 'Delete', async (app) => {
     const { page } = app;
-    await openLocalList(page);
-    await liveLocalDisk(page);
-    const removed = async () => (await app.calls('sftp_local_remove')).map((c) => [c.args.path, c.args.isDir]);
-    await page.click(localRow('file-05.txt'));
+    await openList(page, P);
+    await liveDisk(page);
+    const removed = () => P.removed(app);
+    await page.click(P.row('file-05.txt'));
     await press(page, 'Delete');
     yes('Delete asks first', await waitVisible(page, '#deleteModal'));
-    check('naming the file', plain(await page.textContent('#deleteMessage')), 'Delete the local file "file-05.txt"? This cannot be undone.');
+    check('naming the file', plain(await page.textContent('#deleteMessage')), P.asks(['file-05.txt']));
     await focusIs(page, 'deleteCancelBtn');
     await press(page, 'Enter');
     await settle(page);
-    check('Enter there is Cancel: nothing is deleted, and the list has the focus', [await removed(), (await localAt(page)).focus], [[], true]);
+    check('Enter there is Cancel: nothing is deleted, and the list has the focus', [await removed(), (await listAt(page, P)).focus], [[], true]);
     await press(page, 'Shift+ArrowDown', 'Shift+ArrowDown', 'Delete');
     await waitVisible(page, '#deleteModal');
-    check('a selection is counted and named', plain(await page.textContent('#deleteMessage')),
-      'Delete these 3 local items ("file-05.txt", "file-06.txt", "file-07.txt")? This cannot be undone.');
+    check('a selection is counted and named', plain(await page.textContent('#deleteMessage')), P.asks(fileNo(5, 7)));
     await page.click('#deleteYesBtn');
     await settle(page, 250);
     check('Yes deletes just those', await removed(), [['/home/me/file-05.txt', false], ['/home/me/file-06.txt', false], ['/home/me/file-07.txt', false]]);
-    check('the list keeps the focus and stands on the row that took their place', await localAt(page), { on: 'file-08.txt', seen: true, selected: [], focus: true });
+    check('the list keeps the focus and stands on the row that took their place', await listAt(page, P), { on: 'file-08.txt', seen: true, selected: [], focus: true });
     await press(page, 'Enter');
     await settle(page, 250);
     check('which Enter does not send: nobody chose it', await queueAdds(app), []);
-    await page.click(localRow('file-20.txt'));
+    await page.click(P.row('file-20.txt'));
     const gone = (await removed()).length;
     await page.evaluate(async () => {
       const key = (k) => document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true }));
@@ -5693,18 +5865,18 @@ async function scenarioLocalActKeys(browser, server) {
     await waitVisible(page, '#deleteModal');
     await page.click('#deleteYesBtn');
     await settle(page, 250);
-    check('after the last row, on the one before it', await localNow(page), ['file-58.txt', []]);
+    check('after the last row, on the one before it', await listNow(page, P), ['file-58.txt', []]);
     await press(page, 'Home', 'Delete');
     await settle(page);
     check('".." cannot be deleted', await app.openIds(), []);
     await press(page, 'ArrowDown', 'Delete');
     await waitVisible(page, '#deleteModal');
-    check('a folder is named as one', plain(await page.textContent('#deleteMessage')), 'Delete the local folder "docs" and everything inside it? This cannot be undone.');
+    check('a folder is named as one', plain(await page.textContent('#deleteMessage')), P.asks(['docs'], true));
     await press(page, 'Escape');
     await settle(page);
 
     // "Don't ask again" is for the menu. A key is pressed by mistake more easily.
-    await page.click(localRow('file-10.txt'), { button: 'right' });
+    await page.click(P.row('file-10.txt'), { button: 'right' });
     await clickMenuItem(page, 'Delete');
     await waitVisible(page, '#deleteModal');
     yes('the opt-out says what it covers', /from the menu/.test(await page.textContent('#deleteModal label')), await page.textContent('#deleteModal label'));
@@ -5718,89 +5890,71 @@ async function scenarioLocalActKeys(browser, server) {
     check('and has deleted nothing yet', (await removed()).length, before);
     await press(page, 'Escape');
     await settle(page);
-    await page.click(localRow('file-12.txt'), { button: 'right' });
+    await page.click(P.row('file-12.txt'), { button: 'right' });
     await clickMenuItem(page, 'Delete');
     await settle(page, 250);
     check('the menu does not ask any more', (await removed()).slice(before), [['/home/me/file-12.txt', false]]);
     check('no page errors', app.errors, []);
   });
 
-  await withFiles(browser, server, KEYS_SPEC, 'the menu keys in the local list', async (app) => {
+  await withFiles(browser, server, specFor(P, KEYS_TREE), 'the menu keys', async (app) => {
     const { page } = app;
-    await openLocalList(page);
-    const menuAt = () => page.evaluate(() => {
+    await openList(page, P);
+    const menuAt = () => page.evaluate((s) => {
       const m = document.getElementById('keyConnectMenu');
       const r = m && m.getBoundingClientRect();
-      const wrap = document.querySelector('#sftpLocalPane-t1 .sftp-tablewrap');
+      const wrap = document.querySelector(s);
       const row = document.getElementById(wrap.getAttribute('aria-activedescendant') || '');
       const at = row && row.getBoundingClientRect();
       return m ? { label: m.getAttribute('aria-label'), near: !!at && Math.abs(r.left - at.left) < 60 && r.top - at.top > 0 && r.top - at.top < 60 } : null;
-    });
+    }, P.list);
     await press(page, 'ArrowDown', 'ArrowDown', 'ArrowDown');
     for (const key of ['Shift+F10', 'ContextMenu']) {
       await press(page, key);
       await settle(page, 80);
-      check(`${key} opens the menu of the current row, at that row`, await menuAt(), { label: 'Local file file-01.txt', near: true });
-      check('with the focus in it', await page.evaluate(() => document.activeElement.textContent.trim()), 'Upload');
+      check(`${key} opens the menu of the current row, at that row`, await menuAt(), { label: P.menuOf('file-01.txt'), near: true });
+      check('with the focus in it', await page.evaluate(() => document.activeElement.textContent.trim()), P.send);
       await press(page, 'Escape');
-      check('Escape closes it and the list has the focus again', [await menuAt(), (await localAt(page)).focus], [null, true]);
+      check('Escape closes it and the list has the focus again', [await menuAt(), (await listAt(page, P)).focus], [null, true]);
     }
     await press(page, 'Shift+ArrowDown', 'Shift+F10');
-    check('it acts on the selection', (await menuItems(page) || [])[0], 'Upload 2 items');
+    check('it acts on the selection', (await menuItems(page) || [])[0], `${P.send} 2 items`);
     await press(page, 'Escape', 'Control+ArrowDown', 'Control+ArrowDown', 'Shift+F10');
-    check('or on the current row when that is not part of it, as a right click does', [(await menuItems(page) || [])[0], await localNow(page)], ['Upload', ['file-04.txt', ['file-04.txt']]]);
+    check('or on the current row when that is not part of it, as a right click does', [(await menuItems(page) || [])[0], await listNow(page, P)], [P.send, ['file-04.txt', ['file-04.txt']]]);
     await press(page, 'Escape');
-    await scrollList(page, 'local', 900);
+    await scrollList(page, P.side, 900);
     await settle(page, 80);
     await press(page, 'Shift+F10');
     await settle(page, 80);
-    check('a current row scrolled away comes back first', [(await localNow(page))[0], await menuAt()], ['file-04.txt', { label: 'Local file file-04.txt', near: true }]);
+    check('a current row scrolled away comes back first', [(await listNow(page, P))[0], await menuAt()], ['file-04.txt', { label: P.menuOf('file-04.txt'), near: true }]);
     await press(page, 'Escape');
     // A pane so narrow that the list is scrolled sideways.
     await page.setViewportSize({ width: 880, height: 560 });
-    await page.evaluate((s) => { document.querySelector(s).scrollLeft = 200; }, LOCAL_LIST);
+    await page.evaluate((s) => { document.querySelector(s).scrollLeft = 200; }, P.list);
     await press(page, 'Shift+F10');
     await settle(page, 80);
     yes('scrolled sideways, the menu still opens over the list', await page.evaluate((s) => {
       const [wrap, menu] = [document.querySelector(s), document.getElementById('keyConnectMenu')];
       return wrap.scrollLeft > 20 && menu.getBoundingClientRect().left >= wrap.getBoundingClientRect().left;
-    }, LOCAL_LIST));
+    }, P.list));
     await press(page, 'Escape');
     await page.setViewportSize({ width: 1400, height: 900 });
     await press(page, 'Home', 'Shift+F10');
-    check('on ".." it is the menu of the folder', await menuItems(page), ['Parent directory', 'Copy current path', 'Set as default local directory', 'New folder...', 'Refresh']);
+    check('on ".." it is the menu of the folder', await menuItems(page), P.folderMenu);
     await press(page, 'Escape');
-
-    // A slow folder arrives under the open menu, with a file of the same name.
-    await page.evaluate(() => { window.__fs.local['/home/me/docs'].push(window.__fs.entry('file-03.txt')); });
-    for (const item of ['Upload', 'Rename...', 'Delete']) {
-      await page.evaluate(() => sftpLocalNavigate('t1', '/home/me'));
-      await holdPath(page, '/home/me/docs');
-      await page.click(localRow('docs'));
-      await press(page, 'Enter');
-      await page.click(localRow('file-03.txt'));
-      await press(page, 'Shift+F10');
-      await letPath(page, '/home/me/docs');
-      await settle(page);
-      await clickMenuItem(page, item);
-      await settle(page, 200);
-      check(`"${item}" does nothing to it`, [await tabField(page, 'localPath'), await app.openIds(), await queueAdds(app)], ['/home/me/docs', [], []]);
-      yes('and says why', (await toasts(page)).pop().includes('shows another folder now'), JSON.stringify(await toasts(page)));
-    }
     check('no page errors', app.errors, []);
   });
-
   // What the list uses, it keeps. What it has no use for goes on to the page.
-  await withFiles(browser, server, KEYS_SPEC, 'keys the page would use too', async (app) => {
+  await withFiles(browser, server, specFor(P, KEYS_TREE), 'keys the page would use too', async (app) => {
     const { page } = app;
-    await openLocalList(page);
+    await openList(page, P);
     const maximized = () => page.evaluate(() => document.getElementById('app').classList.contains('term-max'));
     await page.evaluate(() => {
       window.__passed = [];
       document.addEventListener('keydown', (ev) => { window.__passed.push(ev.key); });
       toggleTermMax();
     });
-    await page.focus(LOCAL_LIST);
+    await page.focus(P.list);
     const passed = async (...keys) => {
       await page.evaluate(() => { window.__passed = []; });
       await press(page, ...keys);
@@ -5812,129 +5966,132 @@ async function scenarioLocalActKeys(browser, server) {
     check('F5 and Ctrl+Y do', await passed('F5', 'Control+y'), ['F5', 'y']);
     await press(page, 'Shift+F10', 'Escape');
     yes('Escape in its menu closes the menu only', await maximized());
-    await page.evaluate(() => sftpLocalNavigate('t1', '/home/me'));
-    const row = await centre(page, localRow('file-00.txt'));
+    await P.go(page, '/home/me');
+    const row = await centre(page, P.row('file-00.txt'));
     await mouseDrag(page, row, { x: row.x, y: row.y + 60 }, { escape: true });
     yes('Escape while a row is dragged ends the drag only', await maximized());
-    await page.focus(LOCAL_LIST);
+    await page.focus(P.list);
     check('Escape with nothing to end is the page\'s: it leaves Maximize', [await passed('Escape'), await maximized()], [['Escape'], false]);
     check('no page errors', app.errors, []);
   });
 }
 
 /// '..', the way up.
-async function scenarioLocalUpRow(browser, server) {
+async function scenarioListUpRow(browser, server, P) {
   const LEADERS = '\u2024\u2024';
-  const spec = {
-    remote: { '/home/u': ['a.txt', 'docs/'], '/home/u/docs': [], '/home': ['u/'] },
-    local: {
-      '/home/me': ['docs/', 'a.txt', 'z.txt', LEADERS + '/', { name: '..', isDir: false, isLink: false, size: 5, modifiedMs: 1700000000000 }],
-      ['/home/me/' + LEADERS]: ['trap.txt'], '/home/me/docs': [], '/home': ['me/'], '/': ['home/'],
-    },
-  };
+  const spec = specFor(P, {
+    '/home/me': ['docs/', 'a.txt', 'z.txt', LEADERS + '/', { name: '..', isDir: false, isLink: false, size: 5, modifiedMs: 1700000000000 }],
+    ['/home/me/' + LEADERS]: ['trap.txt'], '/home/me/docs': [], '/home': ['me/'], '/': ['home/'],
+  }, { [P.otherHome]: ['o.txt', 'docs/'], [P.otherHome + '/docs']: [] });
   await withFiles(browser, server, spec, 'the ".." row', async (app) => {
     const { page } = app;
     await emulateWindowsDragDrop(page);
-    await openFilesTab(page);
-    await openDual(page);
+    await openList(page, P);
+    if (P === REMOTE) await page.click('#sftpPanel-t1 .sftp-toolbar button[title="Show/hide dotfiles"]'); // one is named ".."
     const up = await page.evaluate((s) => {
       const row = document.querySelector(s);
       return row && {
         first: !row.previousElementSibling, text: row.textContent.trim(), name: 'name' in row.dataset, title: row.title,
         entry: row.matches('.sftp-entry'), height: row.getBoundingClientRect().height - row.nextElementSibling.getBoundingClientRect().height,
       };
-    }, UP_ROW);
+    }, P.up);
     check('it is the first row, no entry, and as high as the others', up, { first: true, text: '..', name: false, title: 'Parent folder', entry: false, height: 0 });
-    yes('it is not counted', /local: 5 items$/.test(await page.textContent('#sftpStatusLeft-t1')), await page.textContent('#sftpStatusLeft-t1'));
-    const same = await page.evaluate(({ up: s, names }) => names.map((n) => {
-      const row = [...document.querySelectorAll('#sftpLocalTbody-t1 tr.sftp-entry')].find((r) => r.dataset.name === n);
+    yes('it is not counted', P.counts(5).test(await statusOf(page)), await statusOf(page));
+    const same = await page.evaluate(({ up: s, t, names }) => names.map((n) => {
+      const row = [...document.querySelectorAll(t + ' tr.sftp-entry')].find((r) => r.dataset.name === n);
       return [row.querySelector('.sftp-name').textContent === document.querySelector(s).textContent.trim(), !!row.querySelector('.sftp-name-flag')];
-    }), { up: UP_ROW, names: [LEADERS, '..'] });
+    }), { up: P.up, t: P.tbody, names: [LEADERS, '..'] });
     check('names that look like it are flagged, and the look-alike reads otherwise', same, [[false, true], [true, true]]);
 
-    await page.click(localRow('a.txt'));
-    await page.click(UP_ROW);
-    check('a click on it clears the selection, as one beside the files does', await localNow(page), ['..', []]);
-    await page.click(localRow('a.txt'));
-    await page.click(UP_ROW, { modifiers: ['Control'] });
-    check('Ctrl+click on it selects nothing', await localNow(page), ['..', ['a.txt']]);
-    await page.click(localRow('a.txt'));
-    await page.click(UP_ROW, { modifiers: ['Shift'] });
-    check('a Shift range up to it stops below it', (await localAt(page)).selected.length, (await localRows(page)).indexOf('a.txt'));
-    await page.click(UP_ROW, { button: 'right' });
-    check('a right click on it opens the menu of the folder', (await menuItems(page) || [])[0], 'Parent directory');
+    await page.click(P.row('a.txt'));
+    await page.click(P.up);
+    check('a click on it clears the selection, as one beside the files does', await listNow(page, P), ['..', []]);
+    await page.click(P.row('a.txt'));
+    await page.click(P.up, { modifiers: ['Control'] });
+    check('Ctrl+click on it selects nothing', await listNow(page, P), ['..', ['a.txt']]);
+    await page.click(P.row('a.txt'));
+    await page.click(P.up, { modifiers: ['Shift'] });
+    check('a Shift range up to it stops below it', (await listAt(page, P)).selected.length, (await listRows(page, P)).indexOf('a.txt'));
+    await page.click(P.up, { button: 'right' });
+    check('a right click on it opens the menu of the folder', await menuItems(page), P.folderMenu);
     await page.keyboard.press('Escape');
-    const ghost = await mouseDrag(page, UP_ROW, remoteRow('docs'), { during: () => page.evaluate(() => !!document.querySelector('.drag-ghost')) });
+    const ghost = await mouseDrag(page, P.up, P.otherRow('docs'), { during: () => page.evaluate(() => !!document.querySelector('.drag-ghost')) });
     await settle(page, 250);
     check('it cannot be dragged', [ghost, await queueAdds(app)], [false, []]);
 
-    await page.click(UP_ROW);
+    await page.click(P.up);
     await page.keyboard.press('Control+y');
     await settle(page);
-    check('a comparison marks the files, not the way up', await page.evaluate((s) => [
-      document.querySelectorAll('#sftpLocalTbody-t1 tr[class*="sftp-cmp-"]').length > 0, /sftp-cmp/.test(document.querySelector(s).className)], UP_ROW), [true, false]);
+    check('a comparison marks the files, not the way up', await page.evaluate(({ t, s }) => [
+      document.querySelectorAll(t + ' tr[class*="sftp-cmp-"]').length > 0, /sftp-cmp/.test(document.querySelector(s).className)], { t: P.tbody, s: P.up }), [true, false]);
 
     // A folder and a file that pass for it.
-    await rowEvent(page, 'dblclick', LEADERS, { local: true });
+    await rowEvent(page, 'dblclick', LEADERS, { local: P === LOCAL });
     await settle(page);
-    check('a folder that looks like it opens as itself', await tabField(page, 'localPath'), '/home/me/' + LEADERS);
-    await page.dblclick(UP_ROW);
+    check('a folder that looks like it opens as itself', await P.folder(page), '/home/me/' + LEADERS);
+    await page.dblclick(P.up);
     await settle(page);
-    check('a double-click on ".." goes up, back on that folder', [await tabField(page, 'localPath'), (await localAt(page)).on], ['/home/me', LEADERS]);
-    await page.evaluate(() => [...document.querySelectorAll('#sftpLocalTbody-t1 tr.sftp-entry')].find((r) => r.dataset.name === '..').scrollIntoView());
-    await rowEvent(page, 'click', '..', { local: true });
-    await page.focus(LOCAL_LIST);
+    check('a double-click on ".." goes up, back on that folder', [await P.folder(page), (await listAt(page, P)).on], ['/home/me', LEADERS]);
+    await rowEvent(page, 'click', '..', { local: P === LOCAL });
+    await page.focus(P.list);
     await page.keyboard.press('Enter');
     await settle(page, 250);
-    check('a file named ".." is a file: Enter uploads it', [(await queueAdds(app)).map((a) => a.items.map((i) => i.local)), await tabField(page, 'localPath')],
+    check('a file named ".." is a file: Enter sends it', [await P.sent(app), await P.folder(page)],
       [[['/home/me/..']], '/home/me']);
     check('no page errors', app.errors, []);
   });
 
   const names = Array.from({ length: 500 }, (_, i) => `d-${String(i).padStart(3, '0')}/`);
-  const deep = { remote: { '/srv': ['w/'], '/srv/w': ['d-250/'], '/srv/w/d-250': [] }, local: { '/data': ['w/'], '/data/w': names, '/data/w/d-250': [] }, home: '/data/w' };
+  const deep = Object.assign({ home: P === LOCAL ? '/data/w' : '/srv/w' },
+    specFor(P, { '/': ['data/'], '/data': ['w/'], '/data/w': names, '/data/w/d-250': [] }, { '/srv': ['w/'], '/srv/w': ['d-250/'], '/srv/w/d-250': [] }));
   await withFiles(browser, server, deep, 'back on the folder the user came from', async (app) => {
     const { page } = app;
-    await openFilesTab(page, { tab: { sftpPath: '/srv/w/d-250' } });
-    await openDual(page);
-    const button = '#sftpLocalPane-t1 .sftp-panehead button[title="Parent directory"]';
+    await openList(page, P, P === LOCAL ? '/srv/w/d-250' : '/data/w/d-250');
     const ways = [
-      ['Backspace', async () => { await page.focus(LOCAL_LIST); await press(page, 'Backspace'); }],
-      ['a double-click on ".."', () => page.dblclick(UP_ROW)],
-      ['the Up button', () => page.click(button)],
-      ['the folder menu', async () => { await page.click(emptyRow('local'), { button: 'right' }); await clickMenuItem(page, 'Parent directory'); }],
-      ['a typed path', async () => { await page.fill('#sftpLocalPath-t1', '/data/w'); await page.press('#sftpLocalPath-t1', 'Enter'); }],
+      ['Backspace', async () => { await page.focus(P.list); await press(page, 'Backspace'); }],
+      ['Alt+Up', async () => { await page.focus(P.list); await press(page, 'Alt+ArrowUp'); }],
+      ['a double-click on ".."', () => page.dblclick(P.up)],
+      ['the Up button', () => page.click(P.upButton)],
+      ['a typed path', () => P.typePath(page, '/data/w')],
+      P === LOCAL ? ['the folder menu', async () => { await page.click(emptyRow('local'), { button: 'right' }); await clickMenuItem(page, 'Parent directory'); }]
+        : ['a path crumb', () => page.click('#sftpCrumbs-t1 .sftp-crumb:nth-last-of-type(2)')],
     ];
     for (const [title, up] of ways) {
-      await page.evaluate(() => sftpLocalNavigate('t1', '/data/w/d-250'));
+      await P.go(page, '/data/w/d-250');
       await up();
       await settle(page, 200);
-      check(`${title}: in view among 500 folders, not selected`, await localNow(page), ['d-250', []]);
+      check(`${title}: in view among 500 folders, not selected`, [await P.folder(page), await listNow(page, P)], ['/data/w', ['d-250', []]]);
     }
-    await page.evaluate(() => sftpLocalNavigate('t1', '/data/w/d-250'));
-    await page.click(button);
+    await P.go(page, '/data/w/d-250');
+    await page.click(P.upButton);
     await settle(page, 200);
     check('the Up button keeps the focus', await page.evaluate(() => document.activeElement.title), 'Parent directory');
-    await page.evaluate(() => { sftpSyncToggle('t1'); return sftpLocalNavigate('t1', '/data/w/d-250'); });
-    await page.focus(LOCAL_LIST);
+    const O = PANES.find((o) => o !== P);
+    await O.go(page, '/srv/w/d-250');
+    await P.go(page, '/data/w/d-250');
+    await page.evaluate(() => sftpSyncToggle('t1'));
+    await page.focus(P.list);
     await press(page, 'Backspace');
     await settle(page, 250);
-    check('with synchronized browsing both sides go up', [await tabField(page, 'sftpPath'), await localNow(page)], ['/srv/w', ['d-250', []]]);
-    await page.evaluate(() => sftpLocalNavigate('t1', '/data'));
-    check('into another folder the list starts at its top', [await localNow(page), await scrollOf(page, 'local')], [['w', []], 0]);
+    check('with synchronized browsing both sides go up', [await O.folder(page), await listNow(page, P)], ['/srv/w', ['d-250', []]]);
+    await P.go(page, '/data');
+    check('into another folder the list starts at its top', [await listNow(page, P), await scrollOf(page, P.side)], [['w', []], 0]);
     await press(page, 'Enter');
-    await settle(page, 200);
-    check('also when the last one was scrolled', [await localNow(page), await scrollOf(page, 'local')], [['..', []], 0]);
+    await settle(page, 250);
+    check('also when the last one was scrolled', [await listNow(page, P), await scrollOf(page, P.side)], [['..', []], 0]);
     check('no page errors', app.errors, []);
   });
+}
 
+/// Which local folders have a parent, on Windows.
+async function scenarioLocalUpWindows(browser, server) {
   await withFiles(browser, server, { remote: { '/home/u': ['a.txt'] }, local: WIN_LOCAL, home: 'C:\\Users\\u' }, 'where a Windows path has a ".."', async (app) => {
     const { page } = app;
     await openFilesTab(page);
     await openDual(page);
     const has = async (path) => {
       await page.evaluate((p) => { window.__fs.local[p] = window.__fs.local[p] || [window.__fs.entry('x.txt')]; return sftpLocalNavigate('t1', p); }, path);
-      return (await page.locator(UP_ROW).count()) === 1;
+      return (await page.locator(LOCAL.up).count()) === 1;
     };
     const seen = {};
     for (const p of ['C:\\Users\\u', 'C:\\Users', 'C:\\', 'C:/', '\\\\nas\\share\\dir', '\\\\nas\\share\\', '\\\\nas\\share']) seen[p] = await has(p);
@@ -5952,186 +6109,221 @@ async function scenarioLocalUpOdd(browser, server) {
   };
   await withFiles(browser, server, spec, 'a folder with a backslash in its name', async (app) => {
     const { page } = app;
-    await openLocalList(page);
+    await openList(page, LOCAL);
     for (const key of ['Enter', 'Backspace', 'Alt+ArrowUp']) {
       await page.evaluate(() => sftpLocalNavigate('t1', '/home/me/a\\b'));
       await press(page, key);
       await settle(page);
-      check(`${key} goes to the folder it is in, back on it`, [await tabField(page, 'localPath'), (await localAt(page)).on], ['/home/me', 'a\\b']);
+      check(`${key} goes to the folder it is in, back on it`, [await tabField(page, 'localPath'), (await listAt(page, LOCAL)).on], ['/home/me', 'a\\b']);
     }
-    check('no page errors', app.errors, []);
-  });
-  await withFiles(browser, server, Object.assign({ home: '/' }, spec), 'the root, with synchronized browsing', async (app) => {
-    const { page } = app;
-    await openLocalList(page);
-    await page.evaluate(() => sftpSyncToggle('t1'));
-    await press(page, 'Backspace', 'Alt+ArrowUp');
-    await page.click('#sftpLocalPane-t1 .sftp-panehead button[title="Parent directory"]');
-    await settle(page, 200);
-    check('there is no way up, for the remote side neither', [await tabField(page, 'localPath'), await tabField(page, 'sftpPath')], ['/', '/home/u']);
     check('no page errors', app.errors, []);
   });
 }
 
-/// Sorting the local list by its column headers.
-async function scenarioLocalSort(browser, server) {
+/// At the root there is no way up, for the other side neither.
+async function scenarioListRootSync(browser, server, P) {
+  const O = PANES.find((o) => o !== P);
+  await withFiles(browser, server, specFor(P, { '/': ['home/'] }, { '/home/me': ['x.txt'], '/home/u': ['x.txt'], '/home': ['me/', 'u/'] }, { home: P === LOCAL ? '/' : '/home/me' }), 'the root, with synchronized browsing', async (app) => {
+    const { page } = app;
+    await openList(page, P, P === LOCAL ? '/home/u' : '/');
+    await page.evaluate(() => sftpSyncToggle('t1'));
+    await press(page, 'Backspace', 'Alt+ArrowUp');
+    await page.click(P.upButton);
+    await settle(page, 200);
+    check('neither side goes anywhere', [await P.folder(page), await O.folder(page)], ['/', P.otherHome]);
+    check('no page errors', app.errors, []);
+  });
+}
+
+/// Sorting a list by its column headers.
+async function scenarioListSort(browser, server, P) {
   const F = (name, size, day, isDir) => ({ name, isDir: !!isDir, isLink: false, size, modifiedMs: Date.UTC(2023, 10, day) });
-  const spec = {
-    remote: { '/home/u': ['b.txt', 'a.txt', 'docs/'] },
-    local: {
+  const spec = specFor(P, {
       '/home/me': [F('image10.png', 30, 4), F('image2.png', 10, 9), F('Image1.png', 30, 2), F('beta', 0, 3, true), F('Alpha', 0, 8, true), F('zeta.txt', 5, 7), F('alpha.txt', 200, 1)],
       '/home/me/beta': [F('b10.txt', 1, 1), F('b9.txt', 2, 2)],
       '/home': ['me/'],
-    },
-  };
-  await withFiles(browser, server, spec, 'sorting the local list', async (app) => {
+  }, { [P.otherHome]: ['b.txt', 'a.txt', 'docs/'] });
+  await withFiles(browser, server, spec, 'sorting', async (app) => {
     const { page } = app;
-    await openLocalList(page);
-    const heads = () => page.evaluate(() => Object.fromEntries([...document.querySelectorAll('#sftpLocalPane-t1 th')].map((th) => [th.dataset.sort, [
-      th.getAttribute('aria-sort'), getComputedStyle(th, '::after').content.replace(/[" ]/g, '')]])));
+    await openList(page, P);
+    const heads = () => page.evaluate((s) => Object.fromEntries([...document.querySelectorAll(s + ' th')].slice(0, 3).map((th) => [th.dataset.sort, [
+      th.getAttribute('aria-sort'), getComputedStyle(th, '::after').content.replace(/[" ]/g, '')]])), P.list);
     const ASC = ['ascending', '\u2191'], DESC = ['descending', '\u2193'], NONE = [null, 'none'];
-    check('names in natural order, without regard to case, folders first', await localRows(page),
+    check('names in natural order, without regard to case, folders first', await listRows(page, P),
       ['..', 'Alpha', 'beta', 'alpha.txt', 'Image1.png', 'image2.png', 'image10.png', 'zeta.txt']);
     check('the header says so', await heads(), { name: ASC, size: NONE, modified: NONE });
-    await page.click(localRow('image2.png'));
-    await page.click(localHead('name'));
-    check('the same header again reverses, with the folders last and ".." first', await localRows(page),
+    await page.click(P.row('image2.png'));
+    await page.click(P.head('name'));
+    check('the same header again reverses, with the folders last and ".." first', await listRows(page, P),
       ['..', 'zeta.txt', 'image10.png', 'image2.png', 'Image1.png', 'alpha.txt', 'beta', 'Alpha']);
     check('and says that', await heads(), { name: DESC, size: NONE, modified: NONE });
-    await page.click(localHead('size'));
-    check('another header keeps the direction; names break ties', await localRows(page),
+    await page.click(P.head('size'));
+    check('another header keeps the direction; names break ties', await listRows(page, P),
       ['..', 'alpha.txt', 'image10.png', 'Image1.png', 'image2.png', 'zeta.txt', 'beta', 'Alpha']);
     check('it is the one marked', await heads(), { name: NONE, size: DESC, modified: NONE });
-    await page.click(localHead('size'));
-    check('size, smallest first', await localRows(page), ['..', 'Alpha', 'beta', 'zeta.txt', 'image2.png', 'Image1.png', 'image10.png', 'alpha.txt']);
-    await page.click(localHead('modified'));
-    check('the time, oldest first', await localRows(page), ['..', 'beta', 'Alpha', 'alpha.txt', 'Image1.png', 'image10.png', 'zeta.txt', 'image2.png']);
+    await page.click(P.head('size'));
+    check('size, smallest first', await listRows(page, P), ['..', 'Alpha', 'beta', 'zeta.txt', 'image2.png', 'Image1.png', 'image10.png', 'alpha.txt']);
+    await page.click(P.head('modified'));
+    check('the time, oldest first', await listRows(page, P), ['..', 'beta', 'Alpha', 'alpha.txt', 'Image1.png', 'image10.png', 'zeta.txt', 'image2.png']);
     check('the same header marked for it', (await heads()).modified, ASC);
-    check('the selection, the current row and the focus outlast it all', await localAt(page), { on: 'image2.png', seen: true, selected: ['image2.png'], focus: true });
+    check('the selection, the current row and the focus outlast it all', await listAt(page, P), { on: 'image2.png', seen: true, selected: ['image2.png'], focus: true });
     await press(page, 'ArrowUp');
-    check('the keyboard follows the order on screen', await localNow(page), ['zeta.txt', ['zeta.txt']]);
+    check('the keyboard follows the order on screen', await listNow(page, P), ['zeta.txt', ['zeta.txt']]);
 
-    await page.click(localHead('name'));
-    await page.evaluate((e) => { window.__fs.local['/home/me'].push(e); }, F('image3.png', 1, 1));
+    await page.click(P.head('name'));
+    await relist(page, P, '/home/me', { add: [F('image3.png', 1, 1)] });
     await press(page, 'F5');
     await settle(page, 250);
-    check('a new file is sorted in', (await localRows(page)).slice(4), ['Image1.png', 'image2.png', 'image3.png', 'image10.png', 'zeta.txt']);
-    await page.click(localHead('name'));
-    await rowEvent(page, 'dblclick', 'beta', { local: true });
+    check('a new file is sorted in', (await listRows(page, P)).slice(4), ['Image1.png', 'image2.png', 'image3.png', 'image10.png', 'zeta.txt']);
+    await page.click(P.head('name'));
+    await rowEvent(page, 'dblclick', 'beta', { local: P === LOCAL });
     await settle(page);
-    check('the next folder is sorted the same way', [await localRows(page), (await heads()).name], [['..', 'b10.txt', 'b9.txt'], DESC]);
-    check('the remote list has its own order', await rowNames(page), ['docs', 'a.txt', 'b.txt']);
-    check('sorting listed nothing again', (await app.calls('sftp_local_list')).filter((c) => c.args.path === '/home/me/beta').length, 1);
+    check('the next folder is sorted the same way', [await listRows(page, P), (await heads()).name], [['..', 'b10.txt', 'b9.txt'], DESC]);
+    check('the other list has its own order', await (P === LOCAL ? rowNames : localRowNames)(page), ['docs', 'a.txt', 'b.txt']);
+    const lists = await P.lists(app);
+    await page.click(P.head('size'));
+    await page.click(P.head('name'));
+    check('sorting lists nothing', (await P.lists(app)) - lists, 0);
+    // The order belongs to the tab: a file panel that is built again has it.
+    await page.evaluate(() => {
+      document.getElementById('sftpPanel-t1').remove();
+      activateSessionSurface('t1');
+      return refreshSftpPanel('t1');
+    });
+    await settle(page, 200);
+    check('a panel that is built again sorts as before', [await listRows(page, P), (await heads()).name], [['..', 'b10.txt', 'b9.txt'], DESC]);
     check('no page errors', app.errors, []);
   });
 
-  await withFiles(browser, server, KEYS_SPEC, 'a sort brings the current row into view', async (app) => {
+  const photos = Array.from({ length: 400 }, (_, i) => `IMG_20240101_${i * 7 % 400}.jpg`);
+  const words = photos.map((n, i) => `${'abcdefgh'[i % 8]}${n}`);
+  await withFiles(browser, server, specFor(P, { '/home/me': ['1\uff11.txt', '10.txt', '2.txt'], '/photos': photos, '/words': words }), 'the order of names', async (app) => {
     const { page } = app;
-    await openLocalList(page);
+    await openList(page, P);
+    check('digits of another script count as digits', await P.names(page), ['2.txt', '10.txt', '1\uff11.txt']);
+    // The Collator is what makes a long folder slow.
+    await page.evaluate(() => {
+      const compare = sftpNameCollator.compare;
+      window.__compared = 0;
+      Object.defineProperty(sftpNameCollator, 'compare', { value: (a, b) => { window.__compared++; return compare(a, b); } });
+    });
+    const compared = async (act) => { await page.evaluate(() => { window.__compared = 0; }); await act(); await settle(page, 200); return page.evaluate(() => window.__compared); };
+    const count = await compared(() => P.go(page, '/photos'));
+    check('names that differ in a later number are not looked up', [count, (await P.names(page)).slice(0, 3)], [0, ['IMG_20240101_0.jpg', 'IMG_20240101_1.jpg', 'IMG_20240101_2.jpg']]);
+    yes('(set-up) others are', (await compared(() => P.go(page, '/words'))) > 0);
+    await page.focus(P.list);
+    for (const [what, act] of [['a header', () => page.click(P.head('name'))], ['F5', () => press(page, 'F5')], ...(P === REMOTE ? [['a filter', () => page.keyboard.type('9')]] : [])]) {
+      check(`${what} does not work the order out again`, await compared(act), 0);
+    }
+    check('no page errors', app.errors, []);
+  });
+
+  await withFiles(browser, server, specFor(P, KEYS_TREE), 'a sort brings the current row into view', async (app) => {
+    const { page } = app;
+    await openList(page, P);
     await press(page, 'End');
-    await page.click(localHead('name'));
-    check('from the end of the list to its top', await localNow(page), ['file-59.txt', ['file-59.txt']]);
-    await page.click(localHead('name'));
-    check('and back', await localNow(page), ['file-59.txt', ['file-59.txt']]);
+    await page.click(P.head('name'));
+    check('from the end of the list to its top', await listNow(page, P), ['file-59.txt', ['file-59.txt']]);
+    await page.click(P.head('name'));
+    check('and back', await listNow(page, P), ['file-59.txt', ['file-59.txt']]);
     check('no page errors', app.errors, []);
   });
 }
 
 /// Enter and a double-click send what is selected.
-async function scenarioLocalSend(browser, server) {
-  const spec = {
-    remote: { '/home/u': ['c.txt', 'other.txt'] },
-    local: { '/home/me': ['docs/', 'a.txt', 'b.txt', 'c.txt', 'd.txt', 'e.txt', ...MANY(60)], '/home/me/docs': ['in-docs.txt'] },
-  };
-  const batches = async (app) => (await queueAdds(app)).map((a) => a.items.map((i) => [i.local, i.remote]));
-  const pair = (n) => ['/home/me/' + n, '/home/u/' + n];
+async function scenarioListSend(browser, server, P) {
+  const spec = specFor(P, { '/home/me': ['docs/', 'a.txt', 'b.txt', 'c.txt', 'd.txt', 'e.txt', ...MANY(60)], '/home/me/docs': ['in-docs.txt'] },
+    { [P.otherHome]: ['c.txt', 'other.txt'] });
+  const batches = P.pairs;
+  const pair = (n) => ['/home/me/' + n, `${P.otherHome}/${n}`];
   const pick = async (page, ...names) => {
-    await page.click(localRow(names[0]));
-    for (const n of names.slice(1)) await page.click(localRow(n), { modifiers: ['Control'] });
+    await page.click(P.row(names[0]));
+    for (const n of names.slice(1)) await page.click(P.row(n), { modifiers: ['Control'] });
   };
 
   await withFiles(browser, server, spec, 'Enter sends the selection', async (app) => {
     const { page } = app;
-    await openLocalList(page);
+    await openList(page, P);
     await pick(page, 'a.txt', 'b.txt', 'd.txt', 'docs', 'e.txt');
     await press(page, 'Enter');
     await settle(page, 300);
     check('four files and a folder go as one batch', (await batches(app)).map((b) => b.sort()), [['a.txt', 'b.txt', 'd.txt', 'docs', 'e.txt'].map(pair)]);
-    check('the folder is not opened', await tabField(page, 'localPath'), '/home/me');
-    check('and stays selected with the rest', (await localAt(page)).selected.length, 5);
+    check('the folder is not opened', await P.folder(page), '/home/me');
+    check('and stays selected with the rest', (await listAt(page, P)).selected.length, 5);
 
     await press(page, 'End', 'Shift+ArrowUp', 'Control+Home', 'Control+ArrowDown', 'Control+ArrowDown', 'Enter');
     await settle(page, 300);
     check('from a row that is not selected, Enter still sends what is', (await batches(app)).pop().sort(), ['file-58.txt', 'file-59.txt'].map(pair));
-    await page.click(UP_ROW);
+    await page.click(P.up);
     await press(page, 'Control+ArrowDown', 'Control+ArrowDown', 'Enter');
     await settle(page, 300);
-    check('with nothing selected it sends nothing', [(await localNow(page)), (await batches(app)).length], [['a.txt', []], 2]);
+    check('with nothing selected it sends nothing', [(await listNow(page, P)), (await batches(app)).length], [['a.txt', []], 2]);
 
     // The selected file goes while the user looks at it: the next is no choice.
-    await page.click(localRow('b.txt'));
-    await page.evaluate(() => { window.__fs.local['/home/me'] = window.__fs.local['/home/me'].filter((e) => e.name !== 'b.txt'); return refreshLocalPane('t1'); });
+    await page.click(P.row('b.txt'));
+    await relist(page, P, '/home/me', { without: ['b.txt'] });
+    await P.refresh(page);
     await press(page, 'Enter');
     await settle(page, 300);
-    check('nor the file a refresh put in the place of the selected one', [(await localNow(page)), (await batches(app)).length], [['c.txt', []], 2]);
+    check('nor the file a refresh put in the place of the selected one', [(await listNow(page, P)), (await batches(app)).length], [['c.txt', []], 2]);
 
-    await page.click(localRow('docs'));
+    await page.click(P.row('docs'));
     await press(page, 'Enter');
     await settle(page);
-    check('one folder alone opens', [await tabField(page, 'localPath'), (await batches(app)).length], ['/home/me/docs', 2]);
+    check('one folder alone opens', [await P.folder(page), (await batches(app)).length], ['/home/me/docs', 2]);
     check('no page errors', app.errors, []);
   });
 
   await withFiles(browser, server, spec, 'the file-exists question of a batch', async (app) => {
     const { page } = app;
-    await openLocalList(page);
-    await page.click(localRow('b.txt'));
+    await openList(page, P);
+    await page.click(P.row('b.txt'));
     await press(page, 'Shift+ArrowDown', 'Shift+ArrowDown', 'Enter');
-    yes('a file that exists on the server asks', await waitVisible(page, '#conflictModal'));
+    yes('a file that exists on the other side asks', await waitVisible(page, '#conflictModal'));
     check('about that one', await page.locator('.conflict-item').count(), 1);
     check('with nothing sent yet', await batches(app), []);
     await press(page, 'Escape');
     await settle(page, 200);
-    check('Escape sends none of the batch, and the list has the focus again', [await batches(app), (await localAt(page)).focus], [[], true]);
+    check('Escape sends none of the batch, and the list has the focus again', [await batches(app), (await listAt(page, P)).focus], [[], true]);
     await press(page, 'Enter');
     await waitVisible(page, '#conflictModal');
     await page.check('#conflict-0-overwrite');
     await page.click('#conflictApplyBtn');
     await settle(page, 300);
-    check('an answer sends all three, each with its rule', (await queueAdds(app)).map((a) => a.items.map((i) => [i.remote, i.onExists])),
-      [[['/home/u/b.txt', 'ask'], ['/home/u/c.txt', 'overwrite'], ['/home/u/d.txt', 'ask']]]);
+    check('an answer sends all three, each with its rule', [await batches(app), (await queueAdds(app)).map((a) => a.items.map((i) => i.onExists))],
+      [[['b.txt', 'c.txt', 'd.txt'].map(pair)], [['ask', 'overwrite', 'ask']]]);
     check('no page errors', app.errors, []);
   });
 
   await withFiles(browser, server, spec, 'a double-click sends the selection', async (app) => {
     const { page } = app;
-    await openLocalList(page);
+    await openList(page, P);
     await pick(page, 'a.txt', 'docs', 'd.txt');
-    await page.dblclick(localRow('docs'));
+    await page.dblclick(P.row('docs'));
     await settle(page, 300);
     check('on a row of the selection: all of it, as one batch, the folder too', (await batches(app)).map((b) => b.sort()), [['a.txt', 'd.txt', 'docs'].map(pair)]);
-    check('which stays selected', [await tabField(page, 'localPath'), (await localAt(page)).selected], ['/home/me', ['a.txt', 'd.txt', 'docs']]);
-    await page.dblclick(localRow('e.txt'));
+    check('which stays selected', [await P.folder(page), (await listAt(page, P)).selected], ['/home/me', ['a.txt', 'd.txt', 'docs']]);
+    await page.dblclick(P.row('e.txt'));
     await settle(page, 300);
-    check('on any other row: that row alone', [(await batches(app)).slice(1), (await localAt(page)).selected], [[[pair('e.txt')]], ['e.txt']]);
+    check('on any other row: that row alone', [(await batches(app)).slice(1), (await listAt(page, P)).selected], [[[pair('e.txt')]], ['e.txt']]);
     await pick(page, 'a.txt', 'b.txt');
     await page.waitForTimeout(700); // past any double-click
-    await page.click(localRow('b.txt'));
-    check('a single click on a selected row still leaves it alone selected', (await localAt(page)).selected, ['b.txt']);
+    await page.click(P.row('b.txt'));
+    check('a single click on a selected row still leaves it alone selected', (await listAt(page, P)).selected, ['b.txt']);
     await page.waitForTimeout(700); // past any double-click
-    await page.dblclick(localRow('b.txt'));
+    await page.dblclick(P.row('b.txt'));
     await settle(page, 300);
     check('and a later double-click there sends only that', (await batches(app)).slice(2), [[pair('b.txt')]]);
-    await page.dblclick(localRow('docs'));
+    await page.dblclick(P.row('docs'));
     await settle(page);
-    check('a folder alone opens', [await tabField(page, 'localPath'), (await batches(app)).length], ['/home/me/docs', 3]);
+    check('a folder alone opens', [await P.folder(page), (await batches(app)).length], ['/home/me/docs', 3]);
     check('no page errors', app.errors, []);
   });
 
   await withFiles(browser, server, spec, 'a double-click on a row that is half in view', async (app) => {
     const { page } = app;
-    await openLocalList(page);
-    await scrollList(page, 'local', 40);
+    await openList(page, P);
+    await scrollList(page, P.side, 40);
     const half = await page.evaluate((s) => {
       const wrap = document.querySelector(s);
       const box = wrap.getBoundingClientRect();
@@ -6142,48 +6334,45 @@ async function scenarioLocalSend(browser, server) {
       wrap.scrollTop += r.top - (floor - r.height / 3);
       const row = rowAt();
       return { name: row.dataset.name, x: box.left + 60, y: floor - 5, shows: floor - row.getBoundingClientRect().top };
-    }, LOCAL_LIST);
+    }, P.list);
     yes('the last row is cut off by the edge of the list', half.shows > 6 && half.shows < 20, JSON.stringify(half));
     await page.mouse.dblclick(half.x, half.y);
     await settle(page, 300);
-    check('the click brings all of it into view', await localNow(page), [half.name, [half.name]]);
+    check('the click brings all of it into view', await listNow(page, P), [half.name, [half.name]]);
     check('and the double-click is about it, not about the row that came under the pointer', await batches(app), [[pair(half.name)]]);
     check('no page errors', app.errors, []);
   });
 }
 
 /// Two quick clicks of which the first was not on the row, or the row moved.
-async function scenarioLocalClickPairs(browser, server) {
-  const spec = {
-    remote: { '/home/u': ['x.txt'] },
-    local: { '/home/me': ['docs/', 'a.txt', ...MANY(12)], '/home/me/docs': ['a.txt', ...MANY(12)], '/home': ['me/'] },
-  };
-  const done = async (app) => [await tabField(app.page, 'localPath'), (await queueAdds(app)).map((a) => a.items.map((i) => i.local))];
+async function scenarioListClickPairs(browser, server, P) {
+  const spec = specFor(P, { '/home/me': ['docs/', 'a.txt', ...MANY(12)], '/home/me/docs': ['a.txt', ...MANY(12)], '/home': ['me/'] });
+  const done = async (app) => [await P.folder(app.page), await P.sent(app)];
   const NOTHING = ['/home/me', []];
   /// Longer than any double-click takes, so the next click begins a new pair.
   const pause = (page) => page.waitForTimeout(700);
 
   await withFiles(browser, server, spec, 'a double-click that is not on a row', async (app) => {
     const { page } = app;
-    await openLocalList(page);
-    for (const [what, row] of [['a file', localRow('a.txt')], ['a folder', localRow('docs')], ['".."', UP_ROW]]) {
+    await openList(page, P);
+    for (const [what, row] of [['a file', P.row('a.txt')], ['a folder', P.row('docs')], ['".."', P.up]]) {
       await page.click(row);
       await pause(page);
-      await page.dblclick(localHead('size'));
+      await page.dblclick(P.head('size'));
       await settle(page, 250);
       check(`on a header, after a click on ${what}: it only sorts`, await done(app), NOTHING);
       await pause(page);
     }
-    await page.click(localRow('a.txt'));
+    await page.click(P.row('a.txt'));
     await press(page, 'Control+A');
     await pause(page);
-    await page.dblclick(localHead('name'));
+    await page.dblclick(P.head('name'));
     await settle(page, 250);
-    check('also with everything selected', [await done(app), (await localAt(page)).selected.length], [NOTHING, 14]);
+    check('also with everything selected', [await done(app), (await listAt(page, P)).selected.length], [NOTHING, 14]);
 
     // The first click closes what lay over the list, the second one hits a row.
     const under = (at) => page.evaluate(({ x, y }) => { const tr = document.elementFromPoint(x, y).closest('tr'); return tr && tr.dataset.name; }, at);
-    await page.click(localRow('a.txt'));
+    await page.click(P.row('a.txt'));
     await pause(page);
     await press(page, 'Delete');
     await waitVisible(page, '#deleteModal');
@@ -6192,15 +6381,16 @@ async function scenarioLocalClickPairs(browser, server) {
     await page.evaluate(({ s, at }) => {
       const wrap = document.querySelector(s);
       Object.assign(wrap.style, { position: 'fixed', left: at.x - 200 + 'px', top: at.y - 160 + 'px', width: '400px', height: '320px', background: '#000', zIndex: 1 });
-    }, { s: LOCAL_LIST, at: cancel });
+    }, { s: P.list, at: cancel });
     await page.mouse.dblclick(cancel.x, cancel.y);
     await settle(page, 250);
     yes('(set-up) a row is under the Cancel button', !!(await under(cancel)));
     check('on Cancel of a question: nothing is sent or opened', [await done(app), await app.openIds()], [NOTHING, []]);
+    await page.evaluate((l) => { document.querySelector(l).style.cssText = ''; }, P.list);
     await pause(page);
-    await page.click(localRow('file-02.txt'));
+    await page.click(P.row('a.txt'));
     await pause(page);
-    await page.click(localRow('file-02.txt'), { button: 'right' });
+    await page.click(P.row('a.txt'), { button: 'right' });
     const item = await page.evaluate(() => {
       const r = [...document.querySelectorAll('#keyConnectMenu .ctx-item')].find((b) => b.textContent.trim() === 'Copy path').getBoundingClientRect();
       return { x: r.left + 20, y: r.top + r.height / 2 };
@@ -6210,34 +6400,814 @@ async function scenarioLocalClickPairs(browser, server) {
     yes('(set-up) a row is under the menu', !!(await under(item)));
     check('on a menu item: nothing is sent or opened', await done(app), NOTHING);
     await pause(page);
-    await page.dblclick(localRow('a.txt'));
+    await page.dblclick(P.row('a.txt'));
     await settle(page, 250);
     check('a real one works after all that', await done(app), ['/home/me', [['/home/me/a.txt']]]);
     check('no page errors', app.errors, []);
   });
 
   // Between the two clicks a listing arrives.
-  const between = async (page, name, change) => {
-    const at = await centre(page, localRow(name));
+  const between = async (page, name, meanwhile) => {
+    const at = await centre(page, P.row(name));
     await page.mouse.click(at.x, at.y);
-    await change();
+    await meanwhile();
     await page.mouse.move(at.x, at.y);
     await page.mouse.down({ clickCount: 2 });
     await page.mouse.up({ clickCount: 2 });
     await settle(page, 250);
   };
-  const relist = (page, next) => page.evaluate((names) => { window.__fs.local['/home/me'] = names.map(window.__fs.entry); return refreshLocalPane('t1'); }, next);
+  const change = async (page, how) => { await relist(page, P, '/home/me', how); await P.refresh(page); };
   await withFiles(browser, server, spec, 'a listing that arrives within a double-click', async (app) => {
     const { page } = app;
-    await openLocalList(page);
-    await between(page, 'file-03.txt', () => relist(page, ['docs/', 'a.txt', 'aaa.txt', ...MANY(12)]));
-    check('a file more above it: the file clicked first is sent', [await done(app), await localNow(page)], [['/home/me', [['/home/me/file-03.txt']]], ['file-03.txt', ['file-03.txt']]]);
+    await openList(page, P);
+    await between(page, 'file-03.txt', () => change(page, { add: ['aaa.txt'] }));
+    check('a file more above it: the file clicked first is sent', [await done(app), await listNow(page, P)], [['/home/me', [['/home/me/file-03.txt']]], ['file-03.txt', ['file-03.txt']]]);
     await pause(page);
-    await between(page, 'file-04.txt', () => relist(page, ['docs/', 'a.txt', ...MANY(12).filter((n) => n !== 'file-04.txt')]));
+    await between(page, 'file-04.txt', () => change(page, { without: ['file-04.txt', 'aaa.txt'] }));
     check('the file is gone: nothing is sent in its place', (await done(app))[1].length, 1);
     await pause(page);
-    await between(page, 'a.txt', () => page.evaluate(() => sftpLocalNavigate('t1', '/home/me/docs')));
+    await between(page, 'a.txt', () => P.go(page, '/home/me/docs'));
     check('another folder with a file of that name: nor there', [(await done(app))[0], (await done(app))[1].length], ['/home/me/docs', 1]);
+    check('no page errors', app.errors, []);
+  });
+}
+
+/// A slow folder arrives under the open menu of the local list, with a file of
+/// the same name.
+async function scenarioLocalMenuStale(browser, server) {
+  await withFiles(browser, server, specFor(LOCAL, KEYS_TREE), 'a menu over a local folder that was replaced', async (app) => {
+    const { page } = app;
+    await openList(page, LOCAL);
+    await page.evaluate(() => { window.__fs.local['/home/me/docs'].push(window.__fs.entry('file-03.txt')); });
+    for (const item of ['Upload', 'Rename...', 'Delete']) {
+      await page.evaluate(() => sftpLocalNavigate('t1', '/home/me'));
+      await holdPath(page, '/home/me/docs');
+      await page.click(localRow('docs'));
+      await press(page, 'Enter');
+      await page.click(localRow('file-03.txt'));
+      await press(page, 'Shift+F10');
+      await letPath(page, '/home/me/docs');
+      await settle(page);
+      await clickMenuItem(page, item);
+      await settle(page, 200);
+      check(`"${item}" does nothing to it`, [await LOCAL.folder(page), await app.openIds(), await queueAdds(app)], ['/home/me/docs', [], []]);
+      yes('and says why', (await toasts(page)).pop().includes('shows another folder now'), JSON.stringify(await toasts(page)));
+    }
+    check('no page errors', app.errors, []);
+  });
+}
+
+/// A click beside the rows, and a drop on "..".
+async function scenarioListEdges(browser, server, P) {
+  const O = PANES.find((o) => o !== P);
+  const spec = specFor(P, { '/home/me': ['docs/', 'a.txt', 'b.txt'], '/home/me/docs': [], '/home': ['me/'] }, { [P.otherHome]: ['o.txt'], '/home': ['me/', 'u/'] });
+  await withFiles(browser, server, spec, 'a click on the empty area', async (app) => {
+    const { page } = app;
+    await openList(page, P);
+    await page.click(P.row('a.txt'));
+    await page.click(P.row('b.txt'), { modifiers: ['Control'] });
+    await page.click(O.row('o.txt'));
+    const under = await page.evaluate((s) => {
+      const wrap = document.querySelector(s);
+      const last = wrap.querySelector('tbody tr:last-child').getBoundingClientRect();
+      const at = { x: last.left + 60, y: (last.bottom + wrap.getBoundingClientRect().bottom) / 2 };
+      return Object.assign(at, { empty: document.elementFromPoint(at.x, at.y) === wrap });
+    }, P.list);
+    yes('(set-up) there is some under the rows', under.empty, JSON.stringify(under));
+    await page.mouse.click(under.x, under.y);
+    check('clears the selection', [(await listAt(page, P)).selected, await page.locator(P.tbody + ' tr.selected').count()], [[], 0]);
+    yes('and the count of it', P.counts(3).test(await statusOf(page)), await statusOf(page));
+    check('on this side only, and the list has the focus', [await O.selected(page), (await listAt(page, P)).focus], [['o.txt'], true]);
+    await page.mouse.dblclick(under.x, under.y);
+    await settle(page, 200);
+    check('a double-click there opens and sends nothing', [await P.folder(page), await queueAdds(app)], ['/home/me', []]);
+    check('no page errors', app.errors, []);
+  });
+
+  await withFiles(browser, server, spec, 'a drop on ".."', async (app) => {
+    const { page } = app;
+    await emulateWindowsDragDrop(page);
+    await openList(page, P);
+    const seen = await mouseDrag(page, O.row('o.txt'), P.up, { during: (at) => dragView(page, at) });
+    await settle(page, 300);
+    check('it is one on the list: the pane is lit, no row', seen && [seen.rows, seen.panes], [[], [P.side]]);
+    check('and the file goes to the folder shown', await O.pairs(app), [[[`${P.otherHome}/o.txt`, '/home/me/o.txt']]]);
+    await mouseDrag(page, P.row('a.txt'), P.up);
+    await settle(page, 250);
+    check('from its own list it goes nowhere', [(await queueAdds(app)).length, await app.count('sftp_rename'), await app.openIds()], [1, 0, []]);
+    if (P === REMOTE) {
+      const at = await centre(page, P.up);
+      await page.evaluate((p) => { window.__dragDrop({ payload: { type: 'drop', paths: ['/tmp/os.txt'], position: p } }); }, at);
+      await settle(page, 250);
+      check('one from the system is uploaded to the folder shown', (await queueAdds(app)).pop().items.map((i) => i.remote), ['/home/me/os.txt']);
+    }
+    check('no page errors', app.errors, []);
+  });
+}
+
+/// What a menu, a question or a prompt of the remote list is about does not
+/// change when a slow listing puts another folder under it.
+async function scenarioRemoteStays(browser, server) {
+  // In docs the same names are other things: the file is a folder.
+  const spec = {
+    remote: { '/home/u': ['docs/', 'dir/', 'same.txt', 'z.txt'], '/home/u/docs': ['dir/', 'same.txt/', 'z.txt'], '/home/u/docs/same.txt': [], '/home': ['u/'], '/srv': [] },
+    local: { '/home/me': [] }, modes: { '/home/u/same.txt': 0o100644, '/home/u/docs/same.txt': 0o40755 },
+  };
+  const HERE = '/home/u/same.txt';
+  /// Open docs, slowly; run `begin` in the folder shown until then; docs arrives.
+  const under = async (page, begin) => {
+    await page.evaluate(() => { state.sessions.get('t1')._dirCache?.clear(); return refreshSftpPanel('t1', { path: '/home/u' }); });
+    await holdPath(page, '/home/u/docs');
+    await page.dblclick(remoteRow('docs'));
+    await begin();
+    await letPath(page, '/home/u/docs');
+    await settle(page);
+  };
+  const menuOn = (page, name) => under(page, () => page.click(remoteRow(name), { button: 'right' }));
+  const folderMenu = (page) => under(page, () => page.click('#sftpTbody-t1 tr.sftp-up', { button: 'right' }));
+  const last = async (app, cmd) => ((await app.calls(cmd)).pop() || {}).args;
+
+  await withFiles(browser, server, spec, 'a menu over a remote folder that was replaced', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    await openDual(page);
+    await page.evaluate(() => {
+      window.__copied = [];
+      navigator.clipboard.writeText = async (t) => { window.__copied.push(t); };
+      window.__replies.system_pick_save_path = { canceled: false, path: '/home/me/saved.txt' };
+      window.__replies.system_pick_files = { canceled: false, paths: ['/home/me/up.txt'] };
+      window.__replies.sftp_download = { ok: true };
+      window.__replies.sftp_dir_size = { bytes: 2048, files: 1, dirs: 0 };
+    });
+    const pick = async (item) => { yes(`(set-up) the menu has "${item}"`, await clickMenuItem(page, item)); await settle(page, 200); };
+
+    await menuOn(page, 'same.txt');
+    check('(set-up) the other folder is on screen, under the open menu', [await tabField(page, 'sftpPath'), (await menuItems(page) || [])[0]], ['/home/u/docs', 'Download']);
+    await pick('Download');
+    check('Download takes the file it was opened on', (await queueAdds(app)).map((a) => a.items.map((i) => i.remote)), [[HERE]]);
+    await menuOn(page, 'same.txt');
+    await pick('Download as...');
+    check('so does Download as...', (await last(app, 'sftp_download')).remote, HERE);
+    await menuOn(page, 'same.txt');
+    await pick('File permissions...');
+    check('File permissions... reads and sets its own', [(await last(app, 'sftp_get_permissions')).path, await page.inputValue('#chmodOctal')], [HERE, '644']);
+    await page.click('#chmodApplyBtn');
+    await settle(page);
+    check('of it alone', (await app.calls('sftp_chmod')).map((c) => c.args.path), [HERE]);
+    await menuOn(page, 'same.txt');
+    await pick('Rename...');
+    await page.fill('#promptInput', 'renamed.txt');
+    await press(page, 'Enter');
+    await settle(page);
+    check('Rename... renames it, in its folder', (await app.calls('sftp_rename')).map((c) => [c.args.from, c.args.to]), [[HERE, '/home/u/renamed.txt']]);
+    await menuOn(page, 'same.txt');
+    await pick('Move to...');
+    check('Move to... begins at its folder', await page.inputValue('#promptInput'), '/home/u');
+    await page.fill('#promptInput', '/srv');
+    await press(page, 'Enter');
+    await settle(page);
+    check('and moves it', (await app.calls('sftp_rename')).slice(1).map((c) => [c.args.from, c.args.to]), [[HERE, '/srv/same.txt']]);
+    await menuOn(page, 'same.txt');
+    await pick('Delete');
+    check('Delete asks about it, as the file it is', plain(await page.textContent('#deleteMessage')), 'Are you sure you want to delete "same.txt"?');
+    await page.click('#deleteYesBtn');
+    await settle(page, 200);
+    check('and deletes just that', await REMOTE.removed(app), [[HERE, false]]);
+    await menuOn(page, 'same.txt');
+    await pick('Copy path');
+    check('Copy path copies its path', await page.evaluate(() => window.__copied), [HERE]);
+    await menuOn(page, 'dir');
+    await pick('Calculate size');
+    check('Calculate size sizes its folder', (await last(app, 'sftp_dir_size')).path, '/home/u/dir');
+    check('and writes nothing next to the other one of that name', await page.textContent(remoteRow('dir') + ' td:nth-child(2)'), '-');
+    await menuOn(page, 'same.txt');
+    await pick('Select all');
+    check('Select all selects nothing in the other folder', await tabField(page, 'sftpSelected'), []);
+
+    await folderMenu(page);
+    await pick('New folder...');
+    check('New folder... names the folder it was asked for in', plain(await page.textContent('#promptMessage')), 'Create a folder in /home/u:');
+    await page.fill('#promptInput', 'made');
+    await press(page, 'Enter');
+    await settle(page);
+    check('and makes it there', await REMOTE.made(app), ['/home/u/made']);
+    await folderMenu(page);
+    await pick('New file...');
+    await page.fill('#promptInput', 'made.txt');
+    await press(page, 'Enter');
+    await settle(page);
+    check('New file... too', (await last(app, 'sftp_touch')).path, '/home/u/made.txt');
+    await folderMenu(page);
+    await pick('Upload...');
+    await settle(page);
+    check('and Upload...', (await queueAdds(app)).pop().items.map((i) => i.remote), ['/home/u/up.txt']);
+    check('no page errors', app.errors, []);
+  });
+
+  await withFiles(browser, server, spec, 'a question over a remote folder that was replaced', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    for (const [title, names, want] of [['one file', ['same.txt'], [[HERE, false]]],
+      ['a selection', ['same.txt', 'dir'], [[HERE, false], ['/home/u/dir', true]]]]) {
+      const from = (await REMOTE.removed(app)).length;
+      await under(page, async () => {
+        for (const n of names) await page.click(remoteRow(n), n === names[0] ? {} : { modifiers: ['Control'] });
+        await press(page, 'Delete');
+        await waitVisible(page, '#deleteModal');
+      });
+      check('(set-up) another folder is under the question', [await tabField(page, 'sftpPath'), await app.openIds()], ['/home/u/docs', ['deleteModal']]);
+      await page.click('#deleteYesBtn');
+      await settle(page, 200);
+      check(`Yes deletes ${title} it was asked about, each as what it was`, (await REMOTE.removed(app)).slice(from).sort(), want.sort());
+    }
+    check('no page errors', app.errors, []);
+  });
+
+  await withFiles(browser, server, spec, 'Calculate size and a listing that arrives meanwhile', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    const cell = () => page.textContent(remoteRow('dir') + ' td:nth-child(2)');
+    await page.evaluate(() => { window.__replies.sftp_dir_size = () => new Promise((r) => { window.__sized = () => r({ bytes: 2048, files: 1, dirs: 0 }); }); });
+    await page.click(remoteRow('dir'), { button: 'right' });
+    await clickMenuItem(page, 'Calculate size');
+    yes('it says that it is being worked out', await page.locator(remoteRow('dir') + ' .sftp-spinner').isVisible());
+    await press(page, 'F5');
+    await settle(page);
+    await page.evaluate(() => window.__sized());
+    await settle(page);
+    check('the size shows, though the folder was listed again', await cell(), '2.0 KB');
+    await page.click(REMOTE.head('name'));
+    check('and stays when the rows are drawn again', await cell(), '2.0 KB');
+    check('no page errors', app.errors, []);
+  });
+
+  // The new name was in the list, but not where the menu, the status line and
+  // the selection look a name up.
+  for (const [title, trouble] of [
+    ['never answers', () => { window.__fs.holds['/home/u'] = { promise: new Promise(() => {}) }; }],
+    ['fails', () => { window.__fs.errors['/home/u'] = 'List failed: Timeout'; }],
+  ]) {
+    await withFiles(browser, server, spec, `a rename, and a listing after it that ${title}`, async (app) => {
+      const { page } = app;
+      await openFilesTab(page);
+      await page.click(remoteRow('same.txt'));
+      await page.evaluate(trouble);
+      await press(page, 'F2');
+      await waitVisible(page, '#promptModal');
+      await page.fill('#promptInput', 'zz.txt');
+      await press(page, 'Enter');
+      await settle(page, 200);
+      const list = async () => [await rowNames(page), await listNow(page, REMOTE), REMOTE.counts(4, 1).test(await statusOf(page)) && /10 B/.test(await statusOf(page))];
+      check('the list has the new name in its place, still selected and counted', await list(), [['dir', 'docs', 'z.txt', 'zz.txt'], ['zz.txt', ['zz.txt']], true]);
+      await page.click(remoteRow('zz.txt'), { button: 'right' });
+      check('and its menu', [(await menuItems(page) || [])[0], await page.getAttribute('#keyConnectMenu', 'aria-label')], ['Download', 'File zz.txt']);
+      await press(page, 'Escape');
+      await page.click(REMOTE.head('name'));
+      check('also when the rows are drawn again', await list(), [['zz.txt', 'z.txt', 'docs', 'dir'], ['zz.txt', ['zz.txt']], true]);
+      check('no page errors', app.errors, []);
+    });
+  }
+
+  // The rows of a session that ended are not those of the next one's folder.
+  await withFiles(browser, server, spec, 'a session that is opened again in another folder', async (app) => {
+    const { page } = app;
+    await openFilesTab(page, { tab: { sftpPath: '/home/u/docs' } });
+    await page.click(remoteRow('same.txt'));
+    await page.keyboard.type('sa');
+    await page.evaluate(() => { window.onSessionClosed('t1'); });
+    await holdPath(page, '/home/u');
+    await page.evaluate(() => {
+      Object.assign(state.sessions.get('t1'), { sessionId: 'sess-t1-2', ended: false, sftpReady: true, mode: 'sftp', sftpPath: '/home/u' });
+      activateSessionSurface('t1');
+      refreshSftpPanel('t1');
+    });
+    await settle(page);
+    check('until that is listed no file is shown or selected', [await rowNames(page), await tabField(page, 'sftpSelected')], [[], []]);
+    check('and it is not called empty, nor filtered', [/empty/.test(await page.textContent('#sftpTbody-t1')), await page.isVisible('#sftpQuickFind-t1')], [false, false]);
+    await page.focus(REMOTE.list);
+    await press(page, 'Control+A', 'Delete', 'F2');
+    check('so no key can reach one', [await app.openIds(), await queueAdds(app)], [[], []]);
+    await letPath(page, '/home/u');
+    await settle(page);
+    check('then its own files are', await rowNames(page), ['dir', 'docs', 'same.txt', 'z.txt']);
+    check('no page errors', app.errors, []);
+  });
+}
+
+/// Typing filters the remote list; the keys go on working on what is shown.
+async function scenarioFilterKeys(browser, server) {
+  const L = (name) => ({ name, isDir: false, isLink: true, size: 7, modifiedMs: 1700000000000, permissions: 0o120777, uid: 0, gid: 0 });
+  const spec = {
+    remote: { '/home/me': ['alpha/', 'beta/', 'alphabet.txt', 'my file.txt', L('link-in'), ...MANY(60)], '/home/me/alpha': ['in-alpha.txt'], '/home/me/link-in': ['in-link.txt'], '/home': ['me/'] },
+    local: HOME_ONLY,
+  };
+  const now = (page) => listNow(page, REMOTE);
+  const filterOf = (page) => page.evaluate(() => { const b = document.getElementById('sftpQuickFind-t1'); return b.hidden ? '' : b.textContent; });
+  const maximized = (page) => page.evaluate(() => document.getElementById('app').classList.contains('term-max'));
+
+  await withFiles(browser, server, spec, 'typing in the remote list', async (app) => {
+    const { page } = app;
+    await openList(page, REMOTE);
+    await press(page, 'End');
+    await page.keyboard.type('alp');
+    check('the rows are narrowed, and ".." stays', [await listRows(page, REMOTE), await filterOf(page)], [['..', 'alpha', 'alphabet.txt'], 'Filter: "alp" - 2 of 65']);
+    check('the keyboard is on the first match, which is not selected', await now(page), ['alpha', []]);
+    await press(page, 'ArrowDown');
+    check('the arrow keys move and select among the rows shown', await now(page), ['alphabet.txt', ['alphabet.txt']]);
+    await press(page, 'ArrowDown');
+    check('and stop at the last of them', await now(page), ['alphabet.txt', ['alphabet.txt']]);
+    await press(page, 'Home');
+    check('Home is ".."', await now(page), ['..', []]);
+    await page.keyboard.type('hab');
+    check('the next characters narrow it on', [await listRows(page, REMOTE), await now(page)], [['..', 'alphabet.txt'], ['alphabet.txt', []]]);
+    await press(page, 'Enter');
+    await settle(page, 250);
+    check('Enter sends no file that typing found', await queueAdds(app), []);
+    await press(page, 'Backspace');
+    check('Backspace takes the last character off', [await filterOf(page), await now(page)], ['Filter: "alpha" - 2 of 65', ['alpha', []]]);
+    await press(page, 'Enter');
+    await settle(page);
+    check('Enter opens a folder that typing found, without the filter', [await tabField(page, 'sftpPath'), await listRows(page, REMOTE), await filterOf(page)],
+      ['/home/me/alpha', ['..', 'in-alpha.txt'], '']);
+    await press(page, 'Backspace');
+    await settle(page);
+    check('with no filter Backspace goes up', [await tabField(page, 'sftpPath'), await now(page)], ['/home/me', ['alpha', []]]);
+    await page.evaluate(() => { window.__replies.sftp_resolve_link = { ok: true, isDir: true, broken: false }; });
+    await page.keyboard.type('link');
+    await press(page, 'Enter');
+    await settle(page);
+    check('and it opens a link to a folder', await tabField(page, 'sftpPath'), '/home/me/link-in');
+    await press(page, 'Backspace');
+    await settle(page);
+
+    await page.keyboard.type('my f');
+    check('a space is a character like others', await listRows(page, REMOTE), ['..', 'my file.txt']);
+    await press(page, 'Escape');
+    await page.keyboard.type('file-5');
+    await press(page, 'ArrowDown', 'Shift+End');
+    check('Shift+End selects to the last row shown', await now(page), ['file-59.txt', fileNo(51, 59)]);
+    await press(page, 'Control+A');
+    check('Ctrl+A selects what is shown', (await now(page))[1], fileNo(50, 59));
+    await press(page, 'Delete');
+    await waitVisible(page, '#deleteModal');
+    yes('and Delete asks about that', /these 10 items/.test(await page.textContent('#deleteMessage')), await page.textContent('#deleteMessage'));
+    await press(page, 'Escape');
+    await settle(page);
+    check('Escape there leaves the filter alone', await filterOf(page), 'Filter: "file-5" - 10 of 65');
+    await press(page, 'Enter');
+    await settle(page, 400);
+    check('Enter sends the ten that are selected', (await REMOTE.sent(app)).map((b) => b.length), [10]);
+    check('no page errors', app.errors, []);
+  });
+
+  await withFiles(browser, server, spec, 'the end of a type filter', async (app) => {
+    const { page } = app;
+    await openList(page, REMOTE);
+    await page.evaluate(() => toggleTermMax());
+    await page.focus(REMOTE.list);
+    await page.keyboard.type('file-4');
+    await press(page, 'End');
+    await page.keyboard.down('Escape');
+    for (let i = 0; i < 4; i++) await page.keyboard.down('Escape'); // the key repeats
+    await page.keyboard.up('Escape');
+    check('Escape takes it off, and does nothing else', [await filterOf(page), (await REMOTE.names(page)).length, await maximized(page)], ['', 65, true]);
+    check('the keyboard stays on the row it was on, in view', await now(page), ['file-49.txt', ['file-49.txt']]);
+    await press(page, 'Escape');
+    check('the next Escape is the page\'s', await maximized(page), false);
+
+    await page.keyboard.type('al');
+    await page.keyboard.down('Backspace');
+    for (let i = 0; i < 5; i++) await page.keyboard.down('Backspace');
+    await page.keyboard.up('Backspace');
+    await settle(page);
+    check('a held Backspace empties it and goes no further', [await filterOf(page), await tabField(page, 'sftpPath')], ['', '/home/me']);
+
+    await page.keyboard.type('zz');
+    check('with no match the keyboard is on no row', [await listRows(page, REMOTE), (await listAt(page, REMOTE)).on], [['..', '(empty)'], null]);
+    await press(page, 'Enter', 'Delete', 'F2', 'Control+A');
+    await settle(page);
+    check('so Enter does not go up either', [await tabField(page, 'sftpPath'), await app.openIds(), await tabField(page, 'sftpSelected')], ['/home/me', [], []]);
+    await press(page, 'F5');
+    await settle(page);
+    await press(page, 'Enter');
+    await settle(page);
+    check('nor after a refresh', await tabField(page, 'sftpPath'), '/home/me');
+    await press(page, 'Backspace');
+    check('Backspace brings back what matches', [await filterOf(page), await tabField(page, 'sftpPath')], ['Filter: "z" - 0 of 65', '/home/me']);
+    await press(page, 'Escape');
+    check('no page errors', app.errors, []);
+  });
+
+  // A selection from before that still matches. Enter sent it, though the
+  // keyboard was on another row, which typing had found.
+  const data = { remote: { '/home/me': ['data/', 'data.txt', 'my-data.txt', 'x.txt'], '/home/me/data': [], '/home': ['me/'] }, local: HOME_ONLY };
+  await withFiles(browser, server, data, 'typing with something selected', async (app) => {
+    const { page } = app;
+    await openList(page, REMOTE);
+    const enter = async () => { await press(page, 'Enter'); await settle(page, 250); return [await tabField(page, 'sftpPath'), await REMOTE.sent(app)]; };
+    const back = async () => { await REMOTE.go(page, '/home/me'); await page.focus(REMOTE.list); };
+    await page.click(remoteRow('data.txt'));
+    await page.keyboard.type('dat');
+    check('the selection is only narrowed, and the keyboard is on the first match', await now(page), ['data', ['data.txt']]);
+    check('Enter opens that folder and sends nothing', await enter(), ['/home/me/data', []]);
+    await back();
+    await press(page, 'End', 'ArrowUp', 'ArrowUp');
+    await page.keyboard.type('da');
+    check('(set-up) the same without the mouse', await now(page), ['data', ['data.txt']]);
+    await press(page, 'Escape');
+    check('Enter does so without the filter too, until the user moves', await enter(), ['/home/me/data', []]);
+    await back();
+    await page.click(remoteRow('my-data.txt'));
+    await page.keyboard.type('data.');
+    check('(set-up) a file is found while another is selected', await now(page), ['data.txt', ['my-data.txt']]);
+    check('Enter sends neither', await enter(), ['/home/me', []]);
+    await press(page, 'Control+ArrowDown', 'Control+ArrowUp');
+    check('once the user has moved, the selection counts, from any row', [await now(page), await enter()], [['data.txt', ['my-data.txt']], ['/home/me', [['/home/me/my-data.txt']]]]);
+    await press(page, 'Escape', 'Control+A');
+    await page.keyboard.type('data.');
+    check('so does one that the row found is part of', (await enter())[1].slice(1), [['/home/me/data.txt', '/home/me/my-data.txt']]);
+    check('no page errors', app.errors, []);
+  });
+
+  const odd = { remote: { '/home': ['me/'], '/home/me': ['.zz/', 'data/', 'x.txt'], '/home/me/data': [] }, local: HOME_ONLY };
+  for (const from of ['x.txt', '..']) {
+    await withFiles(browser, server, odd, `a filter without a match, typed on ${from}`, async (app) => {
+      const { page } = app;
+      await openList(page, REMOTE);
+      const start = async () => { await press(page, 'Escape', from === '..' ? 'Home' : 'End'); };
+      await start();
+      await page.keyboard.type('qqq');
+      await press(page, 'Backspace', 'Escape');
+      check('Escape brings the keyboard back to where it was', await now(page), [from, []]);
+      await start();
+      await page.keyboard.type('zz');
+      await page.click('#sftpPanel-t1 .sftp-toolbar button[title="Show/hide dotfiles"]');
+      await settle(page);
+      await page.focus(REMOTE.list);
+      check('a match that the Hidden switch brings has it', await now(page), ['.zz', []]);
+      await start();
+      await page.keyboard.type('qq');
+      await relist(page, REMOTE, '/home/me', { add: ['qq/'] });
+      await press(page, 'F5');
+      await settle(page);
+      check('so has one that a refresh brings', await now(page), ['qq', []]);
+      await relist(page, REMOTE, '/home/me', { without: ['qq'], add: ['qq2/'] });
+      await press(page, 'F5');
+      await settle(page);
+      check('and one that comes in its place', await now(page), ['qq2', []]);
+      await press(page, 'Enter');
+      await settle(page);
+      check('Enter does not go up', (await tabField(page, 'sftpPath')) === '/home', false);
+      check('no page errors', app.errors, []);
+    });
+  }
+
+  await withFiles(browser, server, { remote: { '/home/u': MANY(999) }, local: HOME_ONLY }, 'one wrong letter in a long folder', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    await page.focus(REMOTE.list);
+    await press(page, 'End');
+    const was = await scrollOf(page, 'remote');
+    await page.keyboard.type('q');
+    await press(page, 'Escape');
+    check('Escape is back at the same place', [await now(page), await scrollOf(page, 'remote')], [['file-998.txt', []], was]);
+    check('no page errors', app.errors, []);
+  });
+}
+
+/// Links on the server: with the folders, and looked up when one is opened.
+async function scenarioRemoteLinks(browser, server) {
+  const L = (name) => ({ name, isDir: false, isLink: true, size: 7, modifiedMs: 1700000000000, permissions: 0o120777, uid: 0, gid: 0 });
+  const spec = {
+    remote: {
+      '/home/me': ['docs/', 'beta/', L('current'), L('other'), L('conf'), L('gone'), 'a.txt', 'z.txt'], '/home/me/current': ['in-current.txt'], '/home/me/other': [],
+      '/home/me/docs': [L('gone')], '/home/me/beta': [], '/home': ['me/'],
+    },
+    local: { '/home/me': ['current/', 'docs/', 'beta/'], '/home/me/current': [], '/home/me/docs': [], '/home/me/beta': [], '/home': ['me/'] },
+  };
+  /// What sftp_resolve_link answers; a path in __linkHolds waits until let go.
+  const setUp = (page) => page.evaluate(() => {
+    window.__linkHolds = {};
+    window.__replies.sftp_resolve_link = async (a) => {
+      const hold = window.__linkHolds[a.path];
+      if (hold) await hold.promise;
+      const name = a.path.split('/').pop();
+      if (name === 'current' || name === 'other') return { ok: true, isDir: true, broken: false };
+      return name === 'conf' ? { ok: true, isDir: false, broken: false } : { ok: true, isDir: false, broken: true };
+    };
+  });
+  const holdLink = (page, name) => page.evaluate((p) => {
+    let release;
+    window.__linkHolds[p] = { promise: new Promise((r) => { release = r; }), release };
+    const cache = state.sessions.get('t1')._linkCache;
+    if (cache) cache.clear();
+  }, '/home/me/' + name);
+  const letLink = (page, name) => page.evaluate((p) => { window.__linkHolds[p].release(); delete window.__linkHolds[p]; }, '/home/me/' + name);
+  const enter = async (page, name) => { await page.click(remoteRow(name)); await press(page, 'Enter'); };
+  const paths = async (page) => [await tabField(page, 'sftpPath'), await tabField(page, 'localPath')];
+
+  await withFiles(browser, server, { remote: spec.remote, local: HOME_ONLY }, 'links in the remote list', async (app) => {
+    const { page } = app;
+    await openList(page, REMOTE);
+    await setUp(page);
+    check('they stand with the folders, marked', [await listRows(page, REMOTE), await page.locator('#sftpTbody-t1 .sftp-eicon.is-link').count()],
+      [['..', 'beta', 'conf', 'current', 'docs', 'gone', 'other', 'a.txt', 'z.txt'], 4]);
+    await page.click(REMOTE.head('name'));
+    check('also when the order is reversed', await listRows(page, REMOTE), ['..', 'z.txt', 'a.txt', 'other', 'gone', 'docs', 'current', 'conf', 'beta']);
+    await page.click(REMOTE.head('name'));
+    check('none is looked up to draw the list', await app.count('sftp_resolve_link'), 0);
+
+    await page.dblclick(remoteRow('current'));
+    await settle(page);
+    check('a double-click opens one to a folder', [await tabField(page, 'sftpPath'), await listRows(page, REMOTE)], ['/home/me/current', ['..', 'in-current.txt']]);
+    await press(page, 'Backspace');
+    await settle(page);
+    check('Backspace comes back to the link', [await tabField(page, 'sftpPath'), await listNow(page, REMOTE)], ['/home/me', ['current', []]]);
+    await press(page, 'Enter');
+    await settle(page);
+    check('Enter opens it, though it is not selected', await tabField(page, 'sftpPath'), '/home/me/current');
+    await press(page, 'Backspace');
+    await settle(page);
+
+    await enter(page, 'conf');
+    await settle(page, 250);
+    check('Enter downloads one to a file when it is selected', [await REMOTE.sent(app), await tabField(page, 'sftpPath')], [[['/home/me/conf']], '/home/me']);
+    await press(page, 'Control+Space', 'Enter');
+    await settle(page, 250);
+    check('and not when it is not', [await listNow(page, REMOTE), (await queueAdds(app)).length], [['conf', []], 1]);
+    yes('which is said', /conf.*leads to a file/.test((await toasts(page)).pop()), JSON.stringify(await toasts(page)));
+    await page.dblclick(remoteRow('conf'));
+    await settle(page, 250);
+    check('a double-click downloads it', (await REMOTE.sent(app)).slice(1), [['/home/me/conf']]);
+
+    await page.dblclick(remoteRow('gone'));
+    await settle(page, 250);
+    check('one that leads nowhere says so', plain((await toasts(page)).pop()), '"gone" is a broken symlink - its target doesn\'t exist.');
+    check('and is marked, and not sent', [await page.locator(remoteRow('gone') + ' .sftp-eicon.broken').count(), (await queueAdds(app)).length], [1, 2]);
+    await page.click(remoteRow('current'));
+    await page.click(remoteRow('docs'), { modifiers: ['Control'] });
+    await page.click(remoteRow('a.txt'), { modifiers: ['Control'] });
+    await press(page, 'Enter');
+    await settle(page, 250);
+    check('in a larger selection it goes along, and nothing is opened', [(await REMOTE.sent(app)).pop().sort(), await tabField(page, 'sftpPath')],
+      [['/home/me/a.txt', '/home/me/current', '/home/me/docs'], '/home/me']);
+    await page.click(remoteRow('current'), { button: 'right' });
+    check('its menu has no Open', (await menuItems(page)).filter((l) => l === 'Open'), []);
+    await press(page, 'Escape');
+    check('no page errors', app.errors, []);
+  });
+
+  await withFiles(browser, server, spec, 'a slow link in the remote list, and what is asked for after it', async (app) => {
+    const { page } = app;
+    await openList(page, REMOTE);
+    await setUp(page);
+    for (const sync of [false, true]) {
+      if (sync) await page.evaluate(() => sftpSyncToggle('t1'));
+      const on = sync ? ', with synchronized browsing' : '';
+      for (const [what, go, slow, end] of [
+        ['a folder', () => enter(page, 'beta'), '/home/me/beta', '/home/me/beta'],
+        ['the way up', () => press(page, 'Backspace'), '/home', '/home'],
+        ['a typed path', () => typePath(page, '/home/me/docs'), '/home/me/docs', '/home/me/docs'],
+      ]) {
+        await page.evaluate(() => { state.sessions.get('t1')._dirCache.clear(); return refreshSftpPanel('t1', { path: '/home/me', localPath: '/home/me' }); });
+        await settle(page);
+        await holdLink(page, 'current');
+        await holdPath(page, slow);
+        await enter(page, 'current');
+        await go();
+        await letLink(page, 'current');
+        await settle(page);
+        await letPath(page, slow);
+        await settle(page, 200);
+        check(`${what} is where it goes${on}`, await tabField(page, 'sftpPath'), end);
+      }
+    }
+    await page.evaluate(() => refreshSftpPanel('t1', { path: '/home/me', localPath: '/home/me' }));
+    await settle(page);
+    await page.evaluate(() => sftpSyncToggle('t1'));
+
+    await holdLink(page, 'current');
+    await enter(page, 'current');
+    await enter(page, 'other');
+    await letLink(page, 'current');
+    await settle(page, 200);
+    check('a second link is', await tabField(page, 'sftpPath'), '/home/me/other');
+    await press(page, 'Backspace');
+    await settle(page);
+    await holdLink(page, 'current');
+    await enter(page, 'current');
+    await press(page, 'F5');
+    await settle(page, 200);
+    await letLink(page, 'current');
+    await settle(page, 200);
+    check('a refresh meanwhile does not call it off', await tabField(page, 'sftpPath'), '/home/me/current');
+
+    // The other way round: the link is the later choice.
+    await press(page, 'Backspace');
+    await settle(page);
+    await page.evaluate(() => state.sessions.get('t1')._dirCache.clear());
+    await holdPath(page, '/home/me/docs');
+    await holdLink(page, 'current');
+    await enter(page, 'docs');
+    await enter(page, 'current');
+    await letPath(page, '/home/me/docs');
+    await settle(page);
+    await letLink(page, 'current');
+    await settle(page, 200);
+    check('a link chosen while a folder opens is where it ends', await tabField(page, 'sftpPath'), '/home/me/current');
+
+    // A file, or a broken link, in a folder that was left.
+    await press(page, 'Backspace');
+    await settle(page);
+    const sent = (await queueAdds(app)).length;
+    await holdLink(page, 'conf');
+    await enter(page, 'conf');
+    await REMOTE.go(page, '/home/me/docs');
+    await letLink(page, 'conf');
+    await settle(page, 300);
+    check('a file it leads to is downloaded from where it was', [(await REMOTE.sent(app)).slice(sent), await tabField(page, 'sftpPath')], [[['/home/me/conf']], '/home/me/docs']);
+    await REMOTE.go(page, '/home/me');
+    await holdLink(page, 'conf');
+    await enter(page, 'conf');
+    await LOCAL.go(page, '/home/me/docs');
+    await letLink(page, 'conf');
+    await settle(page, 300);
+    check('and to the folder shown on this computer then', [(await REMOTE.pairs(app)).slice(sent + 1), await tabField(page, 'localPath')], [[[['/home/me/conf', '/home/me/conf']]], '/home/me/docs']);
+    await LOCAL.go(page, '/home/me');
+    await holdLink(page, 'gone');
+    await enter(page, 'gone');
+    await REMOTE.go(page, '/home/me/docs');
+    await letLink(page, 'gone');
+    await settle(page, 200);
+    check('a broken one does not mark a link of the same name elsewhere', await page.locator(remoteRow('gone') + ' .sftp-eicon.broken').count(), 0);
+
+    await REMOTE.go(page, '/home/me');
+    await holdLink(page, 'current');
+    await enter(page, 'current');
+    const said = (await toasts(page)).length;
+    await page.evaluate(() => { window.__replies.sftp_resolve_link = async () => { throw 'Session closed.'; }; window.onSessionClosed('t1'); });
+    await letLink(page, 'current');
+    await settle(page, 200);
+    check('of a session that ended nothing is opened or said', [await tabField(page, 'sftpPath'), (await toasts(page)).slice(said)], ['/home/me', []]);
+    check('no page errors', app.errors, []);
+  });
+
+  await withFiles(browser, server, spec, 'a remote link and synchronized browsing', async (app) => {
+    const { page } = app;
+    await openList(page, REMOTE);
+    await setUp(page);
+    await page.evaluate(() => sftpSyncToggle('t1'));
+    await enter(page, 'current');
+    await settle(page, 250);
+    check('both sides enter it', await paths(page), ['/home/me/current', '/home/me/current']);
+    await press(page, 'Backspace');
+    await settle(page, 250);
+    check('and come back', [await paths(page), await listNow(page, REMOTE)], [['/home/me', '/home/me'], ['current', []]]);
+    // The folder on this computer is looked for first, which can take a while.
+    await page.evaluate(() => state.sessions.get('t1')._dirCache.clear());
+    await holdPath(page, '/home/me/docs');
+    await enter(page, 'docs');
+    await enter(page, 'beta');
+    await settle(page);
+    await letPath(page, '/home/me/docs');
+    await settle(page, 250);
+    check('a folder chosen after a slow one is where both sides go', await paths(page), ['/home/me/beta', '/home/me/beta']);
+    await press(page, 'Backspace');
+    await settle(page, 250);
+    await enter(page, 'other');
+    await settle(page, 250);
+    check('without such a folder on this computer only the remote side goes', await paths(page), ['/home/me/other', '/home/me']);
+    yes('and the pause is said', (await toasts(page)).some((t) => /sync paused/.test(t)), JSON.stringify(await toasts(page)));
+    check('no page errors', app.errors, []);
+  });
+}
+
+/// What sorting the remote list has over the local one.
+async function scenarioRemoteSort(browser, server) {
+  const F = (name, o) => Object.assign({ name, isDir: false, isLink: false, size: 1, modifiedMs: 1700000000000, permissions: 0o100644, uid: 1000, gid: 1000 }, o);
+  const spec = {
+    remote: { '/home/me': [F('b.txt', { permissions: 0o100600, uid: 0, gid: 5 }), F('a.txt', { permissions: 0o100755, uid: 0, gid: 3 }), F('c.txt', { permissions: null, uid: null, gid: null }),
+      F('d10', { isDir: true, size: 4096, permissions: 0o40700 }), F('d9', { isDir: true, size: 12288, permissions: 0o40700 }), F('lnk', { isLink: true, size: 0, permissions: 0o120777, uid: 33 })] },
+    local: HOME_ONLY,
+  };
+  await withFiles(browser, server, spec, 'the columns of the remote list', async (app) => {
+    const { page } = app;
+    await openList(page, REMOTE);
+    const by = async (key) => { await page.click(REMOTE.head(key)); return listRows(page, REMOTE); };
+    check('by permissions, one that is not known first', await by('permissions'), ['..', 'd9', 'd10', 'lnk', 'c.txt', 'b.txt', 'a.txt']);
+    check('by owner: the user, then the group', await by('owner'), ['..', 'lnk', 'd9', 'd10', 'c.txt', 'a.txt', 'b.txt']);
+    check('and reversed', await by('owner'), ['..', 'b.txt', 'a.txt', 'c.txt', 'd10', 'd9', 'lnk']);
+    check('by size, the folders by name: theirs is not shown', await by('size'), ['..', 'c.txt', 'b.txt', 'a.txt', 'lnk', 'd10', 'd9']);
+    check('the hidden columns are there to sort by when they come back', await page.evaluate((s) => {
+      const heads = () => [...document.querySelectorAll(s + ' th')].filter((th) => th.getClientRects().length).map((th) => th.dataset.sort);
+      const all = heads();
+      sftpToggleOwnerCols('t1');
+      const some = heads();
+      sftpToggleOwnerCols('t1');
+      return [all, some, heads().length];
+    }, REMOTE.list), [['name', 'size', 'modified', 'permissions', 'owner'], ['name', 'size', 'modified'], 5]);
+    check('no page errors', app.errors, []);
+  });
+
+  const deep = { remote: { '/': ['srv/', 'usr/'], '/srv': ['a/', 'b/'], '/srv/b': ['c/'], '/srv/b/c': ['x.txt'] }, local: HOME_ONLY };
+  await withFiles(browser, server, deep, 'up more than one folder at once', async (app) => {
+    const { page } = app;
+    await openList(page, REMOTE, '/srv/b/c');
+    const crumb = (name) => page.locator('#sftpCrumbs-t1 .sftp-crumb').getByText(name, { exact: true }).click();
+    await crumb('srv');
+    await settle(page);
+    check('by a crumb: on the folder on the way back', [await tabField(page, 'sftpPath'), await listNow(page, REMOTE)], ['/srv', ['b', []]]);
+    await REMOTE.go(page, '/srv/b/c');
+    await crumb('/');
+    await settle(page);
+    check('at the root as well, which has no ".."', [await listRows(page, REMOTE), await listNow(page, REMOTE)], [['srv', 'usr'], ['srv', []]]);
+    await REMOTE.go(page, '/srv/b');
+    await REMOTE.go(page, '/usr');
+    check('a folder that cannot be opened changes nothing', [await tabField(page, 'sftpPath'), await listNow(page, REMOTE)], ['/srv/b', ['..', []]]);
+    check('no page errors', app.errors, []);
+  });
+}
+
+/// F6 and F7: to the path boxes, and to the other list.
+async function scenarioPanelKeys(browser, server) {
+  const spec = { remote: { '/home/u': ['a.txt', 'b.txt'], '/home': ['u/'] }, local: { '/home/me': ['l1.txt'] } };
+  /// Where the focus is: a list, a path box, or something else.
+  const where = (page) => page.evaluate(({ l, r }) => {
+    const a = document.activeElement;
+    return a === document.querySelector(l) ? 'local list' : a === document.querySelector(r) ? 'remote list'
+      : { 'sftpPath-t1': 'remote path', 'sftpLocalPath-t1': 'local path' }[a.id] || a.id || a.localName;
+  }, { l: LOCAL.list, r: REMOTE.list });
+  const after = async (page, ...keys) => { const seen = []; for (const k of keys) { await press(page, k); seen.push(await where(page)); } return seen; };
+
+  await withFiles(browser, server, spec, 'F7 and F6 with both panes open', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    await openDual(page);
+    await page.click(remoteRow('b.txt'));
+    check('F7 goes to the other list, and back', await after(page, 'F7', 'F7', 'F7'), ['local list', 'remote list', 'local list']);
+    check('each keeps its row and selection', [await listNow(page, REMOTE), await listNow(page, LOCAL)], [['b.txt', ['b.txt']], ['..', []]]);
+    await page.focus('#sftpPanel-t1 .sftp-toolbar button');
+    check('from a button above them F7 goes to the remote one', await after(page, 'F7'), ['remote list']);
+    check('F6 goes to the path boxes in turn', await after(page, 'F6', 'F6', 'F6', 'F6'), ['remote path', 'local path', 'remote path', 'local path']);
+    check('the remote path is shown as crumbs again meanwhile', [await page.isVisible('#sftpCrumbs-t1'), await page.isVisible('#sftpPath-t1')], [true, false]);
+    await press(page, 'F6');
+    check('and to be edited when it is its turn, all of it selected', [await page.inputValue('#sftpPath-t1'), await allSelected(page, 'sftpPath-t1')], ['/home/u', true]);
+    check('F7 in a path box goes to the list of the other side', [await after(page, 'F7'), await after(page, 'F6', 'F6', 'F7')], [['local list'], ['remote path', 'local path', 'remote list']]);
+    await page.keyboard.down('F7');
+    for (let i = 0; i < 3; i++) await page.keyboard.down('F7');
+    await page.keyboard.up('F7');
+    check('a held F7 counts once', await where(page), 'local list');
+    check('with Ctrl, Alt or Shift they are other keys', await after(page, 'Control+F7', 'Alt+F7', 'Shift+F7', 'Control+F6', 'Shift+F6'), Array(5).fill('local list'));
+    check('no page errors', app.errors, []);
+  });
+
+  await withFiles(browser, server, spec, 'F7 and F6 with the remote list alone', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    check('F7 goes to it, and stays there', await after(page, 'F7', 'F7'), ['remote list', 'remote list']);
+    check('F6 goes to its path', await after(page, 'F6'), ['remote path']);
+    await page.keyboard.type('/half');
+    check('and leaves what is typed there', [await after(page, 'F6'), await page.inputValue('#sftpPath-t1')], [['remote path'], '/half']);
+    check('no page errors', app.errors, []);
+  });
+
+  await withFiles(browser, server, spec, 'where F6 and F7 do nothing', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    await openDual(page);
+    const still = async (title) => {
+      const was = await where(page);
+      check(title, await after(page, 'F7', 'F6'), [was, was]);
+    };
+    await page.click(remoteRow('a.txt'));
+    await page.evaluate(() => { window.__answer = confirmModal('Sure?', 'Something else is being asked', 'OK'); });
+    await focusIs(page, 'confirmCancelBtn');
+    await still('under a dialog');
+    await press(page, 'Escape');
+    await press(page, 'Shift+F10');
+    await still('under a menu');
+    yes('which stays open', (await menuItems(page)) !== null);
+    await press(page, 'Escape');
+    await page.evaluate(() => switchView('keys'));
+    await page.focus('#searchInput');
+    await still('in another view');
+    await page.evaluate(() => switchView('connect'));
+    await page.evaluate(() => {
+      state.sessions.get('t1').mode = 'split';
+      activateSessionSurface('t1');
+      const shell = document.createElement('textarea');
+      shell.id = 'shellStandIn';
+      document.getElementById('terminalBody').appendChild(shell);
+      shell.focus();
+    });
+    await still('from the terminal in Split');
+    await page.focus('#sftpPanel-t1 .sftp-toolbar button');
+    check('but from the rest of it they work', await after(page, 'F7', 'F6'), ['remote list', 'remote path']);
+    check('no key of the webview gets through', await page.evaluate(() => ['F6', 'F7'].map((key) => {
+      const ev = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+      document.activeElement.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    })), [true, true]);
     check('no page errors', app.errors, []);
   });
 }
@@ -6262,17 +7232,17 @@ async function scenarioLocalLinks(browser, server) {
   const noFolder = Object.assign({}, spec, { remote: { '/home/u': ['a.txt'] } });
   await withFiles(browser, server, noFolder, 'links in the local list', async (app) => {
     const { page } = app;
-    await openLocalList(page);
+    await openList(page, LOCAL);
     await setUp(page);
     yes('its tooltip is true of a linked folder and of a linked file', /open its folder or upload its file/.test(await page.getAttribute(localRow('conf'), 'title')), await page.getAttribute(localRow('conf'), 'title'));
     check('a link is marked as one, and nothing else is', await page.evaluate(() => [...document.querySelectorAll('#sftpLocalTbody-t1 tr.sftp-entry')]
       .filter((r) => r.querySelector('.sftp-eicon.is-link')).map((r) => [r.dataset.name, /^Link/.test(r.title)])), [['conf', true], ['current', true], ['locked', true]]);
     await page.dblclick(localRow('current'));
     await settle(page);
-    check('a double-click enters a linked folder', [await tabField(page, 'localPath'), await localRows(page)], ['/home/me/current', ['..', 'in-current.txt']]);
+    check('a double-click enters a linked folder', [await tabField(page, 'localPath'), await listRows(page, LOCAL)], ['/home/me/current', ['..', 'in-current.txt']]);
     await press(page, 'Backspace');
     await settle(page);
-    check('Backspace comes back to the link, not to where it leads', [await tabField(page, 'localPath'), (await localNow(page))[0]], ['/home/me', 'current']);
+    check('Backspace comes back to the link, not to where it leads', [await tabField(page, 'localPath'), (await listNow(page, LOCAL))[0]], ['/home/me', 'current']);
     await press(page, 'Enter');
     await settle(page);
     check('Enter enters it', await tabField(page, 'localPath'), '/home/me/current');
@@ -6291,7 +7261,7 @@ async function scenarioLocalLinks(browser, server) {
     check('without a word about folders', (await toasts(page)).filter((t) => /Could not open/.test(t)), []);
     await press(page, 'Control+Space', 'Enter');
     await settle(page, 250);
-    check('but not when it is not selected', [(await localNow(page)), (await queueAdds(app)).length], [['conf', []], sent + 1]);
+    check('but not when it is not selected', [(await listNow(page, LOCAL)), (await queueAdds(app)).length], [['conf', []], sent + 1]);
     yes('which is said', (await toasts(page)).some((t) => /Could not open .*conf.*Not a directory/.test(t)), JSON.stringify(await toasts(page)));
     await page.click(localRow('locked'));
     await press(page, 'Enter');
@@ -6301,7 +7271,7 @@ async function scenarioLocalLinks(browser, server) {
     await page.click(localRow('conf'), { button: 'right' });
     await clickMenuItem(page, 'Open');
     await settle(page, 250);
-    check('Open in the menu sends nothing, though the link is selected', [await localNow(page), (await queueAdds(app)).length], [['conf', ['conf']], sent + 1]);
+    check('Open in the menu sends nothing, though the link is selected', [await listNow(page, LOCAL), (await queueAdds(app)).length], [['conf', ['conf']], sent + 1]);
     yes('and says that it is no folder', /Could not open .*conf.*Not a directory/.test((await toasts(page)).pop()), JSON.stringify(await toasts(page)));
 
     // The backend follows no link to a folder when it uploads: it gets the link
@@ -6336,7 +7306,7 @@ async function scenarioLocalLinks(browser, server) {
 
   await withFiles(browser, server, spec, 'links and synchronized browsing', async (app) => {
     const { page } = app;
-    await openLocalList(page);
+    await openList(page, LOCAL);
     await setUp(page);
     const paths = async () => [await tabField(page, 'localPath'), await tabField(page, 'sftpPath')];
     await page.evaluate(() => sftpSyncToggle('t1'));
@@ -6363,7 +7333,7 @@ async function scenarioLocalLinks(browser, server) {
 
   await withFiles(browser, server, spec, 'a slow link the user did not wait for', async (app) => {
     const { page } = app;
-    await openLocalList(page);
+    await openList(page, LOCAL);
     await setUp(page);
     await holdPath(page, '/home/me/conf');
     await page.click(localRow('conf'));
@@ -6394,7 +7364,7 @@ async function scenarioLocalLinks(browser, server) {
   ]) {
     await withFiles(browser, server, spec, `a slow link and ${title}`, async (app) => {
       const { page } = app;
-      await openLocalList(page);
+      await openList(page, LOCAL);
       await setUp(page);
       if (sync) await page.evaluate(() => sftpSyncToggle('t1'));
       await holdPath(page, '/home/me/conf');
@@ -6410,7 +7380,7 @@ async function scenarioLocalLinks(browser, server) {
   }
   await withFiles(browser, server, spec, 'a slow link and another folder on the server', async (app) => {
     const { page } = app;
-    await openLocalList(page);
+    await openList(page, LOCAL);
     await setUp(page);
     await holdPath(page, '/home/me/conf');
     await page.click(localRow('conf'));
@@ -6430,7 +7400,7 @@ async function scenarioLocalLinks(browser, server) {
   };
   await withFiles(browser, server, both, 'a slow link and what is asked for after it', async (app) => {
     const { page } = app;
-    await openLocalList(page);
+    await openList(page, LOCAL);
     const paths = async () => [await tabField(page, 'localPath'), await tabField(page, 'sftpPath')];
     const start = () => page.evaluate(() => refreshSftpPanel('t1', { path: '/home/u', localPath: '/home/me' }));
     const enter = async (name) => { await page.click(localRow(name)); await press(page, 'Enter'); };
@@ -6439,6 +7409,7 @@ async function scenarioLocalLinks(browser, server) {
       ['a folder', () => enter('beta'), '/home/u/beta', ['/home/me/beta', '/home/u/beta']],
       ['the way up', () => press(page, 'Backspace'), '/home', ['/home', '/home']],
       ['another link', () => enter('lnk2'), '/home/me/lnk2', ['/home/me/lnk2', '/home/u/lnk2']],
+      ['a folder of the server', () => page.dblclick(remoteRow('beta')), '/home/me/beta', ['/home/me/beta', '/home/u/beta']],
     ]) {
       await start();
       await settle(page);
@@ -6465,66 +7436,67 @@ async function scenarioLocalLinks(browser, server) {
 }
 
 /// 20,000 entries: a window of rows is drawn, the whole list works.
-async function scenarioLocalLongFolder(browser, server) {
+async function scenarioListLongFolder(browser, server, P) {
   const N = 20000;
   const name = (i) => `f-${String(i).padStart(5, '0')}.txt`;
-  await withFiles(browser, server, { remote: { '/home/u': ['a.txt'] }, local: { '/home/me': ['big/'], '/home/me/big': Array.from({ length: N }, (_, i) => name(i)) } }, 'a folder of 20,000 files', async (app) => {
+  await withFiles(browser, server, specFor(P, { '/home/me': ['big/'], '/home/me/big': Array.from({ length: N }, (_, i) => name(i)) }), 'a folder of 20,000 files', async (app) => {
     const { page } = app;
     page.setDefaultTimeout(15000);
-    await openLocalList(page);
-    const drawn = () => page.evaluate(() => document.querySelectorAll('#sftpLocalTbody-t1 tr').length);
+    await openList(page, P);
+    const drawn = () => page.evaluate((t) => document.querySelectorAll(t + ' tr').length, P.tbody);
     await press(page, 'ArrowDown', 'Enter');
-    await page.waitForFunction(() => state.sessions.get('t1').localPath === '/home/me/big');
+    await page.waitForFunction((f) => state.sessions.get('t1')[f] === '/home/me/big', P === LOCAL ? 'localPath' : 'sftpPath');
     yes('only a window of rows is drawn', (await drawn()) < 100, String(await drawn()));
-    yes('the status line counts them all', /local: 20000 items/.test(await page.textContent('#sftpStatusLeft-t1')), await page.textContent('#sftpStatusLeft-t1'));
+    yes('the status line counts them all', P.counts(N).test(await statusOf(page)), await statusOf(page));
     check('the current row is told as one of all of them', await page.evaluate((s) => {
       const wrap = document.querySelector(s);
       return [wrap.getAttribute('aria-rowcount'), document.getElementById(wrap.getAttribute('aria-activedescendant')).getAttribute('aria-rowindex')];
-    }, LOCAL_LIST), [String(N + 2), '2']);
-    const quick = async (keys) => { await press(page, ...keys); const at = await localAt(page); return [at.seen ? at.on : 'out of view: ' + at.on, at.selected.length, (await drawn()) < 100]; };
+    }, P.list), [String(N + 2), '2']);
+    const quick = async (keys) => { await press(page, ...keys); const at = await listAt(page, P); return [at.seen ? at.on : 'out of view: ' + at.on, at.selected.length, (await drawn()) < 100]; };
     check('End', await quick(['End']), [name(N - 1), 1, true]);
     check('the last row is the last one drawn, at the end of the scroll range', await page.evaluate((s) => {
       const wrap = document.querySelector(s);
-      return [document.querySelector('#sftpLocalTbody-t1 tr:last-child').dataset.name, Math.abs(wrap.scrollHeight - wrap.clientHeight - wrap.scrollTop) <= 1];
-    }, LOCAL_LIST), [name(N - 1), true]);
+      return [wrap.querySelector('tbody tr:last-child').dataset.name, Math.abs(wrap.scrollHeight - wrap.clientHeight - wrap.scrollTop) <= 1];
+    }, P.list), [name(N - 1), true]);
     check('PageUp, three times', (await quick(['PageUp', 'PageUp', 'PageUp']))[2], true);
-    yes('each in view', (await localAt(page)).seen);
+    yes('each in view', (await listAt(page, P)).seen);
     check('Shift+End over rows that are not drawn', await quick(['Home', 'ArrowDown', 'Shift+End']), [name(N - 1), N, true]);
     check('Shift+Home back', await quick(['Shift+Home']), [name(0), 1, true]);
     check('Ctrl+A', await quick(['Control+A']), [name(0), N, true]);
 
     // The middle, by the wheel.
-    await page.hover(LOCAL_LIST);
-    await page.evaluate((s) => { document.querySelector(s).scrollTop = 300000; }, LOCAL_LIST);
+    await page.hover(P.list);
+    await page.evaluate((s) => { document.querySelector(s).scrollTop = 300000; }, P.list);
     await page.mouse.wheel(0, 400);
     await settle(page, 200);
     const mid = await page.evaluate((s) => {
-      const wrap = document.querySelector(s).getBoundingClientRect();
-      return [...document.querySelectorAll('#sftpLocalTbody-t1 tr.sftp-entry')].filter((r) => r.getBoundingClientRect().top > wrap.top + 60).slice(0, 2).map((r) => r.dataset.name);
-    }, LOCAL_LIST);
+      const wrap = document.querySelector(s);
+      const top = wrap.getBoundingClientRect().top;
+      return [...wrap.querySelectorAll('tr.sftp-entry')].filter((r) => r.getBoundingClientRect().top > top + 60).slice(0, 2).map((r) => r.dataset.name);
+    }, P.list);
     const at = Number(mid[0].slice(2, 7));
     yes('the wheel reaches the middle', at > 5000 && at < 12000, mid[0]);
-    check('where rows are drawn as selected', await page.evaluate(() => [...document.querySelectorAll('#sftpLocalTbody-t1 tr.sftp-entry')].every((r) => r.classList.contains('selected'))), true);
-    const row = await page.evaluate((s) => document.querySelector(s).getAttribute('aria-activedescendant'), LOCAL_LIST);
+    check('where rows are drawn as selected', await page.evaluate((t) => [...document.querySelectorAll(t + ' tr.sftp-entry')].every((r) => r.classList.contains('selected')), P.tbody), true);
+    const row = await page.evaluate((s) => document.querySelector(s).getAttribute('aria-activedescendant'), P.list);
     check('a current row that is not drawn is not named', row, null);
-    await page.click(localRow(mid[0]));
-    check('a click there selects one row', await localNow(page), [mid[0], [mid[0]]]);
+    await page.click(P.row(mid[0]));
+    check('a click there selects one row', await listNow(page, P), [mid[0], [mid[0]]]);
     await press(page, 'ArrowDown');
-    check('and Down the next', await localNow(page), [mid[1], [mid[1]]]);
-    await page.evaluate((s) => { document.querySelector(s).scrollTop = 0; }, LOCAL_LIST);
+    check('and Down the next', await listNow(page, P), [mid[1], [mid[1]]]);
+    await page.evaluate((s) => { document.querySelector(s).scrollTop = 0; }, P.list);
     await settle(page, 200);
-    await page.click(localRow(name(3)), { modifiers: ['Shift'] });
-    check('a Shift+click far away selects all between', (await localAt(page)).selected.length, at + 1 - 3 + 1);
-    await page.click(localRow(name(3)));
+    await page.click(P.row(name(3)), { modifiers: ['Shift'] });
+    check('a Shift+click far away selects all between', (await listAt(page, P)).selected.length, at + 1 - 3 + 1);
+    await page.click(P.row(name(3)));
     await press(page, 'Control+End', 'Control+Space', 'Enter');
     await settle(page, 400);
-    check('Enter sends the two selected at both ends', (await queueAdds(app)).map((a) => a.items.map((i) => i.local)), [['/home/me/big/' + name(3), '/home/me/big/' + name(N - 1)]]);
-    await page.click(localHead('name'));
-    check('sorted the other way the current row is in view again', (await localNow(page))[0], name(N - 1));
-    yes('near the top now', (await scrollOf(page, 'local')) < 40, String(await scrollOf(page, 'local')));
+    check('Enter sends the two selected at both ends', await P.sent(app), [['/home/me/big/' + name(3), '/home/me/big/' + name(N - 1)]]);
+    await page.click(P.head('name'));
+    check('sorted the other way the current row is in view again', (await listNow(page, P))[0], name(N - 1));
+    yes('near the top now', (await scrollOf(page, P.side)) < 40, String(await scrollOf(page, P.side)));
     await page.setViewportSize({ width: 1400, height: 600 });
     await settle(page, 200);
-    yes('a lower window still draws what it shows', (await localAt(page)).seen && (await drawn()) < 100);
+    yes('a lower window still draws what it shows', (await listAt(page, P)).seen && (await drawn()) < 100);
     check('no page errors', app.errors, []);
   });
 }
@@ -6551,10 +7523,13 @@ async function scenarioKeepsPlace(browser, server) {
   await withFiles(browser, server, spec, 'a webview that scrolls back when rows are replaced', async (app) => {
     const { page } = app;
     await page.setViewportSize({ width: 1100, height: 720 });
-    await openLocalList(page);
+    await openList(page, LOCAL);
     await emulateScrollReset(page);
-    await press(page, 'End');
-    check('End reaches the last of 900 local files', (await localNow(page))[0], 'f-1899.txt');
+    for (const P of PANES) {
+      await page.focus(P.list);
+      await press(page, 'End');
+      check(`End reaches the last of 900 ${P.side} files`, (await listNow(page, P))[0], 'f-1899.txt');
+    }
     const place = (side) => page.evaluate((s) => {
       const wrap = document.querySelector(s + ' .sftp-tablewrap');
       return [Math.round(wrap.scrollTop), Math.round(wrap.scrollLeft)];
@@ -6608,112 +7583,93 @@ async function scenarioKeepsPlace(browser, server) {
 }
 
 /// The focus stays where the user has it.
-async function scenarioLocalFocus(browser, server) {
-  await withFiles(browser, server, KEYS_SPEC, 'the focus in the local list', async (app) => {
+async function scenarioListFocus(browser, server, P) {
+  await withFiles(browser, server, specFor(P, KEYS_TREE), 'the focus in the list', async (app) => {
     const { page } = app;
-    await openLocalList(page);
-    await page.click(localRow('file-08.txt'));
+    await openList(page, P);
+    await page.click(P.row('file-08.txt'));
     await press(page, 'Shift+ArrowDown');
-    const was = await localAt(page);
-    await page.evaluate(() => { window.__fs.local['/home/me'].push(window.__fs.entry('file-08-b.txt')); });
+    const was = await listAt(page, P);
+    await relist(page, P, '/home/me', { add: ['file-08-b.txt'] });
     await press(page, 'F5');
     await settle(page, 250);
-    check('F5 keeps the focus, the current row and the selection', await localAt(page), was);
-    yes('and shows the new file', (await localRowNames(page)).includes('file-08-b.txt'));
+    check('F5 keeps the focus, the current row and the selection', await listAt(page, P), was);
+    yes('and shows the new file', (await P.names(page)).includes('file-08-b.txt'));
     await press(page, 'Shift+ArrowUp', 'Shift+ArrowUp');
-    check('the start of the range outlasts it too', (await localNow(page)), ['file-08-b.txt', ['file-08-b.txt', 'file-08.txt']]);
-    await page.evaluate(() => { window.__fs.local['/home/me'] = window.__fs.local['/home/me'].filter((e) => !/^file-(08|09)/.test(e.name)); });
+    check('the start of the range outlasts it too', (await listNow(page, P)), ['file-08-b.txt', ['file-08-b.txt', 'file-08.txt']]);
+    await relist(page, P, '/home/me', { without: ['file-08.txt', 'file-08-b.txt', 'file-09.txt'] });
     await page.evaluate(() => refreshSftpPanel('t1', { forceFresh: true }));
     await settle(page, 250);
-    check('when the current file is gone, the row after it takes over', await localAt(page), { on: 'file-10.txt', seen: true, selected: [], focus: true });
-    await page.click(localHead('size'));
-    check('a click on a header leaves the focus in the list', (await localAt(page)).focus, true);
+    check('when the current file is gone, the row after it takes over', await listAt(page, P), { on: 'file-10.txt', seen: true, selected: [], focus: true });
+    await page.click(P.head('size'));
+    check('a click on a header leaves the focus in the list', (await listAt(page, P)).focus, true);
     await press(page, 'End');
-    await scrollList(page, 'local', 300);
+    await scrollList(page, P.side, 300);
     await press(page, 'F5');
     await settle(page, 250);
-    check('a refresh does not scroll back to a row the user scrolled away from', [await scrollOf(page, 'local'), (await localAt(page)).on === 'file-59.txt'], [300, true]);
+    check('a refresh does not scroll back to a row the user scrolled away from', [await scrollOf(page, P.side), (await listAt(page, P)).on === 'file-59.txt'], [300, true]);
 
     // Elsewhere: nothing the list does takes the focus.
-    for (const [title, sel] of [['the path box', '#sftpLocalPath-t1'], ['the remote list', remoteRow('a.txt')]]) {
+    await page.evaluate(() => editRemotePath('t1'));
+    for (const [title, sel] of [['the remote path box', '#sftpPath-t1'], ['the local path box', '#sftpLocalPath-t1'],
+      ['the other list', PANES.find((o) => o !== P).list], ['a path crumb', '#sftpCrumbs-t1 .sftp-crumb.current']]) {
       const kept = () => page.evaluate((s) => document.activeElement === document.querySelector(s), sel);
       await page.focus(sel);
-      await page.evaluate(() => refreshLocalPane('t1'));
+      await P.refresh(page);
       const seen = [await kept()];
-      await page.evaluate((s) => document.querySelector(s).click(), localHead('size'));
+      await page.evaluate((s) => document.querySelector(s).click(), P.head('size'));
       seen.push(await kept());
-      await page.evaluate(async () => { await sftpLocalNavigate('t1', '/home/me/docs'); await sftpLocalNavigate('t1', '/home/me'); });
+      if (!/crumb/.test(sel)) { // another remote folder has other crumbs
+        await P.go(page, '/home/me/docs');
+        await P.go(page, '/home/me');
+      }
       seen.push(await kept());
       check(`a refresh, a sort and another folder leave the focus in ${title}`, seen, [true, true, true]);
     }
+
+    // A transfer that ends lists the remote folder again, and the local one with it.
+    await page.click(P.row('file-20.txt'));
+    const at = await listAt(page, P);
+    const lists = await P.lists(app);
+    await emitJobs(page, [JOB(77, 'x.bin', 'done', { kind: 'upload', remotePath: '/home/me/x.bin', bytesDone: 1000 })]);
+    await page.waitForTimeout(1900); // longer than the transfer-done ticker
+    yes('(set-up) a finished transfer lists the folder again', (await P.lists(app)) > lists);
+    check('which leaves the focus, the current row and the selection', await listAt(page, P), at);
     check('no page errors', app.errors, []);
   });
 
-  const shared = { remote: { '/home/u': ['x.txt'] }, local: { '/home/me': ['docs/', 'same.txt'], '/home/me/docs': ['a.txt', 'same.txt'] } };
-  await withFiles(browser, server, shared, 'another local folder while the pane is closed', async (app) => {
-    const { page } = app;
-    await openLocalList(page);
-    await page.click(localRow('same.txt'));
-    await page.evaluate(() => toggleDualPane('t1', { persist: false }));
-    // What a bookmark with a local folder does.
-    await page.evaluate(() => refreshSftpPanel('t1', { path: '/home/u', localPath: '/home/me/docs' }));
-    await page.evaluate(() => toggleDualPane('t1', { persist: false }));
-    check('nothing is selected in it, not even a file of the same name', [await tabField(page, 'localPath'), await localNow(page)], ['/home/me/docs', ['..', []]]);
-
-    // Slow, or not there at all: the rows shown before are not this folder's.
-    const reopen = async (path) => {
-      await page.click(localRow('same.txt'));
-      await page.evaluate(async (p) => {
-        toggleDualPane('t1', { persist: false });
-        await refreshSftpPanel('t1', { path: '/home/u', localPath: p });
-        toggleDualPane('t1', { persist: false });
-      }, path);
-      await settle(page);
-    };
-    await holdPath(page, '/home/me');
-    await reopen('/home/me');
-    check('until it is listed, no file is shown or selected', [await tabField(page, 'localPath'), await localRowNames(page), await tabField(page, 'localSelected')], ['/home/me', [], []]);
-    check('and it is not called empty', /empty/.test(await page.textContent('#sftpLocalTbody-t1')), false);
-    check('the path box names it already', await page.inputValue('#sftpLocalPath-t1'), '/home/me');
-    await letPath(page, '/home/me');
-    await settle(page);
-    check('then its files are', await localRowNames(page), ['docs', 'same.txt']);
-    await page.evaluate(() => { for (const p of ['/gone', '/home/me']) window.__fs.errors[p] = 'read_dir failed: No such file or directory (os error 2)'; });
-    await reopen('/gone');
-    check('nor when neither it nor the home folder can be listed', [await tabField(page, 'localPath'), await localRowNames(page)], ['/gone', []]);
-    check('no page errors', app.errors, []);
-  });
-
-  const long = { remote: { '/home/u': ['a.txt'] }, local: { '/home/me': [...MANY(400), 'sub/'], '/home/me/sub': MANY(400), '/home': ['me/'] } };
+  const long = specFor(P, { '/home/me': [...MANY(400), 'sub/'], '/home/me/sub': MANY(400), '/home': ['me/'] });
   await withFiles(browser, server, long, 'a folder that arrives while another tab is in front', async (app) => {
     const { page } = app;
-    await openLocalList(page);
+    await openList(page, P);
     for (const [title, from, to, on] of [['a subfolder', '/home/me', '/home/me/sub', '..'], ['the folder above', '/home/me/sub', '/home/me', 'sub']]) {
-      await page.evaluate((p) => sftpLocalNavigate('t1', p), from);
-      await scrollList(page, 'local', 6000);
+      await P.go(page, from);
+      await scrollList(page, P.side, 6000);
       await settle(page);
       await holdPath(page, to);
-      await page.evaluate((p) => { sftpLocalNavigate('t1', p); }, to);
+      await page.evaluate(() => { const t = state.sessions.get('t1'); if (t._dirCache) t._dirCache.clear(); });
+      const arrives = P.go(page, to);
       await openFilesTab(page, { tabId: 't2' });
       await letPath(page, to);
+      await arrives;
       await settle(page);
       await page.evaluate(() => activateSessionSurface('t1'));
       await settle(page, 200);
-      check(`${title} is shown from its current row`, [await tabField(page, 'localPath'), await localNow(page)], [to, [on, []]]);
+      check(`${title} is shown from its current row`, [await P.folder(page), await listNow(page, P)], [to, [on, []]]);
     }
-    await scrollList(page, 'local', 6000);
+    await scrollList(page, P.side, 6000);
     await settle(page);
     await page.evaluate(() => activateSessionSurface('t2'));
     await page.evaluate(() => activateSessionSurface('t1'));
     await settle(page, 200);
-    check('once shown, a change of tab keeps the place', await scrollOf(page, 'local'), 6000);
+    check('once shown, a change of tab keeps the place', await scrollOf(page, P.side), 6000);
     check('no page errors', app.errors, []);
   });
 
-  await withFiles(browser, server, KEYS_SPEC, 'what assistive tools are told', async (app) => {
+  await withFiles(browser, server, specFor(P, KEYS_TREE), 'what assistive tools are told', async (app) => {
     const { page } = app;
-    await openLocalList(page);
-    await page.click(localRow('file-01.txt'));
+    await openList(page, P);
+    await page.click(P.row('file-01.txt'));
     const told = await page.evaluate((s) => {
       const grid = document.querySelector(s);
       const row = document.getElementById(grid.getAttribute('aria-activedescendant'));
@@ -6727,25 +7683,56 @@ async function scenarioLocalFocus(browser, server) {
         ids: new Set([...grid.querySelectorAll('tbody tr')].map((r) => r.id)).size === grid.querySelectorAll('tbody tr').length,
         stops: grid.querySelectorAll('[tabindex], a, button, input').length,
       };
-    }, LOCAL_LIST);
+    }, P.list);
     check('a grid of rows with one current row, and no other Tab stop in it', told, {
-      grid: ['grid', 'Local files', 'true', 0], between: ['table:rowgroup', 'thead:none', 'tbody:none'], heads: ['columnheader', 'columnheader', 'columnheader'],
-      row: ['row', 'true', '5', ['gridcell', 'gridcell', 'gridcell']], up: ['row', 'Parent folder', null], ids: true, stops: 0,
+      grid: ['grid', P.label, 'true', 0], between: ['table:rowgroup', 'thead:none', 'tbody:none'], heads: Array(P.columns).fill('columnheader'),
+      row: ['row', 'true', '5', Array(P.columns).fill('gridcell')], up: ['row', 'Parent folder', null], ids: true, stops: 0,
     });
     const frame = () => page.evaluate((s) => {
       const c = getComputedStyle(document.querySelector(s + ' .sftp-cur'));
       return [c.outlineStyle, parseFloat(c.outlineWidth)];
-    }, LOCAL_LIST);
+    }, P.list);
     check('the current row has a frame while the list has the focus', await frame(), ['solid', 2]);
     check('no page errors', app.errors, []);
   });
+}
 
-  yes('sftp-list.js calls no backend and knows no tab', (() => {
-    const file = require('path').join(rendererDir(), 'sftp-list.js');
-    if (!require('fs').existsSync(file)) return false;
-    const src = require('fs').readFileSync(file, 'utf8');
-    return !/__TAURI__|\binvoke\b|sftpCall|\bcall\(|tabId|state\./.test(src);
-  })());
+/// A local folder that changes while its pane is closed.
+async function scenarioLocalWhileClosed(browser, server) {
+  const shared = { remote: { '/home/u': ['x.txt'] }, local: { '/home/me': ['docs/', 'same.txt'], '/home/me/docs': ['a.txt', 'same.txt'] } };
+  await withFiles(browser, server, shared, 'another local folder while the pane is closed', async (app) => {
+    const { page } = app;
+    await openList(page, LOCAL);
+    await page.click(localRow('same.txt'));
+    await page.evaluate(() => toggleDualPane('t1', { persist: false }));
+    // What a bookmark with a local folder does.
+    await page.evaluate(() => refreshSftpPanel('t1', { path: '/home/u', localPath: '/home/me/docs' }));
+    await page.evaluate(() => toggleDualPane('t1', { persist: false }));
+    check('nothing is selected in it, not even a file of the same name', [await LOCAL.folder(page), await listNow(page, LOCAL)], ['/home/me/docs', ['..', []]]);
+
+    // Slow, or not there at all: the rows shown before are not this folder's.
+    const reopen = async (path) => {
+      await page.click(localRow('same.txt'));
+      await page.evaluate(async (p) => {
+        toggleDualPane('t1', { persist: false });
+        await refreshSftpPanel('t1', { path: '/home/u', localPath: p });
+        toggleDualPane('t1', { persist: false });
+      }, path);
+      await settle(page);
+    };
+    await holdPath(page, '/home/me');
+    await reopen('/home/me');
+    check('until it is listed, no file is shown or selected', [await LOCAL.folder(page), await LOCAL.names(page), await LOCAL.selected(page)], ['/home/me', [], []]);
+    check('and it is not called empty', /empty/.test(await page.textContent('#sftpLocalTbody-t1')), false);
+    check('the path box names it already', await page.inputValue('#sftpLocalPath-t1'), '/home/me');
+    await letPath(page, '/home/me');
+    await settle(page);
+    check('then its files are', await LOCAL.names(page), ['docs', 'same.txt']);
+    await page.evaluate(() => { for (const p of ['/gone', '/home/me']) window.__fs.errors[p] = 'read_dir failed: No such file or directory (os error 2)'; });
+    await reopen('/gone');
+    check('nor when neither it nor the home folder can be listed', [await LOCAL.folder(page), await LOCAL.names(page)], ['/gone', []]);
+    check('no page errors', app.errors, []);
+  });
 }
 
 /// A download that opens the local pane waits for its listing, no longer.
@@ -6821,6 +7808,16 @@ async function scenarioDownloadWaits(browser, server) {
   });
 }
 
+/// The file of the list itself.
+async function scenarioListFile() {
+  yes('sftp-list.js calls no backend and knows no tab', (() => {
+    const file = require('path').join(rendererDir(), 'sftp-list.js');
+    if (!require('fs').existsSync(file)) return false;
+    const src = require('fs').readFileSync(file, 'utf8');
+    return !/__TAURI__|\binvoke\b|sftpCall|\bcall\(|tabId|state\./.test(src);
+  })());
+}
+
 // ─── runner ─────────────────────────────────────────────────────────────────
 
 const SCENARIOS = [
@@ -6866,18 +7863,29 @@ const SCENARIOS = [
   ['failed listings: the folder, the reason, the log', scenarioFailedListing],
   ['list header: above scrolled icons', scenarioStickyHeader],
   ['search results: readable rows', scenarioSearchRows],
-  ['local list: moving and selecting with the keyboard', scenarioLocalKeys],
-  ['local list: open, rename, delete and menu keys', scenarioLocalActKeys],
-  ['local list: the ".." row', scenarioLocalUpRow],
+  ['lists: moving and selecting with the keyboard', onBoth(scenarioListKeys)],
+  ['lists: open, rename, delete and menu keys', onBoth(scenarioListActKeys)],
+  ['lists: the ".." row', onBoth(scenarioListUpRow)],
+  ['lists: the root, with synchronized browsing', onBoth(scenarioListRootSync)],
+  ['lists: sorting', onBoth(scenarioListSort)],
+  ['lists: Enter and a double-click send the selection', onBoth(scenarioListSend)],
+  ['lists: pairs of clicks', onBoth(scenarioListClickPairs)],
+  ['lists: the empty area, and a drop on ".."', onBoth(scenarioListEdges)],
+  ['lists: a long folder', onBoth(scenarioListLongFolder)],
+  ['lists: they keep their place', scenarioKeepsPlace],
+  ['lists: focus and assistive tools', onBoth(scenarioListFocus)],
+  ['lists: F6 and F7', scenarioPanelKeys],
   ['local list: ways up from odd places', scenarioLocalUpOdd],
-  ['local list: sorting', scenarioLocalSort],
-  ['local list: Enter and a double-click send the selection', scenarioLocalSend],
-  ['local list: pairs of clicks', scenarioLocalClickPairs],
+  ['local list: where a Windows path has a way up', scenarioLocalUpWindows],
   ['local list: links', scenarioLocalLinks],
-  ['local list: a long folder', scenarioLocalLongFolder],
-  ['local list: keeps its place, as the remote one', scenarioKeepsPlace],
-  ['local list: focus and assistive tools', scenarioLocalFocus],
+  ['local list: a menu over a folder that was replaced', scenarioLocalMenuStale],
+  ['local list: a folder that changes while the pane is closed', scenarioLocalWhileClosed],
   ['local list: a download that opens the pane', scenarioDownloadWaits],
+  ['remote list: what is begun in a folder stays with it', scenarioRemoteStays],
+  ['remote list: the type filter and the keys', scenarioFilterKeys],
+  ['remote list: links', scenarioRemoteLinks],
+  ['remote list: its columns, and up by a crumb', scenarioRemoteSort],
+  ['sftp-list.js knows no backend and no tab', scenarioListFile],
 ];
 
 (async () => {

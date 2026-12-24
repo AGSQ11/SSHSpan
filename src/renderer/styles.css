@@ -1859,7 +1859,7 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
 .sftp-table th.sorted.desc::after { content: ' ↓'; }
 /* One line per row (A1-16): no cell wraps. */
 .sftp-table td { padding: 7px 8px; border-bottom: 1px solid var(--line-soft); color: var(--text); white-space: nowrap; }
-.sftp-entry { cursor: default; user-select: none; outline: none; }
+.sftp-entry { cursor: default; user-select: none; }
 .sftp-entry.sftp-dir { cursor: pointer; }
 .sftp-entry.sftp-file { cursor: pointer; }
 .sftp-up { cursor: pointer; user-select: none; }
@@ -1938,7 +1938,7 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
 /* directory Size cell: muted placeholder reads as intentional */
 td.sftp-dirsize { color: var(--text-faint); font-size: 12px; }
 .sftp-entry.sftp-dir td:first-child { color: var(--accent); font-weight: 600; }
-.sftp-entry:hover, .sftp-entry:focus-visible, .sftp-up:hover { background: var(--hover); }
+.sftp-entry:hover, .sftp-up:hover { background: var(--hover); }
 .sftp-entry.selected { background: var(--accent-weak); box-shadow: inset 3px 0 var(--accent); }
 .sftp-entry.selected td:first-child { color: var(--text); }
 
