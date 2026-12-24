@@ -311,7 +311,7 @@ const PLACEHOLDER = (text) => text === '—' || text === '\\u2014';
 const STATIC = [
   ['A8-25 shown text uses " - ", never an em dash', () => {
     const found = [];
-    for (const f of ['app.js', 'terminal.js', 'sftp.js', 'assistant.js', 'mcp.js']) {
+    for (const f of ['app.js', 'terminal.js', 'sftp-list.js', 'sftp.js', 'assistant.js', 'mcp.js']) {
       for (const s of jsStringLiterals(read(f))) {
         if (EM_DASH.test(s.text) && !PLACEHOLDER(s.text)) found.push(`${f}:${s.line}`);
       }

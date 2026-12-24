@@ -1660,7 +1660,7 @@ const STATIC = [
       }
     };
     const globals = run('check-renderer-globals.js');
-    check('A8-17 the globals check reads all six renderer scripts', [globals.code, (globals.out.match(/Checked (\d+) renderer scripts/) || [])[1]], [0, '6']);
+    check('A8-17 the globals check reads all seven renderer scripts', [globals.code, (globals.out.match(/Checked (\d+) renderer scripts/) || [])[1]], [0, '7']);
     const globalsSrc = fs.readFileSync(path.join(ROOT, 'scripts', 'check-renderer-globals.js'), 'utf8');
     check('A8-17 and treats ai*, mcp* and assistant* names as the project\'s own',
       ['ai', 'mcp', 'assistant'].every((p) => new RegExp('OWNED = /\\^\\([^)]*\\b' + p + '\\b').test(globalsSrc)), true);

@@ -41,9 +41,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stay until the new ones are there.
 - **An empty folder says so.** A folder with only hidden items gives their number, and a type filter
   that matches nothing says that.
+- **The local file list works with the keyboard.** The arrow keys, Home, End, Page Up and Page Down
+  move, with Shift they select a range, and with Ctrl they move without selecting; Ctrl+Space then
+  adds or removes a row, and Ctrl+A selects all. Enter opens a folder or uploads what is selected,
+  Backspace and Alt+Up go to the parent folder, F2 renames, and the Menu key or Shift+F10 opens the
+  menu. Delete deletes and always asks first. The list is one Tab stop, and the row the keyboard is
+  on is framed and told to screen readers.
+- **".." is the first row of a local folder.** Enter or a double-click on it goes up. It is not an
+  entry, so it is never counted, selected, dragged or uploaded. After going up, the list shows the
+  folder you came from.
+- **The local list sorts.** Click Name, Size or Modified, and click again to reverse; another column
+  keeps the direction. Names sort with numbers in order (image2 before image10) and without regard
+  to case. Folders come first, and last when the order is reversed.
 
 ### Changed
 
+- **Enter and a double-click upload everything selected in the local list**, folders included, in
+  one batch and with one question about files that exist. A double-click uploaded one file. One
+  selected folder still opens, and a double-click on a row that is not selected acts on that row
+  alone.
+- **"Don't ask again" for local deletes covers the menu only.** The Delete key asks every time.
 - **A changed host key asks instead of refusing.** When a pinned host presents another key - a
   reinstalled server, or one whose key was replaced - Connect and Test now show a native warning,
   as PuTTY does, instead of refusing until the pin was removed under Settings > Known hosts. The
@@ -109,6 +126,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Icons no longer cover the column titles** when a file list scrolls.
 - **Many search results stay readable.** More than about six were squeezed into the box. The rows
   now keep their height and the box scrolls.
+- **Large local folders open fast.** The local list drew every row, again after each refresh: 20,000
+  files took more than three seconds. It now draws the rows in view, as the remote list does.
+- **File lists keep their place on Linux.** The system webview put a list back to its top whenever
+  its rows were drawn again. So a refresh lost the place, and a remote folder of more than 300
+  entries could not be scrolled at all.
+- **A linked local folder can be opened.** Links had no mark, and a double-click tried to upload
+  the folder, which the upload refuses. A link is now marked, a linked folder opens, and a linked
+  file is uploaded. Uploads still follow no link to a folder.
+- **A download that opens the local pane waits for its folder.** It waited 0.6 seconds, too long for
+  a quick folder and too short for a slow one, which gave an error.
+- **A local rename stays in its folder.** If another folder opened while the prompt was up, the
+  rename looked for the file there. A new folder was made there, too.
+- **The menu of the local list stays with its folder.** If another folder opened while the menu was
+  up, Delete, Upload and the others took the file of the same name there. They now do nothing and
+  say so.
+- **A bookmark leaves no old files in the local pane.** If the pane was closed, the files of the
+  folder before stayed on screen until the new folder was listed, and an action took the file of
+  the same name in the new folder.
+- **Up in the local pane goes to the right folder.** A Linux or macOS folder name with a backslash
+  was split there. At the root, Up still moved the remote side with synchronized browsing on.
+- **A remote folder opens at its top**, not where the folder before it was scrolled to.
 
 ### Security
 

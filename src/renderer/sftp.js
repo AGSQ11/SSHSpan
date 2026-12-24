@@ -6,7 +6,8 @@
  * statvfs free-space display, activity log, dual-pane local view, and a
  * global background transfer queue with progress.
  *
- * Loaded dynamically by app.js after terminal.js.
+ * Loaded dynamically by app.js after terminal.js and sftp-list.js, which draws
+ * the local list and holds what both lists share.
  */
 
 'use strict';
@@ -597,6 +598,7 @@ function buildSftpPanel(tabId) {
   // a quick-find leaves no row to stand on (see sftpRestoreRowFocus).
   tableWrap.tabIndex = -1;
   tableWrap.appendChild(table);
+  tbody._sftpToTop = sftpPlacer(tableWrap, () => { tableWrap.scrollTop = 0; });
   // Right-click on the list's empty space: the folder's own menu (Upload, New
   // folder, New file, Refresh). Rows have theirs (the tbody delegation).
   tableWrap.addEventListener('contextmenu', (ev) => {
@@ -660,36 +662,10 @@ function buildSftpPanel(tabId) {
   localHead.appendChild(localPath);
   localHead.appendChild(localCopy);
   localHead.appendChild(localSetDefault);
-  const localTable = document.createElement('table');
-  localTable.className = 'sftp-table';
-  const localThead = document.createElement('thead');
-  // Three columns, the three its rows fill (A1-31): sftp_local_list reports
-  // no mode or owner, so Permissions/Owner headed two empty columns here.
-  localThead.innerHTML = `<tr><th>Name</th><th>Size</th><th>Modified</th></tr>`;
-  const localBody = document.createElement('tbody');
-  localBody.id = 'sftpLocalTbody-' + tabId;
-  localTable.appendChild(localThead);
-  localTable.appendChild(localBody);
-  const localWrap = document.createElement('div');
-  localWrap.className = 'sftp-tablewrap';
-  localWrap.appendChild(localTable);
+  const list = sftpMakeLocalList(tabId);
   localPane.appendChild(localHead);
-  localPane.appendChild(localWrap);
+  localPane.appendChild(list.wrap);
   localPane.appendChild(sftpMakeBusySign());
-  // Selection, the right-click menu and the start of a drag are delegated on
-  // the wrapper, so a refresh does not have to re-attach them. The per-row
-  // dblclick (descend/upload) that predates this still lives in
-  // sftpLocalShowListing, where it has always been.
-  //
-  // The call that used to stand here was left behind by the delegated-rows
-  // refactor - the remote pane moved to a delegated tbody listener, the local
-  // pane was meant to follow, and the function was never written, so it threw
-  // a ReferenceError in buildSftpPanel and the whole SFTP view rendered
-  // blank. Removing the call unblocked the view but left the local pane with
-  // no selection and no context menu at all, so a right-click there fell
-  // through to the webview's own Back/Reload/Save-as menu. This is the
-  // function it was always calling for.
-  sftpWireLocalTbodyDelegation(tabId, localWrap);
 
   // ── splitter between the local and the remote pane (A1-15) ──
   // ONE share: --local-pct sizes the local pane and the remote pane takes
@@ -1486,9 +1462,10 @@ async function sftpShowListing(tabId, tab, opts, seq) {
   if (canonicalPath !== tab.sftpPath || !opts.keepFilter) tab._quickFind = '';
   if (canonicalPath !== tab.sftpPath) {
     // The selection is a set of NAMES: carried into another folder it selects
-    // whatever happens to share a name there.
+    // whatever happens to share a name there. The list starts at its top.
     tab.sftpSelected.clear();
     tab._focusedName = null;
+    tbody._sftpToTop();
   }
   tab.sftpPath = canonicalPath;
   sftpSetEntries(tab, entries);
@@ -1503,8 +1480,12 @@ async function sftpShowListing(tabId, tab, opts, seq) {
   } else if (opts.localPath !== undefined) {
     // Listed when the local pane opens - as a first load, so a folder that
     // is gone by then falls back to home with a message (refreshLocalPane).
+    // Until then it shows no rows: those of the folder before are other files.
     tab.localPath = opts.localPath;
     tab._localLoaded = false;
+    tab._localEntries = [];
+    tab._localList.open(tab._localEntries, null);
+    document.getElementById('sftpLocalPath-' + tabId).value = tab.localPath;
   }
   if (typeof sftpCmpAfterRefresh === 'function') sftpCmpAfterRefresh(tabId);
   if (typeof sftpCmpEnsureButtons === 'function') sftpCmpEnsureButtons(tabId);
@@ -1647,6 +1628,13 @@ function sftpFillSizeCell(td, entry) {
   }
 }
 
+/// The Modified cell of a row, both lists.
+function sftpTimeCell(entry) {
+  const td = document.createElement('td');
+  td.textContent = entry.modifiedMs ? fmtTime(new Date(entry.modifiedMs).toISOString()) : '-';
+  return td;
+}
+
 /// Build one remote-pane <tr>. No per-row listeners live here - every
 /// interaction is delegated to the tbody once (sftpWireTbodyDelegation); this
 /// only sets the classes/dataset those delegated handlers key off of.
@@ -1675,8 +1663,7 @@ function sftpBuildRemoteRow(tab, entry) {
   const tdSize = document.createElement('td');
   sftpFillSizeCell(tdSize, entry);
 
-  const tdMod = document.createElement('td');
-  tdMod.textContent = entry.modifiedMs ? fmtTime(new Date(entry.modifiedMs).toISOString()) : '-';
+  const tdMod = sftpTimeCell(entry);
 
   const tdPerm = document.createElement('td');
   tdPerm.className = 'sftp-permcell col-extra';
@@ -1690,123 +1677,6 @@ function sftpBuildRemoteRow(tab, entry) {
   tr.appendChild(tdName); tr.appendChild(tdSize); tr.appendChild(tdMod);
   tr.appendChild(tdPerm); tr.appendChild(tdOwner);
   return tr;
-}
-
-// ─── windowed rendering (Task 4) ────────────────────────────────────────────
-//
-// Below the threshold, just render every row - simplest, and correct for the
-// overwhelming common case (per-task guidance: don't virtualize what doesn't
-// need it). Above it, keep only the scrolled window of rows (plus a buffer)
-// mounted, framed by up to two spacer <tr>s that hold the scrollbar's total
-// height. Row height is measured off the first real row actually rendered
-// (font/zoom-dependent) rather than assumed, with a fallback constant for the
-// very first paint. No absolute positioning, no library - just two spacers.
-
-const SFTP_VIRTUALIZE_THRESHOLD = 300;
-const SFTP_ROW_BUFFER = 8;
-const SFTP_DEFAULT_ROW_H = 31;
-
-/// Render `entries` into `tbody`. `buildRowFn(entry)` builds one <tr>;
-/// `colCount` sizes the spacer rows' single spanning <td>.
-function sftpRenderRows(tbody, entries, buildRowFn, colCount) {
-  const wrap = tbody.closest('.sftp-tablewrap');
-  if (entries.length <= SFTP_VIRTUALIZE_THRESHOLD) {
-    sftpTeardownWindow(tbody);
-    tbody.innerHTML = '';
-    const frag = document.createDocumentFragment();
-    for (const e of entries) frag.appendChild(buildRowFn(e));
-    tbody.appendChild(frag);
-    return;
-  }
-  let win = tbody._sftpWin;
-  if (!win) {
-    win = tbody._sftpWin = { rowH: SFTP_DEFAULT_ROW_H, measured: false };
-    win.onScroll = () => sftpReflowWindow(tbody);
-    if (wrap) wrap.addEventListener('scroll', win.onScroll);
-    if (wrap && typeof ResizeObserver !== 'undefined') {
-      win.ro = new ResizeObserver(() => sftpReflowWindow(tbody));
-      win.ro.observe(wrap);
-    }
-  }
-  win.entries = entries;
-  win.buildRowFn = buildRowFn;
-  win.colCount = colCount;
-  win.lastRange = null; // force a full rebuild of the visible slice
-  sftpReflowWindow(tbody);
-}
-
-function sftpTeardownWindow(tbody) {
-  const win = tbody._sftpWin;
-  if (!win) return;
-  const wrap = tbody.closest('.sftp-tablewrap');
-  if (wrap && win.onScroll) wrap.removeEventListener('scroll', win.onScroll);
-  if (win.ro) win.ro.disconnect();
-  tbody._sftpWin = null;
-}
-
-function sftpMakeSpacerRow(heightPx, colCount) {
-  const tr = document.createElement('tr');
-  tr.className = 'sftp-winspacer';
-  tr.style.height = heightPx + 'px';
-  const td = document.createElement('td');
-  td.colSpan = colCount || 1;
-  tr.appendChild(td);
-  return tr;
-}
-
-function sftpReflowWindow(tbody) {
-  const win = tbody._sftpWin;
-  const wrap = tbody.closest('.sftp-tablewrap');
-  if (!win || !wrap) return;
-  const entries = win.entries;
-  const total = entries.length;
-  const viewportH = wrap.clientHeight || 400;
-  let start = Math.floor(wrap.scrollTop / win.rowH) - SFTP_ROW_BUFFER;
-  let end = Math.ceil((wrap.scrollTop + viewportH) / win.rowH) + SFTP_ROW_BUFFER;
-  start = Math.max(0, start);
-  end = Math.min(total, Math.max(start, end));
-  if (win.lastRange && win.lastRange.start === start && win.lastRange.end === end) return;
-  win.lastRange = { start, end };
-
-  tbody.innerHTML = '';
-  const topH = start * win.rowH;
-  const bottomH = (total - end) * win.rowH;
-  if (topH > 0) tbody.appendChild(sftpMakeSpacerRow(topH, win.colCount));
-  const frag = document.createDocumentFragment();
-  for (let i = start; i < end; i++) frag.appendChild(win.buildRowFn(entries[i]));
-  tbody.appendChild(frag);
-  // Re-measure on EVERY reflow, not just the first: a UI-scale change alters
-  // row heights while the cached win.rowH kept the old pixel math (jumpy
-  // scrollbar, blank stretches) until the panel was rebuilt. Only a real
-  // deviation (>2px) re-runs the windowing with the corrected height.
-  const first = tbody.querySelector('tr.sftp-entry');
-  if (first) {
-    const h = first.getBoundingClientRect().height;
-    if (h > 4 && Math.abs(h - win.rowH) > 2) {
-      win.rowH = h;
-      win.measured = true;
-      win.lastRange = null;
-      sftpReflowWindow(tbody);
-      return;
-    }
-  }
-  if (bottomH > 0) tbody.appendChild(sftpMakeSpacerRow(bottomH, win.colCount));
-}
-
-/// The one row of a list with nothing to show: why it is blank. It is no
-/// .sftp-entry, so it is not selected, counted, dragged or a stop for the
-/// keyboard, and a right click or a drop on it is one on the empty area.
-function sftpAddEmptyRow(tbody, text, colCount) {
-  const tr = document.createElement('tr');
-  tr.className = 'sftp-emptyrow';
-  const td = document.createElement('td');
-  td.colSpan = colCount;
-  // Centred in the pane, not in a table that may be wider (styles.css).
-  const span = document.createElement('span');
-  span.textContent = text;
-  td.appendChild(span);
-  tr.appendChild(td);
-  tbody.appendChild(tr);
 }
 
 /// Why the remote list shows no row: the folder is empty, holds only hidden
@@ -2088,27 +1958,22 @@ function sftpShortcutTab(ev) {
 // Ctrl+A in the file list selects all rows - the full filtered list (Task 4:
 // hidden-file toggling and quick-find already narrowed tab._visibleEntries),
 // not just whatever the windowed renderer currently has mounted. It belongs
-// to the list: it acts on a key from a pane's rows (or the list itself), or
-// from no element in particular (the page body - a click on a local row,
-// which takes no focus, leaves it there; then the pane last clicked wins).
+// to the list: it acts on a key from the remote rows (or the list itself), or
+// from no element in particular (the page body), and then the pane last used
+// wins. The local list takes the key itself (sftp-list.js).
 document.addEventListener('keydown', (ev) => {
   if (!(ev.ctrlKey || ev.metaKey) || ev.shiftKey || ev.altKey || ev.key.toLowerCase() !== 'a') return;
   const active = sftpShortcutTab(ev);
   if (!active) return;
   const t = ev.target;
   const within = (sel) => !!(t && t.closest && t.closest(sel));
-  const inLocal = within(`#sftpLocalPane-${CSS.escape(active.tabId)} .sftp-tablewrap`);
   const inRemote = within(`#sftpPanel-${CSS.escape(active.tabId)} .sftp-remote .sftp-tablewrap`);
   const nowhere = !t || t === document || t === document.body || t === document.documentElement;
-  if (!inLocal && !inRemote && !nowhere) return;
+  if (!inRemote && !nowhere) return;
   ev.preventDefault();
   sftpTabState(active);
-  if ((inLocal || (nowhere && active._lastPane === 'local')) && !document.getElementById('sftpLocalPane-' + active.tabId)?.hidden) {
-    const localVisible = active._localEntries || [];
-    active.localSelected.clear();
-    for (const e of localVisible) active.localSelected.add(e.name);
-    sftpRefreshLocalSelectionClasses(active.tabId);
-    sftpUpdateStatusBar(active.tabId);
+  if (nowhere && active._lastPane === 'local' && !document.getElementById('sftpLocalPane-' + active.tabId)?.hidden) {
+    active._localList.selectAll();
     return;
   }
   const visible = active._visibleEntries || [];
@@ -2250,13 +2115,16 @@ function sftpNameList(names, max = 3) {
 /// In-app delete confirmation: names the item(s), Yes / Cancel, and a
 /// session-scoped "don't ask again" checkbox for this `side` ('remote' or
 /// 'local') only (never persisted - a restart restores the safety prompt).
+/// `byKey`: asked by the Delete key, which is hit by mistake more easily than
+/// a menu item, so it always asks and does not offer the checkbox.
 /// Runs onYes only on Yes.
-function sftpConfirmDelete(message, onYes, side = 'remote') {
-  if (sftpDeleteConfirmSuppressed[side]) { onYes(); return; }
+function sftpConfirmDelete(message, onYes, side = 'remote', byKey = false) {
+  if (sftpDeleteConfirmSuppressed[side] && !byKey) { onYes(); return; }
   el('deleteTitle').textContent = 'Delete';
   el('deleteMessage').textContent = message;
-  el('deleteSkipLabel').textContent = `Don't ask again for ${side} deletes this session.`;
+  el('deleteSkipLabel').textContent = `Don't ask again for ${side} deletes ${side === 'local' ? 'from the menu ' : ''}this session.`;
   el('deleteSkipSession').checked = false;
+  el('deleteSkipSession').closest('.toggle-chip').hidden = byKey;
   el('deleteModal').hidden = false;
   const finish = (yes) => {
     unregisterModalCloser(el('deleteModal'));
@@ -2901,21 +2769,23 @@ function applySftpDualChrome(tabId) {
 /// `opts.persist: false` opens or closes the pane without saving a layout
 /// preference: a download opens it to show where the file goes, which is not
 /// the user choosing the dual layout for every future session (it used to be
-/// saved as exactly that). The Dual button saves.
+/// saved as exactly that). The Dual button saves. Resolves when the pane that
+/// was opened has been listed.
 function toggleDualPane(tabId, opts = {}) {
   const tab = sftpTab(tabId);
   if (!tab) return;
   sftpTabState(tab);
+  let listed;
   const show = (on) => {
     tab.dualPane = on;
     applySftpDualChrome(tabId);
-    if (on) refreshLocalPane(tabId);
+    if (on) listed = refreshLocalPane(tabId);
     // The saved comparison mode applies, and is worked out, when both panes show.
     if (typeof sftpCmpApplyPersisted === 'function') sftpCmpApplyPersisted(tabId);
   };
   const on = !tab.dualPane;
   show(on);
-  if (opts.persist === false) return;
+  if (opts.persist === false) return listed;
   // Saved as the layout every session opens with. A write the backend
   // refuses puts the pane back as it was and says why, like app.js's save():
   // left open, the screen disagreed with what the next launch would restore.
@@ -2923,6 +2793,7 @@ function toggleDualPane(tabId, opts = {}) {
   sftpSaveSetting('sftpDualPane', on ? '1' : '0', () => {
     if (sftpTab(tabId) === tab && tab.dualPane === on) show(!on);
   }).then((saved) => { if (saved) state.sftpDualPane = on; });
+  return listed;
 }
 
 /// Core local-pane listing: lists `path` ('' = home; default: the pane's
@@ -2939,11 +2810,17 @@ function toggleDualPane(tabId, opts = {}) {
 async function sftpUiLocalLoad(tabId, path) {
   const tab = sftpTab(tabId);
   if (!tab) return false;
-  const navigating = path !== undefined;
-  if (!navigating && tab._localNavSeq) {
+  if (path === undefined && tab._localNavSeq) {
     tab._localRefreshAfterNav = true;
     return false;
   }
+  // The newest listing, for a download that waits for the pane's first folder.
+  return tab._localListing = sftpLocalLoadNow(tabId, tab, path);
+}
+
+/// sftpUiLocalLoad for a listing that is not held.
+async function sftpLocalLoadNow(tabId, tab, path) {
+  const navigating = path !== undefined;
   const seq = tab._localSeq = (tab._localSeq || 0) + 1;
   if (navigating) {
     if (tab._localRefreshSeq) tab._localRefreshAfterNav = true; // that refresh is about to be dropped
@@ -2983,12 +2860,9 @@ async function sftpLocalShowListing(tabId, tab, path, seq) {
   }
   if (seq !== tab._localSeq || sftpTab(tabId) !== tab) return false;
   const resolved = r.path || target;
-  if (resolved !== tab.localPath) {
-    // Like the remote pane: a selection of names must not follow the user
-    // into a folder where the same names are other files.
-    tab.localSelected.clear();
-    tab._localLastClicked = null;
-  }
+  const from = tab.localPath;
+  // Not when the path changed while the pane was closed (a bookmark's folder).
+  const sameFolder = tab._localLoaded && resolved === from;
   tab.localPath = resolved;
   tab._localLoaded = true;
   tab._localHome = r.home;
@@ -2996,52 +2870,11 @@ async function sftpLocalShowListing(tabId, tab, path, seq) {
   // comparison reads it; the status bar derives the count via .length).
   tab._localEntries = r.entries || [];
   if (pathEl && document.activeElement !== pathEl) pathEl.value = tab.localPath;
-  tbody.innerHTML = '';
-  for (const entry of r.entries || []) {
-    const tr = document.createElement('tr');
-    tr.className = entry.isDir ? 'sftp-entry sftp-dir' : 'sftp-entry sftp-file';
-    // Comparison tint, mirroring sftpBuildRemoteRow (virtualized rebuilds).
-    if (tab._sftpCmpClasses && !entry.isDir) {
-      const c = tab._sftpCmpClasses.local.get(entry.name);
-      if (c) tr.classList.add(c);
-    }
-    tr.dataset.isdir = entry.isDir ? '1' : '0';
-    tr.dataset.name = entry.name;
-    const tdName = sftpNameCell(entry, false);
-    const tdSize = document.createElement('td');
-    if (entry.isDir) {
-      tdSize.className = 'sftp-dirsize';
-      tdSize.textContent = '-';
-      tdSize.title = 'Directory';
-    } else {
-      tdSize.textContent = formatSftpSize(entry.size);
-    }
-    const tdMod = document.createElement('td');
-    tdMod.textContent = entry.modifiedMs ? fmtTime(new Date(entry.modifiedMs).toISOString()) : '-';
-    tr.appendChild(tdName); tr.appendChild(tdSize); tr.appendChild(tdMod);
-    tr.addEventListener('dblclick', () => {
-      if (entry.isDir) {
-        if (typeof sftpSyncLocalNav === 'function' && sftpSyncLocalNav(tabId, entry.name)) return;
-        // joinPlatformPath keeps the path's own separator; a hard-coded '/' made
-        // `C:\Users\u/Documents`, which Up could no longer take apart.
-        sftpLocalNavigate(tabId, joinPlatformPath(tab.localPath, entry.name));
-      } else {
-        // Upload this local file to the current remote dir via the queue.
-        queueUploads(tabId, [{ local: joinPlatformPath(tab.localPath, entry.name), remote: sftpJoin(tab.sftpPath, entry.name) }]);
-      }
-    });
-    // Dragged onto the remote pane or a remote folder by the pointer (the
-    // wrapper's pointerdown - sftpWireLocalTbodyDelegation), not HTML5.
-    tbody.appendChild(tr);
-  }
-  // This list hides nothing, so no rows means an empty folder.
-  if (!tab._localEntries.length) sftpAddEmptyRow(tbody, 'This folder is empty.', 3);
-  // Carry the selection across the re-render, dropping whatever is no longer
-  // on disk so a stale name cannot be uploaded from the menu.
-  const present = new Set((r.entries || []).map(e => e.name));
-  for (const n of [...tab.localSelected]) if (!present.has(n)) tab.localSelected.delete(n);
-  sftpRefreshLocalSelectionClasses(tabId);
-  sftpUpdateStatusBar(tabId);
+  // Another folder starts with nothing selected, like the remote pane: a
+  // selection of names must not follow the user to files that share them.
+  // Up from a folder leaves the keyboard on that folder.
+  if (sameFolder) tab._localList.update(tab._localEntries);
+  else tab._localList.open(tab._localEntries, sftpLocalParent(from) === resolved ? sftpLocalName(from) : null);
   // Re-run directory comparison with the fresh local entries (no-op when the
   // pane is closed or comparison is off).
   if (typeof sftpCmpAfterRefresh === 'function') sftpCmpAfterRefresh(tabId);
@@ -3067,86 +2900,102 @@ async function sftpLocalNavigate(tabId, path) {
   }
 }
 
-/// Public local-pane refresh: swallows errors with a toast (existing callers).
-/// Paint the local pane's selection classes, the way
-/// sftpRefreshSelectionClasses does for the remote one.
-function sftpRefreshLocalSelectionClasses(tabId) {
+/// The columns of the local list: the three its rows fill (A1-31).
+const SFTP_LOCAL_COLUMNS = [
+  { key: 'name', label: 'Name', cell: (e) => sftpNameCell(e, e.isLink) },
+  { key: 'size', label: 'Size', compare: (a, b) => (a.size || 0) - (b.size || 0),
+    cell: (e) => {
+      const td = document.createElement('td');
+      if (e.isDir) {
+        td.className = 'sftp-dirsize';
+        td.title = 'Directory';
+      }
+      td.textContent = e.isDir ? '-' : formatSftpSize(e.size);
+      return td;
+    } },
+  { key: 'modified', label: 'Modified', compare: (a, b) => (a.modifiedMs || 0) - (b.modifiedMs || 0), cell: sftpTimeCell },
+];
+
+/// The list of the local pane (sftpListCreate), and what its rows do.
+function sftpMakeLocalList(tabId) {
+  const tab = sftpTabState(sftpTab(tabId));
+  const list = tab._localList = sftpListCreate({
+    label: 'Local files',
+    columns: SFTP_LOCAL_COLUMNS,
+    selected: tab.localSelected,
+    hasUp: () => sftpLocalHasParent(tab.localPath),
+    // This list hides nothing, so no entries means an empty folder, once listed.
+    emptyText: () => (tab._localLoaded ? 'This folder is empty.' : ''),
+    // The comparison's tint, for rows drawn after it ran (sftpBuildRemoteRow).
+    rowClass: (e) => (!e.isDir && tab._sftpCmpClasses && tab._sftpCmpClasses.local.get(e.name)) || '',
+    rowTitle: (e) => (e.isLink ? 'Link - double-click to open its folder or upload its file' : ''),
+    covered: sftpDialogOpen,
+    onOpen: (entries) => sftpLocalActivate(tabId, entries),
+    onUp: () => localNavigateUp(tabId),
+    onMenu: (x, y, entry) => openSftpLocalMenu(x, y, tabId, entry),
+    onRename: (entry) => sftpLocalRenamePrompt(tabId, entry),
+    onDelete: (entries) => sftpLocalDelete(tabId, entries.map((e) => e.name), null, true),
+    onChange: () => sftpUpdateStatusBar(tabId),
+  });
+  list.tbody.id = 'sftpLocalTbody-' + tabId;
+  // Dragged onto the remote pane or a remote folder (upload) by the pointer.
+  list.wrap.addEventListener('pointerdown', (ev) => sftpRowPointerDown(ev, tabId, 'local'));
+  // See the remote tbody handler: Ctrl+A follows the pane last used.
+  for (const type of ['click', 'focusin']) list.wrap.addEventListener(type, () => { tab._lastPane = 'local'; });
+  return list;
+}
+
+/// Enter or a double-click in the local list: one folder alone is opened,
+/// anything else is uploaded, a folder in a larger selection too.
+function sftpLocalActivate(tabId, entries) {
+  const one = entries.length === 1 && entries[0];
+  if (one && (one.isDir || one.isLink)) sftpLocalEnter(tabId, one, sftpTab(tabId).localSelected.has(one.name));
+  else sftpLocalUpload(tabId, entries.map((e) => e.name));
+}
+
+/// Open a folder of the local pane, or a link. The listing does not say what a
+/// link leads to, so it is opened as a folder first; one to a file is uploaded
+/// if `maySend`. Enter and a double-click may when the link is selected
+/// (sftpListCreate: Enter sends no file that is not), the menu's Open never.
+/// The upload gets the link itself: whether it may be followed is the
+/// backend's to decide, as for any other pick.
+async function sftpLocalEnter(tabId, entry, maySend) {
   const tab = sftpTab(tabId);
-  const tbody = document.getElementById('sftpLocalTbody-' + tabId);
-  if (!tab || !tbody || !tab.localSelected) return;
-  for (const row of tbody.querySelectorAll('tr.sftp-entry')) {
-    toggleRowSelected(row, tab.localSelected.has(row.dataset.name));
+  // joinPlatformPath keeps the path's own separator; a hard-coded '/' made
+  // `C:\Users\u/Documents`, which Up could no longer take apart.
+  const dir = tab.localPath;
+  const path = joinPlatformPath(dir, entry.name);
+  const remoteDir = tab.sftpPath; // the one shown now, should a file go up
+  // Somewhere else by now, or on the way: the newest request wins. A refresh
+  // is no such request.
+  const turn = tab._localEnterSeq = (tab._localEnterSeq || 0) + 1;
+  const begun = [tab._localNavSeq, tab._navSeq];
+  const moved = () => sftpTab(tabId) !== tab || tab.localPath !== dir || tab._localEnterSeq !== turn
+    || [tab._localNavSeq, tab._navSeq].some((seq, i) => seq && seq !== begun[i]);
+  try {
+    // With synchronized browsing the remote side goes along, so what the link
+    // leads to has to be known first.
+    if (entry.isLink && sftpSyncActive(tabId)) await sftpCall('sftp_local_list', { path });
+    if (moved() || sftpSyncLocalNav(tabId, entry.name)) return;
+    await sftpUiLocalLoad(tabId, path);
+  } catch (e) {
+    if (moved()) return;
+    // What the backend answers for a path that is no folder.
+    const isFile = entry.isLink && /^Not a directory/.test(errText(e));
+    if (isFile && maySend) sftpLocalUpload(tabId, [entry.name], remoteDir);
+    else sftpListingFailed(tabId, sftpLocalInText(path), e);
   }
 }
 
-/// Local-pane row interaction: click to select, right-click for the menu.
-/// Delegated on the table wrapper rather than the tbody so that a right-click
-/// in the empty space below the last row is caught too - otherwise that one
-/// spot still raised the webview's own menu.
-function sftpWireLocalTbodyDelegation(tabId, wrap) {
-  const host = wrap || document.getElementById('sftpLocalTbody-' + tabId);
-  if (!host || host._sftpLocalWired) return;
-  host._sftpLocalWired = true;
-
-  const rowNames = () => Array.from(
-    document.querySelectorAll('#sftpLocalTbody-' + tabId + ' tr.sftp-entry')
-  ).map(r => r.dataset.name);
-
-  // Dragged onto the remote pane or a remote folder (upload) by the pointer.
-  host.addEventListener('pointerdown', (ev) => sftpRowPointerDown(ev, tabId, 'local'));
-
-  host.addEventListener('click', (ev) => {
-    const tab = sftpTabState(sftpTab(tabId));
-    if (!tab) return;
-    // See the remote tbody handler: Ctrl+A follows the pane last clicked in.
-    tab._lastPane = 'local';
-    const tr = ev.target.closest('tr.sftp-entry');
-    if (!tr) {
-      // Click on empty space clears, as the remote pane does.
-      tab.localSelected.clear();
-      sftpRefreshLocalSelectionClasses(tabId);
-      sftpUpdateStatusBar(tabId);
-      return;
-    }
-    const name = tr.dataset.name;
-    if (ev.ctrlKey || ev.metaKey) {
-      if (tab.localSelected.has(name)) tab.localSelected.delete(name);
-      else tab.localSelected.add(name);
-      tab._localLastClicked = name;
-    } else if (ev.shiftKey && tab._localLastClicked) {
-      const names = rowNames();
-      const i0 = names.indexOf(tab._localLastClicked), i1 = names.indexOf(name);
-      if (i0 >= 0 && i1 >= 0) {
-        for (let i = Math.min(i0, i1); i <= Math.max(i0, i1); i++) tab.localSelected.add(names[i]);
-      }
-    } else {
-      tab.localSelected.clear();
-      tab.localSelected.add(name);
-      tab._localLastClicked = name;
-    }
-    sftpRefreshLocalSelectionClasses(tabId);
-    sftpUpdateStatusBar(tabId);
-  });
-
-  host.addEventListener('contextmenu', (ev) => {
-    const tab = sftpTabState(sftpTab(tabId));
-    if (!tab) return;
-    ev.preventDefault(); // suppress the webview menu for the whole listing
-    const tr = ev.target.closest('tr.sftp-entry');
-    if (!tr) { openSftpLocalMenu(ev.clientX, ev.clientY, tabId, null); return; }
-    const entry = (tab._localEntries || []).find(e => e.name === tr.dataset.name);
-    if (!entry) { openSftpLocalMenu(ev.clientX, ev.clientY, tabId, null); return; }
-    // Right-clicking outside the current selection retargets it, so the menu
-    // always acts on what the pointer is over - same rule as the remote pane.
-    if (!tab.localSelected.has(entry.name)) {
-      tab.localSelected.clear();
-      tab.localSelected.add(entry.name);
-      tab._localLastClicked = entry.name;
-      sftpRefreshLocalSelectionClasses(tabId);
-      sftpUpdateStatusBar(tabId);
-    }
-    openSftpLocalMenu(ev.clientX, ev.clientY, tabId, entry);
-  });
+/// Upload entries of the local pane, by name, to `remoteDir` on the server, or
+/// to the folder shown there.
+function sftpLocalUpload(tabId, names, remoteDir) {
+  const tab = sftpTab(tabId);
+  if (!sftpPanelVisible(tab) || !tab.sessionId) { toast('Not connected.', 'err'); return; }
+  queueUploads(tabId, names.map((n) => ({
+    local: joinPlatformPath(tab.localPath, n),
+    remote: sftpJoin(remoteDir || tab.sftpPath, n),
+  })));
 }
 
 /// Right-click menu for the local pane (selection-aware). The backend gates
@@ -3160,28 +3009,25 @@ function openSftpLocalMenu(x, y, tabId, entry) {
   if (!tab) return;
   // The shared menu (openMenu, app.js), like the remote list's (A2-50).
   const items = [];
-  const mk = (label, icon, fn, danger) => { items.push({ label, icon, onSelect: fn, danger: !!danger }); };
+  // It is about the folder shown now. Another one may arrive while it is open,
+  // where the same names are other files.
+  const dir = tab.localPath;
+  const act = (fn) => () => {
+    if (tab.localPath === dir) fn();
+    else toast('The local pane shows another folder now, so nothing was done.', 'warn');
+  };
+  const mk = (label, icon, fn, danger) => { items.push({ label, icon, onSelect: act(fn), danger: !!danger }); };
   const sep = () => { items.push('sep'); };
 
   if (entry) {
     const names = tab.localSelected.size ? [...tab.localSelected] : [entry.name];
     const multi = names.length > 1;
-    if (!multi && entry.isDir) {
-      mk('Open', 'folder-open', () => {
-        if (typeof sftpSyncLocalNav === 'function' && sftpSyncLocalNav(tabId, entry.name)) return;
-        sftpLocalNavigate(tabId, joinPlatformPath(tab.localPath, entry.name));
-      });
-    }
+    if (!multi && (entry.isDir || entry.isLink)) mk('Open', 'folder-open', () => sftpLocalEnter(tabId, entry));
     // The queue expands a folder into one transfer per file (sftp_queue_add),
     // so this is the same entry for files and folders rather than two that
     // differ only in wording.
-    mk(multi ? `Upload ${names.length} items` : (entry.isDir ? 'Upload folder' : 'Upload'), 'upload-cloud', () => {
-      if (!sftpPanelVisible(tab) || !tab.sessionId) { toast('Not connected.', 'err'); return; }
-      queueUploads(tabId, names.map(n => ({
-        local: joinPlatformPath(tab.localPath, n),
-        remote: sftpJoin(tab.sftpPath, n),
-      })));
-    });
+    mk(multi ? `Upload ${names.length} items` : (entry.isDir ? 'Upload folder' : 'Upload'), 'upload-cloud',
+      () => sftpLocalUpload(tabId, names));
     sep();
     mk(multi ? `Copy ${names.length} paths` : 'Copy path', 'copy', () => {
       const text = names.map(n => joinPlatformPath(tab.localPath, n)).join('\n');
@@ -3223,11 +3069,12 @@ function openSftpLocalMenu(x, y, tabId, entry) {
 function sftpLocalMkdirPrompt(tabId) {
   const tab = sftpTab(tabId);
   if (!tab || !tab.localPath) { toast('Local pane has no path yet.', 'info'); return; }
+  const dir = tab.localPath; // the folder the prompt is about, as for a rename
   promptModal('New folder', 'Folder name:', '', async (name) => {
     const trimmed = (name || '').trim();
     if (!trimmed) return;
     try {
-      await call('sftp_local_mkdir', { path: joinPlatformPath(tab.localPath, trimmed) });
+      await call('sftp_local_mkdir', { path: joinPlatformPath(dir, trimmed) });
       await refreshLocalPane(tabId);
       toast('Folder created.', 'ok');
     } catch (e) { toast(errSpelled(e), 'err'); }
@@ -3235,18 +3082,24 @@ function sftpLocalMkdirPrompt(tabId) {
 }
 
 /// Rename one local entry (single-selection only - the backend takes one pair).
+/// F2 and the menu's Rename... are this one path.
 function sftpLocalRenamePrompt(tabId, entry) {
   const tab = sftpTab(tabId);
   if (!tab || !entry) return;
+  // The folder the prompt is about: a slow listing may move the pane under it.
+  const dir = tab.localPath;
   promptModal('Rename', 'New name:', entry.name, async (name) => {
     const trimmed = (name || '').trim();
     if (!trimmed || trimmed === entry.name) return;
     try {
       await call('sftp_local_rename', {
-        from: joinPlatformPath(tab.localPath, entry.name),
-        to: joinPlatformPath(tab.localPath, trimmed),
+        from: joinPlatformPath(dir, entry.name),
+        to: joinPlatformPath(dir, trimmed),
       });
       tab.localSelected.delete(entry.name);
+      // Renamed in the list too: if the keyboard is on it, it stays on it.
+      const shown = tab.localPath === dir && tab._localEntries.find((e) => e.name === entry.name);
+      if (shown) shown.name = trimmed;
       await refreshLocalPane(tabId);
       toast('Renamed.', 'ok');
     } catch (e) { toast(errSpelled(e), 'err'); }
@@ -3256,13 +3109,12 @@ function sftpLocalRenamePrompt(tabId, entry) {
 /// Delete the selected local entries, after a confirmation that names them.
 /// The folder and each entry's kind are taken when the question is asked, so
 /// a "yes" removes exactly what it named even if the pane moved meanwhile.
-async function sftpLocalDelete(tabId, names, entry) {
+/// `byKey`: the Delete key asked, see sftpConfirmDelete.
+async function sftpLocalDelete(tabId, names, entry, byKey) {
   const tab = sftpTab(tabId);
   if (!tab || !names.length) return;
-  const anyDir = names.some(n => {
-    const e = (tab._localEntries || []).find(x => x.name === n);
-    return e ? e.isDir : (entry && entry.isDir);
-  });
+  const kinds = new Map((tab._localEntries || []).map((x) => [x.name, !!x.isDir]));
+  const anyDir = names.some((n) => (kinds.has(n) ? kinds.get(n) : entry && entry.isDir));
   const message = names.length === 1
     ? (anyDir
       ? `Delete the local folder "${sftpInText(names[0])}" and everything inside it? This cannot be undone.`
@@ -3270,7 +3122,6 @@ async function sftpLocalDelete(tabId, names, entry) {
     : `Delete these ${names.length} local items (${sftpNameList(names)})? This cannot be undone.`;
   // The folder the question is about: the pane may move while it is open.
   const dir = tab.localPath;
-  const kinds = new Map((tab._localEntries || []).map((x) => [x.name, !!x.isDir]));
   sftpConfirmDelete(message, async () => {
     let ok = 0, fail = 0, lastErr = null;
     for (const name of names) {
@@ -3286,7 +3137,7 @@ async function sftpLocalDelete(tabId, names, entry) {
     await refreshLocalPane(tabId);
     if (fail) toast(`${ok} deleted, ${fail} failed${lastErr ? `: ${lastErr}` : ''}`, 'err');
     else toast(ok === 1 ? 'Deleted.' : `${ok} items deleted.`, 'ok');
-  }, 'local');
+  }, 'local', byKey);
 }
 
 /// Re-list the local pane's current folder (the pane opening, a mutation, a
@@ -3341,8 +3192,14 @@ function sftpSetLocalDirDefault(tabId) {
 
 // A local path and a name are joined by app.js's joinPlatformPath.
 
-/// Parent folder of a local path, for Up. Both separators count (Windows takes
-/// either, and a typed path can mix them), a drive letter or UNC share is
+/// What separates the names in a local path. Both separators do (Windows takes
+/// either, and a typed path can mix them), except after a single leading slash:
+/// a backslash there is part of a name (joinPlatformPath).
+function sftpLocalSeparator(p) {
+  return /^\/(?!\/)/.test(p) ? /\/+/ : /[\\/]+/;
+}
+
+/// Parent folder of a local path, for Up. A drive letter or UNC share is
 /// kept, and the parent of a first-level folder is the drive ROOT `C:\` -
 /// never the bare `C:`, which Windows reads as "the current directory on drive
 /// C". A root is its own parent. Splitting on one guessed separator turned
@@ -3353,18 +3210,28 @@ function sftpLocalParent(p) {
   const drive = !unc && /^[A-Za-z]:/.exec(p);
   const prefix = unc ? unc[0] : drive ? drive[0] : '';
   const root = unc ? prefix.replace(/\//g, '\\') + '\\' : drive ? prefix + '\\' : '/';
-  const parts = p.slice(prefix.length).split(/[\\/]+/).filter(Boolean);
+  const parts = p.slice(prefix.length).split(sftpLocalSeparator(p)).filter(Boolean);
   parts.pop();
   return parts.length ? root + parts.join(root === '/' ? '/' : '\\') : root;
 }
 
+/// Whether a local folder has a parent, and so a ".." row. A drive or a share
+/// has none, however its path is written: `C:/` and `\\nas\share` are roots too.
+function sftpLocalHasParent(p) {
+  const bare = (path) => path.split(sftpLocalSeparator(p)).filter(Boolean).join('/');
+  return !!p && bare(sftpLocalParent(p)) !== bare(p);
+}
+
+/// The name of a local folder in its parent.
+function sftpLocalName(p) {
+  return p.split(sftpLocalSeparator(p)).filter(Boolean).pop();
+}
+
 function localNavigateUp(tabId) {
   const tab = sftpTab(tabId);
-  if (!tab || !tab.localPath) return;
+  if (!tab || !sftpLocalHasParent(tab.localPath)) return;
   if (typeof sftpSyncLocalUp === 'function' && sftpSyncLocalUp(tabId)) return;
-  const up = sftpLocalParent(tab.localPath);
-  if (up === tab.localPath) return; // a drive or file-system root has no parent
-  sftpLocalNavigate(tabId, up);
+  sftpLocalNavigate(tabId, sftpLocalParent(tab.localPath));
 }
 
 // ─── downloads / uploads via the queue ──────────────────────────────────────
@@ -3396,14 +3263,21 @@ async function queueDownloads(tabId, remotePaths, into) {
   // local pane isn't open, open it so the destination is always visible -
   // never a hidden temp folder. Explicit placement stays on "Download as...".
   sftpTabState(tab);
-  if (!tab.dualPane) toggleDualPane(tabId, { persist: false });
-  if (!into && !tab.localPath) {
-    // Local listing hasn't loaded yet (toggle just opened it) - wait briefly.
-    await new Promise(r => setTimeout(r, 600));
+  const opening = tab.dualPane ? null : toggleDualPane(tabId, { persist: false });
+  // Not listed yet: where the pane opens is known only then (a remembered
+  // folder can be gone).
+  if (!into && !tab._localLoaded) {
+    await (opening || refreshLocalPane(tabId));
+    // Overtaken by a newer listing of the pane, it applied nothing: wait for that.
+    for (let last; !tab._localLoaded && tab._localListing !== last;) {
+      last = tab._localListing;
+      await last.catch(() => {});
+    }
+    if (sftpTab(tabId) !== tab) return; // closed meanwhile
   }
-  const dir = into || tab.localPath || null;
+  const dir = into || (tab._localLoaded && tab.localPath);
   if (!dir) {
-    toast('Local pane is still loading - try again in a moment.', 'err');
+    toast('The local pane shows no folder yet, so nothing was downloaded. Open one and try again.', 'err');
     return;
   }
   try {

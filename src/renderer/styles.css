@@ -1862,6 +1862,13 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
 .sftp-entry { cursor: default; user-select: none; outline: none; }
 .sftp-entry.sftp-dir { cursor: pointer; }
 .sftp-entry.sftp-file { cursor: pointer; }
+.sftp-up { cursor: pointer; user-select: none; }
+/* While a list has the focus (sftp-list.js) its current row, which the
+   keyboard is on, has a frame, and the pane's border shows which side it is.
+   A ring around the list itself would be cut by the pane and the header. */
+.sftp-tablewrap[role="grid"]:focus { outline: none; }
+.sftp-tablewrap[role="grid"]:focus .sftp-cur { outline: 2px solid var(--accent); outline-offset: -2px; }
+.sftp-pane:has(> [role="grid"]:focus) { border-color: var(--accent); }
 /* The Name cell stays a table cell (A1-16: it was the flex box itself, out of
    the column layout) and takes the room the other columns leave; icon and
    name sit in the wrapper, and a long name is cut, whole on hover. */
@@ -1908,7 +1915,7 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
   pointer-events: none;
 }
 .sftp-quickfind:not([hidden]) ~ .sftp-busy { bottom: 44px; }
-/* Why a list shows no row (sftp.js sftpAddEmptyRow). As wide as the pane and
+/* Why a list shows no row (sftp-list.js sftpAddEmptyRow). As wide as the pane and
    held at its left edge, so it stays readable when the columns are wider. */
 .sftp-table .sftp-emptyrow td { padding: 0; border-bottom: 0; }
 .sftp-emptyrow span {
@@ -1931,7 +1938,7 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
 /* directory Size cell: muted placeholder reads as intentional */
 td.sftp-dirsize { color: var(--text-faint); font-size: 12px; }
 .sftp-entry.sftp-dir td:first-child { color: var(--accent); font-weight: 600; }
-.sftp-entry:hover, .sftp-entry:focus-visible { background: var(--hover); }
+.sftp-entry:hover, .sftp-entry:focus-visible, .sftp-up:hover { background: var(--hover); }
 .sftp-entry.selected { background: var(--accent-weak); box-shadow: inset 3px 0 var(--accent); }
 .sftp-entry.selected td:first-child { color: var(--text); }
 

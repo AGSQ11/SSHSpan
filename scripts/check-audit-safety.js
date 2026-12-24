@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /*
  * Safety and lifecycle regression checks for the renderer, driven through the
- * REAL page (index.html + app.js + terminal.js + sftp.js + assistant.js +
- * mcp.js + the vendored xterm) in headless Chromium, against a stub Tauri IPC.
+ * REAL page (index.html + app.js + terminal.js + sftp-list.js + sftp.js +
+ * assistant.js + mcp.js + the vendored xterm) in headless Chromium, against a stub Tauri IPC.
  *
  * Nothing here re-implements production logic. The stub only answers invoke()
  * the way the Rust side would (and records what was asked); every behaviour
@@ -72,7 +72,7 @@ const {
 // installed (like the MCP contract block in check-renderer-ui.js).
 
 const RENDERER = rendererDir();
-const RENDERER_JS = ['app.js', 'terminal.js', 'sftp.js', 'mcp.js', 'assistant.js'];
+const RENDERER_JS = ['app.js', 'terminal.js', 'sftp-list.js', 'sftp.js', 'mcp.js', 'assistant.js'];
 
 /**
  * Drop comments, string and template literals and regex literals, so prose

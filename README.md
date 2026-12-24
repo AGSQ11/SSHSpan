@@ -585,6 +585,13 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   folder move there (after a question), local items dropped on the remote side upload, remote items
   dropped on the local side download, and Escape cancels. The menus offer the same without dragging
   (Move to..., Download, Upload).
+- **Local list from the keyboard** - the arrow keys, Home, End and Page Up/Down move, Shift selects
+  a range, Ctrl moves without selecting (Ctrl+Space toggles a row), and Ctrl+A selects all. Enter or
+  a double-click opens a folder, and uploads everything selected, folders included. The ".." row on
+  top, Backspace and Alt+Up go to the parent folder and show the folder you came from. F2 renames,
+  Delete always asks first, and the Menu key or Shift+F10 opens the menu. Column headers sort the
+  list, names with their numbers in order (image2 before image10). A link is marked, and a linked
+  folder can be opened. Folders of 20,000 files open at once.
 - **Files that already exist** - no upload, download or "Send to" replaces a file unless you chose
   so, also inside folders and also when the file appears during the transfer. The dialog offers
   Overwrite, Skip (the preselected answer) and Rename; one box uses the first answer for the whole

@@ -38,7 +38,7 @@ const path = require('path');
 const ROOT = path.resolve(__dirname, '..');
 
 /// The renderer scripts whose comments are checked.
-const COMMENT_FILES = ['src/renderer/app.js', 'src/renderer/sftp.js', 'src/renderer/terminal.js', 'src/renderer/icons.js',
+const COMMENT_FILES = ['src/renderer/app.js', 'src/renderer/sftp-list.js', 'src/renderer/sftp.js', 'src/renderer/terminal.js', 'src/renderer/icons.js',
   'src/renderer/assistant.js', 'src/renderer/mcp.js'];
 /// The page and its style sheet: their comments.
 const MARKUP_FILES = ['src/renderer/index.html', 'src/renderer/styles.css'];

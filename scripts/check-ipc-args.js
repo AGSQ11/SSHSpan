@@ -58,7 +58,7 @@ const { jsMask, jsCode } = require('./check-renderer-hygiene.js');
 const ROOT = path.resolve(__dirname, '..');
 const RUST_DIR = path.join(ROOT, 'src-tauri/src');
 const LIB_RS = path.join(ROOT, 'src-tauri/src/lib.rs');
-const JS_FILES = ['src/renderer/app.js', 'src/renderer/sftp.js', 'src/renderer/terminal.js', 'src/renderer/mcp.js', 'src/renderer/assistant.js'];
+const JS_FILES = ['src/renderer/app.js', 'src/renderer/sftp-list.js', 'src/renderer/sftp.js', 'src/renderer/terminal.js', 'src/renderer/mcp.js', 'src/renderer/assistant.js'];
 
 // Parameters Tauri injects itself - never sent from JS. These are the types whose
 // `CommandArg` implementation in tauri 2.11.5 does not read the invoke payload:
