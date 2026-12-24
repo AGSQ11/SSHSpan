@@ -603,16 +603,16 @@ async function scenarioConflicts(browser, server) {
     await settle(page, 200);
     check('A3-06 renames in one batch avoid each other and the batch\'s own new files',
       (await queueAdds(app)).pop().items, [
-        { local: '/tmp/x/a.txt', remote: '/srv/a (3).txt', resume: 'rename' },
-        { local: '/tmp/y/a.txt', remote: '/srv/a (4).txt', resume: 'rename' },
-        { local: '/tmp/a (2).txt', remote: '/srv/a (2).txt', resume: 'overwrite' },
+        { local: '/tmp/x/a.txt', remote: '/srv/a (3).txt', onExists: 'ask' },
+        { local: '/tmp/y/a.txt', remote: '/srv/a (4).txt', onExists: 'ask' },
+        { local: '/tmp/a (2).txt', remote: '/srv/a (2).txt', onExists: 'ask' },
       ]);
     await page.evaluate(() => { state.settings.sftpConflictDownload = 'rename'; });
     await openDual(page);
     await page.evaluate(() => queueDownloads('t1', ['/srv/a.txt']));
     await settle(page, 300);
     check('A3-06 a renamed download skips the names already in the local folder',
-      (await queueAdds(app)).pop().items, [{ remote: '/srv/a.txt', resume: 'rename', localName: 'a (2).txt' }]);
+      (await queueAdds(app)).pop().items, [{ remote: '/srv/a.txt', onExists: 'ask', localName: 'a (2).txt' }]);
     check('no page errors', app.errors, []);
   });
 
@@ -1968,7 +1968,7 @@ async function scenarioPanel(browser, server) {
     await mouseDrag(page, '#sftpLocalTbody-t1 tr.sftp-entry[data-name="l1.txt"]', '#sftpTbody-t1 tr.sftp-entry[data-name="docs"]');
     await settle(page, 300);
     check('A3-01 a local file dropped on a remote folder row is uploaded into that folder',
-      (await queueAdds(app)).map((a) => a.items), [[{ local: '/home/me/l1.txt', remote: '/home/u/docs/l1.txt', resume: 'overwrite' }]]);
+      (await queueAdds(app)).map((a) => a.items), [[{ local: '/home/me/l1.txt', remote: '/home/u/docs/l1.txt', onExists: 'ask' }]]);
     await rowEvent(page, 'dblclick', 'a.txt');
     await settle(page, 900);
     check('A3-01 a download then keeps the remote timestamps', (await queueAdds(app)).pop().preserveTs, true);
@@ -2622,11 +2622,11 @@ async function scenarioPointerDnd(browser, server) {
     await settle(page, 300);
     check('A3-23 over the remote list (not on a folder) the remote pane is the target', seen && [seen.rows, seen.panes], [[], ['remote']]);
     check('A3-23 a local file dropped on the remote pane uploads into the remote folder',
-      (await queueAdds(app)).map((a) => [a.direction, a.items]), [['upload', [{ local: '/home/me/l1.txt', remote: '/home/u/l1.txt', resume: 'overwrite' }]]]);
+      (await queueAdds(app)).map((a) => [a.direction, a.items]), [['upload', [{ local: '/home/me/l1.txt', remote: '/home/u/l1.txt', onExists: 'ask' }]]]);
     await mouseDrag(page, localRow('l1.txt'), remoteRow('docs'));
     await settle(page, 300);
     check('A3-23 dropped on a remote folder it uploads into that folder',
-      (await queueAdds(app)).slice(1).map((a) => a.items), [[{ local: '/home/me/l1.txt', remote: '/home/u/docs/l1.txt', resume: 'overwrite' }]]);
+      (await queueAdds(app)).slice(1).map((a) => a.items), [[{ local: '/home/me/l1.txt', remote: '/home/u/docs/l1.txt', onExists: 'ask' }]]);
     await mouseDrag(page, remoteRow('b.txt'), localRow('l1.txt'));
     await settle(page, 400);
     check('A3-23 a remote file dropped on the local pane downloads into the local folder',
@@ -3155,30 +3155,202 @@ async function scenarioSettingsRevert(browser, server) {
     yes('JU2 and the backend says why', (await toasts(page)).includes('Could not save the setting: the database is read-only.'), JSON.stringify(await toasts(page)));
     check('no page errors', app.errors, []);
   });
+}
 
-  await withFiles(browser, server, { remote: { '/srv': ['a.txt'] }, local: HOME_ONLY }, 'JU2 leftover: "always" when its setting fails', async (app) => {
+/// Nothing is replaced that nobody was asked about: what the page sends when
+/// it saw nothing in the way, the answers for one batch, folders, "Send to",
+/// and the row of a transfer the backend held back.
+async function scenarioNothingReplacedUnasked(browser, server) {
+  const remote = { '/srv': ['a.txt', 'b.txt', 'c.txt', 'site/', { name: 'link.txt', isDir: false, isLink: true, size: 3, modifiedMs: 1 }], '/home/u': ['site/', 'new.txt'] };
+  const local = { '/home/me': ['site/', 'other.txt'] };
+  await withFiles(browser, server, { remote, local }, 'exists: only an answer replaces', async (app) => {
     const { page } = app;
     await openFilesTab(page, { tab: { sftpPath: '/srv' } });
-    await page.evaluate(() => {
-      window.__replies.settings_set = (a) => {
-        if (a.key === 'sftpConflictUpload') throw 'Settings cannot be written right now.';
-        return { ok: true };
-      };
-      window.__up = queueUploads('t1', [{ local: '/tmp/a.txt', remote: '/srv/a.txt' }]);
-    });
+    const up = (names, dir = '/srv') => page.evaluate(([n, d]) => { window.__q = queueUploads('t1', n.map((x) => ({ local: '/tmp/' + x, remote: d + '/' + x }))); }, [names, dir]);
+    const last = async () => (await queueAdds(app)).pop().items.map((i) => [i.remote, i.onExists]);
+
+    await up(['new.txt']);
+    await settle(page, 200);
+    check('a free name is sent as "ask"', await last(), [['/srv/new.txt', 'ask']]);
+
+    await page.evaluate(() => { window.__fs.errors['/locked'] = 'Permission denied'; });
+    await up(['a.txt'], '/locked');
+    await settle(page, 200);
+    check('a folder that cannot be listed: "ask" too, never overwrite', await last(), [['/locked/a.txt', 'ask']]);
+
+    await up(['a.txt', 'b.txt', 'c.txt', 'd.txt']);
     await waitVisible(page, '#conflictModal');
+    check('the tick box is about this batch', await page.textContent('#conflictAlwaysLabel'), 'Use the first answer for all 3');
     await page.check('#conflict-0-overwrite');
     await page.click('#conflictModal label:has(#conflictAlways)');
     await page.click('#conflictApplyBtn');
-    await settle(page, 250);
-    check('JU2 a failed "always" keeps the dialog open with the box unticked',
-      [await app.open('conflictModal'), await page.isChecked('#conflictAlways')], [true, false]);
-    yes('JU2 and says why', (await toasts(page)).some((x) => x.includes('Settings cannot be written right now.')), JSON.stringify(await toasts(page)));
-    check('nothing was queued yet, and no default was kept', [(await queueAdds(app)).length, await page.evaluate(() => state.settings.sftpConflictUpload || null)], [0, null]);
+    await settle(page, 200);
+    check('and applies to it', await last(), [['/srv/a.txt', 'overwrite'], ['/srv/b.txt', 'overwrite'], ['/srv/c.txt', 'overwrite'], ['/srv/d.txt', 'ask']]);
+    check('nothing is saved as a default', await app.count('settings_set'), 0);
+    await up(['a.txt']);
+    yes('the next batch asks again', await waitVisible(page, '#conflictModal'));
+    await page.click('#conflictCancelBtn');
+    await up(['link.txt']);
+    await waitVisible(page, '#conflictModal');
+    yes('a link is said to be one', (await page.textContent('#conflictList .conflict-cmp')).includes('a link: Overwrite replaces the file it leads to'));
+    await page.check('#conflict-0-overwrite');
     await page.click('#conflictApplyBtn');
-    await settle(page, 250);
-    check('Continue then goes ahead with this batch alone', (await queueAdds(app)).map((a) => a.items),
-      [[{ local: '/tmp/a.txt', remote: '/srv/a.txt', resume: 'overwrite' }]]);
+    await settle(page, 200);
+    check('and its own answer covers it', await last(), [['/srv/link.txt', 'overwriteLink']]);
+    for (const [order, sent] of [
+      [['a.txt', 'link.txt'], [['/srv/a.txt', 'overwrite'], ['/srv/link.txt', 'overwrite']]],
+      [['link.txt', 'a.txt'], [['/srv/link.txt', 'overwriteLink'], ['/srv/a.txt', 'overwrite']]],
+    ]) {
+      await up(order);
+      await waitVisible(page, '#conflictModal');
+      const hint = await page.textContent('#conflictHint');
+      await page.check('#conflict-0-overwrite');
+      await page.click('#conflictModal label:has(#conflictAlways)');
+      await page.click('#conflictApplyBtn');
+      await settle(page, 200);
+      check(`"first answer for all" covers a link only when it is the first (${order.join(', ')})`, await last(), sent);
+      check('and the question says so when a later one is a link', hint.includes('does not cover links after the first file'), order[1] === 'link.txt');
+    }
+    await up(['a.txt', 'link.txt', 'site']);
+    await waitVisible(page, '#conflictModal');
+    const [hintH, ...buttonsH] = await page.evaluate(() => ['conflictHint', 'conflictCancelBtn', 'conflictApplyBtn']
+      .map((id) => document.getElementById(id).getBoundingClientRect().height));
+    yes('the buttons keep their height while the hint wraps', hintH >= 48 && buttonsH.every((h) => h < 48),
+      JSON.stringify({ hintH, buttonsH }));
+    await page.click('#conflictCancelBtn');
+    // "resume" replaced the whole file unless a partial file of ours was there.
+    await page.evaluate(() => {
+      state.settings.sftpConflictUpload = 'resume';
+      window.__replies.settings_get = { sftpConflictUpload: 'resume' };
+    });
+    await up(['a.txt']);
+    yes('a stored "resume" reads as "ask"', await waitVisible(page, '#conflictModal'));
+    check('and is no answer', await page.$$eval('#conflictList input[type="radio"]', (r) => r.map((x) => x.value)), ['overwrite', 'skip', 'rename']);
+    await page.click('#conflictCancelBtn');
+    await page.evaluate(() => switchView('settings'));
+    const rows = page.locator('#settingsRows .settings-row', { hasText: 'would overwrite a file' });
+    check('the settings do not offer it, and show "ask" for it',
+      [await rows.locator('option').allTextContents(), await rows.first().locator('select').inputValue()],
+      [['Ask every time', 'Overwrite', 'Skip', 'Rename (auto)', 'Ask every time', 'Overwrite', 'Skip', 'Rename (auto)'], 'ask']);
+    await page.evaluate(() => { state.settings.sftpConflictUpload = 'overwrite'; });
+    await up(['link.txt']);
+    await settle(page, 200);
+    check('nor does the saved default', await last(), [['/srv/link.txt', 'overwrite']]);
+    await page.evaluate(() => { delete state.settings.sftpConflictUpload; });
+    await up(['a.txt']);
+    await waitVisible(page, '#conflictModal');
+    yes('one file: no "all"', await page.evaluate(() => !document.getElementById('conflictAlways').offsetParent));
+    await page.click('#conflictCancelBtn');
+
+    await up(['site']);
+    await waitVisible(page, '#conflictModal');
+    await page.click('#conflictApplyBtn');
+    await settle(page, 200);
+    check('Skip on a folder merges it: its existing files are skipped', await last(), [['/srv/site', 'skip']]);
+
+    // A link can lead to a folder anywhere: a folder sent with "skip" would
+    // put its new files there.
+    const before = (await queueAdds(app)).length;
+    await up(['link.txt']);
+    await waitVisible(page, '#conflictModal');
+    await page.click('#conflictApplyBtn');
+    await settle(page, 200);
+    check('Skip on a link sends nothing', (await queueAdds(app)).length, before);
+    await page.evaluate(() => { state.settings.sftpConflictUpload = 'skip'; });
+    await up(['link.txt']);
+    await settle(page, 200);
+    check('nor does a saved default "skip"', [await app.open('conflictModal'), (await queueAdds(app)).length], [false, before]);
+    check('no page errors', app.errors, []);
+  });
+
+  await withFiles(browser, server, { remote, local }, 'exists: a renamed folder download, Send to, and the held-back row', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    await openDual(page);
+    await page.evaluate(() => { window.__d = queueDownloads('t1', ['/home/u/site']); });
+    await waitVisible(page, '#conflictModal');
+    await page.check('#conflict-0-rename');
+    await page.click('#conflictApplyBtn');
+    await settle(page, 200);
+    check('Rename of a folder download names the folder', (await queueAdds(app)).pop().items, [{ remote: '/home/u/site', onExists: 'ask', localName: 'site (1)' }]);
+
+    const send = (name) => page.evaluate((n) => {
+      window.__s = sftpSendTo('t1', '/home/u/' + n, { sessionId: 'sess-2', serverName: 'two', sftpPath: '/srv' }, { name: n, size: 1, modifiedMs: 1 });
+    }, name);
+    const sent = async () => (await app.calls('sftp_server_copy')).map((c) => [c.args.targetName, c.args.onExists]);
+    await send('new.txt');
+    await settle(page, 200);
+    check('Send to a free name', await sent(), [[null, 'ask']]);
+    await send('site');
+    yes('Send to asks when the name is taken there', await waitVisible(page, '#conflictModal'));
+    check('and sends nothing before the answer', (await sent()).length, 1);
+    check('and says where the file is that would be replaced', await page.textContent('#conflictSummary'),
+      `${inText('site')} already exists in ${inText('/srv')} on ${inText('two')}. Choose what to do:`);
+    await page.check('#conflict-0-rename');
+    await page.click('#conflictApplyBtn');
+    await settle(page, 200);
+    check('its Rename sends the new name', (await sent()).pop(), ['site (1)', 'ask']);
+    await send('site');
+    await waitVisible(page, '#conflictModal');
+    await page.click('#conflictCancelBtn');
+    await settle(page, 200);
+    check('Cancel sends nothing', (await sent()).length, 2);
+    const strip = () => page.textContent('#termStrip');
+    for (const [name, saved] of [['a.txt', false], ['link.txt', false], ['a.txt', true]]) {
+      await page.evaluate((s) => {
+        terminalSetStatus('before');
+        if (s) state.settings.sftpConflictUpload = 'skip';
+      }, saved);
+      await send(name);
+      if (!saved) {
+        await waitVisible(page, '#conflictModal');
+        await page.click('#conflictApplyBtn');
+      }
+      await settle(page, 200);
+      check(`Skip sends nothing and says so (${name}${saved ? ', saved default' : ''})`, [(await sent()).length, await strip()],
+        [2, `Not sent: ${inText(name)} already exists on ${inText('two')}.`]);
+    }
+
+    const held = (job) => page.evaluate((j) => {
+      queueTab = 'failed';
+      window.__emit('sftp-queue', { jobs: [{ sessionId: 'sess-t1', serverName: 'one', size: 5, bytesDone: 0, state: 'failed', ...j }] });
+    }, job);
+    await held({ id: 7, kind: 'upload', localPath: '/tmp/a.txt', remotePath: '/srv/a.txt', exists: true, error: 'Not replaced: /srv/a.txt already exists.' });
+    await held({ id: 8, kind: 'download', localPath: '/home/me/b.txt', remotePath: '/srv/b.txt', exists: true, error: 'Not replaced: /home/me/b.txt already exists.' });
+    await held({ id: 9, kind: 'serverCopy', localPath: '', remotePath: '/srv/c.txt', targetServerName: 'two', targetRemotePath: '/dst/c.txt', exists: true, error: 'Not replaced: /dst/c.txt already exists.' });
+    await held({ id: 10, kind: 'upload', localPath: '/tmp/z.txt', remotePath: '/srv/z.txt', error: 'Permission denied' });
+    await settle(page, 200);
+    const replaceBtn = (name) => page.locator('#sftpQueueList .sftp-queueitem', { hasText: name }).locator('button[title="Replace the existing file"]');
+    const retried = async () => (await app.calls('sftp_queue_retry')).map((c) => c.args);
+    check('only a held-back transfer offers to replace', await replaceBtn('z.txt').count(), 0);
+    check('with a line icon no other button has', await page.evaluate(() => {
+      const shown = [...document.querySelectorAll('#sftpQueueList button[title="Replace the existing file"] svg')].map((x) => x.outerHTML);
+      const twins = Object.keys(ICONS).filter((k) => k !== 'replace' && ICONS[k] === ICONS.replace);
+      const probe = document.createElement('i');
+      probe.innerHTML = ico('replace');
+      return [shown.length, shown.every((x) => x === probe.innerHTML && x.includes('stroke="currentColor"')), twins];
+    }), [3, true, []]);
+    for (const [name, target, id] of [
+      ['a.txt', `${inText('/srv/a.txt')} on ${inText('one')}`, 7],
+      ['b.txt', `${inText('/home/me/b.txt')} on this computer`, 8],
+      ['c.txt', `${inText('/dst/c.txt')} on ${inText('two')}`, 9],
+    ]) {
+      const before = (await retried()).length;
+      await replaceBtn(name).click();
+      await waitVisible(page, '#confirmModal');
+      check(`it asks once, naming the file (${name})`, await page.textContent('#confirmMessage'), `Replace ${target}? Its present content is lost.`);
+      await page.click('#confirmCancelBtn');
+      await settle(page, 100);
+      check('Cancel replaces nothing', (await retried()).length, before);
+      await replaceBtn(name).click();
+      await waitVisible(page, '#confirmModal');
+      await page.click('#confirmOkBtn');
+      await settle(page, 100);
+      check('Replace sends "overwrite", which follows no link', (await retried()).slice(before), [{ jobId: id, onExists: 'overwrite' }]);
+      check('and asks nothing more', await app.open('confirmModal'), false);
+    }
+    await page.locator('#sftpQueueList .sftp-queueitem', { hasText: 'a.txt' }).locator('button[title="Retry"]').click();
+    check('Retry chooses nothing', (await retried()).pop(), { jobId: 7 });
     check('no page errors', app.errors, []);
   });
 }
@@ -3242,17 +3414,6 @@ async function scenarioEverySettingReverts(browser, server) {
     await settle(page, 150);
     check('item 8 Compare that could not be saved is put back', (await looks()).compare, before.compare);
     await said('sftpCmpMode');
-
-    await page.evaluate(() => { window.__up = queueUploads('t1', [{ local: '/tmp/a.txt', remote: '/srv/a.txt' }]); });
-    await waitVisible(page, '#conflictModal');
-    await page.check('#conflict-0-overwrite');
-    await page.click('#conflictModal label:has(#conflictAlways)');
-    await page.click('#conflictApplyBtn');
-    await settle(page, 250);
-    check('item 8 "Always use this action" that could not be saved is unticked, the dialog still open',
-      [await page.isChecked('#conflictAlways'), await app.open('conflictModal')], [false, true]);
-    await said('sftpConflictUpload');
-    if (await app.open('conflictModal')) await page.click('#conflictCancelBtn');
 
     check('item 8 each refusal is said in the backend\'s words', unsaid, []);
     check('item 8 and nothing refused is kept as a setting for this session', await saved(), savedBefore);
@@ -4177,7 +4338,8 @@ async function scenarioSearchCapsSendTo(browser, server) {
   await withFiles(browser, server, spec, 'send to queues', async (app) => {
     const { page } = app;
     await openFilesTab(page);
-    await openFilesTab(page, { tabId: 't2' });
+    // Another folder: the same one holds a notes.txt, which would be asked about.
+    await openFilesTab(page, { tabId: 't2', tab: { sftpPath: '/srv' } });
     await page.evaluate(() => { window.__replies.sftp_server_copy = { ok: true, added: 1 }; });
     await page.evaluate(() => sftpSendTo('t1', '/home/u/notes.txt', state.sessions.get('t2')));
     await settle(page);
@@ -4326,6 +4488,7 @@ const SCENARIOS = [
   ['focus: refreshes do not steal it (A3-07)', scenarioFocus],
   ['local pane: Windows paths, listing errors, delete prompts (A3-17 A3-18 A3-29)', scenarioLocalPane],
   ['conflicts: free names, case, safe defaults, fail closed (A3-06 A3-19 A5-47)', scenarioConflicts],
+  ['a file that exists is replaced only by an answer', scenarioNothingReplacedUnasked],
   ['chmod dialog (A3-20)', scenarioChmod],
   ['transfer queue (A3-02 A3-03 A3-12 A3-21 A3-33 A3-34)', scenarioQueue],
   ['transfer queue: names a server chooses, spelled out', scenarioQueueNames],

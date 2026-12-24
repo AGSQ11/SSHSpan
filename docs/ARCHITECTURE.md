@@ -425,7 +425,7 @@ panics on a pooled connection whose schema is older. The principal tables are:
 | `bitwarden_config` | sync configuration as key/value rows; stored password is sealed; the `confirmed_destination` row holds the server and account the user allowed (a JSON array of the server URL and the trimmed, lower-cased email; empty or missing means none) |
 | `assistant_config` | provider/model configuration; API key is sealed |
 | `mcp_servers` | one JSON record per server, sealed auth secret, tool definitions/pins, confirmation state |
-| `transfer_queue` | persistent queue jobs, state/progress, source/target server ids |
+| `transfer_queue` | persistent queue jobs, state/progress, source/target server ids, the choice for an existing destination (`on_exists`; empty means that nobody chose) |
 | `proposed_host_keys` | host keys PMXSpan proposed per `host:port` (key, rotation time, source); deleted once the host's pin is settled; machine-local, not in backups |
 | `sync_category_marks` | per-row marks (kind, id, changed_at) of a category change waiting for the next Bitwarden sync; machine-local, not in backups |
 
@@ -670,10 +670,38 @@ restart. A transfer that ends short of its expected size is an error. Folder dow
 64 and at most 10,000 entries per picked item (a recursive chmod to depth 64 and 200,000 entries),
 skip symlinks, and collect per-item warnings; `sftp_queue_add` returns one result per picked item. A
 server that reports no file type bits is handled without assuming entries are files (deletes try
-remove first and empty a folder only when it really is one). Downloads write `<name>.part`, sync to
-disk and rename, and resume a local `.part` only when its length is a strict prefix of the remote
-size; an upload's remote `.part` is checked with `FSTAT` and a read-back of its last 64 KiB before
-bytes are appended.
+remove first and empty a folder only when it really is one). Transfers write
+`<name>.sshspan-part` (`PART_SUFFIX`) and rename it when it is complete; downloads sync it to disk
+first. A paused transfer continues from it: a local one only when its length is a strict prefix of
+the remote size, an upload's remote one after an `FSTAT` and a read-back of its last 64 KiB. A
+failed transfer that was never paused starts over on Retry. With SHA-256 checking on,
+`finish_remote` and `finish_download` compare the partial file with its source before the rename.
+
+#### Existing destinations
+
+`OnExists` in `sftp/queue.rs` is the choice for a destination that already exists: `ask` (the
+default, replaces nothing), `overwrite`, `overwriteLink` (the question said that the file is a link)
+or `skip`. It arrives as `onExists` on each item of `sftp_queue_add` and as an argument of
+`sftp_server_copy` and `sftp_queue_retry`. An empty or missing value means `ask`. On a retry it
+means the choice the job has, but a job that was held back asks again. Any other word is refused.
+Rename is not a word: it is another destination (`localName` on a download item, which names a file
+or the folder itself, and `targetName` on `sftp_server_copy`).
+
+`remote_target` and `local_target` check the destination before the first byte moves;
+`put_remote_in_place` and `put_local_in_place` check it again before the rename. If the first check
+finds the name free, `answer_used_up` sets the job's `overwrite` back to `ask`, so a file that turns
+up before a later attempt is held back. A job that finds a file it may not replace fails with
+`exists: true` in its snapshot. It is saved with the state `held` and restored after a restart as
+the same failed job; other failed jobs are not restored. `next_jobs` never starts two jobs that
+write the same path or each other's partial file, whatever the case of their names. It cannot see
+that two saved servers are one machine, so `put_remote_in_place` also refuses a partial file whose
+size is not what the job wrote.
+
+The page asks before it queues (`resolveBatchConflicts`) and sends `ask` for every file it saw
+nothing in the way of. "Use the first answer for all" covers that one batch and saves nothing. The
+defaults for both directions are changed only in Settings; a stored `resume`, which older versions
+offered, reads as `ask`. The rules and their limits are in
+[SECURITY.md](SECURITY.md#replacing-files).
 
 #### Local-path policy
 

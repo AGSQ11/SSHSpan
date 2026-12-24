@@ -5967,20 +5967,20 @@ async function loadSettings() {
   mkRow('Verify transfers with SHA-256', sftpVerify,
     'Re-reads both sides to compare hashes - roughly doubles the traffic a transfer uses.');
 
-  // Conflict default actions (the "Always use this action" checkbox in the
-  // transfer conflict dialog writes the same keys). Values are mirrored
-  // into window.sftpConflictDefaults so sftp.js sees them without a reload.
+  // Conflict default actions. Values are mirrored into
+  // window.sftpConflictDefaults so sftp.js sees them without a reload.
   const conflictOptions = '<option value="ask">Ask every time</option>' +
     '<option value="overwrite">Overwrite</option>' +
     '<option value="skip">Skip</option>' +
-    '<option value="rename">Rename (auto)</option>' +
-    '<option value="resume">Resume</option>';
+    '<option value="rename">Rename (auto)</option>';
   const mkConflictRow = (labelText, key, description) => {
     const sel = document.createElement('select');
     sel.innerHTML = conflictOptions;
     const shown = () => {
       sel.value = (state.settings && state.settings[key]) ||
         (window.sftpConflictDefaults && window.sftpConflictDefaults[key]) || 'ask';
+      // A stored value that is no longer offered ("resume") reads as "ask".
+      if (sel.selectedIndex < 0) sel.value = 'ask';
     };
     shown();
     sel.addEventListener('change', async () => {
@@ -5992,21 +5992,9 @@ async function loadSettings() {
     mkRow(labelText, sel, description);
   };
   mkConflictRow('When an upload would overwrite a file', 'sftpConflictUpload',
-    'The conflict dialog writes this same setting when you tick "always use this action".');
+    'Also used by "Send to" and for the files inside a folder that is there already. Rename keeps both copies.');
   mkConflictRow('When a download would overwrite a file', 'sftpConflictDownload',
-    'Resume continues a part-finished transfer; rename keeps both copies.');
-
-  // Fallback for transfers that never reach the conflict dialog (a batch whose
-  // destinations are all new, and the Send-to path). The backend has always
-  // read this key - `resolve_resume_mode` in commands/sftp.rs - but nothing in
-  // the UI could set it, so it sat at "ask" forever.
-  const resumeDefault = selectFor('sftpResumeDefault',
-    '<option value="ask">Ask every time</option>' +
-    '<option value="overwrite">Overwrite</option>' +
-    '<option value="resume">Resume</option>',
-    'ask', 'Saved.');
-  mkRow('Default transfer mode when no conflict is detected', resumeDefault,
-    'Applies when a transfer never reaches the conflict dialog. Resume continues a part-finished transfer.');
+    'Also used for the files inside a folder that is there already. Rename keeps both copies.');
 
   const termScrollback = document.createElement('input');
   termScrollback.type = 'number';

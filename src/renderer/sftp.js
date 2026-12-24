@@ -2403,7 +2403,7 @@ function openSftpFileMenu(x, y, tabId, entry) {
     t.tabId !== tabId && window.tabSessionLive(t.tabId) && t.sftpReady);
   if (others.length > 0 && !multi) {
     items.push('sep');
-    for (const other of others) mk('Send to ' + serverInText(other.serverName), 'send', () => sftpSendTo(tabId, fullPath, other));
+    for (const other of others) mk('Send to ' + serverInText(other.serverName), 'send', () => sftpSendTo(tabId, fullPath, other, entry));
   }
 
   openMenu({ x, y }, items, { label: multi ? selected.length + ' items' : 'File ' + sftpSpell(entry.name) });
@@ -3288,16 +3288,19 @@ async function queueDownloads(tabId, remotePaths, into) {
     for (const p of remotePaths) {
       const d = decided.find(x => x.remote === p);
       if (d) {
-        if (d.action === 'skip') continue;
+        if (sftpDroppedByAnswer(d)) continue;
         // `localName` is the renamed destination the backend applies in
         // `expand_download` (validated by the same containment check as the
-        // derived basename); `resume` is per-item, so one batch can mix
-        // overwrite/skip/resume decisions.
-        const item = { remote: d.remote, resume: d.action };
+        // derived basename); `onExists` is per item, so one batch can mix
+        // decisions.
+        const item = { remote: d.remote, onExists: sftpOnExists(d) };
         if (d.localName) item.localName = d.localName;
         survivors.push(item);
       } else {
-        survivors.push({ remote: p, resume: 'overwrite' });
+        // Nothing seen in the way: "ask" replaces nothing, so what this check
+        // could not see (a file that turns up meanwhile, a name changed to fit
+        // this computer) is reported instead of overwritten.
+        survivors.push({ remote: p, onExists: 'ask' });
       }
     }
     if (!survivors.length) { sftpLog(tabId, 'download batch empty after conflict decisions'); return; }
@@ -3341,8 +3344,8 @@ async function queueUploads(tabId, pairs, report) {
         const r = await sftpCall('sftp_list_dir', { sessionId: tab.sessionId, path: dir });
         remoteEntries.set(dir, new Map((r.entries || []).map(e => [e.name, e])));
       } catch (e) {
-        // Destination dir unreadable/missing - no conflict possible; the
-        // backend will surface the real error if the upload can't proceed.
+        // The folder could not be listed, so nothing was checked: these go
+        // as "ask", and the backend replaces nothing.
         continue;
       }
       // Every name this folder will hold once the batch lands - its listing
@@ -3361,13 +3364,10 @@ async function queueUploads(tabId, pairs, report) {
     for (const pair of pairs) {
       const d = decided.find(x => x.remote === pair.remote && x.local === pair.local);
       if (d) {
-        if (d.action === 'skip') continue;
-        // resume: 'resume' continues from the partial copy (<file>.part) when
-        // its length still lines up with the source; otherwise the queue
-        // starts the file over (sftp/queue.rs).
-        items.push({ local: pair.local, remote: d.action === 'rename' ? d.renameRemote : pair.remote, resume: d.action });
+        if (sftpDroppedByAnswer(d)) continue;
+        items.push({ local: pair.local, remote: d.action === 'rename' ? d.renameRemote : pair.remote, onExists: sftpOnExists(d) });
       } else {
-        items.push({ local: pair.local, remote: pair.remote, resume: 'overwrite' });
+        items.push({ local: pair.local, remote: pair.remote, onExists: 'ask' }); // as in queueDownloads
       }
     }
     if (!items.length) { sftpLog(tabId, 'upload batch empty after conflict decisions'); return; }
@@ -3389,7 +3389,19 @@ async function queueUploads(tabId, pairs, report) {
 
 // ─── overwrite-conflict handling (FileZilla "file already exists") ──────────
 
-const CONFLICT_ACTIONS = ['overwrite', 'skip', 'rename', 'resume'];
+/// "resume" is gone: it replaced the whole file unless a partial file of ours
+/// was there. Pausing and resuming a transfer is not affected.
+const CONFLICT_ACTIONS = ['overwrite', 'skip', 'rename'];
+
+/// The backend's word for an answer. A Rename is a new destination, and what
+/// is found there is replaced no more than anywhere else. "overwriteLink": the
+/// question said that this target is a link, and the answer was given for it.
+const sftpOnExists = (d) => (d.action === 'rename' ? 'ask'
+  : d.action === 'overwrite' && d.asked && d.destEntry && d.destEntry.isLink ? 'overwriteLink' : d.action);
+/// Skip leaves an item out. Only a real folder is merged: its files that exist
+/// already are skipped (by the queue), the others still go. Never through a
+/// link, which can lead to a folder anywhere.
+const sftpDroppedByAnswer = (d) => d.action === 'skip' && !(d.destEntry && d.destEntry.isDir);
 
 /// Read a local directory once and index it by file name - lower-cased when
 /// `caseless` (a Windows folder), so lookups must fold the same way.
@@ -3414,10 +3426,10 @@ function sftpTakenNames(names, caseless) {
   return { has: (n) => set.has(fold(n)), add: (n) => { set.add(fold(n)); } };
 }
 
-/// The saved default action for a direction: settings_get returns both keys
-/// (they are on the backend's list of settings), so a default set with the
-/// conflict dialog's "always" box stays across restarts; state.settings holds
-/// what was saved, and the mirror below what was set in this session.
+/// The saved default action for a direction, set in Settings only: settings_get
+/// returns both keys (they are on the backend's list of settings); state.settings
+/// holds what was saved, and the mirror below what was set in this session. A
+/// value this version does not offer ("resume") reads as "ask".
 const sftpConflictDefaults = { sftpConflictUpload: 'ask', sftpConflictDownload: 'ask' };
 
 function sftpConflictDefault(direction) {
@@ -3460,8 +3472,9 @@ function fmtSftpTime(ms) {
 /// { ..., action, renameRemote?/localName? } for the conflicted items only,
 /// or null when the whole batch is cancelled - by the user, or because there
 /// is no dialog to ask with. Non-conflicting items are never blocked - they
-/// enqueue as overwrite (their targets do not exist).
-async function resolveBatchConflicts(tabId, direction, conflicts) {
+/// enqueue as "ask", which replaces nothing. `question` replaces the usual text
+/// above the list.
+async function resolveBatchConflicts(tabId, direction, conflicts, question) {
   if (!conflicts.length) return [];
   const tab = sftpTab(tabId);
   const defaults = sftpConflictDefault(direction);
@@ -3496,12 +3509,19 @@ async function resolveBatchConflicts(tabId, direction, conflicts) {
     title.textContent = conflicts.length === 1
       ? 'Target file already exists'
       : `${conflicts.length} target files already exist`;
-    summary.textContent = isUp
+    summary.textContent = question || (isUp
       ? 'The remote file already exists. Choose what to do with each upload:'
-      : 'The local file already exists. Choose what to do with each download:';
+      : 'The local file already exists. Choose what to do with each download:');
     always.checked = false;
-    alwaysLabel.textContent = `Always use this action for ${isUp ? 'uploads' : 'downloads'}`;
-    hint.textContent = 'Skip removes a file from this batch.';
+    alwaysLabel.textContent = `Use the first answer for all ${conflicts.length}`;
+    alwaysLabel.parentElement.hidden = conflicts.length < 2;
+    hint.textContent = conflicts.some((c) => c.destEntry && c.destEntry.isDir)
+      ? 'For a folder, Overwrite replaces the files in it that have the same name, and Skip keeps them; the other files are added.'
+      : 'Skip leaves a file out.';
+    // `asked` (see finish) is what lets an answer cover a link.
+    if (conflicts.slice(1).some((c) => c.destEntry && c.destEntry.isLink)) {
+      hint.textContent += ' With the box ticked, Overwrite does not cover links after the first file; they are held back.';
+    }
 
     // Source side info (for size/mtime comparison). Uploads: stat the local
     // files via the local pane's dir; downloads: stat remote via list_dir of
@@ -3510,7 +3530,7 @@ async function resolveBatchConflicts(tabId, direction, conflicts) {
     listEl.innerHTML = '';
     const rows = [];
     let srcEntryPromise;
-    if (isUp) {
+    if (isUp && !conflicts.every((c) => c.srcEntry)) {
       // Local source stats - group by source dir.
       srcEntryPromise = (async () => {
         const dirs = new Map();
@@ -3544,7 +3564,9 @@ async function resolveBatchConflicts(tabId, direction, conflicts) {
       cmp.appendChild(srcCell); cmp.appendChild(dstCell);
       row.appendChild(cmp);
       // Fill in source stats asynchronously.
-      if (isUp) {
+      if (c.srcEntry) {
+        renderConflictCmp(srcCell, dstCell, c.srcEntry, c.destEntry, isUp);
+      } else if (isUp) {
         srcEntryPromise.then(dirs => {
           const dir = c.local.slice(0, Math.max(c.local.lastIndexOf('/'), c.local.lastIndexOf('\\')));
           const e = (dirs.get(dir) || new Map()).get(srcName);
@@ -3576,7 +3598,7 @@ async function resolveBatchConflicts(tabId, direction, conflicts) {
         const lab = document.createElement('label');
         lab.className = 'conflict-action';
         lab.htmlFor = id;
-        const names = { overwrite: 'Overwrite', skip: 'Skip', rename: 'Rename', resume: 'Resume' };
+        const names = { overwrite: 'Overwrite', skip: 'Skip', rename: 'Rename' };
         lab.appendChild(rb);
         lab.appendChild(document.createTextNode(names[act]));
         actions.appendChild(lab);
@@ -3600,37 +3622,23 @@ async function resolveBatchConflicts(tabId, direction, conflicts) {
     // in app.js).
     let settled = false;
     registerModalCloser(modal, () => { settled = true; close(); resolve(null); });
-    const finish = async () => {
-      if (settled || applyBtn.disabled) return;
+    const finish = () => {
+      if (settled) return;
       const choice = (actions) => {
         const sel = actions.querySelector('input[type="radio"]:checked');
         return sel ? sel.value : 'skip';
       };
-      if (always.checked) {
-        // The "always" action is the first row's choice (all rows start at
-        // the same default and FileZilla applies one action to the rest).
-        // Saved BEFORE the batch goes ahead: a default the backend refuses
-        // leaves the dialog open with the box unticked and its message shown.
-        // It used to close as if the default were kept, and the next batch
-        // asked again.
-        const first = rows.length ? choice(rows[0].actions) : 'skip';
-        const key = direction === 'upload' ? 'sftpConflictUpload' : 'sftpConflictDownload';
-        applyBtn.disabled = true;
-        const saved = await sftpSaveSetting(key, first, () => { always.checked = false; });
-        applyBtn.disabled = false;
-        if (settled) return; // closed (Escape, a lock) while it was saving
-        if (!saved) return;
-        sftpConflictDefaults[key] = first;
-        sftpLog(tabId, `default for ${direction} conflicts: ${first}`);
-      }
+      // This batch only: a default for every later transfer is a setting.
+      const all = always.checked ? choice(rows[0].actions) : null;
       // Decided only now, so a Rename claims its name once (applyConflictAction).
-      const out = rows.map(({ c, actions }) => applyConflictAction(c, choice(actions), direction));
+      // `asked`: answered for this very file, not by the box or a setting.
+      const out = rows.map(({ c, actions }, i) => Object.assign(
+        applyConflictAction(c, all || choice(actions), direction), { asked: !all || i === 0 }));
       settled = true;
       close();
       resolve(out);
     };
-    const cancel = () => { settled = true; applyBtn.disabled = false; close(); resolve(null); };
-    applyBtn.disabled = false;
+    const cancel = () => { settled = true; close(); resolve(null); };
     applyBtn.onclick = finish;
     cancelBtn.onclick = cancel;
     closeBtn.onclick = cancel;
@@ -3647,8 +3655,9 @@ async function resolveBatchConflicts(tabId, direction, conflicts) {
 function renderConflictCmp(srcCell, dstCell, srcEntry, dstEntry, isUp) {
   const one = (e, side) => {
     if (!e) return `${side}: unknown`;
-    const bits = [formatSftpSize(e.size || 0), fmtSftpTime(e.modifiedMs)];
-    return `${side}: ${bits[0]} · ${bits[1]}`;
+    if (e.isDir) return `${side}: folder`;
+    const link = e.isLink && side === 'Target' ? ' · a link: Overwrite replaces the file it leads to' : '';
+    return `${side}: ${formatSftpSize(e.size || 0)} · ${fmtSftpTime(e.modifiedMs)}${link}`;
   };
   srcCell.textContent = one(srcEntry, 'Source');
   dstCell.textContent = one(dstEntry, 'Target');
@@ -4149,16 +4158,38 @@ async function sftpAnswerEditConflict(action) {
 // name and the server's are spelled out and kept to themselves, as in every
 // sentence here, and a refusal, which quotes the path, is spelled out too
 // (errSpelled, app.js).
-async function sftpSendTo(fromTabId, fullPath, targetTab) {
+async function sftpSendTo(fromTabId, fullPath, targetTab, entry) {
   try {
-    const name = sftpInText(fullPath.split('/').filter(Boolean).pop() || 'file');
+    const base = fullPath.split('/').filter(Boolean).pop() || 'file';
+    const name = sftpInText(base);
     const to = serverInText(targetTab.serverName);
+    // The same question as an upload's. A folder that cannot be listed is not
+    // checked here; the backend then replaces nothing.
+    const targetDir = targetTab.sftpPath || '/';
+    const there = await sftpCall('sftp_list_dir', { sessionId: targetTab.sessionId, path: targetDir })
+      .then((r) => r.entries || [], () => []);
+    const destEntry = there.find((e) => e.name === base);
+    let answer = null;
+    if (destEntry) {
+      const taken = sftpTakenNames(there.map((e) => e.name), false);
+      const decided = await resolveBatchConflicts(fromTabId, 'upload',
+        [{ local: fullPath, remote: sftpJoin(targetDir, base), destEntry, srcEntry: entry || {}, taken }],
+        `${name} already exists in ${sftpInText(targetDir)} on ${to}. Choose what to do:`);
+      if (!decided) return;
+      if (sftpDroppedByAnswer(decided[0])) {
+        terminalSetStatus(`Not sent: ${name} already exists on ${to}.`);
+        return;
+      }
+      answer = decided[0];
+    }
     terminalSetStatus(`Queueing ${name} for sending to ${to}...`);
     await sftpCall('sftp_server_copy', {
       fromSessionId: state.sessions.get(fromTabId)?.sessionId,
       remote: fullPath,
       targetSessionId: targetTab.sessionId,
-      targetDir: targetTab.sftpPath || '/',
+      targetDir,
+      targetName: answer && answer.renameRemote ? answer.renameRemote.split('/').pop() : null,
+      onExists: answer ? sftpOnExists(answer) : 'ask',
     });
     terminalSetStatus(`Queued ${name} for sending to ${to}.`);
     toast(`Queued ${name} for sending to ${to} - see Transfers.`, 'ok');
@@ -4678,7 +4709,7 @@ function sftpQueueFillRow(row, j, depth) {
   // progress bar maps 0..2×size onto 0..100%.
   const totalUnits = j.kind === 'serverCopy' ? (j.size || 0) * 2 : (j.size || 0);
   // Paused/queued jobs keep whatever bytesDone the backend last reported
-  // (the .part on disk is untouched by pausing), so this naturally holds
+  // (the partial file is untouched by pausing), so this naturally holds
   // the bar's position instead of zeroing it - nothing extra needed here.
   const pct = totalUnits > 0
     ? Math.min(100, (j.bytesDone / totalUnits) * 100)
@@ -4713,7 +4744,7 @@ function sftpQueueFillRow(row, j, depth) {
     const m = errDisplay.match(/\((\d+\/\d+)\)\s*$/);
     errDisplay = `retrying in ${retrySecs}s${m ? ' (' + m[1] + ')' : ''}`;
     errClass = ' retrying';
-  } else if ((j.state === 'paused' && j.error) || j.state === 'cancelled') {
+  } else if ((j.state === 'paused' && j.error) || j.state === 'cancelled' || j.state === 'done') {
     errClass = ' info'; // a paused note or a cancel, not a failure - don't paint it red
   }
   q.err.className = 'q-cell q-err' + errClass;
@@ -4725,11 +4756,18 @@ function sftpQueueFillRow(row, j, depth) {
   const resumable = j.state === 'paused' ? sftpQueueJobResumable(j) : null;
   const actionsKey = j.state === 'active' || j.state === 'queued' ? 'pause'
     : j.state === 'paused' ? (resumable ? 'resume' : `reconnect:${j.serverName || ''}`)
-      : j.state === 'failed' || j.state === 'cancelled' ? 'retry' : 'none';
+      : j.state === 'failed' || j.state === 'cancelled' ? (j.exists ? 'replace' : 'retry') : 'none';
   if (q.actionsKey !== actionsKey) {
     q.actionsKey = actionsKey;
     q.actions.replaceChildren(...sftpQueueActionButtons(j, resumable));
   }
+}
+
+/// The file a job writes, spelled out, and where it is.
+function sftpQueueTargetText(j) {
+  if (j.kind === 'download') return `${sftpLocalInText(j.localPath)} on this computer`;
+  const copy = j.kind === 'serverCopy';
+  return `${sftpInText(copy ? j.targetRemotePath : j.remotePath)} on ${serverInText(copy ? j.targetServerName : j.serverName)}`;
 }
 
 /// A job row's buttons. Each one's call names its command, so
@@ -4765,7 +4803,15 @@ function sftpQueueActionButtons(j, resumable) {
     return [resume, cancel()];
   }
   if (j.state === 'failed' || j.state === 'cancelled') {
-    return [btn('Retry', ico('refresh-cw'), () => call('sftp_queue_retry', { jobId: j.id }))];
+    const retry = btn('Retry', ico('refresh-cw'), () => call('sftp_queue_retry', { jobId: j.id }));
+    if (!j.exists) return [retry];
+    // Nothing was replaced because nobody chose to: here it can be chosen. The
+    // answer does not cover a link; the backend holds that back again.
+    const replace = btn('Replace the existing file', ico('replace'), async () => {
+      const go = await confirmModal('Replace file', `Replace ${sftpQueueTargetText(j)}? Its present content is lost.`, 'Replace');
+      if (go) await call('sftp_queue_retry', { jobId: j.id, onExists: 'overwrite' });
+    });
+    return [replace, retry];
   }
   return [];
 }

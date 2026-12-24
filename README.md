@@ -200,6 +200,11 @@ which lists every accepted risk; the status of every audit finding is in the
   (`\\?\Volume{...}`, `\\?\C:/...`) or a relative path (`key`, `\key`, `D:key`). The save warns and
   Connect and Test connection refuse, so a key on a share needs a mapped drive letter or a local
   copy.
+- **Replacing a file by a transfer.** It needs write permission in the file's folder and puts a new
+  file in its place, so ACLs and hard links are not kept. A transfer needs room for a name 13
+  characters longer than the file's. If the connection breaks right after a transfer finished, a
+  retry can say that the file already exists although it is complete. Links to folders on the server
+  are followed, so files can be replaced or added where such a link leads.
 - **Edit in your editor.** Saving needs write permission in the file's folder and replaces the
   file, so ownership, ACLs and hard links are not kept. A conflict is detected by size and
   modification time (in whole seconds), so a same-size change in the same second is not noticed.
@@ -580,14 +585,22 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   folder move there (after a question), local items dropped on the remote side upload, remote items
   dropped on the local side download, and Escape cancels. The menus offer the same without dragging
   (Move to..., Download, Upload).
-- **Resumable transfers** - interrupted uploads and downloads continue from verified partials
-  (atomic `.part` staging, so a crash never leaves a corrupt "complete" file); a short copy
-  is reported as an error, folder uploads create the remote directories first, and folder
-  downloads skip symlinks and cap depth and entry counts; per-transfer conflict handling with
-  Ask/Overwrite/Skip/Rename/Resume and persistable defaults (the conflict dialog defaults to
-  Skip).
+- **Files that already exist** - no upload, download or "Send to" replaces a file unless you chose
+  so, also inside folders and also when the file appears during the transfer. The dialog offers
+  Overwrite, Skip (the preselected answer) and Rename; one box uses the first answer for the whole
+  batch. Settings can hold a default for each direction. A file nobody was asked about is held back
+  in the Failed tab, stays there after a restart and offers "Replace the existing file". An
+  overwrite keeps the old file's permissions, and its owner where the server allows it. A link stays
+  a link: its target is replaced only when the dialog said that it is a link.
+- **Pause and resume** - a paused transfer continues from its partial file
+  (`<name>.sshspan-part`), also after a restart and a reconnect. A failed transfer that was never
+  paused starts over on Retry. A file gets its final name only when it is complete, a short copy is
+  reported as an error, and with SHA-256 checking on, a bad copy never costs the old file. SSHSpan
+  does not continue a cut-off file that another program left under its final name.
+- **Folders** - folder uploads create the remote directories first; folder downloads skip symlinks
+  and cap depth and entry counts.
 - **Compare & synchronized browsing** - diff the local and remote panes and keep them in step;
-  file timestamps can be preserved across transfers.
+  "Keep times" keeps the modification time of uploads and downloads (not of "Send to").
 - **File permissions** - chmod dialog with an owner/group/other read/write/execute grid,
   live octal sync, recursion (symlinks are skipped), and files/directories/all targeting.
 - **Recursive remote search** - case-insensitive search across the current directory tree, up to ten

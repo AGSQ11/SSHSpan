@@ -51,6 +51,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stored pin always hard-fails no longer holds, because the user can now accept it. A rotation
   PMXSpan announced keeps its own question, and an unpinned host whose key differs from PMXSpan's
   proposal is still refused.
+- **Check both "would overwrite a file" settings after this update.** The tick box in the "Target
+  file already exists" dialog used to save its action as the default for every later transfer, so
+  an "Overwrite" chosen for one batch may still be stored. Look at Settings, "When an upload would
+  overwrite a file" and "When a download would overwrite a file". The box now uses the first answer
+  for all files of that batch and saves nothing; the defaults are changed only in Settings.
+- **"Resume" is no longer an answer for an existing file.** It replaced the whole file unless a
+  partial file of SSHSpan's own was there. It is gone from the dialog and from both settings; a
+  stored "Resume" now asks. Pausing and resuming a transfer works as before. The setting "Default
+  transfer mode when no conflict is detected" had no effect and is removed.
+- **Partial files are named `<name>.sshspan-part`.** A transfer that was paused before this update
+  starts over once and leaves its old `<name>.part` where it is. If its target exists, it is held
+  back and asks, because the old version did not store the choice.
+
+### Fixed
+
+- **No transfer replaces a file you were not asked about.** An upload or download replaced files
+  inside a transferred folder, files in a folder that could not be listed, files whose name was
+  changed to fit this computer, and files that appeared during a transfer, or while a transfer that
+  had started was paused. "Send to" never asked. The queue now checks the destination before the
+  first byte and again at the end. Such a file stays, and the transfer is listed as failed with the
+  reason, also after a restart. "Replace the existing file" on its row asks once and replaces it.
+  Skip on a folder now keeps its existing files and adds the others.
+- **An overwrite keeps the permissions of the file it replaces.** A 755 script became 644. The owner
+  and group are kept too where the server allows it; otherwise the transfer succeeds and its row
+  says what was not kept. "Download as..." keeps the permissions of the local file.
+- **Overwriting a link updates the file it leads to.** The link was replaced by a plain file. This
+  happens only when the dialog said that the target is a link; otherwise the link is held back, and
+  the reason says where it leads. "Download as..." onto a link is refused, because the save dialog
+  does not say that it is one.
+- **Your own `<name>.part` is left alone.** A transfer of `<name>`, "Download as..." included,
+  deleted it.
+- **A failed SHA-256 check no longer costs the old file.** The check ran after the old file was
+  replaced and then deleted the new one. It now runs on the partial file first.
+- **A server that refuses renames no longer costs the old file.** An overwrite, and saving a file
+  opened for editing, deleted the old file and then could not put the new one in its place.
+- **Rename works for a folder download.** The folder was merged into the existing one instead.
+- **An unknown action for an existing file is refused.** The backend read it as "Overwrite".
 
 ### Security
 

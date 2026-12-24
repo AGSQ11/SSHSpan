@@ -743,7 +743,7 @@ impl KeepaliveRegistry {
 /// `File::create` truncates through an existing symlink, so anything able to
 /// pre-create one at the destination - a world-writable download directory, a
 /// hostile process running as the same user - had the transfer overwrite the
-/// link target instead. `<dest>.part` is the easier target of the two, since
+/// link target instead. `<dest>.sshspan-part` is the easier target of the two, since
 /// its name follows from the destination.
 ///
 /// Same shape as [`crate::ssh::write_secret_file`]: unlink first so a planted
@@ -775,7 +775,7 @@ pub async fn create_transfer_file(path: &std::path::Path) -> std::io::Result<tok
 /// `create_transfer_file` removes-then-recreates, which is correct for a
 /// fresh transfer but would delete the very `.part` a resume is supposed to
 /// continue. Appending with a plain `OpenOptions::append(true).open` follows
-/// a planted symlink, so an attacker who can drop `dest/name.part -> victim`
+/// a planted symlink, so an attacker who can drop `dest/name.sshspan-part -> victim`
 /// into a writable download folder would have remote bytes appended to
 /// `victim` (the final rename then moves the LINK, leaving the modified
 /// victim behind). Guard the final component at both ends of the race:

@@ -1978,7 +1978,6 @@ mod tests {
             "sftpConflictDownload",
             "sftpPreserveTs",
             "sftpCmpMode",
-            "sftpResumeDefault",
             "sftpMaxBps",
             "sftpVerifyTransfers",
             "autoLockMinutes",
@@ -2886,13 +2885,12 @@ mod tests {
         // Settings select ("ask") + the conflict dialog's CONFLICT_ACTIONS
         (
             "sftpConflictUpload",
-            &["ask", "overwrite", "skip", "rename", "resume"],
+            &["ask", "overwrite", "skip", "rename"],
         ),
         (
             "sftpConflictDownload",
-            &["ask", "overwrite", "skip", "rename", "resume"],
+            &["ask", "overwrite", "skip", "rename"],
         ),
-        ("sftpResumeDefault", &["ask", "overwrite", "resume"]),
         // clamped to 1000..50000
         ("terminalScrollback", &["1000", "5000", "50000"]),
         ("terminalBell", &["visual", "sound", "silent"]),
@@ -2931,9 +2929,8 @@ mod tests {
         ("sftpShowHidden", &["true", "", "yes"]),
         ("sftpMaxBps", &["-1", "", "1e6", "1048576000001"]),
         ("sftpVerifyTransfers", &["1", "", "on"]),
-        ("sftpConflictUpload", &["", "replace", "ASK"]),
-        ("sftpConflictDownload", &["", "newer"]),
-        ("sftpResumeDefault", &["skip", "rename", ""]),
+        ("sftpConflictUpload", &["", "replace", "ASK", "resume"]),
+        ("sftpConflictDownload", &["", "newer", "resume"]),
         ("terminalScrollback", &["999", "50001", "", "5k"]),
         ("terminalBell", &["", "beep"]),
         ("terminalBackspace", &["", "delete"]),
@@ -7423,7 +7420,6 @@ const SETTINGS_KEYS: &[&str] = &[
     "sftpConflictDownload",
     "sftpPreserveTs",
     "sftpCmpMode",
-    "sftpResumeDefault",
     "sftpMaxBps",
     "sftpVerifyTransfers",
     "uiScale",
@@ -7505,9 +7501,8 @@ fn setting_domain(key: &str) -> Option<SettingDomain> {
         | "sftpPreserveTs"
         | "sftpDualPane" => OneOf(ONE_ZERO),
         "sftpConflictUpload" | "sftpConflictDownload" => {
-            OneOf(&["ask", "overwrite", "skip", "rename", "resume"])
+            OneOf(&["ask", "overwrite", "skip", "rename"])
         }
-        "sftpResumeDefault" => OneOf(&["ask", "overwrite", "resume"]),
         // "" is how the comparison toggle stores "off".
         "sftpCmpMode" => OneOf(&["", "size", "mtime"]),
         "terminalBell" => OneOf(&["visual", "sound", "silent"]),

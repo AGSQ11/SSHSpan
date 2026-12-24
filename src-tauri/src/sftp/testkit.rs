@@ -28,12 +28,22 @@ use russh_sftp::protocol::{
 pub struct Knobs {
     /// Refuse RENAME onto an existing file, like OpenSSH's sftp-server.
     pub rename_refuses_existing: bool,
+    /// Answer every RENAME with this status (a server that allows no renames).
+    pub rename_status: Option<StatusCode>,
     /// Pretend regular files end at this offset: a read at or past it gets
     /// EOF (a file truncated or rotated while it was being downloaded).
     pub read_eof_at: Option<u64>,
     /// Answer a read at or past this offset with a failure status (the
     /// transfer dying part-way through).
     pub read_fail_at: Option<u64>,
+    /// Refuse every FSETSTAT ("permission denied").
+    pub fsetstat_refused: bool,
+    /// Refuse every FSETSTAT of an owner and group ("permission denied"), as a
+    /// server does for a user who is not root.
+    pub fchown_refused: bool,
+    /// Once: a file with these bytes turns up at the new name just before the
+    /// next RENAME is served - someone else's upload.
+    pub appears_before_rename: Option<Vec<u8>>,
     /// Fail a WRITE at or past this offset.
     pub write_fail_at: Option<u64>,
     /// Server paths (spelled as the client sends them) whose OPENDIR is refused
@@ -47,7 +57,7 @@ pub struct Knobs {
     pub bytes_read: u64,
     /// Every mutating request in arrival order (`open <path> <flags>`,
     /// `rename <from> <to>`, `remove <path>`, `mkdir <path>`,
-    /// `setstat <path>`), so a test can assert HOW a file was replaced.
+    /// `setstat <path>`, `fsetstat <path>`), so a test can assert HOW a file was replaced.
     pub ops: Vec<String>,
     /// Report permission bits WITHOUT the file-type bits in every attribute
     /// set (READDIR, STAT, LSTAT, FSTAT) - a server that does not say what an
@@ -252,7 +262,7 @@ impl russh_sftp::server::Handler for FsHandler {
         id: u32,
         filename: String,
         pflags: OpenFlags,
-        _attrs: FileAttributes,
+        attrs: FileAttributes,
     ) -> Result<Handle, Self::Error> {
         self.log(format!("open {filename} {pflags:?}"));
         let path = self.real(&filename);
@@ -282,6 +292,11 @@ impl russh_sftp::server::Handler for FsHandler {
             opts.create(pflags.contains(OpenFlags::CREATE));
         }
         opts.truncate(pflags.contains(OpenFlags::TRUNCATE));
+        // The mode a file is created with, as sftp-server passes it to open(2).
+        if let Some(mode) = attrs.permissions {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode);
+        }
         let file = opts.open(&path).map_err(|e| io_status(&e))?;
         let handle = format!("h{}", self.next);
         self.next += 1;
@@ -437,6 +452,36 @@ impl russh_sftp::server::Handler for FsHandler {
         if let Some(mtime) = attrs.mtime {
             let f = std::fs::File::open(&real).map_err(|e| io_status(&e))?;
             f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(mtime.into()))
+                .map_err(|e| io_status(&e))?;
+        }
+        Ok(status(id))
+    }
+
+    async fn fsetstat(
+        &mut self,
+        id: u32,
+        handle: String,
+        attrs: FileAttributes,
+    ) -> Result<Status, Self::Error> {
+        let Some(Open::File { file, path }) = self.handles.get(&handle) else {
+            return Err(StatusCode::Failure);
+        };
+        self.log(format!("fsetstat {path}"));
+        let (refused, fchown_refused) = {
+            let knobs = self.knobs.lock().unwrap();
+            (knobs.fsetstat_refused, knobs.fchown_refused)
+        };
+        if refused {
+            return Err(StatusCode::PermissionDenied);
+        }
+        if let (Some(uid), Some(gid)) = (attrs.uid, attrs.gid) {
+            if fchown_refused {
+                return Err(StatusCode::PermissionDenied);
+            }
+            std::os::unix::fs::fchown(file, Some(uid), Some(gid)).map_err(|e| io_status(&e))?;
+        }
+        if let Some(mode) = attrs.permissions {
+            file.set_permissions(std::fs::Permissions::from_mode(mode & 0o7777))
                 .map_err(|e| io_status(&e))?;
         }
         Ok(status(id))
@@ -605,7 +650,13 @@ impl russh_sftp::server::Handler for FsHandler {
         newpath: String,
     ) -> Result<Status, Self::Error> {
         self.log(format!("rename {oldpath} {newpath}"));
+        if let Some(code) = self.knobs.lock().unwrap().rename_status {
+            return Err(code);
+        }
         let to = self.real(&newpath);
+        if let Some(bytes) = self.knobs.lock().unwrap().appears_before_rename.take() {
+            std::fs::write(&to, bytes).unwrap();
+        }
         if self.knobs.lock().unwrap().rename_refuses_existing
             && std::fs::symlink_metadata(&to).is_ok()
         {

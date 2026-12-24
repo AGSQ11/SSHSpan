@@ -191,6 +191,9 @@ pub struct QueueJobRow {
     pub server_id: Option<String>,
     /// ServerCopy only: saved-server id of the TARGET session.
     pub target_server_id: Option<String>,
+    /// What the user chose for a destination that already exists. `None` for
+    /// rows written before the column existed: nothing was chosen.
+    pub on_exists: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -874,7 +877,8 @@ impl Database {
                     verify              INTEGER,
                     updated_at          TEXT NOT NULL,
                     server_id           TEXT,
-                    target_server_id    TEXT
+                    target_server_id    TEXT,
+                    on_exists           TEXT
                 )
                 "#,
             )
@@ -884,8 +888,10 @@ impl Database {
             // job's sessions belonged to, which - unlike the per-run session
             // ids - are what a reconnected session can be matched on. Added in
             // place for databases created before they existed; jobs already in
-            // such a table simply have NULL and stay un-rebindable.
-            for column in ["server_id", "target_server_id"] {
+            // such a table simply have NULL and stay un-rebindable. NULL in
+            // `on_exists` means that the user chose nothing for an existing
+            // destination, so such a job replaces nothing.
+            for column in ["server_id", "target_server_id", "on_exists"] {
                 let has_column: i64 = sqlx::query_scalar(
                     "SELECT COUNT(*) FROM pragma_table_info('transfer_queue') WHERE name = ?",
                 )
@@ -3177,8 +3183,8 @@ impl Database {
                     id, kind, session_id, server_name, local_path, remote_path,
                     size, bytes_done, state, error, resume, preserve_ts,
                     target_session_id, target_server_name, target_remote_path,
-                    attempts, verify, updated_at, server_id, target_server_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    attempts, verify, updated_at, server_id, target_server_id, on_exists
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     kind = excluded.kind,
                     session_id = excluded.session_id,
@@ -3198,7 +3204,8 @@ impl Database {
                     verify = excluded.verify,
                     updated_at = excluded.updated_at,
                     server_id = excluded.server_id,
-                    target_server_id = excluded.target_server_id
+                    target_server_id = excluded.target_server_id,
+                    on_exists = excluded.on_exists
                 "#,
             )
             .bind(row.id)
@@ -3221,6 +3228,7 @@ impl Database {
             .bind(Utc::now().to_rfc3339())
             .bind(&row.server_id)
             .bind(&row.target_server_id)
+            .bind(&row.on_exists)
             .execute(&self.pool)
             .await?;
             Ok(())
@@ -3228,11 +3236,11 @@ impl Database {
     }
 
     /// Delete every Done/Failed/Cancelled row (mirrors `clear_finished`'s
-    /// in-memory retain).
+    /// in-memory retain). "held" is a failed job too.
     pub fn delete_finished_queue_jobs(&self) -> Result<()> {
         block(async {
             sqlx::query(
-                "DELETE FROM transfer_queue WHERE state IN ('done', 'failed', 'cancelled')",
+                "DELETE FROM transfer_queue WHERE state IN ('done', 'failed', 'held', 'cancelled')",
             )
             .execute(&self.pool)
             .await?;
@@ -3240,8 +3248,9 @@ impl Database {
         })
     }
 
-    /// Jobs left `Queued`/`Active`/`Paused` by a previous run - what
-    /// `sftp::queue::restore_pending` reloads at startup.
+    /// Jobs left `Queued`/`Active`/`Paused` by a previous run, or held back
+    /// because their destination exists - what `sftp::queue::restore_pending`
+    /// reloads at startup.
     ///
     /// The columns are NAMED rather than `SELECT *`: a pooled connection that
     /// loaded the schema before `migrate()` added the `server_id` columns would
@@ -3255,8 +3264,8 @@ impl Database {
                 "SELECT id, kind, session_id, server_name, local_path, remote_path, size, \
                  bytes_done, state, error, resume, preserve_ts, target_session_id, \
                  target_server_name, target_remote_path, attempts, verify, server_id, \
-                 target_server_id \
-                 FROM transfer_queue WHERE state IN ('queued', 'active', 'paused') \
+                 target_server_id, on_exists \
+                 FROM transfer_queue WHERE state IN ('queued', 'active', 'paused', 'held') \
                  ORDER BY id ASC",
             )
             .fetch_all(&self.pool)
@@ -3286,6 +3295,7 @@ impl Database {
             verify: row.get::<Option<i64>, _>("verify").map(|v| v != 0),
             server_id: row.get("server_id"),
             target_server_id: row.get("target_server_id"),
+            on_exists: row.get("on_exists"),
         }
     }
 
@@ -4259,6 +4269,7 @@ mod tests {
             verify: Some(false),
             server_id: Some("srv-1".to_string()),
             target_server_id: None,
+            on_exists: Some("overwrite".to_string()),
         }
     }
 
@@ -4282,8 +4293,8 @@ mod tests {
         assert!(pending.is_empty());
     }
 
-    /// `list_pending_queue_jobs` returns exactly the Queued/Active/Paused
-    /// rows - the set `restore_pending` reloads at startup - and none of the
+    /// `list_pending_queue_jobs` returns exactly the Queued/Active/Paused and
+    /// the held-back rows - the set `restore_pending` reloads at startup - and none of the
     /// terminal ones.
     #[test]
     fn list_pending_queue_jobs_filters_by_state() {
@@ -4295,6 +4306,7 @@ mod tests {
             (4, "done"),
             (5, "failed"),
             (6, "cancelled"),
+            (7, "held"),
         ] {
             db.upsert_queue_job(&sample_row(id, state)).unwrap();
         }
@@ -4305,7 +4317,7 @@ mod tests {
             .map(|r| r.id)
             .collect();
         pending_ids.sort();
-        assert_eq!(pending_ids, vec![1, 2, 3]);
+        assert_eq!(pending_ids, vec![1, 2, 3, 7]);
     }
 
     /// `delete_finished_queue_jobs` removes only Done/Failed/Cancelled rows -
@@ -4314,7 +4326,13 @@ mod tests {
     #[test]
     fn delete_finished_queue_jobs_only_removes_terminal_states() {
         let db = test_db();
-        for (id, state) in [(1, "queued"), (2, "done"), (3, "failed"), (4, "cancelled")] {
+        for (id, state) in [
+            (1, "queued"),
+            (2, "done"),
+            (3, "failed"),
+            (4, "cancelled"),
+            (5, "held"),
+        ] {
             db.upsert_queue_job(&sample_row(id, state)).unwrap();
         }
         db.delete_finished_queue_jobs().expect("delete finished");
@@ -4364,6 +4382,7 @@ mod tests {
         // reconnected session of the same server.
         assert_eq!(got.server_id.as_deref(), Some("srv-1"));
         assert_eq!(got.target_server_id.as_deref(), Some("srv-2"));
+        assert_eq!(got.on_exists.as_deref(), Some("overwrite"));
     }
 
     /// A database from before `server_id` existed must open (the columns are
@@ -4420,6 +4439,7 @@ mod tests {
         assert_eq!(pending[0].id, 7);
         assert_eq!(pending[0].server_id, None);
         assert_eq!(pending[0].target_server_id, None);
+        assert_eq!(pending[0].on_exists, None, "nothing was chosen");
         // ...and the migrated table accepts the new fields.
         let mut row = sample_row(8, "paused");
         row.target_server_id = Some("srv-9".into());
@@ -4432,6 +4452,7 @@ mod tests {
             .unwrap();
         assert_eq!(got.server_id.as_deref(), Some("srv-1"));
         assert_eq!(got.target_server_id.as_deref(), Some("srv-9"));
+        assert_eq!(got.on_exists.as_deref(), Some("overwrite"));
     }
 
     // ── Atomic vault rotation ─────────────────────────────────────────

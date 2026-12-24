@@ -126,7 +126,7 @@ pub fn run() {
             // the DB state and the queue are managed.
             let restored = crate::sftp::queue::restore_pending(app.handle());
             if restored > 0 {
-                log::info!("[sshspan-sftp] restored {restored} unfinished transfer(s) as paused");
+                log::info!("[sshspan-sftp] restored {restored} unfinished transfer(s)");
             }
 
             // Backend-enforced idle auto-lock: covers the case where the

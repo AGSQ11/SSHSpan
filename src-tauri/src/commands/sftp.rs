@@ -1997,8 +1997,8 @@ pub async fn sftp_download(
 ///    read handle with SSH_FX_FAILURE, the data has already landed locally,
 ///    so the transfer is treated as complete (logged, not failed).
 ///
-/// The bytes are staged in `<local>.part` and renamed over `local` only once
-/// the whole file is in (A7-34), like the queue does. This used to write
+/// The bytes are staged in `<local>.sshspan-part` and renamed over `local`
+/// only once the whole file is in (A7-34), like the queue does. This used to write
 /// straight to `local` after unlinking whatever was there, so a failure part
 /// way - a dropped connection after the user confirmed "replace" in the save
 /// dialog - left a truncated file where the original had been. Any failure now
@@ -2073,13 +2073,20 @@ async fn download_to_hashed(
         .open(remote)
         .await
         .map_err(|e| describe_sftp_error("open", e))?;
-    let part = crate::sftp::queue::part_path(local);
+    let part = tfq::part_path(local);
+    // The queue's rules for what is there. The save dialog asked about a file
+    // that existed then, so it is replaced and its permissions are kept. It did
+    // not say that the file is a link, and it did not ask about a file that
+    // turns up during the download.
+    let dest = tfq::local_target(local, OnExists::Overwrite)?
+        .ok_or_else(|| CmdError(format!("{local} was not replaced.")))?;
     // Removes the partial on every early exit; disarmed after the rename.
     let mut part_guard = PartFileGuard(Some(PathBuf::from(&part)));
     // Replace-without-following, not File::create: see create_transfer_file.
     let mut local_file = crate::sftp::create_transfer_file(std::path::Path::new(&part))
         .await
         .map_err(|e| CmdError(format!("local create failed: {e}")))?;
+    tfq::keep_local_mode(&local_file, dest.old.as_ref(), 0o600).await;
 
     // 256 KiB chunks (matches russh-sftp's max_packet_len), each clamped to the
     // remaining bytes. A short read (< requested) means EOF on well-behaved
@@ -2112,6 +2119,7 @@ async fn download_to_hashed(
         .map_err(|e| CmdError(format!("local fsync failed: {e}")))?;
     #[cfg(test)]
     tests::note_download_step(local, "fsync");
+    tfq::keep_local_mode(&local_file, dest.old.as_ref(), 0).await;
     drop(local_file);
 
     if size != u64::MAX && done < size {
@@ -2131,9 +2139,10 @@ async fn download_to_hashed(
     // atomic rename over an existing file on every platform std supports).
     #[cfg(test)]
     tests::note_download_step(local, "rename");
-    tokio::fs::rename(&part, local)
-        .await
-        .map_err(|e| CmdError(format!("local rename failed: {e}")))?;
+    super::run_blocking(move || {
+        tfq::put_local_in_place(std::path::Path::new(&part), &dest).map_err(CmdError)
+    })
+    .await?;
     part_guard.0 = None;
     Ok(Downloaded {
         sha256: format!("{:x}", hasher.finalize()),
@@ -3677,34 +3686,37 @@ pub fn sftp_close(app: AppHandle, session_id: String) -> CmdResult<serde_json::V
 
 use crate::sftp::queue::{
     self as tfq, clear_finished as q_clear, emit_queue, enqueue as q_enqueue, retry_job as q_retry,
-    JobKind, QueuedItem, ResumeMode,
+    JobKind, OnExists, QueuedItem,
 };
 
-/// Resolve the resume mode for a queue-add call: explicit argument wins,
-/// otherwise the stored default (`setting.sftpResumeDefault`, itself
-/// defaulting to "ask" - the UI layer resolves Ask before enqueue).
-fn resolve_resume_mode(app: &AppHandle, resume: Option<&str>) -> ResumeMode {
-    let raw = match resume.map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        Some(s) => s.to_string(),
-        None => app
-            .state::<AppState>()
-            .db
-            .get_config("setting.sftpResumeDefault")
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| "ask".to_string()),
-    };
-    ResumeMode::from_str_loose(&raw)
+/// The page's answer to "this file already exists". No word, or an empty one:
+/// nobody was asked (`None`). An unknown word is refused; "newer" used to mean
+/// Overwrite.
+fn parse_on_exists(word: Option<&str>) -> Result<Option<OnExists>, String> {
+    match word {
+        None | Some("") => Ok(None),
+        Some(word) => match OnExists::parse(word) {
+            Some(choice) => Ok(Some(choice)),
+            None => Err(unknown_action(&format!("{word:?}"))),
+        },
+    }
 }
 
-/// Resolve the resume mode for one queued item: the item's own `resume` field
-/// wins, otherwise the batch-wide value. The renderer's conflict dialog decides
-/// per file, so a batch may mix actions.
-fn item_resume(item: &serde_json::Value, batch: ResumeMode) -> ResumeMode {
-    match item.get("resume").and_then(|v| v.as_str()) {
-        Some(s) if !s.trim().is_empty() => ResumeMode::from_str_loose(s),
-        _ => batch,
-    }
+fn unknown_action(shown: &str) -> String {
+    format!("Unknown action {shown} for a file that already exists. Nothing was transferred.")
+}
+
+/// [`parse_on_exists`] for one item of `sftp_queue_add`. Rename is no word
+/// here: it is a new destination. Nor is "resume", which replaced the whole
+/// file unless a `.part` of ours was there. An unknown word refuses the whole
+/// call, like an unknown direction.
+fn item_choice(item: &serde_json::Value) -> Result<OnExists, String> {
+    let word = match item.get("onExists") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(word)) => Some(word.as_str()),
+        Some(other) => return Err(unknown_action(&other.to_string())),
+    };
+    Ok(parse_on_exists(word)?.unwrap_or_default())
 }
 
 /// Expand one picked local path into upload jobs - a file becomes one, a
@@ -3757,6 +3769,9 @@ impl UploadWalk<'_> {
             Ok(md) if md.is_symlink() => self.follow_link(local, remote),
             Ok(md) if md.is_dir() => {
                 self.folder(local, remote);
+                for job in &mut self.jobs {
+                    job.on_exists = job.on_exists.for_contents();
+                }
                 Ok(())
             }
             // The caller checked the pick with the full read rules.
@@ -4289,6 +4304,39 @@ pub(crate) async fn regular_file_attrs(
     }
 }
 
+/// What is at `path`, and its attributes as LSTAT reports them. `Ok(None)`
+/// only when the server says there is no such file; a check that failed is an
+/// error, never "nothing there". `Unknown` is never a link here: an entry that
+/// cannot be told from one is an error too.
+pub(crate) async fn remote_entry(
+    sftp: &russh_sftp::client::SftpSession,
+    path: &str,
+) -> Result<Option<(EntryKind, russh_sftp::protocol::FileAttributes)>, String> {
+    use russh_sftp::protocol::StatusCode;
+    let md = match sftp.symlink_metadata(path).await {
+        Ok(md) => md,
+        Err(e) if sftp_status(&e, &[StatusCode::NoSuchFile]) => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "{path} could not be checked on the server ({})",
+                sftp_error_detail(e)
+            ))
+        }
+    };
+    if let Some(kind) = classify_attrs(&md) {
+        return Ok(Some((kind, md)));
+    }
+    let untyped = classify_untyped_in(sftp, path, &mut RealFolder::default()).await;
+    if untyped.kind == EntryKind::Unknown && !untyped.not_a_link {
+        // It may be a link, and nothing may be written through one unasked.
+        return Err(format!(
+            "{path} could not be checked on the server ({})",
+            untyped.why.unwrap_or_default()
+        ));
+    }
+    Ok(Some((untyped.kind, md)))
+}
+
 /// What LSTAT says `path` is (`None` when nothing is there), with
 /// [`classify_untyped`] for a server that leaves the type bits out.
 pub(crate) async fn lstat_kind(
@@ -4335,7 +4383,7 @@ fn folder_probe_kind(outcome: Result<(), russh_sftp::client::error::Error>) -> E
 }
 
 /// Whether an SFTP error is a status reply with one of `codes`.
-fn sftp_status(
+pub(crate) fn sftp_status(
     e: &russh_sftp::client::error::Error,
     codes: &[russh_sftp::protocol::StatusCode],
 ) -> bool {
@@ -4556,19 +4604,19 @@ fn unknown_kind_note(remote: &str, why: Option<&str>) -> String {
 struct ItemCtx {
     session_id: String,
     server_name: String,
-    resume: ResumeMode,
+    on_exists: OnExists,
     preserve_ts: bool,
 }
 
 impl ItemCtx {
-    /// The item's settings for `item` of `batch`.
-    fn new(item: &serde_json::Value, batch: &BatchCtx<'_>) -> Self {
-        Self {
+    /// The item's settings for `item` of `batch`; `Err` for an unknown answer.
+    fn new(item: &serde_json::Value, batch: &BatchCtx<'_>) -> Result<Self, String> {
+        Ok(Self {
             session_id: batch.session_id.to_string(),
             server_name: batch.server_name.to_string(),
-            resume: item_resume(item, batch.resume),
+            on_exists: item_choice(item)?,
             preserve_ts: batch.preserve_ts,
-        }
+        })
     }
 
     fn job(&self, kind: JobKind, local: &std::path::Path, remote: &str, size: u64) -> QueuedItem {
@@ -4580,7 +4628,7 @@ impl ItemCtx {
             remote_path: remote.to_string(),
             size,
             target: None,
-            resume: Some(self.resume),
+            on_exists: self.on_exists,
             // Honoured for downloads too: the queue stamps the remote mtime
             // onto the finished file (A7-36).
             preserve_ts: Some(self.preserve_ts),
@@ -4711,7 +4759,7 @@ async fn prepare_download(
             })
         }
         EntryKind::Dir => {
-            let raw_dir = remote.rsplit('/').next().unwrap_or("dir");
+            let raw_dir = local_name.unwrap_or_else(|| remote.rsplit('/').next().unwrap_or("dir"));
             let Some(root_name) = sanitize_remote_name(raw_dir) else {
                 log::warn!(
                     "[sshspan-sftp] skipping download dir {remote}: unsafe local name {raw_dir:?}"
@@ -4838,7 +4886,11 @@ fn materialize_download(
         }
         match file_write_refusal(&path, &made, sensitive) {
             Some(why) => out.notes.push(format!("skipped {}: {why}", file.remote)),
-            None => out.items.push(ctx.download(&file.remote, path, file.size)),
+            None => {
+                let mut item = ctx.download(&file.remote, path, file.size);
+                item.on_exists = item.on_exists.for_contents();
+                out.items.push(item);
+            }
         }
     }
     None
@@ -4848,8 +4900,8 @@ fn materialize_download(
 /// touching the disk: its folder was checked in full and resolved when it was
 /// made (`made`: folder -> resolved folder), so the file's resolved path is
 /// that folder plus the file's own name. (A link already sitting at the
-/// file's path is replaced, never written through: the queue writes a fresh
-/// `<name>.part` without following links and renames it over the name.)
+/// file's path is held back, never written through: the queue follows only a
+/// link the user was asked about, and nobody was asked about one in a folder.)
 fn file_write_refusal(
     path: &std::path::Path,
     made: &std::collections::HashMap<PathBuf, PathBuf>,
@@ -4873,11 +4925,10 @@ fn file_write_refusal(
 /// Give every download of one `sftp_queue_add` batch a local path no other job
 /// of the batch writes to (A7-57). Two remote names can map to ONE local path:
 /// `back:up` and `back_up` both sanitize to `back_up`, and `README` / `readme`
-/// are the same file on a case-insensitive filesystem. The jobs then share one
-/// `<name>.part` and run concurrently, so one file is silently lost or the
-/// interleaved writers produce a corrupt file that still passes the size check.
-/// The later job is renamed `name (1).ext` (then `(2)`...), and each rename is
-/// reported.
+/// are the same file on a case-insensitive filesystem. The queue runs such jobs
+/// one after the other, and the second would be held back because its name is
+/// taken. So the later job is renamed `name (1).ext` (then `(2)`...), and each
+/// rename is reported.
 ///
 /// Case is folded on EVERY platform: whether the destination is
 /// case-insensitive cannot be told from the OS (a Linux download folder can be
@@ -4901,6 +4952,10 @@ fn dedupe_local_targets(items: &mut [QueuedItem]) -> Vec<String> {
             "{original} was saved as {renamed}: another download of this batch has the same local name"
         ));
         item.local_path = renamed;
+        // The answer was about the other name.
+        if item.on_exists != OnExists::Skip {
+            item.on_exists = OnExists::Ask;
+        }
     }
     notes
 }
@@ -5052,8 +5107,7 @@ pub async fn sftp_queue_add(
     direction: String,             // "upload" | "download"
     items: Vec<serde_json::Value>, // [{local, remote}] - remote for downloads may be a dir
     dest_dir: Option<String>,      // local dir for downloads
-    resume: Option<String>, // "overwrite" | "resume" | "ask" (default: setting.sftpResumeDefault)
-    preserve_ts: Option<bool>, // keep the source mtime: remote on uploads, local on downloads
+    preserve_ts: Option<bool>,     // keep the source mtime: remote on uploads, local on downloads
 ) -> CmdResult<serde_json::Value> {
     require_unlocked(&app)?;
     // Parse explicitly and reject anything else.
@@ -5079,27 +5133,11 @@ pub async fn sftp_queue_add(
             )))
         }
     };
-    // Ask/Overwrite/Resume - resolved once here, threaded into every
-    // expanded job. An item may override it (`resume` on the item object):
-    // the renderer resolves conflicts per file in its dialog, so a batch can
-    // legitimately contain "skip this one, resume that one". Without the
-    // per-item read the batch-wide value won and every dialog decision was
-    // silently flattened to it.
-    //
-    // The default comes from the settings (a database read) and the
-    // protected locations are resolved once for the whole batch (filesystem
-    // work): both off the async runtime.
-    let (batch_resume, sensitive) = {
-        let (app, resume) = (app.clone(), resume.clone());
-        tokio::task::spawn_blocking(move || {
-            (
-                resolve_resume_mode(&app, resume.as_deref()),
-                SensitiveLocations::current(),
-            )
-        })
+    // The protected locations are resolved once for the whole batch
+    // (filesystem work, off the async runtime).
+    let sensitive = tokio::task::spawn_blocking(SensitiveLocations::current)
         .await
-        .map_err(|e| CmdError(format!("Could not prepare the transfer: {e}")))?
-    };
+        .map_err(|e| CmdError(format!("Could not prepare the transfer: {e}")))?;
     let preserve_ts = preserve_ts.unwrap_or(false);
     let server_name = app
         .state::<StdArc<SessionRegistry>>()
@@ -5112,7 +5150,6 @@ pub async fn sftp_queue_add(
     let batch = BatchCtx {
         session_id: &session_id,
         server_name: &server_name,
-        resume: batch_resume,
         preserve_ts,
     };
     let expansion = match kind {
@@ -5124,7 +5161,6 @@ pub async fn sftp_queue_add(
                 let batch = BatchCtx {
                     session_id: &session_id,
                     server_name: &server_name,
-                    resume: batch_resume,
                     preserve_ts,
                 };
                 expand_upload_batch(&items, &batch, &sensitive)
@@ -5176,8 +5212,6 @@ pub async fn sftp_queue_add(
 struct BatchCtx<'a> {
     session_id: &'a str,
     server_name: &'a str,
-    /// The batch-wide resume mode; an item may override it.
-    resume: ResumeMode,
     preserve_ts: bool,
 }
 
@@ -5311,6 +5345,7 @@ fn expand_upload_batch(
         if local.is_empty() || remote.is_empty() {
             continue;
         }
+        let ctx = ItemCtx::new(item, batch)?;
         // The read rules (`LocalAccess::Read`): the source must not be in
         // the app data dir (the vault), a system directory or SSHSpan's
         // configuration folder, nor anywhere under `~/.ssh` except a `*.pub`
@@ -5325,7 +5360,6 @@ fn expand_upload_batch(
             out.fail(local, e);
             continue;
         }
-        let ctx = ItemCtx::new(item, batch);
         match expand_upload(std::path::Path::new(local), remote, &ctx, sensitive) {
             Ok((jobs, notes)) => out.queued(local, jobs, notes),
             Err(why) => out.fail(local, format!("{local}: {why}")),
@@ -5398,15 +5432,17 @@ async fn expand_download_batch(
         if remote.is_empty() {
             continue;
         }
-        // Download-side rename: the renderer resolves a conflict to a
-        // free local name and passes it here. Only the FILE case can
-        // use it (a directory expands into many names).
+        // Refused before anything is walked or created.
+        let ctx = ItemCtx::new(item, batch)?;
+        // Download-side rename: the renderer resolves a conflict to a free
+        // local name - of the file, or of the folder itself - and passes it
+        // here.
         let local_name = item
             .get("localName")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty());
         let result = prepare_download(sftp, remote, local_name).await;
-        prepared.push((remote.to_string(), ItemCtx::new(item, batch), result));
+        prepared.push((remote.to_string(), ctx, result));
     }
     // The local half - creating folders, checking every local path - is
     // filesystem work: off the async runtime, in one blocking task.
@@ -5418,8 +5454,8 @@ async fn expand_download_batch(
     .map_err(|e| format!("preparing the download failed: {e}"))??;
     // Two remote names can map to one local path (sanitising `back:up`
     // and `back_up`, or `README` / `readme` on a case-insensitive disk,
-    // which any destination might be): the jobs would share one `.part`
-    // and clobber each other (A7-57).
+    // which any destination might be): the second job would find its name
+    // taken (A7-57).
     for note in dedupe_local_targets(&mut out.jobs) {
         out.notes.push(note);
     }
@@ -5440,9 +5476,13 @@ pub fn sftp_queue_cancel(app: AppHandle, job_id: u64) -> CmdResult<serde_json::V
 }
 
 #[tauri::command]
-pub fn sftp_queue_retry(app: AppHandle, job_id: u64) -> CmdResult<serde_json::Value> {
+pub fn sftp_queue_retry(
+    app: AppHandle,
+    job_id: u64,
+    on_exists: Option<String>, // the answer for a job held back because its destination exists
+) -> CmdResult<serde_json::Value> {
     require_unlocked(&app)?;
-    q_retry(&app, job_id);
+    q_retry(&app, job_id, parse_on_exists(on_exists.as_deref())?);
     Ok(serde_json::json!({ "ok": true }))
 }
 
@@ -5514,8 +5554,11 @@ pub async fn sftp_server_copy(
     remote: String,
     target_session_id: String,
     target_dir: String,
+    target_name: Option<String>, // another name for it there (the question's Rename)
+    on_exists: Option<String>,   // as in sftp_queue_retry
 ) -> CmdResult<serde_json::Value> {
     require_unlocked(&app)?;
+    let on_exists = parse_on_exists(on_exists.as_deref())?.unwrap_or_default();
     if from_session_id == target_session_id {
         return Err(CmdError(
             "Source and target are the same connection.".into(),
@@ -5549,7 +5592,13 @@ pub async fn sftp_server_copy(
         .await
         .map_err(CmdError)?;
 
-    let name = remote.rsplit('/').next().unwrap_or("file");
+    let name = match target_name.as_deref() {
+        Some(name) if name.is_empty() || name == "." || name == ".." || name.contains('/') => {
+            return Err(CmdError(format!("{name:?} is not a file name.")))
+        }
+        Some(name) => name,
+        None => remote.rsplit('/').next().unwrap_or("file"),
+    };
     let base_target = format!("{}/{}", target_dir.trim_end_matches('/'), name);
 
     if is_dir {
@@ -5570,6 +5619,7 @@ pub async fn sftp_server_copy(
             source_server,
             target_session_id,
             target_server,
+            on_exists.for_contents(),
             visited,
             scanned.clone(),
         );
@@ -5635,7 +5685,7 @@ pub async fn sftp_server_copy(
             local_path: String::new(), // no user-visible local path; worker stages a temp file
             remote_path: remote,
             size: 0, // stat'd by the worker on a fresh channel
-            resume: None,
+            on_exists,
             preserve_ts: None, // preserve not threaded through Send to (yet)
             target: Some(tfq::ServerCopyTarget {
                 session_id: target_session_id,
@@ -5673,6 +5723,7 @@ fn expand_server_copy<'a>(
     source_server: String,
     target_session_id: String,
     target_server: String,
+    on_exists: OnExists,
     visited: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     scanned: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
@@ -5757,6 +5808,7 @@ fn expand_server_copy<'a>(
                     source_server.clone(),
                     target_session_id.clone(),
                     target_server.clone(),
+                    on_exists,
                     visited.clone(),
                     scanned.clone(),
                 )
@@ -5770,7 +5822,7 @@ fn expand_server_copy<'a>(
                     local_path: String::new(),
                     remote_path: child_remote,
                     size: md.size.unwrap_or(0),
-                    resume: None,
+                    on_exists,
                     preserve_ts: None,
                     target: Some(tfq::ServerCopyTarget {
                         session_id: target_session_id.clone(),
@@ -7254,7 +7306,7 @@ mod tests {
         ItemCtx {
             session_id: "sess".to_string(),
             server_name: "srv".to_string(),
-            resume: ResumeMode::Resume,
+            on_exists: OnExists::Overwrite,
             preserve_ts,
         }
     }
@@ -7333,12 +7385,11 @@ mod tests {
         assert!(!root.join("pics").join("loop").exists());
         assert!(!root.join("pics").join("out").exists());
         assert!(!root.join("pics").join("a.jpg").exists());
-        // Honoured for downloads now (A7-36), and the resume mode is threaded.
-        assert!(expanded.items.iter().all(|i| i.preserve_ts == Some(true)));
+        // Honoured for downloads now (A7-36), and the answer is threaded.
         assert!(expanded
             .items
             .iter()
-            .all(|i| i.resume == Some(ResumeMode::Resume)));
+            .all(|i| i.preserve_ts == Some(true) && i.on_exists == OnExists::Overwrite));
         let notes = expanded.notes.into_vec().join("\n");
         for skipped in ["loop", "dangling", "out"] {
             assert!(notes.contains(skipped), "{skipped} not reported: {notes}");
@@ -7503,7 +7554,7 @@ mod tests {
             remote_path: "/r".into(),
             size: 1,
             target: None,
-            resume: None,
+            on_exists: OnExists::Ask,
             preserve_ts: None,
         }
     }
@@ -7532,7 +7583,8 @@ mod tests {
         names.into_iter().map(|name| dl(&in_d(name))).collect()
     }
 
-    /// `back:up` and `back_up` both sanitize to `back_up`: two jobs, one `.part`.
+    /// `back:up` and `back_up` both sanitize to `back_up`: two jobs, one partial
+    /// file.
     #[test]
     fn colliding_sanitized_names_get_a_numbered_local_name() {
         // The premise: two DIFFERENT remote names with one local name. (`a:b`
@@ -10123,7 +10175,7 @@ mod tests {
             "the file being replaced was damaged"
         );
         assert!(
-            !std::path::Path::new(&format!("{dest}.part")).exists(),
+            !std::path::Path::new(&tfq::part_path(&dest)).exists(),
             "the partial must be cleaned up"
         );
     }
@@ -10147,7 +10199,7 @@ mod tests {
             std::fs::read(&dest).unwrap() == b"ORIGINAL",
             "the file being replaced was damaged"
         );
-        assert!(!std::path::Path::new(&format!("{dest}.part")).exists());
+        assert!(!std::path::Path::new(&tfq::part_path(&dest)).exists());
     }
 
     #[cfg(unix)]
@@ -10165,7 +10217,65 @@ mod tests {
             .expect("download");
 
         assert!(std::fs::read(&dest).unwrap() == payload, "wrong content");
-        assert!(!std::path::Path::new(&format!("{dest}.part")).exists());
+        assert!(!std::path::Path::new(&tfq::part_path(&dest)).exists());
+    }
+
+    /// "Download as..." over a file keeps that file's permissions, and the
+    /// user's own `<name>.part` beside it, as the queue does.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_download_as_keeps_the_old_permissions_and_a_users_part_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let (sftp, fx) = crate::sftp::testkit::serve().await;
+        fx.write("/run.sh", b"new");
+        let local = LocalDir::new();
+        let dest = local.file("run.sh");
+        std::fs::write(&dest, b"old").unwrap();
+        std::fs::set_permissions(&dest, PermissionsExt::from_mode(0o755)).unwrap();
+        let own = local.file("run.sh.part");
+        std::fs::write(&own, b"the user's").unwrap();
+
+        download_to(&sftp, "/run.sh", &dest)
+            .await
+            .expect("download");
+
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+        let mode = std::fs::metadata(&dest).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o755);
+        assert_eq!(std::fs::read(&own).unwrap(), b"the user's");
+    }
+
+    /// The save dialog asks about the file that is there, not about one that
+    /// turns up during the download, and it does not say that a file is a link:
+    /// both stay as they are.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_download_as_replaces_only_what_the_save_dialog_asked_about() {
+        let (sftp, fx) = crate::sftp::testkit::serve().await;
+        fx.write("/big.bin", &vec![7u8; 3 * 1024 * 1024]);
+        let local = LocalDir::new();
+        let dest = local.file("big.bin");
+        let part = tfq::part_path(&dest);
+        let (result, ()) = tokio::join!(download_to(&sftp, "/big.bin", &dest), async {
+            while !std::path::Path::new(&part).exists() {
+                tokio::task::yield_now().await;
+            }
+            std::fs::write(&dest, b"theirs").unwrap();
+        });
+        let why = result.unwrap_err().to_string();
+        assert!(why.contains("already exists"), "{why}");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"theirs");
+        assert!(!std::path::Path::new(&part).exists());
+
+        let link = local.file("link");
+        std::os::unix::fs::symlink("big.bin", &link).unwrap();
+        let why = download_to(&sftp, "/big.bin", &link)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("is a link to "), "{why}");
+        assert!(std::path::Path::new(&link).is_symlink());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"theirs");
     }
 
     // ─── sensitive local locations (A6-02) ───────────────────────────────────
@@ -10827,38 +10937,73 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// The conflict dialog decides per file, so one batch can mix actions. The
-    /// backend used to read only the batch-wide `resume`, which flattened every
-    /// per-file choice to the same value.
+    /// The page's answer for an item: every word it may send. An unknown one -
+    /// "newer", a typo - refuses the call; it used to mean Overwrite. Without
+    /// one, or with an empty one, nothing is replaced.
     #[test]
-    fn item_resume_overrides_batch_value() {
-        let with = |v: serde_json::Value| item_resume(&v, ResumeMode::Overwrite);
-        assert_eq!(
-            with(serde_json::json!({ "remote": "/a", "resume": "resume" })),
-            ResumeMode::Resume
-        );
-        assert_eq!(
-            with(serde_json::json!({ "remote": "/a", "resume": "skip" })),
-            ResumeMode::Overwrite
-        );
-        // Absent, empty, and non-string all fall back to the batch value.
-        assert_eq!(
-            with(serde_json::json!({ "remote": "/a" })),
-            ResumeMode::Overwrite
-        );
-        assert_eq!(
-            with(serde_json::json!({ "remote": "/a", "resume": "" })),
-            ResumeMode::Overwrite
-        );
-        assert_eq!(
-            with(serde_json::json!({ "remote": "/a", "resume": 7 })),
-            ResumeMode::Overwrite
-        );
-        // And a missing per-item value inherits the batch value.
-        assert_eq!(
-            item_resume(&serde_json::json!({ "remote": "/a" }), ResumeMode::Resume),
-            ResumeMode::Resume
-        );
+    fn an_unknown_exists_action_is_refused_and_a_missing_one_replaces_nothing() {
+        let choice = |v: serde_json::Value| item_choice(&serde_json::json!({ "onExists": v }));
+        for (word, meant) in [
+            ("ask", OnExists::Ask),
+            ("skip", OnExists::Skip),
+            ("overwrite", OnExists::Overwrite),
+            ("overwriteLink", OnExists::OverwriteLink),
+            ("", OnExists::Ask),
+        ] {
+            assert_eq!(choice(word.into()), Ok(meant), "{word:?}");
+        }
+        // "resume" was an answer once. It replaced the whole file unless one of
+        // our own partial files was there.
+        for bad in ["newer", "rename", "resume", "OVERWRITE", " overwrite"] {
+            let why = choice(bad.into()).unwrap_err();
+            assert!(why.contains(bad), "{why}");
+        }
+        assert!(choice(7.into()).is_err(), "not a word");
+        // An item without an answer, and one that spells it `resume` as older
+        // pages did.
+        for item in [
+            serde_json::json!({}),
+            serde_json::json!({ "onExists": null }),
+            serde_json::json!({ "resume": "overwrite" }),
+        ] {
+            assert_eq!(item_choice(&item), Ok(OnExists::Ask));
+        }
+        // "Send to" and Retry take the same words.
+        assert_eq!(parse_on_exists(None), Ok(None));
+        assert_eq!(parse_on_exists(Some("")), Ok(None));
+        assert!(parse_on_exists(Some("newer")).is_err());
+    }
+
+    /// Rename of a folder download was dropped: it went into the existing
+    /// folder and replaced the files there.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_renamed_folder_download_goes_into_its_own_folder() {
+        let (sftp, fx) = crate::sftp::testkit::serve().await;
+        fx.write("/site/css/a.css", b"new");
+        let local = LocalDir::new();
+        let root = std::fs::canonicalize(&local.0).unwrap();
+        std::fs::create_dir_all(root.join("site/css")).unwrap();
+
+        let out = expand_download(
+            &sftp,
+            "/site",
+            &root,
+            &download_ctx(false),
+            Some("site (1)"),
+        )
+        .await
+        .expect("expanded");
+
+        let paths: Vec<PathBuf> = out.items.iter().map(|i| (&i.local_path).into()).collect();
+        assert_eq!(paths, [root.join("site (1)/css/a.css")]);
+        // The new name passes the same checks as a file's.
+        for bad in ["../up", "a/b", ".."] {
+            let out = expand_download(&sftp, "/site", &root, &download_ctx(false), Some(bad))
+                .await
+                .expect("refused with a note");
+            assert!(out.items.is_empty(), "{bad}");
+        }
     }
 
     /// A renderer-supplied rename must not escape the download destination.
@@ -11345,6 +11490,7 @@ mod tests {
             "Source".into(),
             "tgt".into(),
             "Target".into(),
+            OnExists::Ask,
             Arc::default(),
             Arc::default(),
         )
@@ -11398,9 +11544,56 @@ mod tests {
         BatchCtx {
             session_id: "sess",
             server_name: "srv",
-            resume: ResumeMode::Overwrite,
             preserve_ts: false,
         }
+    }
+
+    /// An answer for a folder covers the files in it, but no link among them:
+    /// nobody was asked about that one. An unknown word refuses the whole call
+    /// before anything is created.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_answer_for_a_folder_covers_its_files_but_no_link_in_it() {
+        let (sftp, fx) = crate::sftp::testkit::serve().await;
+        fx.write("/a/1.txt", b"1");
+        fx.write("/f.txt", b"1");
+        let local = LocalDir::new();
+        std::fs::create_dir(local.0.join("a")).unwrap();
+        std::fs::write(local.0.join("a/1.txt"), b"1").unwrap();
+        std::fs::write(local.0.join("f.txt"), b"1").unwrap();
+        let everywhere = SensitiveLocations::current();
+        let down = |items: Vec<serde_json::Value>| {
+            let (sftp, everywhere) = (&sftp, Arc::clone(&everywhere));
+            let dest = local.0.join("down");
+            async move { expand_download_batch(sftp, &items, &dest, &batch(), everywhere).await }
+        };
+        let up = |name: &str, word: &str| {
+            let item = serde_json::json!({
+                "local": local.0.join(name), "remote": "/up", "onExists": word,
+            });
+            expand_upload_batch(&[item], &batch(), &everywhere)
+        };
+        let choices =
+            |out: BatchExpansion| out.jobs.iter().map(|j| j.on_exists).collect::<Vec<_>>();
+
+        let bad = serde_json::json!({ "remote": "/a", "onExists": "newer" });
+        let good = serde_json::json!({ "remote": "/f.txt" });
+        assert!(down(vec![good.clone(), bad]).await.is_err());
+        assert!(!local.0.join("down").exists());
+        assert!(up("f.txt", "newer").is_err());
+
+        let link =
+            |remote: &str| serde_json::json!({ "remote": remote, "onExists": "overwriteLink" });
+        let out = down(vec![link("/a"), link("/f.txt"), good]).await.unwrap();
+        use OnExists::{Ask, Overwrite, OverwriteLink};
+        // (The last one is renamed: another item has its local name.)
+        assert_eq!(choices(out), [Overwrite, OverwriteLink, Ask]);
+        assert_eq!(choices(up("a", "overwriteLink").unwrap()), [Overwrite]);
+        assert_eq!(
+            choices(up("f.txt", "overwriteLink").unwrap()),
+            [OverwriteLink]
+        );
+        assert_eq!(choices(up("f.txt", "").unwrap()), [Ask]);
     }
 
     /// One unreadable picked folder failed the WHOLE add (nothing queued)

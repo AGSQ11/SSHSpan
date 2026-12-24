@@ -500,12 +500,15 @@ program running as the user can write, so the listing treats every one as untrus
 
 - remote names are sanitized before local use and every local path built from one is confined to
   the folder the user chose;
-- transfer files are created without following symlinks, and a fresh `.part` is created
-  exclusively;
-- downloads use `.part` staging, sync to disk and rename only after success, and a resumed local
-  `.part` is continued only when its length is a strict prefix of the remote size; an upload's
-  remote `.part` is checked by size and by reading back its last 64 KiB before more bytes are
-  appended;
+- transfer files are created without following symlinks, and a fresh partial file is created
+  exclusively. It is named `<name>.sshspan-part`, so a file of the user's own, such as
+  `<name>.part`, is never read, renamed or deleted;
+- downloads are written to a partial file, synced to disk and renamed only after success, and a
+  resumed local partial file is continued only when its length is a strict prefix of the remote
+  size; an upload's remote partial file is checked by size and by reading back its last 64 KiB
+  before more bytes are appended;
+- no upload, download or "Send to" replaces a file without the user's choice (see
+  [Replacing files](#replacing-files));
 - expected-size short copies fail;
 - recursive downloads and chmod skip symlinks, stop at depth 64 and at an entry cap (10,000 per
   picked item for downloads, 200,000 for chmod), and collect warnings; recursive chmod never puts
@@ -515,6 +518,49 @@ program running as the user can write, so the listing treats every one as untrus
   Windows it can open Microsoft Publisher);
 - on servers that report no file types, an entry is not assumed to be a file: a delete tries remove
   first, only empties a folder that really is one, and never walks into a link's target.
+
+### Replacing files
+
+Each queued transfer stores what the user chose for a destination that already exists. Without a
+choice nothing is replaced, so a missed check can make a transfer fail but cannot destroy a file.
+
+- **Two checks.** The destination is checked before the first byte moves and again before the final
+  rename. Only the answer "no such file" counts as free; a check that fails is an error. Without a
+  choice, a file that exists stays. So does one that turns up after the transfer found the name
+  free, during the transfer or while it is paused. The transfer is listed as failed with the reason,
+  also after a restart. "Retry" does not replace the file; "Replace the existing file" asks once and
+  does. A transfer that was paused while it still waited in the queue has not looked yet: a folder's
+  "Overwrite" covers what it finds when it starts.
+- **Taking a free name.** On the server this is SFTP v3's RENAME, which refuses an existing name;
+  on this computer the name is first claimed with an exclusive create.
+- **What an answer covers.** An answer for a folder covers the files in it. An unknown action word
+  is refused. Transfers saved by an older version have no choice and replace nothing. Two queued
+  transfers to one path run one after the other. SSHSpan cannot see that two saved servers are one
+  machine, so a partial file on a server is not renamed when its size is not what was sent.
+- **Links.** These rules are about a link at the file's own name. It is followed only when the
+  question before the transfer said that this file is a link. An answer for a folder, the "first
+  answer for all" box (for every file but the first), a saved default and "Replace the existing
+  file" do not cover links: such a file is held back, and the reason says where the link leads. A
+  link that is followed stays, and the file it leads to is replaced. A link on this computer is
+  followed only to a file inside the link's own folder, and the write deny-list applies to that
+  file. Links to folders on the server, inside or above the destination, are followed, and the
+  question does not mention them. In a folder that others can write to, such a link can make an
+  upload or "Send to" replace or add files elsewhere.
+- **Permissions and owner.** The new file gets the permissions, owner and group of the file it
+  replaces. They are set before any data is written, so a private file's new content is private from
+  the start, and through the open file handle, so a link swapped in for the partial file cannot pass
+  them on to another file. Setuid, setgid and sticky are not restored. When the server refuses only
+  the owner and group, the new group gets no more access than everyone had. A refusal does not fail
+  the transfer; the finished row says what was not kept. A download keeps only the permission bits,
+  and not on Windows; a refusal there is logged, not shown. ACLs and hard links are not kept.
+- **SHA-256 checking**, when it is on, compares the partial file with its source before the rename.
+  A mismatch deletes only the partial file.
+- **"Download as..."** follows the same rules, with the save dialog's question as the choice. That
+  question does not cover a link or a file that turns up during the download, so both stay and the
+  download fails with the reason.
+
+The page sends the choice. The backend enforces it but cannot tell whether a person made it, so a
+compromised page can still ask for a replacement.
 
 ### SFTP local-path boundary
 
@@ -1077,11 +1123,13 @@ Each is a known, deliberate state, with the reason it was left.
   conditional write, and the comparison uses size and modification time in whole seconds, so a
   same-size change in the same second is not noticed. It needs write permission on the folder and
   replaces the file, so ownership, ACLs and hard links are not kept.
-- **A resumed `.part` keeps a deterministic name** (resuming across restarts needs it). On a
+- **A resumed partial file keeps a deterministic name** (resuming across restarts needs it). On a
   shared, writable remote folder a file planted there whose size and tail match what was already
   sent passes the resume check, and a hard link cannot be told from a file over SFTP v3. Replacing
   an existing remote file needs a remove and a rename (OpenSSH refuses a rename onto an existing
-  file), so a swap in that one round trip is not prevented.
+  file), so a swap in that one round trip is not prevented, and a connection that breaks in it
+  leaves the new content in the partial file only. A retry then creates the file with the server's
+  default permissions.
 - **Recursive remote delete and chmod.** Each folder is re-checked with REALPATH before it is listed
   and before every change in it, so a folder (or ancestor) another user swaps for a link stops the
   walk there. SFTP v3 has no calls relative to an open folder, so one round trip stays open between
