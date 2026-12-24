@@ -681,28 +681,40 @@ failed transfer that was never paused starts over on Retry. With SHA-256 checkin
 #### Existing destinations
 
 `OnExists` in `sftp/queue.rs` is the choice for a destination that already exists: `ask` (the
-default, replaces nothing), `overwrite`, `overwriteLink` (the question said that the file is a link)
-or `skip`. It arrives as `onExists` on each item of `sftp_queue_add` and as an argument of
-`sftp_server_copy` and `sftp_queue_retry`. An empty or missing value means `ask`. On a retry it
-means the choice the job has, but a job that was held back asks again. Any other word is refused.
-Rename is not a word: it is another destination (`localName` on a download item, which names a file
-or the folder itself, and `targetName` on `sftp_server_copy`).
+default, replaces nothing), `overwrite`, `overwriteLink` (the question said that the file is a
+link), `skip`, or one of three rules: `newer`, `sizeDiffers` and `newerOrSize`. It arrives as
+`onExists` on each item of `sftp_queue_add` and as an argument of `sftp_server_copy` and
+`sftp_queue_retry`. An empty or missing value means `ask`. On a retry it means the choice the job
+has, but a job that was held back asks again, unless its choice is a rule. Any other word is
+refused; in a saved row it reads as `ask`. Rename is not a word: it is another destination
+(`localName` on a download item, which names a file or the folder itself, and `targetName` on
+`sftp_server_copy`).
+
+`OnExists::judge` applies a rule to the size and the time (whole UTC seconds, `SizeTime`) of the
+source and of the existing file, read when the job looks at its destination. The source is the
+opened local file or what STAT says on the server that is read from; "Send to" asks for it before it
+copies anything. `judge` answers replace, leave alone, or cannot tell, which holds the job back. A
+file that is left alone ends the job as done, with a note that starts with "Skipped - ". If the job
+was started or paused before (its `resume` is set), the partial file is removed; on a first attempt,
+one that is there belongs to another transfer and stays. "Keep times" on an upload sets the time
+that was judged, so a file saved during its upload is still newer than the copy.
 
 `remote_target` and `local_target` check the destination before the first byte moves;
 `put_remote_in_place` and `put_local_in_place` check it again before the rename. If the first check
-finds the name free, `answer_used_up` sets the job's `overwrite` back to `ask`, so a file that turns
-up before a later attempt is held back. A job that finds a file it may not replace fails with
-`exists: true` in its snapshot. It is saved with the state `held` and restored after a restart as
-the same failed job; other failed jobs are not restored. `next_jobs` never starts two jobs that
-write the same path or each other's partial file, whatever the case of their names. It cannot see
-that two saved servers are one machine, so `put_remote_in_place` also refuses a partial file whose
-size is not what the job wrote.
+finds the name free, `answer_used_up` sets the job's `overwrite` or rule back to `ask`, so a file
+that turns up before a later attempt is held back. If a rule chose to replace a file, the second
+check also holds the job back when the size or the time of that file changed. A job that finds a
+file it may not replace fails with `exists: true` in its snapshot. It is saved with the state `held`
+and restored after a restart as the same failed job; other failed jobs are not restored. `next_jobs`
+never starts two jobs that write the same path or each other's partial file, whatever the case of
+their names. It cannot see that two saved servers are one machine, so `put_remote_in_place` also
+refuses a partial file whose size is not what the job wrote.
 
 The page asks before it queues (`resolveBatchConflicts`) and sends `ask` for every file it saw
-nothing in the way of. "Use the first answer for all" covers that one batch and saves nothing. The
-defaults for both directions are changed only in Settings; a stored `resume`, which older versions
-offered, reads as `ask`. The rules and their limits are in
-[SECURITY.md](SECURITY.md#replacing-files).
+nothing in the way of. It does not judge a rule: it sends the word. "Use the first answer for all"
+covers that one batch and saves nothing. The defaults for both directions are changed only in
+Settings; a stored `resume`, which older versions offered, reads as `ask`. The rules and their
+limits are in [SECURITY.md](SECURITY.md#replacing-files).
 
 #### Local-path policy
 

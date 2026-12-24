@@ -2885,11 +2885,27 @@ mod tests {
         // Settings select ("ask") + the conflict dialog's CONFLICT_ACTIONS
         (
             "sftpConflictUpload",
-            &["ask", "overwrite", "skip", "rename"],
+            &[
+                "ask",
+                "overwrite",
+                "newer",
+                "sizeDiffers",
+                "newerOrSize",
+                "skip",
+                "rename",
+            ],
         ),
         (
             "sftpConflictDownload",
-            &["ask", "overwrite", "skip", "rename"],
+            &[
+                "ask",
+                "overwrite",
+                "newer",
+                "sizeDiffers",
+                "newerOrSize",
+                "skip",
+                "rename",
+            ],
         ),
         // clamped to 1000..50000
         ("terminalScrollback", &["1000", "5000", "50000"]),
@@ -2930,7 +2946,7 @@ mod tests {
         ("sftpMaxBps", &["-1", "", "1e6", "1048576000001"]),
         ("sftpVerifyTransfers", &["1", "", "on"]),
         ("sftpConflictUpload", &["", "replace", "ASK", "resume"]),
-        ("sftpConflictDownload", &["", "newer", "resume"]),
+        ("sftpConflictDownload", &["", "older", "Newer", "resume"]),
         ("terminalScrollback", &["999", "50001", "", "5k"]),
         ("terminalBell", &["", "beep"]),
         ("terminalBackspace", &["", "delete"]),
@@ -7500,9 +7516,15 @@ fn setting_domain(key: &str) -> Option<SettingDomain> {
         | "sftpShowOwnerCols"
         | "sftpPreserveTs"
         | "sftpDualPane" => OneOf(ONE_ZERO),
-        "sftpConflictUpload" | "sftpConflictDownload" => {
-            OneOf(&["ask", "overwrite", "skip", "rename"])
-        }
+        "sftpConflictUpload" | "sftpConflictDownload" => OneOf(&[
+            "ask",
+            "overwrite",
+            "newer",
+            "sizeDiffers",
+            "newerOrSize",
+            "skip",
+            "rename",
+        ]),
         // "" is how the comparison toggle stores "off".
         "sftpCmpMode" => OneOf(&["", "size", "mtime"]),
         "terminalBell" => OneOf(&["visual", "sound", "silent"]),

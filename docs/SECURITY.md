@@ -528,9 +528,18 @@ choice nothing is replaced, so a missed check can make a transfer fail but canno
   rename. Only the answer "no such file" counts as free; a check that fails is an error. Without a
   choice, a file that exists stays. So does one that turns up after the transfer found the name
   free, during the transfer or while it is paused. The transfer is listed as failed with the reason,
-  also after a restart. "Retry" does not replace the file; "Replace the existing file" asks once and
-  does. A transfer that was paused while it still waited in the queue has not looked yet: a folder's
-  "Overwrite" covers what it finds when it starts.
+  also after a restart. "Retry" does not replace the file, unless a rule (below) says so by then;
+  "Replace the existing file" asks once and does. A transfer that was paused while it still waited
+  in the queue has not looked yet: a folder's "Overwrite" covers what it finds when it starts.
+- **Rules.** "If newer", "If size differs" and "If newer or size differs" replace a regular file
+  only when its source is later by at least one whole second (UTC), has another size, or one of the
+  two. The queue reads both files for this at the first check, at every attempt, and never uses an
+  old listing. If a time or size it needs is unknown, the file is held back, and the reason says
+  what is missing. A time from a server counts as unknown when it is 0, before 1970 or after January
+  2038. For the third rule one "yes" is enough. A rule covers the file it judged: one with another
+  size or time at the final check stays (a same-size change in the same second is not noticed). A
+  server gives its own times and sizes, so a hostile one can decide which of the chosen files are
+  replaced.
 - **Taking a free name.** On the server this is SFTP v3's RENAME, which refuses an existing name;
   on this computer the name is first claimed with an exclusive create.
 - **What an answer covers.** An answer for a folder covers the files in it. An unknown action word
@@ -538,14 +547,14 @@ choice nothing is replaced, so a missed check can make a transfer fail but canno
   transfers to one path run one after the other. SSHSpan cannot see that two saved servers are one
   machine, so a partial file on a server is not renamed when its size is not what was sent.
 - **Links.** These rules are about a link at the file's own name. It is followed only when the
-  question before the transfer said that this file is a link. An answer for a folder, the "first
-  answer for all" box (for every file but the first), a saved default and "Replace the existing
-  file" do not cover links: such a file is held back, and the reason says where the link leads. A
-  link that is followed stays, and the file it leads to is replaced. A link on this computer is
-  followed only to a file inside the link's own folder, and the write deny-list applies to that
-  file. Links to folders on the server, inside or above the destination, are followed, and the
-  question does not mention them. In a folder that others can write to, such a link can make an
-  upload or "Send to" replace or add files elsewhere.
+  question before the transfer said that this file is a link, and the answer was "Overwrite". An
+  answer for a folder, the "first answer for all" box (for every file but the first), a rule, a
+  saved default and "Replace the existing file" do not cover links: such a file is held back, and
+  the reason says where the link leads. A link that is followed stays, and the file it leads to is
+  replaced. A link on this computer is followed only to a file inside the link's own folder, and the
+  write deny-list applies to that file. Links to folders on the server, inside or above the
+  destination, are followed, and the question does not mention them. In a folder that others can
+  write to, such a link can make an upload or "Send to" replace or add files elsewhere.
 - **Permissions and owner.** The new file gets the permissions, owner and group of the file it
   replaces. They are set before any data is written, so a private file's new content is private from
   the start, and through the open file handle, so a link swapped in for the partial file cannot pass

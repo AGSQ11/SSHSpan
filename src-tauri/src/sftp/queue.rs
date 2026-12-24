@@ -127,6 +127,12 @@ pub enum OnExists {
     /// The user was asked about this very file and told that it is a link:
     /// replace the file it leads to.
     OverwriteLink,
+    /// The three rules: replace a regular file only when the source is newer,
+    /// has another size, or one of the two (see [`OnExists::judge`]). Like
+    /// `Overwrite`, they do not cover a link.
+    Newer,
+    SizeDiffers,
+    NewerOrSize,
     Skip,
 }
 
@@ -137,6 +143,9 @@ impl OnExists {
             "ask" => Some(OnExists::Ask),
             "overwrite" => Some(OnExists::Overwrite),
             "overwriteLink" => Some(OnExists::OverwriteLink),
+            "newer" => Some(OnExists::Newer),
+            "sizeDiffers" => Some(OnExists::SizeDiffers),
+            "newerOrSize" => Some(OnExists::NewerOrSize),
             "skip" => Some(OnExists::Skip),
             _ => None,
         }
@@ -147,6 +156,9 @@ impl OnExists {
             OnExists::Ask => "ask",
             OnExists::Overwrite => "overwrite",
             OnExists::OverwriteLink => "overwriteLink",
+            OnExists::Newer => "newer",
+            OnExists::SizeDiffers => "sizeDiffers",
+            OnExists::NewerOrSize => "newerOrSize",
             OnExists::Skip => "skip",
         }
     }
@@ -164,8 +176,93 @@ impl OnExists {
     /// is asked again. A Skip stays, because it replaces nothing.
     fn once_used(self) -> Self {
         match self {
-            OnExists::Overwrite | OnExists::OverwriteLink => OnExists::Ask,
-            other => other,
+            OnExists::Skip => OnExists::Skip,
+            _ => OnExists::Ask,
+        }
+    }
+
+    /// The words for a choice that depends on the two files; `None` for the
+    /// choices that do not. The dialog and the settings use the same words.
+    fn rule(self) -> Option<&'static str> {
+        match self {
+            OnExists::Newer => Some("overwrite if newer"),
+            OnExists::SizeDiffers => Some("overwrite if size differs"),
+            OnExists::NewerOrSize => Some("overwrite if newer or size differs"),
+            _ => None,
+        }
+    }
+
+    /// Whether the choice replaces the regular file `there` with `source`.
+    /// `None`: that is for the user to say, because nobody chose or because a
+    /// rule needs a time or a size that is not known. "Newer" is later by a
+    /// whole second, all that SFTP v3 times can tell.
+    fn judge(self, source: SizeTime, there: SizeTime) -> Option<bool> {
+        let newer = source.secs.zip(there.secs).map(|(s, t)| s > t);
+        let differs = source.size.zip(there.size).map(|(s, t)| s != t);
+        match self {
+            OnExists::Ask => None,
+            OnExists::Overwrite | OnExists::OverwriteLink => Some(true),
+            OnExists::Skip => Some(false),
+            OnExists::Newer => newer,
+            OnExists::SizeDiffers => differs,
+            // One "yes" is enough, a "no" needs both.
+            OnExists::NewerOrSize => match (newer, differs) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            },
+        }
+    }
+
+    /// The note of a file that was left alone. The reason comes first, because the
+    /// queue shows a long note cut short.
+    fn skip_note(self) -> &'static str {
+        match self {
+            OnExists::Newer => "Skipped - not newer than the existing file (overwrite if newer).",
+            OnExists::SizeDiffers => "Skipped - same size (overwrite if size differs).",
+            OnExists::NewerOrSize => {
+                "Skipped - not newer and the same size (overwrite if newer or size differs)."
+            }
+            _ => SKIPPED,
+        }
+    }
+}
+
+/// What a rule compares: the size and the modification time (whole seconds since
+/// 1970, UTC) of a file. `None`: not known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct SizeTime {
+    size: Option<u64>,
+    secs: Option<i64>,
+}
+
+impl SizeTime {
+    /// A time of 0 is what a server sends that does not know it (see
+    /// [`preservable_mtime`]). SFTP v3 times have no sign, so one before 1970
+    /// arrives as one after January 2038: both count as unknown.
+    fn of_remote(md: &russh_sftp::protocol::FileAttributes) -> Self {
+        Self {
+            size: md.size,
+            secs: preservable_mtime(md.mtime)
+                .and_then(|secs| i32::try_from(secs).ok())
+                .map(i64::from),
+        }
+    }
+
+    fn of_local(md: &std::fs::Metadata) -> Self {
+        let secs = |time: std::time::SystemTime| {
+            match time.duration_since(std::time::UNIX_EPOCH) {
+                Ok(after) => after.as_secs() as i64,
+                // Before 1970, rounded down like the others.
+                Err(e) => {
+                    let before = e.duration();
+                    -(before.as_secs() as i64) - i64::from(before.subsec_nanos() > 0)
+                }
+            }
+        };
+        Self {
+            size: Some(md.len()),
+            secs: md.modified().ok().map(secs),
         }
     }
 }
@@ -222,13 +319,49 @@ fn link_exists_error(path: &str, leads_to: Option<&str>) -> String {
     }
 }
 
+/// [`target_exists_error`] for `there`, which `choice` could not judge.
+fn undecided_error(path: &str, choice: OnExists, source: SizeTime, there: SizeTime) -> String {
+    let Some(rule) = choice.rule() else {
+        return target_exists_error(path);
+    };
+    let missing = |file: &str, at: SizeTime| {
+        let time = at.secs.is_none() && choice != OnExists::SizeDiffers;
+        let size = at.size.is_none() && choice != OnExists::Newer;
+        let what = match (time, size) {
+            (true, true) => "time and size",
+            (true, false) => "time",
+            (false, true) => "size",
+            (false, false) => return None,
+        };
+        Some(format!("the {what} of the {file} file"))
+    };
+    let missing: Vec<String> = [missing("source", source), missing("existing", there)]
+        .into_iter()
+        .flatten()
+        .collect();
+    format!(
+        "{NOT_REPLACED}{path} already exists, and SSHSpan does not know {} ({rule}).",
+        missing.join(" and ")
+    )
+}
+
+/// A rule judged the file that was there, and it is not that file any more.
+fn target_changed_error(path: &str, rule: &str) -> String {
+    format!("{NOT_REPLACED}{path} changed during the transfer ({rule}).")
+}
+
 /// The `transfer_queue.state` of a job held back because its destination exists
 /// (`TransferJob::exists`). Unlike `failed` rows these are restored at the next
 /// start: the user has yet to answer.
 const HELD_STATE: &str = "held";
 
-/// The note of a transfer that was left out because its destination exists.
+/// The note of a transfer that was left out because its destination exists. The
+/// notes of the rules start alike (see [`OnExists::skip_note`]).
 const SKIPPED: &str = "Skipped - it already exists.";
+
+fn is_skip_note(note: &str) -> bool {
+    note.starts_with("Skipped - ")
+}
 
 /// Whether a failed first leg of a server-to-server copy should be retried on
 /// the interactive browse channel. That retry exists for servers that
@@ -419,22 +552,32 @@ struct RemoteTarget {
     /// The file the user chose to replace. `None`: the name was free, and then
     /// nothing is replaced, whatever turns up there meanwhile.
     old: Option<russh_sftp::protocol::FileAttributes>,
+    /// The rule that chose to replace `old`, in words. It judged that file only,
+    /// so it does not cover one that changed since.
+    rule: Option<&'static str>,
 }
 
 /// Look at the destination before the first byte moves (LSTAT) and apply the
 /// user's choice. `Ok(None)`: skip this file. A link the user was asked about
 /// is followed, as an editor save does: its target is updated and the link
 /// stays. A destination that cannot be checked is an error, not "free": only
-/// the server's "no such file" means free.
+/// the server's "no such file" means free. `source`: the file to send, which only
+/// a rule looks at.
 async fn remote_target(
     sftp: &russh_sftp::client::SftpSession,
     remote: &str,
     on_exists: OnExists,
+    source: SizeTime,
 ) -> Result<Option<RemoteTarget>, String> {
     use crate::commands::sftp::{regular_file_attrs, remote_entry, sftp_error_detail, EntryKind};
     let path = remote.to_string();
+    let rule = on_exists.rule();
     let Some((kind, md)) = remote_entry(sftp, remote).await? else {
-        return Ok(Some(RemoteTarget { path, old: None }));
+        return Ok(Some(RemoteTarget {
+            path,
+            old: None,
+            rule,
+        }));
     };
     if on_exists == OnExists::Skip {
         return Ok(None);
@@ -450,18 +593,22 @@ async fn remote_target(
         return Ok(Some(RemoteTarget {
             path,
             old: Some(md),
+            rule,
         }));
     }
     if let Some(why) = remote_obstacle(sftp, remote, kind).await {
         return Err(why);
     }
-    if on_exists == OnExists::Ask {
-        return Err(target_exists_error(remote));
+    let there = SizeTime::of_remote(&md);
+    match on_exists.judge(source, there) {
+        Some(true) => Ok(Some(RemoteTarget {
+            path,
+            old: Some(md),
+            rule,
+        })),
+        Some(false) => Ok(None),
+        None => Err(undecided_error(remote, on_exists, source, there)),
     }
-    Ok(Some(RemoteTarget {
-        path,
-        old: Some(md),
-    }))
 }
 
 /// Why what is at `path` is not replaced even by an "Overwrite", if so: a
@@ -496,9 +643,10 @@ async fn remote_obstacle(
 /// Put a complete `.part` at its final name: over the file the user chose to
 /// replace, or at a free name, and then never over anything. The destination is
 /// looked at again, because it can have changed during the transfer: a file
-/// that turned up and a link that took the old file's place both stay. SFTP
-/// v3's RENAME refuses an existing name (OpenSSH links and unlinks, so nothing
-/// can slip in between); the LSTAT is for servers whose RENAME replaces.
+/// that turned up, a link that took the old file's place and, under a rule, a
+/// file with another size or time all stay. SFTP v3's RENAME refuses an existing
+/// name (OpenSSH links and unlinks, so nothing can slip in between); the LSTAT is
+/// for servers whose RENAME replaces.
 ///
 /// The `.part` must hold the `written` bytes. Another transfer can have started
 /// it over: `next_jobs` cannot see that two saved servers are one machine.
@@ -522,12 +670,17 @@ async fn put_remote_in_place(
             ));
         }
     }
-    if let Some((kind, _)) = now? {
+    if let Some((kind, md)) = now? {
         if let Some(why) = remote_obstacle(sftp, to, kind).await {
             return Err(why);
         }
-        if target.old.is_none() {
+        let Some(old) = &target.old else {
             return Err(target_exists_error(to));
+        };
+        if let Some(rule) = target.rule {
+            if SizeTime::of_remote(&md) != SizeTime::of_remote(old) {
+                return Err(target_changed_error(to, rule));
+            }
         }
         return rename_over(sftp, part, to, written)
             .await
@@ -639,15 +792,25 @@ pub(crate) async fn keep_local_mode(_: &tokio::fs::File, _: Option<&std::fs::Met
 pub(crate) struct LocalTarget {
     path: String,
     pub(crate) old: Option<std::fs::Metadata>,
+    rule: Option<&'static str>,
 }
 
 /// [`remote_target`] for a download. Asks the file system by path, so a name
 /// that differs only in case is found where the disk ignores case.
-pub(crate) fn local_target(path: &str, on_exists: OnExists) -> Result<Option<LocalTarget>, String> {
+pub(crate) fn local_target(
+    path: &str,
+    on_exists: OnExists,
+    source: SizeTime,
+) -> Result<Option<LocalTarget>, String> {
     let to = std::path::Path::new(path);
     let path = path.to_string();
+    let rule = on_exists.rule();
     let Some(md) = local_entry(to)? else {
-        return Ok(Some(LocalTarget { path, old: None }));
+        return Ok(Some(LocalTarget {
+            path,
+            old: None,
+            rule,
+        }));
     };
     if on_exists == OnExists::Skip {
         return Ok(None);
@@ -658,13 +821,16 @@ pub(crate) fn local_target(path: &str, on_exists: OnExists) -> Result<Option<Loc
     if let Some(why) = local_obstacle(to, &md) {
         return Err(why);
     }
-    if on_exists == OnExists::Ask {
-        return Err(target_exists_error(&path));
+    let there = SizeTime::of_local(&md);
+    match on_exists.judge(source, there) {
+        Some(true) => Ok(Some(LocalTarget {
+            path,
+            old: Some(md),
+            rule,
+        })),
+        Some(false) => Ok(None),
+        None => Err(undecided_error(&path, on_exists, source, there)),
     }
-    Ok(Some(LocalTarget {
-        path,
-        old: Some(md),
-    }))
 }
 
 /// The file a link leads to, for a download whose user was asked about that
@@ -694,6 +860,7 @@ fn follow_local_link(link: &std::path::Path) -> Result<LocalTarget, String> {
     Ok(LocalTarget {
         path: path.to_string(),
         old: Some(old),
+        rule: None,
     })
 }
 
@@ -733,11 +900,12 @@ pub(crate) fn put_local_in_place(
 ) -> Result<(), String> {
     let to = std::path::Path::new(&target.path);
     let taken = |md: &std::fs::Metadata| {
-        local_obstacle(to, md).or_else(|| {
-            target
-                .old
-                .is_none()
-                .then(|| target_exists_error(&target.path))
+        local_obstacle(to, md).or_else(|| match (&target.old, target.rule) {
+            (None, _) => Some(target_exists_error(&target.path)),
+            (Some(old), Some(rule)) if SizeTime::of_local(md) != SizeTime::of_local(old) => {
+                Some(target_changed_error(&target.path, rule))
+            }
+            _ => None,
         })
     };
     let now = local_entry(to)?;
@@ -801,16 +969,44 @@ async fn prepare_upload(
         _ => 0,
     };
     if offset == 0 {
-        use crate::commands::sftp::{lstat_kind, EntryKind};
-        if let Some(EntryKind::File | EntryKind::Symlink | EntryKind::Unknown) =
-            lstat_kind(sftp, &rpart).await
-        {
-            if let Err(e) = sftp.remove_file(&rpart).await {
-                log::debug!("[sshspan-sftp] upload pre-clean of {rpart}: {e}");
-            }
-        }
+        remove_remote_part(sftp, &rpart).await;
     }
     (rpart, offset)
+}
+
+/// Remove a stale `.part`; which kinds, and why, is said at [`prepare_upload`].
+async fn remove_remote_part(sftp: &russh_sftp::client::SftpSession, rpart: &str) {
+    use crate::commands::sftp::{lstat_kind, EntryKind};
+    if let Some(EntryKind::File | EntryKind::Symlink | EntryKind::Unknown) =
+        lstat_kind(sftp, rpart).await
+    {
+        if let Err(e) = sftp.remove_file(rpart).await {
+            log::debug!("[sshspan-sftp] upload pre-clean of {rpart}: {e}");
+        }
+    }
+}
+
+/// The note of an upload that was left out. A rule judges at every attempt, so an
+/// earlier one can have left a `.part`: it is of no use any more. On a first
+/// attempt (`resume` is `None`) a `.part` there is another transfer's and stays.
+async fn left_alone_remote(
+    sftp: &russh_sftp::client::SftpSession,
+    remote: &str,
+    on_exists: OnExists,
+    resume: Option<ResumeMode>,
+) -> String {
+    if on_exists.rule().is_some() && resume.is_some() {
+        remove_remote_part(sftp, &part_path(remote)).await;
+    }
+    on_exists.skip_note().into()
+}
+
+/// [`left_alone_remote`] for a download.
+async fn left_alone_local(local: &str, on_exists: OnExists, resume: Option<ResumeMode>) -> String {
+    if on_exists.rule().is_some() && resume.is_some() {
+        let _ = tokio::fs::remove_file(part_path(local)).await;
+    }
+    on_exists.skip_note().into()
 }
 
 /// The error for a `.part` that cannot be safely created or continued.
@@ -996,7 +1192,8 @@ pub struct TransferJob {
     /// ServerCopy only: absolute remote destination path on the target.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_remote_path: Option<String>,
-    /// What to do with a leftover `.part` (None = start over).
+    /// What to do with a leftover `.part`. `None` on the first attempt: one that is
+    /// there is not this job's, and the job starts over.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resume: Option<ResumeMode>,
     /// What the user chose for a destination that already exists.
@@ -1942,7 +2139,7 @@ fn finish_job<RT: tauri::Runtime>(
                     // normalizing to `size` here left every finished Send-to
                     // row at a half-filled bar.
                     // A skipped file moved nothing.
-                    j.bytes_done = if j.error.as_deref() == Some(SKIPPED) {
+                    j.bytes_done = if j.error.as_deref().is_some_and(is_skip_note) {
                         0
                     } else {
                         j.progress_total()
@@ -2099,14 +2296,38 @@ async fn run_server_copy<RT: tauri::Runtime>(
     preserve_ts: bool,
     verify: bool,
 ) -> Result<Option<String>, String> {
-    // The destination first, before the source is copied to this computer.
+    let open_source = || async {
+        let sftp = open_transfer_channel(app, source_session)
+            .await
+            .map_err(|e| {
+                log::error!("[sshspan-sftp] sendto leg1 channel open: {e}");
+                format!("source channel: {e}")
+            })?;
+        let md = sftp.metadata(source_remote).await.map_err(|e| {
+            let d = crate::commands::sftp::sftp_error_detail(e);
+            log::error!("[sshspan-sftp] sendto leg1 stat {source_remote}: {d}");
+            format!("source stat: {d}")
+        })?;
+        Ok::<_, String>((sftp, md))
+    };
+    // The destination first, before the source is copied to this computer. Only a
+    // rule needs to know the source for that.
+    let judged = match on_exists.rule() {
+        Some(_) => Some(open_source().await?),
+        None => None,
+    };
     let dest = {
+        let source = judged.as_ref().map(|(_, md)| SizeTime::of_remote(md));
+        let source = source.unwrap_or_default();
         let sftp = open_transfer_channel(app, &target.session_id)
             .await
             .map_err(|e| format!("target channel: {e}"))?;
-        match remote_target(&sftp, &target.remote_path, on_exists).await? {
+        match remote_target(&sftp, &target.remote_path, on_exists, source).await? {
             Some(dest) => dest,
-            None => return Ok(Some(SKIPPED.into())),
+            None => {
+                let note = left_alone_remote(&sftp, &target.remote_path, on_exists, resume).await;
+                return Ok(Some(note));
+            }
         }
     };
     if dest.old.is_none() {
@@ -2124,21 +2345,11 @@ async fn run_server_copy<RT: tauri::Runtime>(
 
     // Stat first (same order as download_to): the size clamp below relies on
     // it, and a readable error here beats a failed first read.
-    let sftp = open_transfer_channel(app, source_session)
-        .await
-        .map_err(|e| {
-            log::error!("[sshspan-sftp] sendto leg1 channel open: {e}");
-            format!("source channel: {e}")
-        })?;
-    let size = sftp
-        .metadata(source_remote)
-        .await
-        .map_err(|e| {
-            let d = crate::commands::sftp::sftp_error_detail(e);
-            log::error!("[sshspan-sftp] sendto leg1 stat {source_remote}: {d}");
-            format!("source stat: {d}")
-        })?
-        .size;
+    let (sftp, md) = match judged {
+        Some(source) => source,
+        None => open_source().await?,
+    };
+    let size = md.size;
     // Single-file Send-to jobs are enqueued with size 0 ("stat'd by the
     // worker") - write the stat'd size back into the job record so the queue
     // row gets a real progress denominator (the worker's own clamp below
@@ -2443,13 +2654,16 @@ async fn run_job<RT: tauri::Runtime + 'static>(
                         let mut lf = tokio::fs::File::open(&local)
                             .await
                             .map_err(|e| format!("local open failed: {e}"))?;
-                        let lsize = lf
+                        let lmd = lf
                             .metadata()
                             .await
-                            .map_err(|e| format!("local stat failed: {e}"))?
-                            .len();
-                        let Some(dest) = remote_target(&sftp, &remote, on_exists).await? else {
-                            return Ok(Some(SKIPPED.into()));
+                            .map_err(|e| format!("local stat failed: {e}"))?;
+                        let lsize = lmd.len();
+                        let source = SizeTime::of_local(&lmd);
+                        let Some(dest) = remote_target(&sftp, &remote, on_exists, source).await?
+                        else {
+                            let note = left_alone_remote(&sftp, &remote, on_exists, resume).await;
+                            return Ok(Some(note));
                         };
                         if dest.old.is_none() {
                             answer_used_up(&app, job_id);
@@ -2510,15 +2724,32 @@ async fn run_job<RT: tauri::Runtime + 'static>(
                         finish_remote(&sftp, &rpart, &dest, Some(lsize), source_hash, &cancel)
                             .await?;
                         // Preserve timestamps (after the rename finalizes the
-                        // destination): stat the local source mtime and setstat
-                        // it onto the remote destination. Best-effort.
-                        if preserve_ts {
-                            apply_preserved_mtime(&sftp, std::path::Path::new(&local), &dest.path)
-                                .await;
+                        // destination): the time of the version that was opened
+                        // and judged, so a file saved meanwhile is still newer.
+                        // Best-effort.
+                        let kept = source.secs.and_then(|secs| u32::try_from(secs).ok());
+                        if let Some(secs) = kept.filter(|_| preserve_ts) {
+                            set_remote_mtime(&sftp, &dest.path, secs).await;
                         }
                         note
                     }
                     JobKind::Download => {
+                        let stat = || async {
+                            sftp.metadata(&remote).await.map_err(|e| {
+                                format!(
+                                    "remote stat failed: {}",
+                                    crate::commands::sftp::sftp_error_detail(e)
+                                )
+                            })
+                        };
+                        // Only a rule needs to know the source for the look at
+                        // what is there.
+                        let judged = match on_exists.rule() {
+                            Some(_) => Some(stat().await?),
+                            None => None,
+                        };
+                        let source = judged.as_ref().map(SizeTime::of_remote);
+                        let source = source.unwrap_or_default();
                         // The write deny-list on the final path, again, before
                         // anything is opened: the job may run long after it
                         // was queued (resumed after a reconnect, restored
@@ -2533,7 +2764,7 @@ async fn run_job<RT: tauri::Runtime + 'static>(
                                 let path = std::path::Path::new(&local);
                                 match crate::commands::sftp::local_write_refusal(path) {
                                     Some(why) => Err(format!("{local}: {why}")),
-                                    None => local_target(&local, on_exists),
+                                    None => local_target(&local, on_exists, source),
                                 }
                             })
                             .await
@@ -2542,7 +2773,7 @@ async fn run_job<RT: tauri::Runtime + 'static>(
                             Err(format!("{local}: the local path could not be checked ({e})"))
                         })?
                         else {
-                            return Ok(Some(SKIPPED.into()));
+                            return Ok(Some(left_alone_local(&local, on_exists, resume).await));
                         };
                         if dest.old.is_none() {
                             answer_used_up(&app, job_id);
@@ -2551,12 +2782,10 @@ async fn run_job<RT: tauri::Runtime + 'static>(
                         // Stat first: the size clamp and resume-alignment
                         // check both rely on it, and the mtime is what
                         // "preserve timestamps" stamps onto the finished file.
-                        let remote_md = sftp.metadata(&remote).await.map_err(|e| {
-                            format!(
-                                "remote stat failed: {}",
-                                crate::commands::sftp::sftp_error_detail(e)
-                            )
-                        })?;
+                        let remote_md = match judged {
+                            Some(md) => md,
+                            None => stat().await?,
+                        };
                         let size = remote_md.size;
                         let remote_mtime = remote_md.mtime;
                         // Unknown remote size must never mean "0-byte file":
@@ -2837,6 +3066,7 @@ fn classify_error(msg: &str) -> ErrorClass {
         "not a directory",
         "is a directory",
         "checksum mismatch",
+        "not replaced: ", // NOT_REPLACED, whatever the file is called
     ];
     const RETRYABLE: &[&str] = &[
         "connection reset",
@@ -2901,6 +3131,7 @@ fn handle_job_failure<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, job_id: u6
                 classify_error(&error) == ErrorClass::Retryable && j.attempts < MAX_AUTO_RETRIES;
             if retryable {
                 j.attempts += 1;
+                j.resume.get_or_insert(ResumeMode::Overwrite);
                 let delay = backoff_delay(j.attempts);
                 j.state = JobState::Queued;
                 j.retry_at = Some(std::time::SystemTime::now() + delay);
@@ -2981,7 +3212,8 @@ pub fn cancel_job<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, job_id: u64) {
 /// `on_exists`: the user's answer for a job that was held back because its
 /// destination exists. It counts only when the job is really queued again: one
 /// that waits for a reconnect asks again. So does a held-back job that is
-/// retried without an answer: the choice it has did not cover the file.
+/// retried without an answer: the choice it has did not cover the file. A rule
+/// stays, because it judges the file that is there then.
 fn retry_failed(j: &mut TransferJob, live: &[LiveSession], on_exists: Option<OnExists>) {
     if rebind_job(j, live) == Rebind::NeedsReconnect {
         j.error = Some(reconnect_note(&j.server_name, "retry"));
@@ -2989,7 +3221,7 @@ fn retry_failed(j: &mut TransferJob, live: &[LiveSession], on_exists: Option<OnE
     }
     j.state = JobState::Queued;
     j.error = None;
-    let had = if j.exists {
+    let had = if j.exists && j.on_exists.rule().is_none() {
         j.on_exists.once_used()
     } else {
         j.on_exists
@@ -3005,6 +3237,7 @@ fn retry_failed(j: &mut TransferJob, live: &[LiveSession], on_exists: Option<OnE
     j.pause = None;
     j.attempts = 0;
     j.retry_at = None;
+    j.resume.get_or_insert(ResumeMode::Overwrite);
 }
 
 /// Paused → Queued, forcing `ResumeMode::Resume` (the whole point of pausing
@@ -3389,6 +3622,10 @@ pub fn restore_pending<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> usize {
     n
 }
 
+/// For the folder tests in `commands::sftp`.
+#[cfg(all(test, unix))]
+pub(crate) use tests::{download_file, upload_file};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3681,8 +3918,19 @@ mod tests {
         bytes: &[u8],
         on_exists: OnExists,
     ) -> Result<Option<Option<String>>, String> {
+        upload_judged(sftp, remote, bytes, on_exists, SizeTime::default()).await
+    }
+
+    #[cfg(unix)]
+    async fn upload_judged(
+        sftp: &russh_sftp::client::SftpSession,
+        remote: &str,
+        bytes: &[u8],
+        on_exists: OnExists,
+        source: SizeTime,
+    ) -> Result<Option<Option<String>>, String> {
         use tokio::io::AsyncWriteExt;
-        let Some(dest) = remote_target(sftp, remote, on_exists).await? else {
+        let Some(dest) = remote_target(sftp, remote, on_exists, source).await? else {
             return Ok(None);
         };
         let size = bytes.len() as u64;
@@ -3699,6 +3947,51 @@ mod tests {
         rf.close().await.map_err(|e| e.to_string())?;
         put_remote_in_place(sftp, &part, &dest, Some(size)).await?;
         Ok(Some(note))
+    }
+
+    /// [`upload`] of the file `local`, which a rule compares with the one that
+    /// is there, by a job that made an attempt before. The note it ends with, if
+    /// any.
+    #[cfg(unix)]
+    pub(crate) async fn upload_file(
+        sftp: &russh_sftp::client::SftpSession,
+        local: &std::path::Path,
+        remote: &str,
+        on_exists: OnExists,
+    ) -> Result<Option<String>, String> {
+        let source = SizeTime::of_local(&std::fs::metadata(local).unwrap());
+        let bytes = std::fs::read(local).unwrap();
+        match upload_judged(sftp, remote, &bytes, on_exists, source).await? {
+            Some(note) => Ok(note),
+            None => {
+                let resume = Some(ResumeMode::Overwrite);
+                Ok(Some(
+                    left_alone_remote(sftp, remote, on_exists, resume).await,
+                ))
+            }
+        }
+    }
+
+    /// [`upload_file`] in the other direction, as the download leg does it.
+    #[cfg(unix)]
+    pub(crate) async fn download_file(
+        sftp: &russh_sftp::client::SftpSession,
+        remote: &str,
+        local: &std::path::Path,
+        on_exists: OnExists,
+    ) -> Result<Option<String>, String> {
+        use tokio::io::AsyncReadExt;
+        let source = SizeTime::of_remote(&sftp.metadata(remote).await.unwrap());
+        let mut bytes = Vec::new();
+        let mut file = sftp.open(remote).await.unwrap();
+        file.read_to_end(&mut bytes).await.unwrap();
+        match download_judged(local, &bytes, on_exists, source).await? {
+            Some(()) => Ok(None),
+            None => {
+                let (local, resume) = (local.to_str().unwrap(), Some(ResumeMode::Overwrite));
+                Ok(Some(left_alone_local(local, on_exists, resume).await))
+            }
+        }
     }
 
     /// Nothing is replaced unless the user chose to: `Ask` that reached the
@@ -3748,7 +4041,7 @@ mod tests {
             let (sftp, fx) = crate::sftp::testkit::serve().await;
             fx.mkdir("/d");
             fx.knobs.lock().unwrap().rename_refuses_existing = refuses;
-            let dest = remote_target(&sftp, "/d/a", OnExists::Ask)
+            let dest = remote_target(&sftp, "/d/a", OnExists::Ask, SizeTime::default())
                 .await
                 .unwrap()
                 .unwrap();
@@ -3789,7 +4082,7 @@ mod tests {
             fx.knobs.lock().unwrap().rename_refuses_existing = refuses;
             fx.write("/d/a", b"old");
             fx.write("/victim", b"precious");
-            let dest = remote_target(&sftp, "/d/a", OnExists::Overwrite)
+            let dest = remote_target(&sftp, "/d/a", OnExists::Overwrite, SizeTime::default())
                 .await
                 .unwrap()
                 .unwrap();
@@ -3820,7 +4113,10 @@ mod tests {
             ("/d/free", OnExists::Ask),
             ("/d/taken", OnExists::Overwrite),
         ] {
-            let dest = remote_target(&sftp, to, choice).await.unwrap().unwrap();
+            let dest = remote_target(&sftp, to, choice, SizeTime::default())
+                .await
+                .unwrap()
+                .unwrap();
             let part = part_path(to);
             fx.write(&part, b"cut");
 
@@ -4053,7 +4349,16 @@ mod tests {
         bytes: &[u8],
         on_exists: OnExists,
     ) -> Result<Option<()>, String> {
-        let Some(dest) = local_target(to.to_str().unwrap(), on_exists)? else {
+        download_judged(to, bytes, on_exists, SizeTime::default()).await
+    }
+
+    async fn download_judged(
+        to: &std::path::Path,
+        bytes: &[u8],
+        on_exists: OnExists,
+        source: SizeTime,
+    ) -> Result<Option<()>, String> {
+        let Some(dest) = local_target(to.to_str().unwrap(), on_exists, source)? else {
             return Ok(None);
         };
         let part = part_path(&dest.path);
@@ -4170,9 +4475,13 @@ mod tests {
     fn what_turns_up_during_a_download_is_not_replaced() {
         let dir = scratch();
         let free = |name: &str| {
-            local_target(dir.join(name).to_str().unwrap(), OnExists::Ask)
-                .unwrap()
-                .unwrap()
+            local_target(
+                dir.join(name).to_str().unwrap(),
+                OnExists::Ask,
+                SizeTime::default(),
+            )
+            .unwrap()
+            .unwrap()
         };
         let part = dir.join("new.sshspan-part");
         std::fs::write(&part, b"new").unwrap();
@@ -4191,9 +4500,13 @@ mod tests {
         #[cfg(unix)]
         {
             let to = dir.join("a");
-            let dest = local_target(to.to_str().unwrap(), OnExists::Overwrite)
-                .unwrap()
-                .unwrap();
+            let dest = local_target(
+                to.to_str().unwrap(),
+                OnExists::Overwrite,
+                SizeTime::default(),
+            )
+            .unwrap()
+            .unwrap();
             std::fs::rename(&to, dir.join("moved")).unwrap();
             std::os::unix::fs::symlink("moved", &to).unwrap();
             let err = put_local_in_place(&part, &dest).unwrap_err();
@@ -4214,6 +4527,7 @@ mod tests {
         let dest = LocalTarget {
             path: dir.join("a").display().to_string(),
             old: None,
+            rule: None,
         };
         assert!(put_local_in_place(&dir.join("gone.sshspan-part"), &dest).is_err());
         assert!(!dir.join("a").exists());
@@ -4225,15 +4539,26 @@ mod tests {
     /// file nobody had looked at, so it replaces nothing.
     #[test]
     fn the_choice_survives_pause_retry_and_restart_and_old_rows_have_none() {
-        use OnExists::{Ask, Overwrite, OverwriteLink, Skip};
-        for choice in [Ask, Overwrite, OverwriteLink, Skip] {
+        use OnExists::{Ask, Newer, NewerOrSize, Overwrite, OverwriteLink, SizeDiffers, Skip};
+        for (choice, word) in [
+            (Ask, "ask"),
+            (Overwrite, "overwrite"),
+            (OverwriteLink, "overwriteLink"),
+            (Newer, "newer"),
+            (SizeDiffers, "sizeDiffers"),
+            (NewerOrSize, "newerOrSize"),
+            (Skip, "skip"),
+        ] {
+            assert_eq!(OnExists::parse(word), Some(choice));
             let mut job = test_job(1, JobState::Paused);
             job.on_exists = choice;
             resume_paused(&mut job, &[live("s1", "server-1", 1)]);
             assert_eq!((job.state, job.on_exists), (JobState::Queued, choice));
             retry_failed(&mut job, &[live("s1", "server-1", 1)], None);
             assert_eq!(job.on_exists, choice);
-            assert_eq!(job_from_row(job.to_row()).unwrap().on_exists, choice);
+            let row = job.to_row();
+            assert_eq!(row.on_exists.as_deref(), Some(word));
+            assert_eq!(job_from_row(row).unwrap().on_exists, choice);
         }
         let mut old = test_job(2, JobState::Queued).to_row();
         old.resume = Some("overwrite".into());
@@ -4349,15 +4674,21 @@ mod tests {
         let dir = scratch();
         let local = dir.join("a");
         let live = [live("s1", "server-1", 1)];
-        for choice in [OnExists::Overwrite, OnExists::OverwriteLink] {
+        for choice in [OnExists::Overwrite, OnExists::OverwriteLink]
+            .into_iter()
+            .chain(RULES)
+        {
             let q = TransferQueue::new();
             let mut job = test_job(1, JobState::Active);
             job.on_exists = choice;
             q.jobs.lock().unwrap().push(job);
             // Upload and "Send to", then a download.
-            let dest = remote_target(&sftp, "/d/a", choice).await.unwrap().unwrap();
+            let dest = remote_target(&sftp, "/d/a", choice, SizeTime::default())
+                .await
+                .unwrap()
+                .unwrap();
             assert!(dest.old.is_none());
-            let dest = local_target(local.to_str().unwrap(), choice).unwrap();
+            let dest = local_target(local.to_str().unwrap(), choice, SizeTime::default()).unwrap();
             assert!(dest.unwrap().old.is_none());
 
             let row = q.use_up_answer(1).expect("a change to save");
@@ -4388,8 +4719,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// Every leg that looks at its destination uses the answer up when the name
-    /// is free.
+    /// Every leg that looks at its destination tells a rule what it sends, uses the
+    /// answer up when the name is free, and says why it left a file alone.
     #[test]
     fn every_leg_uses_up_an_answer_for_a_free_name() {
         let source = include_str!("queue.rs");
@@ -4398,6 +4729,22 @@ mod tests {
         let looks = count("remote_target(&sftp,") + count("local_target(&local,");
         assert_eq!(looks, 3, "upload, download, server copy");
         assert_eq!(count("answer_used_up("), looks);
+        let sources = count("SizeTime::of_local(&lmd)") + count("= judged.as_ref().map(");
+        assert_eq!(sources, looks);
+        assert_eq!(count("on_exists, source)"), looks);
+        let left = count("left_alone_remote(&sftp,") + count("left_alone_local(&local,");
+        assert_eq!(left, looks);
+    }
+
+    /// "Keep times" gives an upload the time that a rule judged. A time read after
+    /// the transfer can be that of a later save, which "If newer" then never sent.
+    #[test]
+    fn an_upload_keeps_the_time_of_the_version_it_opened() {
+        let source = include_str!("queue.rs");
+        let code = source.split("\nmod tests {").next().unwrap();
+        let count = |call: &str| code.matches(call).count();
+        assert_eq!(count("apply_preserved_mtime(&sftp,"), 0);
+        assert_eq!(count("set_remote_mtime(&sftp, &dest.path, secs)"), 1);
     }
 
     /// With SHA-256 checking on, a bad copy deletes only the partial file. It
@@ -4426,7 +4773,7 @@ mod tests {
             for send_to in [false, true] {
                 fx.write("/d/a", b"old");
                 fx.write("/d/a.sshspan-part", sent);
-                let dest = remote_target(&sftp, "/d/a", OnExists::Overwrite)
+                let dest = remote_target(&sftp, "/d/a", OnExists::Overwrite, SizeTime::default())
                     .await
                     .unwrap()
                     .unwrap();
@@ -4448,9 +4795,13 @@ mod tests {
 
             let to = dir.join("a");
             std::fs::write(&to, b"old").unwrap();
-            let dest = local_target(to.to_str().unwrap(), OnExists::Overwrite)
-                .unwrap()
-                .unwrap();
+            let dest = local_target(
+                to.to_str().unwrap(),
+                OnExists::Overwrite,
+                SizeTime::default(),
+            )
+            .unwrap()
+            .unwrap();
             let part = part_path(&dest.path);
             std::fs::write(&part, sent).unwrap();
             let file = tokio::fs::File::options()
@@ -4477,6 +4828,491 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    // ── Overwrite only if newer, or if the size differs ─────────────────────
+
+    const RULES: [OnExists; 3] = [
+        OnExists::Newer,
+        OnExists::SizeDiffers,
+        OnExists::NewerOrSize,
+    ];
+
+    fn size_time(size: impl Into<Option<u64>>, secs: impl Into<Option<i64>>) -> SizeTime {
+        SizeTime {
+            size: size.into(),
+            secs: secs.into(),
+        }
+    }
+
+    /// The whole table. `Some(true)`: replace, `Some(false)`: leave alone,
+    /// `None`: it cannot be told, so the file is held back. One known "yes" is
+    /// enough for "newer or size differs"; a "no" needs both.
+    #[test]
+    fn a_rule_compares_whole_seconds_and_sizes_and_never_guesses() {
+        const YES: Option<bool> = Some(true);
+        const NO: Option<bool> = Some(false);
+        let table = [
+            // source, existing file, [newer, size differs, either]
+            (size_time(5, 101), size_time(5, 100), [YES, NO, YES]),
+            (size_time(5, 100), size_time(5, 100), [NO, NO, NO]),
+            (size_time(5, 99), size_time(5, 100), [NO, NO, NO]),
+            (size_time(6, 99), size_time(5, 100), [NO, YES, YES]),
+            (size_time(4, 101), size_time(5, 100), [YES, YES, YES]),
+            (size_time(0, 100), size_time(5, 100), [NO, YES, YES]),
+            // A time is missing.
+            (size_time(5, None), size_time(5, 100), [None, NO, None]),
+            (size_time(5, 101), size_time(5, None), [None, NO, None]),
+            (size_time(6, 101), size_time(5, None), [None, YES, YES]),
+            // A size is missing.
+            (size_time(None, 100), size_time(5, 100), [NO, None, None]),
+            (size_time(5, 101), size_time(None, 100), [YES, None, YES]),
+            // Nothing is known of one side.
+            (size_time(5, 101), size_time(None, None), [None; 3]),
+            (size_time(None, None), size_time(5, 100), [None; 3]),
+        ];
+        for (source, there, wanted) in table {
+            let got = RULES.map(|rule| rule.judge(source, there));
+            assert_eq!(got, wanted, "{source:?} over {there:?}");
+        }
+    }
+
+    /// SFTP times are whole UTC seconds and a disk has fractions, so both count
+    /// as the second they are in. 0 from a server means that it does not know, and
+    /// so does a time that can be one before 1970, which arrives as one after
+    /// January 2038. On this computer they are times like any other.
+    #[test]
+    fn times_count_as_whole_seconds_and_zero_from_a_server_is_unknown() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let dir = scratch();
+        let path = dir.join("a");
+        std::fs::write(&path, b"12345").unwrap();
+        let local = |time| {
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(time).unwrap();
+            SizeTime::of_local(&std::fs::metadata(&path).unwrap())
+        };
+        let at = |ms| UNIX_EPOCH + Duration::from_millis(ms);
+        assert_eq!(local(at(100_999)), size_time(5, 100));
+        assert_eq!(local(at(100_000)), size_time(5, 100));
+        assert_eq!(local(at(101_000)), size_time(5, 101));
+        assert_eq!(local(UNIX_EPOCH), size_time(5, 0));
+        assert_eq!(
+            local(UNIX_EPOCH - Duration::from_millis(500)),
+            size_time(5, -1)
+        );
+        let remote = |size, mtime| {
+            SizeTime::of_remote(&russh_sftp::protocol::FileAttributes {
+                size,
+                mtime,
+                ..Default::default()
+            })
+        };
+        assert_eq!(remote(Some(5), Some(100)), size_time(5, 100));
+        assert_eq!(remote(Some(0), Some(0)), size_time(0, None));
+        let last = i32::MAX as u32;
+        assert_eq!(remote(Some(5), Some(last)), size_time(5, i64::from(last)));
+        assert_eq!(remote(Some(5), Some(last + 1)), size_time(5, None));
+        assert_eq!(remote(Some(5), Some(u32::MAX)), size_time(5, None));
+        assert_eq!(remote(None, None), size_time(None, None));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Both directions: a file is replaced when the rule says so and left alone
+    /// otherwise. A file that is left alone is no error: the note names the rule
+    /// and the reason, and no partial file of an earlier attempt stays.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_rule_replaces_a_file_or_leaves_it_and_says_why() {
+        use OnExists::{Newer, NewerOrSize, SizeDiffers};
+        let newer = "Skipped - not newer than the existing file (overwrite if newer).";
+        let size = "Skipped - same size (overwrite if size differs).";
+        let both = "Skipped - not newer and the same size (overwrite if newer or size differs).";
+        let dir = scratch();
+        for (rule, bytes, secs, note) in [
+            (Newer, "new", 101, None),
+            (Newer, "new", 100, Some(newer)),
+            (Newer, "longer", 99, Some(newer)),
+            (SizeDiffers, "longer", 99, None),
+            (SizeDiffers, "new", 101, Some(size)),
+            (NewerOrSize, "new", 101, None),
+            (NewerOrSize, "longer", 99, None),
+            (NewerOrSize, "new", 100, Some(both)),
+        ] {
+            let case = format!("{rule:?} {bytes} {secs}");
+            let (sftp, fx) = crate::sftp::testkit::serve().await;
+            let source = dir.join("source");
+            for path in [&source, &fx.path("/source")] {
+                std::fs::write(path, bytes).unwrap();
+                set_local_mtime(path, secs).unwrap();
+            }
+            let to = dir.join("a");
+            for path in [&to, &fx.path("/a")] {
+                std::fs::write(path, b"old").unwrap();
+                set_local_mtime(path, 100).unwrap();
+                // Left by an attempt that a rule had let start.
+                std::fs::write(part_path(path.to_str().unwrap()), b"ne").unwrap();
+            }
+            let after = if note.is_some() { "old" } else { bytes };
+
+            let got = upload_file(&sftp, &source, "/a", rule).await.unwrap();
+            assert_eq!(got.as_deref(), note, "{case}");
+            assert_eq!(fx.read("/a"), after.as_bytes(), "{case}");
+            assert!(!fx.exists(&part_path("/a")), "{case}");
+
+            let got = download_file(&sftp, "/source", &to, rule).await.unwrap();
+            assert_eq!(got.as_deref(), note, "{case}");
+            assert_eq!(std::fs::read(&to).unwrap(), after.as_bytes(), "{case}");
+            assert!(!dir.join(part_path("a")).exists(), "{case}");
+
+            assert!(note.is_none_or(is_skip_note), "{case}: moved no bytes");
+        }
+        assert!(is_skip_note(SKIPPED));
+        assert!(!is_skip_note(
+            "Replaced, but the server did not keep the old file's owner (0:0)."
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The server was only asked about a file that is left alone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_a_rule_leaves_alone_is_only_looked_at() {
+        let (sftp, fx) = crate::sftp::testkit::serve().await;
+        fx.write("/d/a", b"old");
+        let there = SizeTime::of_remote(&sftp.metadata("/d/a").await.unwrap());
+        for rule in RULES {
+            assert_eq!(
+                upload_judged(&sftp, "/d/a", b"new", rule, there).await,
+                Ok(None),
+                "{rule:?}"
+            );
+            left_alone_remote(&sftp, "/d/a", rule, None).await;
+        }
+        assert_eq!(fx.ops(), Vec::<String>::new());
+    }
+
+    /// The partial file beside a file that is left alone can belong to a transfer
+    /// that is paused, or that runs through another entry for the same server. A
+    /// job removes it only after an earlier attempt of its own.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_first_attempt_leaves_a_partial_file_that_is_there() {
+        let (sftp, fx) = crate::sftp::testkit::serve().await;
+        let dir = scratch();
+        let local = dir.join("a").display().to_string();
+        let part = std::path::PathBuf::from(part_path(&local));
+        for rule in RULES {
+            let mut job = test_job(1, JobState::Failed);
+            job.on_exists = rule;
+            for stays in [true, false] {
+                fx.write("/a.sshspan-part", b"half");
+                std::fs::write(&part, b"half").unwrap();
+                left_alone_remote(&sftp, "/a", rule, job.resume).await;
+                left_alone_local(&local, rule, job.resume).await;
+                assert_eq!(fx.exists("/a.sshspan-part"), stays, "{rule:?}");
+                assert_eq!(part.exists(), stays, "{rule:?}");
+                retry_failed(&mut job, &[live("s1", "server-1", 1)], None);
+            }
+            // The mark does not make a retry continue the partial file.
+            assert_eq!(job.resume, Some(ResumeMode::Overwrite));
+        }
+        // An automatic retry sets it too.
+        let source = include_str!("queue.rs");
+        let code = source.split("\nmod tests {").next().unwrap();
+        let marks = code.matches("j.resume.get_or_insert(ResumeMode::Overwrite)");
+        assert_eq!(marks.count(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// FileZilla transfers when it does not know a time or a size. Here the file
+    /// is held back like one nobody was asked about, and the row says what is
+    /// missing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_rule_that_cannot_tell_holds_the_file_back() {
+        use OnExists::{Newer, NewerOrSize, SizeDiffers};
+        let (sftp, fx) = crate::sftp::testkit::serve().await;
+        fx.write("/d/a", b"old");
+        fx.write("/d/zero", b"old");
+        set_local_mtime(&fx.path("/d/zero"), 0).unwrap();
+        for (rule, source, target, missing) in [
+            (
+                Newer,
+                size_time(3, 100),
+                "/d/zero",
+                "the time of the existing file",
+            ),
+            (
+                NewerOrSize,
+                size_time(3, 100),
+                "/d/zero",
+                "the time of the existing file",
+            ),
+            (
+                Newer,
+                size_time(3, None),
+                "/d/a",
+                "the time of the source file",
+            ),
+            (
+                SizeDiffers,
+                size_time(None, 100),
+                "/d/a",
+                "the size of the source file",
+            ),
+            (
+                Newer,
+                size_time(3, None),
+                "/d/zero",
+                "the time of the source file and the time of the existing file",
+            ),
+            (
+                NewerOrSize,
+                size_time(None, None),
+                "/d/a",
+                "the time and size of the source file",
+            ),
+        ] {
+            let err = upload_judged(&sftp, target, b"new", rule, source)
+                .await
+                .unwrap_err();
+            let words = rule.rule().unwrap();
+            assert_eq!(
+                err,
+                format!(
+                    "{NOT_REPLACED}{target} already exists, and SSHSpan does not know {missing} \
+                     ({words})."
+                )
+            );
+            assert_eq!(classify_error(&err), ErrorClass::Terminal);
+        }
+        // One known "yes" is enough.
+        upload_judged(&sftp, "/d/zero", b"longer", NewerOrSize, size_time(6, 100))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fx.read("/d/zero"), b"longer");
+
+        // A server that gives neither, as the target and as the source.
+        fx.knobs.lock().unwrap().strip_size_mtime = true;
+        let dir = scratch();
+        let local = dir.join("a");
+        std::fs::write(&local, b"theirs").unwrap();
+        for rule in RULES {
+            let up = upload_file(&sftp, &local, "/d/a", rule).await.unwrap_err();
+            assert!(up.starts_with(NOT_REPLACED), "{up}");
+            let down = download_file(&sftp, "/d/a", &local, rule)
+                .await
+                .unwrap_err();
+            assert!(down.starts_with(NOT_REPLACED), "{down}");
+        }
+        assert_eq!(fx.read("/d/a"), b"old");
+        assert_eq!(std::fs::read(&local).unwrap(), b"theirs");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A rule is about a regular file. A link, a folder and a special file are
+    /// held back with the words a plain "Overwrite" gets, whatever the times
+    /// say.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_rule_covers_a_link_a_folder_or_a_special_file() {
+        for untyped in [false, true] {
+            let (sftp, fx) = crate::sftp::testkit::serve().await;
+            fx.knobs.lock().unwrap().untyped_modes = untyped;
+            fx.write("/real", b"old");
+            fx.symlink("real", "/link");
+            fx.mkdir("/folder");
+            assert!(std::process::Command::new("mkfifo")
+                .arg(fx.path("/pipe"))
+                .status()
+                .unwrap()
+                .success());
+            // Newer than everything, and of another size. Then the opposite.
+            for source in [size_time(1, i64::MAX), size_time(3, 1)] {
+                for rule in RULES {
+                    let refused = |path: &'static str| {
+                        let sftp = &sftp;
+                        let to = fx.path(path);
+                        async move {
+                            let up = upload_judged(sftp, path, b"new", rule, source).await;
+                            let down = download_judged(&to, b"new", rule, source).await;
+                            [up.unwrap_err(), down.unwrap_err()]
+                        }
+                    };
+                    let [up, down] = refused("/link").await;
+                    assert_eq!(up, link_exists_error("/link", Some("/real")));
+                    assert!(down.contains("already exists and is a link to "), "{down}");
+                    for why in refused("/folder").await {
+                        assert!(why.contains("is a folder on "), "{why}");
+                    }
+                    // (Without the file types a server's pipe is a file.)
+                    if !untyped {
+                        for why in refused("/pipe").await {
+                            assert!(why.contains("is not a regular file"), "{why}");
+                        }
+                    }
+                }
+            }
+            assert_eq!(fx.read("/real"), b"old");
+            assert!(fx.path("/link").is_symlink());
+            assert!(!fx.ops().iter().any(|op| op.starts_with("remove")));
+        }
+    }
+
+    /// The rule judged the file that was there at the start. One that changed
+    /// since is not covered: it stays, and so does what was transferred. A plain
+    /// "Overwrite" replaces it, as before.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_that_changes_during_the_transfer_is_not_covered_by_a_rule() {
+        let dir = scratch();
+        for rule in RULES {
+            // The same size at another time, and another size at the same time.
+            for (theirs, secs) in [("OLD", 150), ("longer", 100)] {
+                let (sftp, fx) = crate::sftp::testkit::serve().await;
+                let remote = fx.path("/a");
+                let local = dir.join("a");
+                let set = |path: &std::path::Path, bytes: &str, secs| {
+                    std::fs::write(path, bytes).unwrap();
+                    set_local_mtime(path, secs).unwrap();
+                };
+                set(&remote, "old", 100);
+                set(&local, "old", 100);
+                let source = size_time(4, 200);
+                let up = remote_target(&sftp, "/a", rule, source).await;
+                let up = up.unwrap().unwrap();
+                let down = local_target(local.to_str().unwrap(), rule, source);
+                let down = down.unwrap().unwrap();
+                let part = part_path(local.to_str().unwrap());
+                fx.write(&part_path("/a"), b"sent");
+                std::fs::write(&part, b"sent").unwrap();
+                set(&remote, theirs, secs);
+                set(&local, theirs, secs);
+
+                let words = rule.rule().unwrap();
+                let why = |path: &str| {
+                    format!("{NOT_REPLACED}{path} changed during the transfer ({words}).")
+                };
+                let err = put_remote_in_place(&sftp, &part_path("/a"), &up, Some(4)).await;
+                assert_eq!(err, Err(why("/a")));
+                let err = put_local_in_place(std::path::Path::new(&part), &down);
+                assert_eq!(err, Err(why(local.to_str().unwrap())));
+
+                assert_eq!(std::fs::read(&remote).unwrap(), theirs.as_bytes());
+                assert_eq!(std::fs::read(&local).unwrap(), theirs.as_bytes());
+                assert_eq!(fx.read(&part_path("/a")), b"sent");
+                assert_eq!(std::fs::read(&part).unwrap(), b"sent");
+                assert!(!fx.ops().iter().any(|op| op.starts_with("remove")));
+            }
+        }
+        // Whatever the file is called, it is held back and not tried again.
+        assert_eq!(
+            classify_error(&target_changed_error("/timeout.txt", "overwrite if newer")),
+            ErrorClass::Terminal
+        );
+
+        let (sftp, fx) = crate::sftp::testkit::serve().await;
+        fx.write("/a", b"old");
+        let dest = remote_target(&sftp, "/a", OnExists::Overwrite, SizeTime::default()).await;
+        let dest = dest.unwrap().unwrap();
+        fx.write(&part_path("/a"), b"sent");
+        fx.write("/a", b"longer");
+        put_remote_in_place(&sftp, &part_path("/a"), &dest, Some(4))
+            .await
+            .unwrap();
+        assert_eq!(fx.read("/a"), b"sent");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// "Send to": the source is the file on the first server, and the second one
+    /// is asked before anything is read from the first.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_copy_between_servers_is_judged_by_the_file_on_the_first_one() {
+        use OnExists::{Newer, NewerOrSize, SizeDiffers};
+        let (from, a) = crate::sftp::testkit::serve().await;
+        let (to, b) = crate::sftp::testkit::serve().await;
+        a.write("/real", b"longer");
+        set_local_mtime(&a.path("/real"), 200).unwrap();
+        // The transfer reads through the link, so the rule looks through it.
+        a.symlink("real", "/source");
+        b.write("/a", b"old");
+        for (secs, rule, replaces) in [
+            (100, Newer, true),
+            (200, Newer, false),
+            (200, SizeDiffers, true),
+            (200, NewerOrSize, true),
+        ] {
+            set_local_mtime(&b.path("/a"), secs).unwrap();
+            let source = SizeTime::of_remote(&from.metadata("/source").await.unwrap());
+            assert_eq!(source, size_time(6, 200));
+            let dest = remote_target(&to, "/a", rule, source).await.unwrap();
+            assert_eq!(dest.is_some(), replaces, "{rule:?} {secs}");
+        }
+        assert_eq!(a.knobs.lock().unwrap().bytes_read, 0);
+        assert_eq!(b.ops(), Vec::<String>::new());
+    }
+
+    /// A rule survives a restart as a word of its own, and every attempt judges
+    /// with fresh values: a file that was held back or changed is looked at
+    /// again on a plain Retry, and one that became newer while the transfer was
+    /// paused stays. What the paused attempt had sent goes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_rule_judges_again_after_a_pause_a_retry_and_a_restart() {
+        let (sftp, fx) = crate::sftp::testkit::serve().await;
+        let dir = scratch();
+        let local = dir.join("a");
+        std::fs::write(&local, b"new").unwrap();
+        set_local_mtime(&local, 200).unwrap();
+        fx.write("/remote/a", b"old");
+        let live = [live("s1", "server-1", 1)];
+        let there = |secs| set_local_mtime(&fx.path("/remote/a"), secs).unwrap();
+        let mut job = test_job(1, JobState::Active);
+        job.on_exists = OnExists::Newer;
+
+        // The server does not know the time: held back, also after a restart.
+        there(0);
+        let err = upload_file(&sftp, &local, "/remote/a", job.on_exists)
+            .await
+            .unwrap_err();
+        job.state = JobState::Failed;
+        job.exists = err.starts_with(NOT_REPLACED);
+        assert!(job.exists, "{err}");
+        job.error = Some(err.clone());
+        let mut job = job_from_row(job.to_row()).unwrap();
+        assert_eq!((job.exists, &job.error), (true, &Some(err)));
+        // Now it does, and Retry is enough.
+        there(100);
+        retry_failed(&mut job, &live, None);
+        assert_eq!((job.state, job.exists), (JobState::Queued, false));
+        assert_eq!(job.on_exists, OnExists::Newer);
+        let note = upload_file(&sftp, &local, "/remote/a", job.on_exists).await;
+        assert_eq!(note, Ok(None));
+        assert_eq!(fx.read("/remote/a"), b"new");
+
+        // Paused half way, and theirs became newer meanwhile.
+        there(100);
+        fx.write("/remote/a.sshspan-part", b"n");
+        job.state = JobState::Active;
+        let mut job = job_from_row(job.to_row()).unwrap();
+        assert_eq!(job.state, JobState::Paused);
+        fx.write("/remote/a", b"theirs");
+        there(300);
+        resume_paused(&mut job, &live);
+        let note = upload_file(&sftp, &local, "/remote/a", job.on_exists).await;
+        assert!(note.unwrap().is_some_and(|n| n.contains("not newer")));
+        assert_eq!(fx.read("/remote/a"), b"theirs");
+        assert!(!fx.exists("/remote/a.sshspan-part"));
+
+        // "Replace the existing file" is an answer of its own.
+        job.state = JobState::Failed;
+        job.exists = true;
+        retry_failed(&mut job, &live, Some(OnExists::Overwrite));
+        assert_eq!(job.on_exists, OnExists::Overwrite);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Timestamps are preserved on a download that replaces a read-only file,
     /// and the file stays read-only.
     #[cfg(unix)]
@@ -4488,9 +5324,13 @@ mod tests {
         let to = dir.join("a");
         std::fs::write(&to, b"old").unwrap();
         set_mode(&to, 0o444);
-        let dest = local_target(to.to_str().unwrap(), OnExists::Overwrite)
-            .unwrap()
-            .unwrap();
+        let dest = local_target(
+            to.to_str().unwrap(),
+            OnExists::Overwrite,
+            SizeTime::default(),
+        )
+        .unwrap()
+        .unwrap();
         let part = part_path(&dest.path);
         let file = crate::sftp::create_transfer_file(std::path::Path::new(&part))
             .await

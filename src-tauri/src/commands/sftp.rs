@@ -2078,7 +2078,7 @@ async fn download_to_hashed(
     // that existed then, so it is replaced and its permissions are kept. It did
     // not say that the file is a link, and it did not ask about a file that
     // turns up during the download.
-    let dest = tfq::local_target(local, OnExists::Overwrite)?
+    let dest = tfq::local_target(local, OnExists::Overwrite, tfq::SizeTime::default())?
         .ok_or_else(|| CmdError(format!("{local} was not replaced.")))?;
     // Removes the partial on every early exit; disarmed after the rename.
     let mut part_guard = PartFileGuard(Some(PathBuf::from(&part)));
@@ -3690,7 +3690,7 @@ use crate::sftp::queue::{
 };
 
 /// The page's answer to "this file already exists". No word, or an empty one:
-/// nobody was asked (`None`). An unknown word is refused; "newer" used to mean
+/// nobody was asked (`None`). An unknown word is refused; it used to mean
 /// Overwrite.
 fn parse_on_exists(word: Option<&str>) -> Result<Option<OnExists>, String> {
     match word {
@@ -10938,7 +10938,7 @@ mod tests {
     }
 
     /// The page's answer for an item: every word it may send. An unknown one -
-    /// "newer", a typo - refuses the call; it used to mean Overwrite. Without
+    /// a later version's, a typo - refuses the call; it used to mean Overwrite. Without
     /// one, or with an empty one, nothing is replaced.
     #[test]
     fn an_unknown_exists_action_is_refused_and_a_missing_one_replaces_nothing() {
@@ -10948,13 +10948,23 @@ mod tests {
             ("skip", OnExists::Skip),
             ("overwrite", OnExists::Overwrite),
             ("overwriteLink", OnExists::OverwriteLink),
+            ("newer", OnExists::Newer),
+            ("sizeDiffers", OnExists::SizeDiffers),
+            ("newerOrSize", OnExists::NewerOrSize),
             ("", OnExists::Ask),
         ] {
             assert_eq!(choice(word.into()), Ok(meant), "{word:?}");
         }
         // "resume" was an answer once. It replaced the whole file unless one of
         // our own partial files was there.
-        for bad in ["newer", "rename", "resume", "OVERWRITE", " overwrite"] {
+        for bad in [
+            "older",
+            "rename",
+            "resume",
+            "OVERWRITE",
+            " newer",
+            "sizediffers",
+        ] {
             let why = choice(bad.into()).unwrap_err();
             assert!(why.contains(bad), "{why}");
         }
@@ -10971,7 +10981,8 @@ mod tests {
         // "Send to" and Retry take the same words.
         assert_eq!(parse_on_exists(None), Ok(None));
         assert_eq!(parse_on_exists(Some("")), Ok(None));
-        assert!(parse_on_exists(Some("newer")).is_err());
+        assert_eq!(parse_on_exists(Some("newer")), Ok(Some(OnExists::Newer)));
+        assert!(parse_on_exists(Some("older")).is_err());
     }
 
     /// Rename of a folder download was dropped: it went into the existing
@@ -11476,6 +11487,7 @@ mod tests {
         let sink = queued.clone();
         let enqueue = move |batch: Vec<QueuedItem>| {
             sink.lock().unwrap().extend(batch.into_iter().map(|item| {
+                assert_eq!(item.on_exists, OnExists::Newer, "the folder's rule");
                 let target = item.target.map(|t| t.remote_path).unwrap_or_default();
                 (item.remote_path, target)
             }))
@@ -11490,7 +11502,7 @@ mod tests {
             "Source".into(),
             "tgt".into(),
             "Target".into(),
-            OnExists::Ask,
+            OnExists::Newer,
             Arc::default(),
             Arc::default(),
         )
@@ -11576,11 +11588,11 @@ mod tests {
         let choices =
             |out: BatchExpansion| out.jobs.iter().map(|j| j.on_exists).collect::<Vec<_>>();
 
-        let bad = serde_json::json!({ "remote": "/a", "onExists": "newer" });
+        let bad = serde_json::json!({ "remote": "/a", "onExists": "older" });
         let good = serde_json::json!({ "remote": "/f.txt" });
         assert!(down(vec![good.clone(), bad]).await.is_err());
         assert!(!local.0.join("down").exists());
-        assert!(up("f.txt", "newer").is_err());
+        assert!(up("f.txt", "older").is_err());
 
         let link =
             |remote: &str| serde_json::json!({ "remote": remote, "onExists": "overwriteLink" });
@@ -11594,6 +11606,87 @@ mod tests {
             [OverwriteLink]
         );
         assert_eq!(choices(up("f.txt", "").unwrap()), [Ask]);
+    }
+
+    /// A folder that was sent before goes again: only the files the rule finds
+    /// changed move, and the others say why they did not. Both directions.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_folder_sent_again_moves_only_what_the_rule_finds_changed() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let everywhere = SensitiveLocations::current();
+        // Both trees hold three files; two of them changed at the source, one
+        // of these without a new size.
+        let fill = |root: &std::path::Path, changed: bool| {
+            for (name, text, secs) in [
+                ("a.txt", if changed { "A" } else { "a" }, 200),
+                ("css/b.css", if changed { "bb" } else { "b" }, 200),
+                ("css/c.css", "c", 100),
+            ] {
+                let path = root.join(name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, text).unwrap();
+                let file = std::fs::File::options().write(true).open(&path).unwrap();
+                let secs = if changed { secs } else { 100 };
+                file.set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+                    .unwrap();
+            }
+        };
+        let read = |root: &std::path::Path| {
+            ["a.txt", "css/b.css", "css/c.css"]
+                .map(|name| std::fs::read_to_string(root.join(name)).unwrap())
+        };
+        for (word, moved) in [
+            ("newer", ["A", "bb", "c"]),
+            ("sizeDiffers", ["a", "bb", "c"]),
+            ("newerOrSize", ["A", "bb", "c"]),
+        ] {
+            let old = ["a", "b", "c"];
+            let skipped: Vec<bool> = moved.iter().zip(old).map(|(m, o)| *m == o).collect();
+            let (sftp, fx) = crate::sftp::testkit::serve().await;
+            let local = LocalDir::new();
+
+            fill(&local.0.join("site"), true);
+            fill(&fx.path("/up"), false);
+            let item = serde_json::json!({
+                "local": local.0.join("site"), "remote": "/up", "onExists": word,
+            });
+            let mut jobs = expand_upload_batch(&[item], &batch(), &everywhere)
+                .unwrap()
+                .jobs;
+            jobs.sort_by(|a, b| a.remote_path.cmp(&b.remote_path));
+            let mut notes = Vec::new();
+            for job in &jobs {
+                let from = std::path::Path::new(&job.local_path);
+                let note = tfq::upload_file(&sftp, from, &job.remote_path, job.on_exists)
+                    .await
+                    .unwrap();
+                notes.push(note.is_some_and(|n| n.starts_with("Skipped - ")));
+            }
+            assert_eq!(read(&fx.path("/up")), moved, "upload, {word}");
+            assert_eq!(notes, skipped, "upload, {word}");
+
+            fill(&fx.path("/site"), true);
+            let dest = local.0.join("down");
+            fill(&dest.join("site"), false);
+            let item = serde_json::json!({ "remote": "/site", "onExists": word });
+            let mut jobs =
+                expand_download_batch(&sftp, &[item], &dest, &batch(), Arc::clone(&everywhere))
+                    .await
+                    .unwrap()
+                    .jobs;
+            jobs.sort_by(|a, b| a.remote_path.cmp(&b.remote_path));
+            let mut notes = Vec::new();
+            for job in &jobs {
+                let to = std::path::Path::new(&job.local_path);
+                let note = tfq::download_file(&sftp, &job.remote_path, to, job.on_exists)
+                    .await
+                    .unwrap();
+                notes.push(note.is_some_and(|n| n.starts_with("Skipped - ")));
+            }
+            assert_eq!(read(&dest.join("site")), moved, "download, {word}");
+            assert_eq!(notes, skipped, "download, {word}");
+        }
     }
 
     /// One unreadable picked folder failed the WHOLE add (nothing queued)

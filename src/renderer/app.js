@@ -5971,6 +5971,9 @@ async function loadSettings() {
   // window.sftpConflictDefaults so sftp.js sees them without a reload.
   const conflictOptions = '<option value="ask">Ask every time</option>' +
     '<option value="overwrite">Overwrite</option>' +
+    '<option value="newer">Overwrite if newer</option>' +
+    '<option value="sizeDiffers">Overwrite if size differs</option>' +
+    '<option value="newerOrSize">Overwrite if newer or size differs</option>' +
     '<option value="skip">Skip</option>' +
     '<option value="rename">Rename (auto)</option>';
   const mkConflictRow = (labelText, key, description) => {
@@ -5991,10 +5994,11 @@ async function loadSettings() {
     });
     mkRow(labelText, sel, description);
   };
+  const ruleNote = 'The "if" choices hold a file back when a time or size they need is unknown.';
   mkConflictRow('When an upload would overwrite a file', 'sftpConflictUpload',
-    'Also used by "Send to" and for the files inside a folder that is there already. Rename keeps both copies.');
+    'Also used by "Send to" and for the files inside a folder that is there already. Rename keeps both copies. ' + ruleNote);
   mkConflictRow('When a download would overwrite a file', 'sftpConflictDownload',
-    'Also used for the files inside a folder that is there already. Rename keeps both copies.');
+    'Also used for the files inside a folder that is there already. Rename keeps both copies. ' + ruleNote);
 
   const termScrollback = document.createElement('input');
   termScrollback.type = 'number';

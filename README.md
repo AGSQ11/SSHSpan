@@ -205,6 +205,12 @@ which lists every accepted risk; the status of every audit finding is in the
   characters longer than the file's. If the connection breaks right after a transfer finished, a
   retry can say that the file already exists although it is complete. Links to folders on the server
   are followed, so files can be replaced or added where such a link leads.
+- **"If newer" trusts the clocks of both computers**, so a wrong clock can make it keep an old file
+  or replace a new one. Without "Keep times", and always after "Send to", a copy has the time of its
+  transfer and counts as newer than its source. So a file that you save again while it is being sent
+  can be left out by the "If" choices; send it again with Overwrite.
+- **A file that changes while its transfer is paused.** The finished copy can mix both versions, and
+  the "If" choices can then leave it alone. SHA-256 checking, which is off by default, finds this.
 - **Edit in your editor.** Saving needs write permission in the file's folder and replaces the
   file, so ownership, ACLs and hard links are not kept. A conflict is detected by size and
   modification time (in whole seconds), so a same-size change in the same second is not noticed.
@@ -596,11 +602,17 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   opened. Folders of 20,000 files open at once.
 - **Files that already exist** - no upload, download or "Send to" replaces a file unless you chose
   so, also inside folders and also when the file appears during the transfer. The dialog offers
-  Overwrite, Skip (the preselected answer) and Rename; one box uses the first answer for the whole
-  batch. Settings can hold a default for each direction. A file nobody was asked about is held back
-  in the Failed tab, stays there after a restart and offers "Replace the existing file". An
-  overwrite keeps the old file's permissions, and its owner where the server allows it. A link stays
-  a link: its target is replaced only when the dialog said that it is a link.
+  Overwrite, "If newer", "If size differs", "If newer or size differs", Skip (the preselected
+  answer) and Rename; one box uses the first answer for the whole batch. Settings can hold a default
+  for each direction. A file nobody was asked about is held back in the Failed tab, stays there
+  after a restart and offers "Replace the existing file". An overwrite keeps the old file's
+  permissions, and its owner where the server allows it. A link stays a link: its target is replaced
+  only when the dialog said that it is a link.
+- **Send only what changed** - the three "If" choices compare each file when its turn comes, also
+  inside a folder, so sending a site again with "If newer" leaves the files that did not change. A
+  file that is left alone is listed as done with the reason. Newer means later by at least one whole
+  second. FileZilla transfers a file when it does not know a time or size it needs; SSHSpan holds it
+  back. The "If" choices never replace a link.
 - **Pause and resume** - a paused transfer continues from its partial file
   (`<name>.sshspan-part`), also after a restart and a reconnect. A failed transfer that was never
   paused starts over on Retry. A file gets its final name only when it is complete, a short copy is

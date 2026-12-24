@@ -3231,13 +3231,16 @@ async function scenarioNothingReplacedUnasked(browser, server) {
     });
     await up(['a.txt']);
     yes('a stored "resume" reads as "ask"', await waitVisible(page, '#conflictModal'));
-    check('and is no answer', await page.$$eval('#conflictList input[type="radio"]', (r) => r.map((x) => x.value)), ['overwrite', 'skip', 'rename']);
+    check('and is no answer', await page.$$eval('#conflictList input[type="radio"]', (r) => r.map((x) => x.value)),
+      ['overwrite', 'newer', 'sizeDiffers', 'newerOrSize', 'skip', 'rename']);
     await page.click('#conflictCancelBtn');
     await page.evaluate(() => switchView('settings'));
     const rows = page.locator('#settingsRows .settings-row', { hasText: 'would overwrite a file' });
+    const offered = ['Ask every time', 'Overwrite', 'Overwrite if newer', 'Overwrite if size differs',
+      'Overwrite if newer or size differs', 'Skip', 'Rename (auto)'];
     check('the settings do not offer it, and show "ask" for it',
       [await rows.locator('option').allTextContents(), await rows.first().locator('select').inputValue()],
-      [['Ask every time', 'Overwrite', 'Skip', 'Rename (auto)', 'Ask every time', 'Overwrite', 'Skip', 'Rename (auto)'], 'ask']);
+      [[...offered, ...offered], 'ask']);
     await page.evaluate(() => { state.settings.sftpConflictUpload = 'overwrite'; });
     await up(['link.txt']);
     await settle(page, 200);
@@ -3359,6 +3362,226 @@ async function scenarioNothingReplacedUnasked(browser, server) {
     check('Retry chooses nothing', (await retried()).pop(), { jobId: 7 });
     check('no page errors', app.errors, []);
   });
+}
+
+/// "Overwrite" only if newer, if the size differs, or either: the words that
+/// reach the backend from real clicks in the lists and in the dialog, the saved
+/// settings, and what the dialog says about it.
+async function scenarioExistsRules(browser, server) {
+  const RULES = [['If newer', 'newer'], ['If size differs', 'sizeDiffers'], ['If newer or size differs', 'newerOrSize']];
+  const LINK = { name: 'link.txt', isDir: false, isLink: true, size: 3, modifiedMs: 1700000000000, permissions: 0o120777, uid: 0, gid: 0 };
+  const names = ['site/', 'a.txt', 'b.txt', 'c.txt'];
+  const spec = {
+    remote: { '/home/u': [...names, 'remote-only.txt'], '/srv': [...names, LINK] },
+    local: { '/home/me': [...names, 'link.txt', 'local-only.txt'] },
+  };
+  const answer = (page, i, label) => page.locator('#conflictList .conflict-item').nth(i).locator('.conflict-action').getByText(label, { exact: true }).click();
+  const go = async (page) => { await page.click('#conflictApplyBtn'); await settle(page, 200); };
+  const row = (page, side, name) => page.locator(`#${side === 'local' ? 'sftpLocalTbody-t1' : 'sftpTbody-t1'} tr.sftp-entry[data-name="${name}"]`);
+  const lastItems = async (app) => { const a = (await queueAdds(app)).pop(); return a && [a.direction, ...a.items.map((i) => [i.remote.split('/').pop(), i.onExists])]; };
+
+  await withFiles(browser, server, spec, 'exists rules: the words that are sent', async (app) => {
+    const { page } = app;
+    await page.setViewportSize({ width: 1600, height: 1000 });
+    await openFilesTab(page);
+    await openDual(page);
+    /// Send rows of a list with the mouse and the keyboard.
+    const send = async (side, picked) => {
+      await row(page, side, picked[0]).click();
+      for (const name of picked.slice(1)) await row(page, side, name).click({ modifiers: ['Control'] });
+      if (picked.length > 1) await page.keyboard.press('Enter');
+      else await row(page, side, picked[0]).dblclick();
+      await waitVisible(page, '#conflictModal');
+    };
+    for (const [side, direction] of [['local', 'upload'], ['remote', 'download']]) {
+      for (const [label, word] of RULES) {
+        await send(side, ['a.txt']);
+        await answer(page, 0, label);
+        await go(page);
+        check(`${direction}, one file, "${label}"`, await lastItems(app), [direction, ['a.txt', word]]);
+      }
+      await send(side, ['a.txt', 'b.txt', 'c.txt', 'site', side === 'local' ? 'local-only.txt' : 'remote-only.txt']);
+      const order = await page.$$eval('#conflictList .conflict-name', (n) => n.map((x) => x.textContent));
+      const said = Object.fromEntries(order.map((name, i) => [name, [...RULES, RULES[0]][i]]));
+      for (const [i, name] of order.entries()) await answer(page, i, said[name][0]);
+      await go(page);
+      const items = (await queueAdds(app)).pop().items;
+      check(`${direction}, an answer for each, a folder among them`, Object.fromEntries(items.map((i) => [i.remote.split('/').pop(), i.onExists])),
+        Object.assign(Object.fromEntries(order.map((name) => [name, said[name][1]])), { [side === 'local' ? 'local-only.txt' : 'remote-only.txt']: 'ask' }));
+      for (const [label, word] of RULES) {
+        await send(side, ['a.txt', 'site', 'b.txt']);
+        await answer(page, 0, label);
+        await page.click('#conflictModal label:has(#conflictAlways)');
+        await go(page);
+        check(`${direction}, "${label}" for all, the folder too`, (await lastItems(app)).slice(1).map((i) => i[1]), [word, word, word]);
+      }
+    }
+    check('nothing is saved as a default', (await app.calls('settings_set')).filter((c) => c.args.key.startsWith('sftpConflict')), []);
+
+    // "Send to", from the file's menu.
+    await page.evaluate(() => {
+      state.sessions.set('t2', { tabId: 't2', sessionId: 'sess-t2', serverId: 'srv-t2', serverName: 'host-t2', host: '10.0.0.2', port: 22, mode: 'sftp', sftpReady: true, sftpPath: '/srv', ended: false });
+      window.createTabTerminal('t2');
+      window.setTabSession('t2', 'sess-t2');
+      activateSessionSurface('t1');
+    });
+    for (const [name, [label, word]] of [['a.txt', RULES[0]], ['b.txt', RULES[1]], ['c.txt', RULES[2]], ['site', RULES[0]]]) {
+      await row(page, 'remote', name).click(); // alone: the menu of several has no "Send to"
+      await row(page, 'remote', name).click({ button: 'right' });
+      await page.locator('#keyConnectMenu .ctx-item', { hasText: 'Send to' }).click();
+      await waitVisible(page, '#conflictModal');
+      await answer(page, 0, label);
+      await go(page);
+      const sent = (await app.calls('sftp_server_copy')).pop().args;
+      check(`"Send to", ${name}, "${label}"`, [sent.remote, sent.targetName, sent.onExists], ['/home/u/' + name, null, word]);
+    }
+    check('no page errors', app.errors, []);
+  });
+
+  await withFiles(browser, server, spec, 'exists rules: links, and what the question says', async (app) => {
+    const { page } = app;
+    await page.setViewportSize({ width: 1600, height: 1000 });
+    await openFilesTab(page, { tab: { sftpPath: '/srv' } });
+    await openDual(page);
+    const UNKNOWN = 'If a time or size it needs is unknown, an "If" answer holds the file back.';
+    await row(page, 'local', 'link.txt').dblclick();
+    await waitVisible(page, '#conflictModal');
+    const cell = await page.textContent('#conflictList .conflict-cmp');
+    yes('a link: the row says what each answer does with it', cell.includes('a link: Overwrite replaces the file it leads to, an "If" answer holds it back'), cell);
+    await answer(page, 0, 'If newer');
+    await go(page);
+    check('a rule given for a link does not become the answer that follows it', await lastItems(app), ['upload', ['link.txt', 'newer']]);
+
+    await row(page, 'local', 'a.txt').dblclick();
+    await waitVisible(page, '#conflictModal');
+    check('a rule on its own is read out in full',
+      await page.$$eval('#conflictList input[aria-label]', (r) => r.map((x) => x.getAttribute('aria-label'))), RULES.map(([label]) => 'Overwrite if' + label.slice(2)));
+    let hint = await page.textContent('#conflictHint');
+    yes('the question says what happens without a time or size', hint.includes(UNKNOWN), hint);
+    await page.click('#conflictCancelBtn');
+    await row(page, 'local', 'site').click({ button: 'right' });
+    await page.locator('#keyConnectMenu .ctx-item', { hasText: 'Upload' }).click();
+    await waitVisible(page, '#conflictModal');
+    hint = await page.textContent('#conflictHint');
+    yes('a folder: what a rule means for the files in it',
+      hint.includes('an "If" answer compares each file') && hint.includes('Overwrite replaces') && hint.includes('Skip keeps') && hint.includes(UNKNOWN), hint);
+    await page.click('#conflictCancelBtn');
+
+    // The note beside the times goes by whole seconds, like the rule.
+    const note = async (source, target) => {
+      await page.evaluate(([s, t]) => {
+        window.__fs.local['/home/me'].find((e) => e.name === 'a.txt').modifiedMs = s;
+        window.__fs.remote['/srv'].find((e) => e.name === 'a.txt').modifiedMs = t;
+      }, [source, target]);
+      await row(page, 'local', 'a.txt').dblclick();
+      await waitVisible(page, '#conflictModal');
+      await settle(page, 150);
+      const said = await page.$$eval('#conflictList .conflict-note', (n) => n.map((x) => x.textContent));
+      await page.click('#conflictCancelBtn');
+      return said;
+    };
+    check('the same second is not "newer"', await note(1700000000900, 1700000000000), []);
+    check('one second later is', await note(1700000001000, 1700000000000), ['Source is newer']);
+    check('and one earlier is older', await note(1699999999900, 1700000000000), ['Source is older']);
+    check('no page errors', app.errors, []);
+  });
+
+  await withFiles(browser, server, spec, 'exists rules: a saved setting applies silently', async (app) => {
+    const { page } = app;
+    await page.setViewportSize({ width: 1600, height: 1000 });
+    const rows = page.locator('#settingsRows .settings-row', { hasText: 'would overwrite a file' });
+    await openFilesTab(page);
+    await openDual(page);
+    for (const [word, words] of [['newer', 'overwrite if newer'], ['sizeDiffers', 'overwrite if size differs'], ['newerOrSize', 'overwrite if newer or size differs']]) {
+      await page.evaluate(() => switchView('settings'));
+      for (const [i, key] of ['sftpConflictUpload', 'sftpConflictDownload'].entries()) {
+        await rows.nth(i).locator('select').selectOption({ label: words[0].toUpperCase() + words.slice(1) });
+        await settle(page, 100);
+        check(`Settings saves "${words}" (${key})`, (await app.calls('settings_set')).pop().args, { key, value: word });
+      }
+      await page.evaluate(() => switchView('connect'));
+      for (const [side, direction] of [['local', 'upload'], ['remote', 'download']]) {
+        await row(page, side, 'a.txt').click();
+        await row(page, side, 'site').click({ modifiers: ['Control'] });
+        await page.keyboard.press('Enter');
+        await settle(page, 250);
+        check(`${direction}: "${words}" is applied without a question, to a folder too`,
+          [await app.open('conflictModal'), (await lastItems(app)).slice(1).map((i) => i[1])], [false, [word, word]]);
+        const log = (await logOf(page)).filter((l) => l.includes('(setting)')).pop();
+        check('and the log says which rule in words', log, `2 target(s) exist already: ${words} (setting)`);
+      }
+    }
+    check('the settings say when a rule holds a file back',
+      (await rows.locator('.settings-row-sub').allTextContents()).map((t) => t.includes('hold a file back when a time or size they need is unknown.')), [true, true]);
+    const cut = await page.evaluate(() => switchView('settings')).then(() => rows.locator('select').evaluateAll((all) => all.map((sel) => {
+      const c = document.createElement('canvas').getContext('2d');
+      const cs = getComputedStyle(sel);
+      c.font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+      const text = Math.max(...[...sel.options].map((o) => c.measureText(o.text).width));
+      return text > sel.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+    })));
+    check('the longest choice fits its box', cut, [false, false]);
+    check('no page errors', app.errors, []);
+  });
+
+  // The dialog: nothing cut, one line for a file's answers where there is room,
+  // the buttons on screen, Skip preselected and the focus on Cancel.
+  const thirty = Array.from({ length: 30 }, (_, i) => `file-${String(i + 1).padStart(2, '0')}.txt`);
+  const big = { remote: { '/home/u': [...thirty, 'site/', LINK] }, local: { '/home/me': [...thirty, 'site/', 'link.txt'] } };
+  for (const [w, h] of [[880, 560], [1100, 720], [1600, 1000]]) {
+    await withFiles(browser, server, big, `exists rules: the dialog at ${w}x${h}`, async (app) => {
+      const { page } = app;
+      await page.setViewportSize({ width: w, height: h });
+      await openFilesTab(page);
+      const up = (list) => page.evaluate((n) => { window.__q = queueUploads('t1', n.map((x) => ({ local: '/home/me/' + x, remote: '/home/u/' + x }))); }, list);
+      for (const [what, list] of [['one file', thirty.slice(0, 1)], ['thirty', thirty], ['a folder, a link and thirty', ['site', ...thirty, 'link.txt']]]) {
+        await up(list);
+        await waitVisible(page, '#conflictModal');
+        await settle(page, 200);
+        const m = await page.evaluate(() => {
+          const box = (el) => el.getBoundingClientRect();
+          const modal = box(document.querySelector('#conflictModal .modal'));
+          const listEl = document.getElementById('conflictList');
+          const inside = (r, o) => r.left >= o.left - 0.5 && r.right <= o.right + 0.5;
+          const items = [...listEl.querySelectorAll('.conflict-item')];
+          const labels = [...listEl.querySelectorAll('.conflict-action')];
+          const text = (l) => {
+            const range = document.createRange();
+            range.selectNodeContents(l.lastChild);
+            return range.getClientRects();
+          };
+          const tops = (item) => new Set([...item.querySelectorAll('.conflict-action')].map((l) => Math.round(box(l).top))).size;
+          return {
+            names: [...items[0].querySelectorAll('.conflict-action')].map((l) => l.textContent),
+            cut: labels.filter((l) => l.scrollWidth > l.clientWidth || text(l).length !== 1
+              || !inside(text(l)[0], box(l)) || !inside(box(l), box(l.closest('.conflict-item')))).length,
+            lines: Math.max(...items.map(tops)),
+            onScreen: modal.top >= 0 && modal.bottom <= innerHeight && modal.left >= 0 && modal.right <= innerWidth,
+            footer: ['conflictHint', 'conflictCancelBtn', 'conflictApplyBtn'].every((id) => {
+              const r = box(document.getElementById(id));
+              return inside(r, modal) && r.bottom <= modal.bottom && r.height > 0;
+            }),
+            sideways: listEl.scrollWidth > listEl.clientWidth,
+            listHeight: box(listEl).height,
+            first: box(items[0]).height,
+            skip: items.every((i) => i.querySelector('input:checked').value === 'skip'),
+          };
+        });
+        const at = `${w}x${h}, ${what}`;
+        check(`${at}: the answers in order, Overwrite beside its three rules`, m.names, ['Overwrite', 'If newer', 'If size differs', 'If newer or size differs', 'Skip', 'Rename']);
+        check(`${at}: no label is cut, nothing scrolls sideways`, [m.cut, m.sideways], [0, false]);
+        check(`${at}: the answers of a file stand on one line`, m.lines, 1);
+        check(`${at}: the dialog, its hint and its buttons are on screen`, [m.onScreen, m.footer], [true, true]);
+        yes(`${at}: at least one whole file shows`, m.listHeight >= m.first, JSON.stringify(m));
+        yes(`${at}: every file starts on Skip`, m.skip);
+        yes(`${at}: Cancel has the focus`, await focusIs(page, 'conflictCancelBtn'));
+        await page.keyboard.press('Enter');
+        await settle(page, 150);
+        check(`${at}: Enter cancels and sends nothing`, [await app.open('conflictModal'), (await queueAdds(app)).length], [false, 0]);
+      }
+      check('no page errors', app.errors, []);
+    });
+  }
 }
 
 /// Item 8 (final review): EVERY preference the file browser saves - Columns,
@@ -7827,6 +8050,7 @@ const SCENARIOS = [
   ['local pane: Windows paths, listing errors, delete prompts (A3-17 A3-18 A3-29)', scenarioLocalPane],
   ['conflicts: free names, case, safe defaults, fail closed (A3-06 A3-19 A5-47)', scenarioConflicts],
   ['a file that exists is replaced only by an answer', scenarioNothingReplacedUnasked],
+  ['exists: overwrite only if newer or if the size differs', scenarioExistsRules],
   ['chmod dialog (A3-20)', scenarioChmod],
   ['transfer queue (A3-02 A3-03 A3-12 A3-21 A3-33 A3-34)', scenarioQueue],
   ['transfer queue: names a server chooses, spelled out', scenarioQueueNames],

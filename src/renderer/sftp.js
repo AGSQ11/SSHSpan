@@ -3176,9 +3176,12 @@ async function queueUploads(tabId, pairs, report) {
 
 // ─── overwrite-conflict handling (FileZilla "file already exists") ──────────
 
-/// "resume" is gone: it replaced the whole file unless a partial file of ours
-/// was there. Pausing and resuming a transfer is not affected.
-const CONFLICT_ACTIONS = ['overwrite', 'skip', 'rename'];
+/// The answers, in the order they are shown. Overwrite stands with its three
+/// rules, which the backend judges for each file when its turn comes. "resume"
+/// is gone: it replaced the whole file unless a partial file of ours was there.
+/// Pausing and resuming a transfer is not affected.
+const CONFLICT_ACTIONS = ['overwrite', 'newer', 'sizeDiffers', 'newerOrSize', 'skip', 'rename'];
+const CONFLICT_RULES = { newer: 'if newer', sizeDiffers: 'if size differs', newerOrSize: 'if newer or size differs' };
 
 /// The backend's word for an answer. A Rename is a new destination, and what
 /// is found there is replaced no more than anywhere else. "overwriteLink": the
@@ -3243,10 +3246,11 @@ function sftpFreeName(name, taken) {
   return `${base}-${Date.now()}${ext}`;
 }
 
+/// By whole seconds, like the rule "if newer": a server's times have no more.
 function sftpConflictMtimeNote(srcMs, dstMs) {
-  if (!srcMs || !dstMs || srcMs === dstMs) return '';
-  const srcNewer = srcMs > dstMs;
-  return srcNewer ? 'Source is newer' : 'Source is older';
+  if (!srcMs || !dstMs) return '';
+  const later = Math.floor(srcMs / 1000) - Math.floor(dstMs / 1000);
+  return later > 0 ? 'Source is newer' : later < 0 ? 'Source is older' : '';
 }
 
 function fmtSftpTime(ms) {
@@ -3268,7 +3272,8 @@ async function resolveBatchConflicts(tabId, direction, conflicts, question) {
   if (defaults !== 'ask') {
     // Persisted non-ask default: apply silently (FileZilla behavior).
     const applied = conflicts.map(c => applyConflictAction(c, defaults, direction));
-    sftpLog(tabId, `${conflicts.length} conflict(s) auto-${defaults} (setting)`);
+    const words = CONFLICT_RULES[defaults] ? `overwrite ${CONFLICT_RULES[defaults]}` : defaults;
+    sftpLog(tabId, `${conflicts.length} target(s) exist already: ${words} (setting)`);
     return applied;
   }
   // Fail closed: with no tab or no dialog there is nobody to ask, and the
@@ -3303,8 +3308,9 @@ async function resolveBatchConflicts(tabId, direction, conflicts, question) {
     alwaysLabel.textContent = `Use the first answer for all ${conflicts.length}`;
     alwaysLabel.parentElement.hidden = conflicts.length < 2;
     hint.textContent = conflicts.some((c) => c.destEntry && c.destEntry.isDir)
-      ? 'For a folder, Overwrite replaces the files in it that have the same name, and Skip keeps them; the other files are added.'
+      ? 'In a folder, Overwrite replaces the files that exist, an "If" answer compares each file, and Skip keeps them; the other files are added.'
       : 'Skip leaves a file out.';
+    hint.textContent += ' If a time or size it needs is unknown, an "If" answer holds the file back.';
     // `asked` (see finish) is what lets an answer cover a link.
     if (conflicts.slice(1).some((c) => c.destEntry && c.destEntry.isLink)) {
       hint.textContent += ' With the box ticked, Overwrite does not cover links after the first file; they are held back.';
@@ -3382,12 +3388,13 @@ async function resolveBatchConflicts(tabId, direction, conflicts, question) {
         // Every file starts on Skip: an overwrite is as irreversible as a
         // delete, so it has to be chosen, never fallen into.
         rb.checked = act === 'skip';
+        if (CONFLICT_RULES[act]) rb.setAttribute('aria-label', `Overwrite ${CONFLICT_RULES[act]}`);
         const lab = document.createElement('label');
         lab.className = 'conflict-action';
         lab.htmlFor = id;
-        const names = { overwrite: 'Overwrite', skip: 'Skip', rename: 'Rename' };
+        const name = CONFLICT_RULES[act] || act;
         lab.appendChild(rb);
-        lab.appendChild(document.createTextNode(names[act]));
+        lab.appendChild(document.createTextNode(name[0].toUpperCase() + name.slice(1)));
         actions.appendChild(lab);
       }
       row.appendChild(actions);
@@ -3443,7 +3450,8 @@ function renderConflictCmp(srcCell, dstCell, srcEntry, dstEntry, isUp) {
   const one = (e, side) => {
     if (!e) return `${side}: unknown`;
     if (e.isDir) return `${side}: folder`;
-    const link = e.isLink && side === 'Target' ? ' · a link: Overwrite replaces the file it leads to' : '';
+    const link = e.isLink && side === 'Target'
+      ? ' · a link: Overwrite replaces the file it leads to, an "If" answer holds it back' : '';
     return `${side}: ${formatSftpSize(e.size || 0)} · ${fmtSftpTime(e.modifiedMs)}${link}`;
   };
   srcCell.textContent = one(srcEntry, 'Source');

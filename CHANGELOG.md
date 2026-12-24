@@ -58,6 +58,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to case. Folders come first, and last when the order is reversed. The local list could not be
   sorted, and the remote one kept folders first and put image10 before image2.
 
+- **Overwrite only what changed.** For a file that exists you can now also choose "If newer", "If
+  size differs" or "If newer or size differs". The choices are in the dialog, for uploads, downloads
+  and "Send to", and in both "would overwrite a file" settings. Each file is compared when its turn
+  comes, also inside a folder, so sending a site again with "If newer" sends only what changed. A
+  file that is left alone is listed as done with the reason. Newer means later by at least one whole
+  second. If a time or size that the choice needs is unknown, or the existing file changes during
+  the transfer, it stays, and the transfer is held back with the reason.
+
 ### Changed
 
 - **Enter and a double-click send everything selected**, folders included, in one batch and with one
@@ -118,6 +126,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   replaced and then deleted the new one. It now runs on the partial file first.
 - **A server that refuses renames no longer costs the old file.** An overwrite, and saving a file
   opened for editing, deleted the old file and then could not put the new one in its place.
+- **"Keep times" gives an upload the time of the version that was sent.** A file that was saved
+  again during its upload left the time of that save on the older copy.
 - **Rename works for a folder download.** The folder was merged into the existing one instead.
 - **An unknown action for an existing file is refused.** The backend read it as "Overwrite".
 - **No key reloads the window.** F5 and Ctrl+R, also with Shift or Ctrl, are the webview's reload
