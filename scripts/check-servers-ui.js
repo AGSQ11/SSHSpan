@@ -1395,6 +1395,127 @@ async function scenarioChords(browser, server) {
   });
 }
 
+/// The keys a webview acts on itself (reload, find, print, downloads, caret
+/// browsing), and what a focused terminal sends for each.
+const BROWSER_KEYS = {
+  F5: '\x1b[15~', 'Control+F5': '\x1b[15;5~', 'Shift+F5': '\x1b[15;2~',
+  'Control+r': '\x12', 'Control+Shift+R': '', 'Meta+r': '', 'Meta+Shift+R': '',
+  'Control+f': '\x06', 'Meta+f': '', F3: '\x1bOR', 'Shift+F3': '\x1b[1;2R',
+  'Control+g': '\x07', 'Meta+g': '', 'Control+Shift+G': '',
+  'Control+p': '\x10', 'Meta+p': '', 'Control+Shift+P': '', 'Control+j': '\n', 'Meta+j': '', F7: '\x1b[18~',
+};
+
+/// Record each key press after every handler has run: [key, was it stopped].
+const recordKeys = (page) => page.evaluate(() => {
+  window.__pressed = [];
+  window.addEventListener('keydown', (e) => {
+    if (['Control', 'Shift', 'Meta', 'Alt'].includes(e.key)) return;
+    setTimeout(() => window.__pressed.push([e.key, e.defaultPrevented]), 0);
+  }, true);
+});
+/// Was the key press that `press` makes stopped? The records so far are taken
+/// first, in a timer of their own, so none of an earlier press is left to come.
+async function stopped(page, press) {
+  const seen = await page.evaluate(() => new Promise((r) => setTimeout(() => r(window.__pressed.length), 0)));
+  await press();
+  await page.waitForFunction((n) => window.__pressed.length > n, seen, { polling: 5 });
+  return page.evaluate((n) => window.__pressed[n][1], seen);
+}
+/// Press `keys`; those the page left to the webview.
+async function leftToWebview(page, keys) {
+  const left = [];
+  for (const key of keys) if (!(await stopped(page, () => page.keyboard.press(key)))) left.push(key);
+  return left;
+}
+
+async function scenarioBrowserKeys(browser, server) {
+  const keys = Object.keys(BROWSER_KEYS);
+  await withApp(browser, server, { replies: { sftp_open: { cwd: '/srv' } } }, 'the webview\'s own keys in a focused terminal', async (app) => {
+    const { page } = app;
+    const tab = await openLiveTab(app);
+    await page.waitForTimeout(200);
+    await recordKeys(page);
+    await focusTerm(page, tab);
+    const got = {};
+    for (const key of keys) got[key] = (await pressSends(app, key)).join('');
+    check('a focused terminal sends each of them to the shell, Ctrl+R and F5 among them', got, BROWSER_KEYS);
+    await focusTerm(page, tab);
+    check('and none is left to the webview', await leftToWebview(page, keys), []);
+    // Split: the terminal and the file browser side by side.
+    await page.evaluate(() => setSessionMode('split'));
+    await page.waitForTimeout(250);
+    await focusTerm(page, tab);
+    let lists = await app.count('sftp_list_dir');
+    check('F5 in the terminal of Split goes to the shell', await pressSends(app, 'F5'), ['\x1b[15~']);
+    check('and lists no folder', (await app.count('sftp_list_dir')) - lists, 0);
+    await page.focus('#termModeSeg .seg-btn[data-mode="split"]');
+    lists = await app.count('sftp_list_dir');
+    check('F5 outside the terminal sends the shell nothing', await pressSends(app, 'F5'), []);
+    check('and lists the folder once', (await app.count('sftp_list_dir')) - lists, 1);
+    yes('the tab is still open', await page.evaluate((t) => window.tabSessionLive(t), tab));
+    check('no page errors', app.errors, []);
+  });
+
+  await withApp(browser, server, {}, 'the webview\'s own keys everywhere else', async (app) => {
+    const { page } = app;
+    await recordKeys(page);
+    const blur = () => page.evaluate(() => document.activeElement && document.activeElement.blur());
+    for (const view of ['keys', 'connect', 'settings']) {
+      await page.evaluate((v) => switchView(v), view);
+      await blur();
+      check(`none is left to the webview in ${view}`, await leftToWebview(page, keys), []);
+    }
+    await page.evaluate(() => switchView('connect'));
+    await page.focus('#serverSearch');
+    check('nor in a text field', await leftToWebview(page, keys), []);
+    await page.evaluate(() => { openServerModal({}); });
+    await waitVisible(page, '#serverModal');
+    check('nor with a dialog open', await leftToWebview(page, keys), []);
+    await page.keyboard.press('Escape');
+    await page.evaluate(() => openPalette());
+    await waitVisible(page, '#paletteModal');
+    check('nor in the command palette', await leftToWebview(page, keys), []);
+    await page.keyboard.press('Escape');
+    // A layout that types no Latin letter on the R key reloads with it too.
+    const cdp = await page.context().newCDPSession(page);
+    const ctrl = (key, code) => stopped(page, async () => {
+      for (const type of ['keyDown', 'keyUp']) await cdp.send('Input.dispatchKeyEvent', { type, key, code, modifiers: 2 });
+    });
+    check('Ctrl+R on a Cyrillic layout is stopped too', await ctrl('\u043A', 'KeyR'), true);
+    check('Ctrl+A on a layout with A on the F key is not', await ctrl('a', 'KeyF'), false);
+    const refreshKey = (modifiers) => stopped(page, async () => {
+      for (const type of ['rawKeyDown', 'keyUp']) await cdp.send('Input.dispatchKeyEvent', { type, key: 'BrowserRefresh', code: 'BrowserRefresh', windowsVirtualKeyCode: 0xA8, modifiers });
+    });
+    check('the refresh key of some keyboards is stopped, also with Ctrl or Shift', [await refreshKey(0), await refreshKey(2), await refreshKey(8)], [true, true, true]);
+    check('nor is AltGr, which types characters', await stopped(page, () => page.keyboard.press('Control+Alt+r')), false);
+    check('no page errors', app.errors, []);
+  });
+
+  await withApp(browser, server, {}, 'text fields keep their editing keys', async (app) => {
+    const { page } = app;
+    await recordKeys(page);
+    await page.evaluate(() => switchView('connect'));
+    const value = () => page.inputValue('#serverSearch');
+    await page.click('#serverSearch');
+    await page.keyboard.type('prefer jpg');
+    check('the letters of those chords are typed as ever', await value(), 'prefer jpg');
+    const editing = ['Control+a', 'Control+c', 'Control+x', 'Control+v', 'Control+z', 'Control+Shift+Z', 'Control+y', 'Home', 'Shift+End',
+      'Control+ArrowLeft', 'Backspace', 'Delete'];
+    check('no editing key is stopped', await leftToWebview(page, editing), editing);
+    await page.fill('#serverSearch', '');
+    await page.keyboard.type('web');
+    await page.keyboard.press('Control+a');
+    await page.keyboard.press('Control+x');
+    check('Ctrl+A and Ctrl+X cut the text', await value(), '');
+    await page.keyboard.press('Control+v');
+    await page.keyboard.press('Control+v');
+    check('Ctrl+V pastes it', await value(), 'webweb');
+    await page.keyboard.press('Control+z');
+    check('Ctrl+Z takes the last paste back', await value(), 'web');
+    check('no page errors', app.errors, []);
+  });
+}
+
 async function scenarioTraces(browser, server) {
   await withApp(browser, server, {}, 'A5-11 no developer traces by default', async (app) => {
     const { page } = app;
@@ -4557,6 +4678,7 @@ const SCENARIOS = [
   ['item 3: chords in the terminal (A5-44 A2-53)', scenarioChords],
   ['item 3: developer traces (A5-11)', scenarioTraces],
   ['item 3: OSC 8 links (A6-12)', scenarioOscLinks],
+  ['the webview\'s own keys: reload, find, print, downloads', scenarioBrowserKeys],
   ['item 3: padding and the maximize button (A1-38)', scenarioLayout],
   ['item 3: terminal menu (A3-31 A5-33)', scenarioTermMenu],
   ['item 3: resize chatter (A3-34 #4)', scenarioResize],

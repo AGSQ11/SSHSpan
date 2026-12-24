@@ -1844,6 +1844,7 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
   letter-spacing: 0.04em; color: var(--text-faint); border-bottom: 1px solid var(--line);
   cursor: pointer; user-select: none; position: sticky; top: 0; background: var(--panel);
   white-space: nowrap;
+  z-index: 1; /* over the icons and link badges of the rows, which are positioned too */
 }
 .sftp-table th.sorted { color: var(--accent); }
 
@@ -1895,6 +1896,26 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
   animation: sftpSpin 0.8s linear infinite;
 }
 @keyframes sftpSpin { to { transform: rotate(360deg); } }
+/* A slow listing (sftp.js): over the pane like the quick-find indicator, in
+   the other corner, and above it where the two would meet. */
+.sftp-busy {
+  position: absolute; left: 10px; bottom: 10px; z-index: 3;
+  display: flex; align-items: center; gap: 7px;
+  padding: 4px 10px; border: 1px solid var(--line-strong); border-radius: 6px;
+  background: var(--panel-2); color: var(--text);
+  font-size: 12px; white-space: nowrap;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+}
+.sftp-quickfind:not([hidden]) ~ .sftp-busy { bottom: 44px; }
+/* Why a list shows no row (sftp.js sftpAddEmptyRow). As wide as the pane and
+   held at its left edge, so it stays readable when the columns are wider. */
+.sftp-table .sftp-emptyrow td { padding: 0; border-bottom: 0; }
+.sftp-emptyrow span {
+  position: sticky; left: 0; display: inline-block; width: 100cqw;
+  padding: 18px 12px; text-align: center; white-space: normal; overflow-wrap: anywhere;
+  color: var(--text-dim); user-select: none;
+}
 /* Type-to-filter's indicator (A1-17): over the pane, opaque, out of the
    list's way - it had no style, so it took a row's height from the list. */
 .sftp-quickfind {
@@ -1927,6 +1948,7 @@ td.sftp-dirsize { color: var(--text-faint); font-size: 12px; }
   font-family: var(--mono); color: var(--text);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   display: flex; align-items: center; gap: 7px;
+  flex: none; /* whole rows: the box scrolls, they were squeezed into it */
 }
 .sftp-searchitem svg { width: 13px; height: 13px; flex: none; }
 .sftp-searchitem:hover { background: var(--hover); color: var(--accent); }

@@ -619,6 +619,9 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   written with a variation selector or a zero-width joiner is spelled out and flagged). Search says
   why it stopped when it hit a cap (500 matches, 200,000 entries scanned or 2 minutes), and "Send
   to" says "Queued" when a file is only queued.
+- **Refresh with F5** - lists the remote folder again, and the local one when its pane is open. In
+  a focused terminal F5 goes to the shell. A slow folder shows "Loading..." over the old rows, an
+  empty one says so, and one that cannot be opened is named in a message and in the activity log.
 - **Edit in your editor** - open a remote file in the system editor; saves upload to a fresh
   temporary remote name and rename into place, so a save that fails before the swap leaves the
   remote file untouched (if the swap itself fails, the message names the temporary file that holds
@@ -644,7 +647,8 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   hidden automatically when the server lacks support.
 - **Keep-alive** - a 30-second round-trip keeps idle sessions alive through NATs and
   firewalls; stopped on close, disconnect, or vault lock.
-- **Per-tab activity log** - timestamped connect/transfer/chmod/search/delete events.
+- **Per-tab activity log** - timestamped connect/transfer/chmod/search/delete events and folders
+  that could not be opened.
 - **Local path protection** - transfer and local-pane paths come from the renderer. Every path built
   from a remote name is confined to the folder you chose (`..`, absolute, drive- or UNC-prefixed,
   NUL and reserved Windows names are refused). Nothing may read or write SSHSpan's data directory

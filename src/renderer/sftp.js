@@ -436,7 +436,7 @@ function buildSftpPanel(tabId) {
   };
 
   const upBtn = mkBtn('arrow-up', 'Parent directory', () => sftpNavigateUp(tabId), 'Up');
-  const refreshBtn = mkBtn('refresh-cw', 'Refresh', () => refreshSftpPanel(tabId, { forceFresh: true }), 'Refresh');
+  const refreshBtn = mkBtn('refresh-cw', 'Refresh (F5)', () => sftpRefreshLists(tabId), 'Refresh');
   const mkdirBtn = mkBtn('folder-plus', 'New folder', () => sftpMkdirPrompt(tabId), 'Folder');
   const newFileBtn = mkBtn('file-text', 'New empty file', () => sftpTouchPrompt(tabId), 'File');
   const uploadBtn = mkBtn('upload-cloud',
@@ -615,6 +615,7 @@ function buildSftpPanel(tabId) {
   quickFind.id = 'sftpQuickFind-' + tabId;
   quickFind.hidden = true;
   remotePane.appendChild(quickFind);
+  remotePane.appendChild(sftpMakeBusySign());
 
   // All row interaction (click/dblclick/keydown/contextmenu/pointerdown,
   // including the empty-area click-clears-selection case) is delegated once
@@ -644,6 +645,11 @@ function buildSftpPanel(tabId) {
     else if (ev.key === 'Escape') { localPath.value = sftpTab(tabId)?.localPath || ''; localPath.blur(); }
   });
   localPath.addEventListener('focus', () => localPath.select());
+  // Left without Enter, it shows the folder that is listed again. A window
+  // that loses the focus keeps what is being typed.
+  localPath.addEventListener('blur', () => {
+    if (document.activeElement !== localPath) localPath.value = sftpTab(tabId)?.localPath || '';
+  });
   const localCopy = mkPathCopy(() => sftpTab(tabId)?.localPath || '');
   // Task 6: remember the local pane's current directory as this server's
   // default so future SFTP sessions with it open here instead of home.
@@ -669,6 +675,7 @@ function buildSftpPanel(tabId) {
   localWrap.appendChild(localTable);
   localPane.appendChild(localHead);
   localPane.appendChild(localWrap);
+  localPane.appendChild(sftpMakeBusySign());
   // Selection, the right-click menu and the start of a drag are delegated on
   // the wrapper, so a refresh does not have to re-attach them. The per-row
   // dblclick (descend/upload) that predates this still lives in
@@ -1115,13 +1122,16 @@ async function sftpUiNavigateRemote(tabId, input) {
   if (!(await refreshSftpPanel(tabId, { path: norm.path }))) box.value = tab.sftpPath || '/';
 }
 
-/// Enter in the local path box: navigate; on failure toast and revert.
+/// Enter in the local path box: navigate; the box then shows the folder that
+/// is listed - the new one, or after a failure the old one.
 async function sftpUiNavigateLocal(tabId, input) {
   const tab = sftpTab(tabId);
   const box = document.getElementById('sftpLocalPath-' + tabId);
   if (!tab || !box || !input) return;
   if (input === tab.localPath) { box.value = tab.localPath; return; }
-  if (!(await sftpLocalNavigate(tabId, input))) box.value = tab.localPath || '';
+  await sftpLocalNavigate(tabId, input);
+  // The folder that is listed now, unless another path is being typed already.
+  if (box.value.trim() === input) box.value = tab.localPath || '';
 }
 
 /// Recompute the status-bar text (counts / selection / local count) for a tab.
@@ -1332,16 +1342,72 @@ function sftpForgetPendingListings(tab) {
   tab._navSeq = 0;
   tab._refreshSeq = 0;
   tab._refreshAfterNav = false;
+  sftpBusyEnd(tab, 'remote');
   tab._localSeq = (tab._localSeq || 0) + 1;
   tab._localNavSeq = 0;
   tab._localRefreshSeq = 0;
   tab._localRefreshAfterNav = false;
+  sftpBusyEnd(tab, 'local');
+}
+
+// ─── a listing that is slow, or fails ───────────────────────────────────────
+//
+// A listing that takes longer than a moment says so on its own side, over the
+// rows that stay on screen: it used to look as if nothing had happened, and
+// people clicked again. The sign belongs to the newest listing of its side: an
+// overtaken one neither keeps it up nor takes it down.
+
+/// Quicker listings show no sign, so it does not flicker.
+const SFTP_BUSY_AFTER_MS = 150;
+
+function sftpMakeBusySign() {
+  const sign = document.createElement('div');
+  sign.className = 'sftp-busy';
+  sign.hidden = true;
+  sign.innerHTML = '<span class="sftp-spinner" aria-hidden="true"></span>Loading...';
+  return sign;
+}
+
+/// The list of one side ('remote' or 'local') is busy, or no longer.
+function sftpPaintBusy(tabId, side, on) {
+  const tbody = document.getElementById((side === 'local' ? 'sftpLocalTbody-' : 'sftpTbody-') + tabId);
+  if (!tbody) return; // the tab closed, or the vault locked
+  tbody.closest('.sftp-pane').querySelector('.sftp-busy').hidden = !on;
+  if (on) tbody.parentElement.setAttribute('aria-busy', 'true');
+  else tbody.parentElement.removeAttribute('aria-busy');
+}
+
+/// Listing number `seq` of a side began.
+function sftpBusyBegin(tab, side, seq) {
+  if (!tab._busy) tab._busy = {};
+  if (tab._busy[side]) clearTimeout(tab._busy[side].timer);
+  tab._busy[side] = { seq, timer: setTimeout(() => sftpPaintBusy(tab.tabId, side, true), SFTP_BUSY_AFTER_MS) };
+}
+
+/// Listing number `seq` of a side ended; without `seq`, whichever is running.
+function sftpBusyEnd(tab, side, seq) {
+  const busy = tab._busy && tab._busy[side];
+  if (!busy || (seq !== undefined && busy.seq !== seq)) return;
+  clearTimeout(busy.timer);
+  tab._busy[side] = null;
+  sftpPaintBusy(tab.tabId, side, false);
+}
+
+/// A folder could not be listed: which one and why, in a message and as a line
+/// of the activity log, worded as the line of a failed transfer. `folder` is
+/// the folder as a sentence names it; `quiet` leaves the message to the caller.
+function sftpListingFailed(tabId, folder, e, quiet) {
+  const why = errSpelled(e);
+  sftpLog(tabId, `listing failed: ${folder} - ${why}`);
+  if (!quiet) toast(`Could not open ${folder}: ${why}`, 'err');
 }
 
 /// List a remote folder and show it: the tab's current one, or `opts.path` to
 /// navigate. `opts.localPath` also moves the local pane once the remote side
-/// has succeeded (bookmarks, synchronized browsing). Resolves true when the
-/// listing was applied.
+/// has succeeded (bookmarks, synchronized browsing); otherwise the open local
+/// pane is listed again then, unless `opts.remoteOnly`. A type filter is
+/// dropped, unless `opts.keepFilter` and the folder is the same. Resolves true
+/// when the listing was applied.
 ///
 /// Every remote navigation goes through here, and it is a transaction: the
 /// tab's folder changes only once the new listing has ARRIVED, and only the
@@ -1370,6 +1436,7 @@ async function refreshSftpPanel(tabId, opts = {}) {
   } else {
     tab._refreshSeq = seq;
   }
+  sftpBusyBegin(tab, 'remote', seq);
   try {
     return await sftpShowListing(tabId, tab, opts, seq);
   } finally {
@@ -1381,6 +1448,8 @@ async function refreshSftpPanel(tabId, opts = {}) {
         refreshSftpPanel(tabId, { forceFresh: true });
       }
     }
+    // After the held refresh has begun, which then keeps the sign up.
+    sftpBusyEnd(tab, 'remote', seq);
   }
 }
 
@@ -1402,14 +1471,19 @@ async function sftpShowListing(tabId, tab, opts, seq) {
       const r = await sftpCall('sftp_list_dir', { sessionId, path });
       entries = r.entries || [];
       canonicalPath = r.path || path;
-      sftpCacheSet(tab, path, entries, canonicalPath);
+      // Not from an overtaken request: its rows may be older than those cached.
+      if (seq === tab._listSeq) sftpCacheSet(tab, path, entries, canonicalPath);
     }
   } catch (e) {
-    // An overtaken request has nothing left to say about what is on screen.
-    if (seq === tab._listSeq) toast(errSpelled(e), 'err');
+    // An overtaken request has nothing left to say about what is on screen,
+    // nor has one whose tab closed.
+    if (seq === tab._listSeq && sftpTab(tabId) === tab) sftpListingFailed(tabId, sftpInText(path), e);
     return false;
   }
   if (seq !== tab._listSeq || sftpTab(tabId) !== tab || tab.sessionId !== sessionId) return false;
+  // A fresh listing drops an in-progress quick-find, so what was just made or
+  // renamed shows.
+  if (canonicalPath !== tab.sftpPath || !opts.keepFilter) tab._quickFind = '';
   if (canonicalPath !== tab.sftpPath) {
     // The selection is a set of NAMES: carried into another folder it selects
     // whatever happens to share a name there.
@@ -1418,15 +1492,14 @@ async function sftpShowListing(tabId, tab, opts, seq) {
   }
   tab.sftpPath = canonicalPath;
   sftpSetEntries(tab, entries);
-  tab._quickFind = ''; // a fresh listing drops an in-progress quick-find
   const pathBox = document.getElementById('sftpPath-' + tabId);
   if (pathBox && document.activeElement !== pathBox) pathBox.value = tab.sftpPath;
   renderRemoteCrumbs(tabId);
-  renderEntries(tabId);
+  renderEntries(tabId, true);
   applySftpDualChrome(tabId);
   if (tab.dualPane) {
     if (opts.localPath !== undefined) sftpLocalNavigate(tabId, opts.localPath);
-    else refreshLocalPane(tabId);
+    else if (!opts.remoteOnly) refreshLocalPane(tabId);
   } else if (opts.localPath !== undefined) {
     // Listed when the local pane opens - as a first load, so a folder that
     // is gone by then falls back to home with a message (refreshLocalPane).
@@ -1437,6 +1510,18 @@ async function sftpShowListing(tabId, tab, opts, seq) {
   if (typeof sftpCmpEnsureButtons === 'function') sftpCmpEnsureButtons(tabId);
   updateFsInfo(tabId);
   return true;
+}
+
+/// F5, the Refresh button and the menu item: both sides again, from the server and from the
+/// disk, each on its own - a slow server, or one that refuses, does not hold up
+/// the local list. The type filter, the selection, the scroll position and the
+/// row with the focus outlast it. Links are looked up again when next used.
+function sftpRefreshLists(tabId) {
+  const tab = sftpTab(tabId);
+  if (!tab) return;
+  if (tab._linkCache) tab._linkCache.clear();
+  refreshSftpPanel(tabId, { forceFresh: true, remoteOnly: true, keepFilter: true });
+  if (tab.dualPane) refreshLocalPane(tabId);
 }
 
 /// Hidden-filtered + sorted view of a tab's full entry list. Stashed on
@@ -1499,7 +1584,8 @@ function sftpRefreshSelectionClasses(tabId) {
 /// sftpRenderRows). Without this, removing a focused row drops focus to
 /// <body>, and every handler above - being delegated to the list - would
 /// stop receiving keystrokes after a single keypress. While quick-find is
-/// active this doubles as "jump to the first match" (classic type-ahead).
+/// active this doubles as "jump to the first match" (classic type-ahead) -
+/// but not for a new listing (`relisted`), which leaves the user where they are.
 ///
 /// Only called when the focus was in the list before the re-render
 /// (renderEntries): a background refresh - a transfer finishing - used to pull
@@ -1507,10 +1593,11 @@ function sftpRefreshSelectionClasses(tabId) {
 /// keystrokes started a quick-find instead. When no row is left to land on (a
 /// quick-find matching nothing) the list itself keeps the focus, so Backspace
 /// and Escape still reach the filter.
-function sftpRestoreRowFocus(tabId, tbody, visible) {
+function sftpRestoreRowFocus(tabId, tbody, visible, relisted) {
   const tab = sftpTab(tabId);
   if (!tab) return;
-  const targetName = tab._quickFind ? (visible[0] && visible[0].name) : tab._focusedName;
+  const toFirst = !!tab._quickFind && !relisted;
+  const targetName = toFirst ? (visible[0] && visible[0].name) : tab._focusedName;
   const row = targetName && tbody.querySelector(`tr[data-name="${CSS.escape(targetName)}"]`);
   if (!row) {
     const wrap = tbody.closest('.sftp-tablewrap');
@@ -1518,8 +1605,8 @@ function sftpRestoreRowFocus(tabId, tbody, visible) {
     return;
   }
   tab._focusedName = targetName;
-  row.focus({ preventScroll: !tab._quickFind });
-  if (tab._quickFind) row.scrollIntoView({ block: 'nearest' });
+  row.focus({ preventScroll: !toFirst });
+  if (toFirst) row.scrollIntoView({ block: 'nearest' });
 }
 
 /// Size cell for one row. Files: formatted byte count. Directories: a muted
@@ -1706,7 +1793,33 @@ function sftpReflowWindow(tbody) {
   if (bottomH > 0) tbody.appendChild(sftpMakeSpacerRow(bottomH, win.colCount));
 }
 
-function renderEntries(tabId) {
+/// The one row of a list with nothing to show: why it is blank. It is no
+/// .sftp-entry, so it is not selected, counted, dragged or a stop for the
+/// keyboard, and a right click or a drop on it is one on the empty area.
+function sftpAddEmptyRow(tbody, text, colCount) {
+  const tr = document.createElement('tr');
+  tr.className = 'sftp-emptyrow';
+  const td = document.createElement('td');
+  td.colSpan = colCount;
+  // Centred in the pane, not in a table that may be wider (styles.css).
+  const span = document.createElement('span');
+  span.textContent = text;
+  td.appendChild(span);
+  tr.appendChild(td);
+  tbody.appendChild(tr);
+}
+
+/// Why the remote list shows no row: the folder is empty, holds only hidden
+/// items that are not shown, or has no name the type filter matches.
+function sftpEmptyReason(tab) {
+  if (!tab._entries.length) return 'This folder is empty.';
+  if (!tab._sortedEntries.length) return `Only hidden items in this folder: ${tab._entries.length}.`;
+  return `No name contains "${tab._quickFind}".`;
+}
+
+/// `relisted`: the entries are a new listing, not the same ones sorted or
+/// filtered another way.
+function renderEntries(tabId, relisted) {
   const tab = sftpTab(tabId);
   if (!tab || !tab._entries) return;
   const tbody = document.getElementById('sftpTbody-' + tabId);
@@ -1743,7 +1856,8 @@ function renderEntries(tabId) {
   const hadFocus = !!wrap && wrap.contains(document.activeElement);
   sftpUpdateQuickFindIndicator(tabId, sorted.length, visible.length);
   sftpRenderRows(tbody, visible, (e) => sftpBuildRemoteRow(tab, e), 5);
-  if (hadFocus) sftpRestoreRowFocus(tabId, tbody, visible);
+  if (!visible.length) sftpAddEmptyRow(tbody, sftpEmptyReason(tab), 5);
+  if (hadFocus) sftpRestoreRowFocus(tabId, tbody, visible, relisted);
   sftpUpdateStatusBar(tabId);
 }
 
@@ -1928,7 +2042,8 @@ function sftpActivateEntry(tabId, entry) {
 }
 
 /// Resolve a symlink's target (sftp_resolve_link), on demand, once - cached
-/// per path so re-activating the same link never re-pays the round trip.
+/// per path, until the user refreshes the lists, so re-activating the same link
+/// never re-pays the round trip.
 /// NEVER called while rendering a listing (that would cost one round trip
 /// per link in a link-heavy directory) - only from user interaction. A
 /// broken link comes back as `{ok:true, broken:true}` from the backend, not
@@ -2001,6 +2116,18 @@ document.addEventListener('keydown', (ev) => {
   for (const e of visible) active.sftpSelected.add(e.name);
   sftpRefreshSelectionClasses(active.tabId);
   sftpUpdateStatusBar(active.tabId);
+});
+
+// F5 lists the folders on screen again, wherever the focus is but in the
+// terminal, whose programs use it (xterm sends it to the shell and stops it),
+// and not under a dialog or a menu. A held key counts once. That the webview
+// does not reload on it is app.js's part (isWebviewKey).
+document.addEventListener('keydown', (ev) => {
+  if (ev.key !== 'F5' || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey || ev.repeat) return;
+  const tab = sftpTab(state.activeTabId);
+  if (!tab || !tab.sftpReady || !sftpPanelOnScreen(tab) || terminalMenuOpen()) return;
+  if (ev.target.closest && ev.target.closest('#terminalBody')) return;
+  sftpRefreshLists(tab.tabId);
 });
 
 function formatSftpSize(bytes) {
@@ -2226,7 +2353,7 @@ function openSftpDirMenu(x, y, tabId) {
     { label: 'Upload...', icon: 'upload-cloud', onSelect: () => sftpUploadSelected(tabId) },
     { label: 'New folder...', icon: 'folder-plus', onSelect: () => sftpMkdirPrompt(tabId) },
     { label: 'New file...', icon: 'file-text', onSelect: () => sftpTouchPrompt(tabId) },
-    { label: 'Refresh', icon: 'refresh-cw', onSelect: () => refreshSftpPanel(tabId, { forceFresh: true }) },
+    { label: 'Refresh', icon: 'refresh-cw', onSelect: () => sftpRefreshLists(tabId) },
   ], { label: 'Folder' });
 }
 
@@ -2824,6 +2951,7 @@ async function sftpUiLocalLoad(tabId, path) {
   } else {
     tab._localRefreshSeq = seq;
   }
+  sftpBusyBegin(tab, 'local', seq);
   try {
     return await sftpLocalShowListing(tabId, tab, path, seq);
   } finally {
@@ -2835,6 +2963,7 @@ async function sftpUiLocalLoad(tabId, path) {
         refreshLocalPane(tabId);
       }
     }
+    sftpBusyEnd(tab, 'local', seq); // last, as on the remote side
   }
 }
 
@@ -2849,7 +2978,7 @@ async function sftpLocalShowListing(tabId, tab, path, seq) {
   try {
     r = await sftpCall('sftp_local_list', { path: target });
   } catch (e) {
-    if (seq !== tab._localSeq) return false;
+    if (seq !== tab._localSeq || sftpTab(tabId) !== tab) return false;
     throw e;
   }
   if (seq !== tab._localSeq || sftpTab(tabId) !== tab) return false;
@@ -2905,6 +3034,8 @@ async function sftpLocalShowListing(tabId, tab, path, seq) {
     // wrapper's pointerdown - sftpWireLocalTbodyDelegation), not HTML5.
     tbody.appendChild(tr);
   }
+  // This list hides nothing, so no rows means an empty folder.
+  if (!tab._localEntries.length) sftpAddEmptyRow(tbody, 'This folder is empty.', 3);
   // Carry the selection across the re-render, dropping whatever is no longer
   // on disk so a stale name cannot be uploaded from the menu.
   const present = new Set((r.entries || []).map(e => e.name));
@@ -2917,6 +3048,11 @@ async function sftpLocalShowListing(tabId, tab, path, seq) {
   return true;
 }
 
+/// A folder of this computer as a sentence names it ('' = home).
+function sftpLocalFolderInText(path) {
+  return path ? sftpLocalInText(path) : 'your home folder';
+}
+
 /// Move the local pane to `path` ('' = home) if it can be listed; otherwise
 /// keep the folder on screen and say why. Every local navigation (double-click,
 /// Open, Up, Home, a typed path, synchronized browsing) goes through here: the
@@ -2926,7 +3062,7 @@ async function sftpLocalNavigate(tabId, path) {
   try {
     return await sftpUiLocalLoad(tabId, path);
   } catch (e) {
-    toast(errSpelled(e), 'err');
+    sftpListingFailed(tabId, sftpLocalFolderInText(path), e);
     return false;
   }
 }
@@ -3158,7 +3294,8 @@ async function sftpLocalDelete(tabId, names, entry) {
 /// with one exception: the pane's FIRST load of a remembered folder (a
 /// per-server default, Task 6, or a bookmark's) can find it gone - deleted
 /// since, or remembered on another machine sharing the vault - and then opens
-/// the home folder instead, once, saying which folder was missing.
+/// the home folder instead, once, saying which folder was missing. When home
+/// fails too, both are named.
 async function refreshLocalPane(tabId) {
   const tab = sftpTab(tabId);
   if (!tab) return;
@@ -3167,13 +3304,18 @@ async function refreshLocalPane(tabId) {
   try {
     await sftpUiLocalLoad(tabId);
   } catch (e) {
-    if (firstLoad && wanted) {
-      if (await sftpLocalNavigate(tabId, '')) {
-        toast(`Local folder "${sftpLocalInText(wanted)}" is not available - showing your home folder instead.`, 'warn');
+    const folder = sftpLocalFolderInText(wanted);
+    const fallBack = !!(firstLoad && wanted);
+    sftpListingFailed(tabId, folder, e, fallBack);
+    if (!fallBack) return;
+    try {
+      if (await sftpUiLocalLoad(tabId, '')) {
+        toast(`Local folder "${folder}" is not available - showing your home folder instead. ${errSpelled(e)}`, 'warn');
       }
-      return;
+    } catch (homeError) {
+      toast(`Could not open ${folder}: ${errSpelled(e)}`, 'err');
+      sftpListingFailed(tabId, sftpLocalFolderInText(''), homeError);
     }
-    toast(errSpelled(e), 'err');
   }
 }
 

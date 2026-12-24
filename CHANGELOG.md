@@ -31,6 +31,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the client to Ubuntu 24.04's OpenSSH 9.6p1 on every pull request, through the app's own connect
   code, and fails unless the two agree to `sntrup761x25519-sha512@openssh.com`, run a command,
   rekey and run another.
+- **F5 refreshes the file lists.** It lists the remote folder again, and the local one when its pane
+  is open. It works in Files, and in Split when the focus is not in the terminal. The selection, the
+  type filter, the scroll position and the focused row stay. A link that was broken is checked again
+  the next time you open it. In the terminal F5 still goes to the shell. The Refresh button, and
+  Refresh in the remote folder's menu, do the same as F5.
+- **A slow folder shows that it is loading.** When a listing takes longer than a moment,
+  "Loading..." appears over that list, for the remote and the local side separately. The old rows
+  stay until the new ones are there.
+- **An empty folder says so.** A folder with only hidden items gives their number, and a type filter
+  that matches nothing says that.
 
 ### Changed
 
@@ -88,6 +98,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   opened for editing, deleted the old file and then could not put the new one in its place.
 - **Rename works for a folder download.** The folder was merged into the existing one instead.
 - **An unknown action for an existing file is refused.** The backend read it as "Overwrite".
+- **No key reloads the window.** F5 and Ctrl+R, also with Shift or Ctrl, are the webview's reload
+  keys, and a reload drops every open tab. They are stopped in every view. So are the webview's keys
+  for find, print, downloads and caret browsing. In a focused terminal they go to the shell as
+  before.
+- **A folder that cannot be opened is named.** The message gave only the reason. It now names the
+  folder too, and the activity log has a line for it.
+- **The local path box shows the folder that is listed.** A path that was typed but not entered
+  stayed in it.
+- **Icons no longer cover the column titles** when a file list scrolls.
+- **Many search results stay readable.** More than about six were squeezed into the box. The rows
+  now keep their height and the box scrolls.
 
 ### Security
 

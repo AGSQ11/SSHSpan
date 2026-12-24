@@ -6536,6 +6536,19 @@ async function switchView(view) {
 
 // ─── wiring ────────────────────────────────────────────────────────────────
 
+/// A key the webview acts on itself: reload (F5, Ctrl+R, the refresh key some
+/// keyboards have), find (Ctrl+F, F3, Ctrl+G), print (Ctrl+P), downloads
+/// (Ctrl+J) and caret browsing (F7), with the Shift, Ctrl and Cmd forms of
+/// each. Alt with Ctrl is AltGr, which types characters. A letter goes by what
+/// the key types, or by the key itself where the layout types no Latin letter
+/// there (Ctrl+R on a Cyrillic one).
+function isWebviewKey(ev) {
+  if (['F3', 'F5', 'F7', 'BrowserRefresh'].includes(ev.key)) return true;
+  if (!(ev.ctrlKey || ev.metaKey) || ev.altKey) return false;
+  const letter = /^[a-z]$/i.test(ev.key) ? ev.key : ev.code.replace(/^Key/, '');
+  return (ev.shiftKey ? /^[gpr]$/i : /^[fgjpr]$/i).test(letter);
+}
+
 function wire() {
   // The webview's own context menu (Back / Refresh / Save as / Print) is
   // browser chrome leaking into a desktop app - suppress it everywhere. Text
@@ -6552,6 +6565,12 @@ function wire() {
               && !/^(checkbox|radio|button|submit|reset|range|color|file|hidden)$/i.test(t.type)));
     if (!editable) ev.preventDefault();
   }, true);
+  // The webview's own keys are browser chrome too, and a reload drops every
+  // open tab. Capture phase for the same reason: no view, dialog or handler
+  // lets one through. preventDefault() stops the webview only, so a focused
+  // terminal still sends the key to the shell and F5 still lists the folders
+  // of the file browser again (sftp.js).
+  window.addEventListener('keydown', (ev) => { if (isWebviewKey(ev)) ev.preventDefault(); }, true);
 
   // How each dialog is dismissed, so Escape (topmost layer only) and a vault
   // lock can settle it without knowing what it holds. The dialogs that exist
