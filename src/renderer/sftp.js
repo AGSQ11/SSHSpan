@@ -901,8 +901,8 @@ function buildSftpPanel(tabId) {
   return panel;
 }
 
-/// Keep the times of transferred files (FileZilla: "Preserve timestamps of
-/// transferred files"), for this tab, and saved for the next ones.
+/// Keep the times of transferred files, so that a copy has the time of its
+/// original. Set for this tab, and saved for the next ones.
 function sftpPreserveTsToggle(tabId) {
   const tab = sftpTabState(sftpTab(tabId));
   if (!tab) return;

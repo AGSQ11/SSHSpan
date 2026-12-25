@@ -6308,9 +6308,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// FileZilla transfers when it does not know a time or a size. Here the file
-    /// is held back like one nobody was asked about, and the row says what is
-    /// missing.
+    /// A rule that does not know a time or a size it needs transfers nothing. The
+    /// file is held back like one nobody was asked about, and the row says what
+    /// is missing.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_rule_that_cannot_tell_holds_the_file_back() {

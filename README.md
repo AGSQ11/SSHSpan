@@ -628,7 +628,7 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   selected to the other side, folders included. The ".." row on top goes to the parent folder and
   shows the folder you came from. Column titles sort a list, names with their numbers in order
   (image2 before image10). A link is marked, and a linked folder can be opened. Folders of 20,000
-  files open at once. The menus and tooltips name the keys, which are FileZilla's where it has one:
+  files open at once. The menus and tooltips name the keys:
 
   | Key | In Files, and in Split outside the terminal |
   | --- | --- |
@@ -668,8 +668,8 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
 - **Send only what changed** - the three "If" choices compare each file when its turn comes, also
   inside a folder, so sending a site again with "If newer" leaves the files that did not change. A
   file that is left alone is listed as done with the reason. Newer means later by at least one whole
-  second. FileZilla transfers a file when it does not know a time or size it needs; SSHSpan holds it
-  back. The "If" choices never replace a link.
+  second. A file is held back when a time or size that the choice needs is unknown. The "If" choices
+  never replace a link.
 - **Pause and resume** - a paused transfer continues from its partial file
   (`<name>.sshspan-part`), also after a restart and a reconnect. A failed transfer that was never
   paused starts over on Retry. A file gets its final name only when it is complete, a short copy is

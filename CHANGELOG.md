@@ -115,14 +115,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   screen readers.
 - **A filter bar for each file list.** Ctrl+F opens it under the list, also from the folder's menu.
   The list then shows only names that contain the text, or with Invert only the others, and the bar
-  counts them. Enter or the down arrow goes to the first match. Escape or the close button brings the
-  full list back. As in FileZilla, the bar and its text stay when you open another folder. Selecting,
-  deleting, renaming and sending act only on rows that are shown.
-- **More keys, as in FileZilla.** Ctrl+O compares the two lists (by size, by time, off), F3 opens the
-  search bar, and Ctrl+P pauses all transfers, or resumes all when none runs or waits. They work in
-  Files, and in Split when the focus is not in the terminal, but not in a text field. The menus and
-  the tooltips of the file browser show the keys, and the README lists them. On a Mac, Cmd works as
-  Ctrl.
+  counts them. Enter or the down arrow goes to the first match. Escape or the close button brings
+  the full list back. The bar and its text stay when you open another folder. Selecting, deleting,
+  renaming and sending act only on rows that are shown.
+- **More keys.** Ctrl+O compares the two lists (by size, by time, off), F3 opens the search bar, and
+  Ctrl+P pauses all transfers, or resumes all when none runs or waits. They work in Files, and in
+  Split when the focus is not in the terminal, but not in a text field. The menus and the tooltips
+  of the file browser show the keys, and the README lists them. On a Mac, Cmd works as Ctrl.
 - **F7 goes to the other file list, and F6 to the path boxes in turn.** Both work in Files, and in
   Split when the focus is not in the terminal.
 - **".." is the first row of a folder**, on both sides. Enter or a double-click on it goes up. It is
@@ -183,16 +182,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the permissions. If you had hidden them, they stay hidden.
 - **The free space is what your account can use**, as `df` shows it. It included the part that a
   server keeps for root. It is under the remote list, and the total is in its tooltip.
-- **Typing in the remote file list no longer filters it.** As in FileZilla, it now goes to the next
-  name that begins with what you type, in both lists. Characters typed within a second are one text,
-  and the same letter again steps through its names. All rows stay. To filter, press Ctrl+F. Backspace
-  now always goes to the parent folder.
+- **Typing in the remote file list no longer filters it.** It now goes to the next name that begins
+  with what you type, in both lists. Characters typed within a second are one text, and the same
+  letter again steps through its names. All rows stay. To filter, press Ctrl+F. Backspace now always
+  goes to the parent folder.
 - **Ctrl+Y turns synchronized browsing on and off. It was the key for comparing**, which is now
-  Ctrl+O, as in FileZilla. Ctrl+Shift+B, the old key for synchronized browsing, does nothing.
-- **Hidden files are shown until you hide them**, on both sides, as in FileZilla. The remote list hid
-  them at first, and the local list could not. The Hidden button now changes both lists in all tabs
-  and is saved. It is the same setting as "Show hidden files in the file browser". If you turned that
-  off before, it stays off.
+  Ctrl+O. Ctrl+Shift+B, the old key for synchronized browsing, does nothing.
+- **Hidden files are shown until you hide them**, on both sides. The remote list hid them at first,
+  and the local list could not. The Hidden button now changes both lists in all tabs and is saved.
+  It is the same setting as "Show hidden files in the file browser". If you turned that off before,
+  it stays off.
 - **The comparison counts and marks only what the two lists show**, with the Hidden button and the
   filter bars. It writes its line to the activity log when you switch it on or change it, not at every
   refresh.
