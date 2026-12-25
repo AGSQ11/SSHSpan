@@ -350,22 +350,27 @@ async function checkSftpLocalPane(browser, server) {
   check('Ctrl+A follows the pointer back to the remote pane',
     selectAll.afterRemoteClick > 0, true);
 
-  // Permissions and Owner: where the pane is wide enough, unless More turned
-  // them off.
+  // Type, Permissions and Owner: where the list is wide enough, unless the user
+  // chose otherwise in the menu of the columns.
   await page.evaluate(() => closeKeyConnectMenu());
   const columns = () => page.$$eval('#sftpPanel-t1 .sftp-remote th', (ths) => ths.filter((th) => th.getClientRects().length).map((th) => th.dataset.sort));
   const choose = async (label) => {
     await page.click('#sftpPanel-t1 .sftp-tb-more');
+    await page.locator('#keyConnectMenu .ctx-item', { hasText: 'Columns...' }).click();
     await page.locator('#keyConnectMenu .ctx-item', { hasText: label }).click();
     return columns();
   };
   const three = ['name', 'size', 'modified'];
   check('permissions and owner show in a wide pane', await columns(), [...three, 'permissions', 'owner']);
-  check('More hides them', await choose('Hide permissions and owner'), three);
-  check('and brings them back', await choose('Show permissions and owner'), [...three, 'permissions', 'owner']);
-  await page.setViewportSize({ width: 1100, height: 720 });
+  check('without its tick a column goes', await choose('Owner'), [...three, 'permissions']);
+  check('and Default columns brings it back', await choose('Default columns'), [...three, 'permissions', 'owner']);
+  const resized = async (width, height) => {
+    await page.setViewportSize({ width, height });
+    await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))); // the columns go with the picture
+  };
+  await resized(1100, 720);
   check('in a narrower pane the owner gives way', await columns(), [...three, 'permissions']);
-  await page.setViewportSize({ width: 880, height: 560 });
+  await resized(880, 560);
   check('and in the narrowest window the permissions too', await columns(), three);
   check('no page errors', errors, []);
   await page.close();

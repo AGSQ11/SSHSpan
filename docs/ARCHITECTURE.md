@@ -68,7 +68,7 @@ can use normal development tooling.
 | --- | --- | --- |
 | `src/renderer/app.js` | boot, routing, vault gate and auto-lock, keys, categories, deploy sheet, servers and connect, Quick connect, the PMXSpan link dialogs and actions, settings (Integrations included), Bitwarden, backups, audit view, dialogs, menus, palette, updater | every renderer module; Tauri core/event APIs |
 | `src/renderer/sftp.js` | remote/local browser with its toolbar, path boxes, status lines, splitters and pointer drag and drop, the layout that is remembered, what it shows without a connection, the folders last used on each server, names as shown, the activity log, queue UI, overwrite and edit-conflict prompts, chmod, search, bookmarks | `app.js` (menus, dialogs, `beginPointerDrag`), SFTP commands/events |
-| `src/renderer/sftp-list.js` | the rows of a file list: sorting, the filter bar, the selection, the current row, typing to a name, keys and clicks, the ".." row, and the windowed drawing of long lists. It calls no backend and knows no tab. Both panes use it, and the list of transfers uses `sftpSelecting` of it, which is what clicks and keys do to a selection; what opening, renaming or deleting an entry means, the columns and the Hidden switch are in `sftp.js` | loaded just before `sftp.js`, whose name cell and icons it uses |
+| `src/renderer/sftp-list.js` | the rows and the columns of a file list: their widths, order and menu, sorting, the filter bar, the selection, the current row, typing to a name, keys and clicks, the ".." row, and the windowed drawing of long lists. It calls no backend and knows no tab. Both panes use it, and the list of transfers uses `sftpSelecting` of it, which is what clicks and keys do to a selection; what opening, renaming or deleting an entry means, what a column shows and the Hidden switch are in `sftp.js` | loaded just before `sftp.js`, whose name cell and icons it uses |
 | `src/renderer/terminal.js` | xterm lifecycle, terminal input/output, links, paste, fit and tab records | vendored xterm/addons, terminal commands |
 | `src/renderer/assistant.js` | per-tab conversation, provider loop, built-in tools, approval cards | terminal state, assistant commands, `mcp.js` |
 | `src/renderer/mcp.js` | MCP server/settings/tool registry UI | MCP commands, assistant tool merge |
@@ -90,13 +90,21 @@ many events came. And `.sftp-body` must not be a size container: each text that 
 then lay out all of it again.
 
 The layout of Files and Split is one setting, `sftpLayout`: a JSON object with the borders (`size`),
-the parts that are switched off (`closed`) and the order of each list (`sort`), without paths or
-server names. `sftpReadLayout()` in `sftp.js` checks each value by itself, and a value that is
-damaged or not known counts as never set; the next save leaves it out, also one of a newer version.
-Rust checks only that it is an object of at most 4096 bytes. `sftpPaintBorders()` writes the borders
-as CSS variables on `#sftpBody` for all tabs, and `styles.css` takes of them what fits in the window.
+the parts that are switched off (`closed`), the columns of each list (`columns`) and its order
+(`sort`), without paths or server names. `sftpReadLayout()` in `sftp.js` checks each value by
+itself, and a value that is damaged or not known counts as never set; the next save leaves it out,
+also one of a newer version. Rust checks only that it is an object of at most 4096 bytes.
+`sftpPaintBorders()` writes the borders as CSS variables on `#sftpBody` for all tabs, and
+`styles.css` takes of them what fits in the window.
 The local side, hidden files, the comparison and "Keep file times" keep the settings of their own
-that they had (`sftpDualPane`, `sftpShowHidden`, `sftpCmpMode`, `sftpPreserveTs`).
+that they had (`sftpDualPane`, `sftpShowHidden`, `sftpCmpMode`, `sftpPreserveTs`). The older
+`sftpShowOwnerCols` is only read, as long as `sftpLayout` has no columns.
+
+`sftp-list.js` decides which columns a list shows and how wide they are; `styles.css` has no rule
+for that. A column that the user ticked or unticked stays so. Type, Permissions and Owner otherwise
+show from a certain width of the list on, and at any width while the list is sorted by them. Only
+the columns that are shown are in the page, and there are no `<col>` elements: a hidden one breaks
+the widths. The table of transfers has columns of its own and does not use this.
 
 The renderer uses classic scripts in one global scope. `scripts/check-renderer-globals.js` checks
 all of them for undefined project calls and duplicate globals. Dynamic text goes through

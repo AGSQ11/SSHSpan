@@ -129,6 +129,7 @@ function sftpTitle(b, title, key) {
 ///            height in px, and { queueMost }, the share in percent that this was where it
 ///            was set; { log, splitLog }, the lines it shows
 ///   closed   the parts that are switched off: { log, splitLog, queue }
+///   columns  { local, remote }, the `layout` of each list (sftpListCreate)
 ///   sort     { local, remote }, the order in which a new tab begins
 let sftpLayout; // set at the end of this file, and again by sftpApplyLayout
 
@@ -141,15 +142,26 @@ function sftpReadLayout() {
   try { from = JSON.parse(sftpSettingGet('sftpLayout', '{}')); } catch { /* the defaults */ }
   const part = (of, key) => (of && typeof of[key] === 'object' && of[key]) || {};
   const pick = (of, ok) => Object.fromEntries(Object.entries(of).filter(([k, v]) => ok(k, v)));
+  const isSize = (v) => typeof v === 'number' && v > 0 && v < 10000;
   const layout = {
-    size: pick(part(from, 'size'), (k, v) => SFTP_LAYOUT_SIZES.includes(k) && typeof v === 'number' && v > 0 && v < 10000),
+    size: pick(part(from, 'size'), (k, v) => SFTP_LAYOUT_SIZES.includes(k) && isSize(v)),
     closed: pick(part(from, 'closed'), (k, v) => ['log', 'splitLog', 'queue'].includes(k) && typeof v === 'boolean'),
-    sort: {},
+    columns: {}, sort: {},
   };
   for (const [side, columns] of [['local', SFTP_LOCAL_COLUMNS], ['remote', SFTP_REMOTE_COLUMNS]]) {
+    const known = (key) => columns.some((c) => c.key === key);
     const { key, desc } = part(part(from, 'sort'), side);
-    layout.sort[side] = columns.some((c) => c.key === key) ? { key, desc: desc === true } : { key: 'name', desc: false };
+    layout.sort[side] = known(key) ? { key, desc: desc === true } : { key: 'name', desc: false };
+    const is = part(part(from, 'columns'), side);
+    layout.columns[side] = {
+      order: Array.isArray(is.order) ? is.order.filter(known) : [],
+      shown: pick(part(is, 'shown'), (k, v) => k !== 'name' && known(k) && typeof v === 'boolean'),
+      width: pick(part(is, 'width'), (k, v) => known(k) && isSize(v)),
+      rest: typeof is.rest === 'number' && isSize(Math.abs(is.rest)) ? is.rest : 0,
+    };
   }
+  // Permissions and Owner were turned off when there was no choice for each column yet.
+  if (!part(from, 'columns').remote && sftpSettingGet('sftpShowOwnerCols') === '0') layout.columns.remote.shown = { permissions: false, owner: false, type: false };
   return layout;
 }
 
@@ -177,6 +189,8 @@ function sftpApplyLayout() {
   sftpPaintBorders();
   for (const [tabId, tab] of state.sessions) {
     if (!tab._remoteList) continue; // no panel yet
+    tab._localList.relayout();
+    tab._remoteList.relayout();
     sftpPaintLog(tabId);
     sftpPaintToolbar(tabId);
   }
@@ -201,18 +215,20 @@ function sftpPaintBorders() {
 /// Ensure the tab record has all the SFTP fields this module uses.
 function sftpTabState(tab) {
   if (!tab.sftpSelected) tab.sftpSelected = new Set();
-  // The order of each list, kept with the tab.
-  if (!tab.sftpSort) tab.sftpSort = { ...sftpLayout.sort.remote };
-  if (!tab.localSort) tab.localSort = { ...sftpLayout.sort.local };
+  // The order of each list, kept with the tab. It begins as the one chosen last, but by
+  // name when the user has hidden that column since: no title would show the order.
+  const order = (side) => {
+    const { key, desc } = sftpLayout.sort[side];
+    return sftpLayout.columns[side].shown[key] === false ? { key: 'name', desc: false } : { key, desc };
+  };
+  if (!tab.sftpSort) tab.sftpSort = order('remote');
+  if (!tab.localSort) tab.localSort = order('local');
   if (tab.dualPane === undefined) tab.dualPane = state.sftpDualPane === true;
   // Both sides begin in the folder last used on this server. '' is the start folder
   // of the side: home on this computer, on the server the one that sftp_open says.
   if (tab.localPath === undefined) tab.localPath = sftpSettingGet(sftpStartKey('local', tab.serverId), '');
   if (tab.sftpPath === undefined) tab.sftpPath = sftpSettingGet(sftpStartKey('remote', tab.serverId), '');
   if (tab.sftpPreserveTs === undefined) tab.sftpPreserveTs = state.settings?.sftpPreserveTs === '1';
-  // Permissions and Owner are shown where the pane has room (styles.css), unless
-  // More turned them off.
-  if (tab.showOwnerCols === undefined) tab.showOwnerCols = state.settings?.sftpShowOwnerCols !== '0';
   // Local-pane selection, mirroring sftpSelected on the remote side.
   if (!tab.localSelected) tab.localSelected = new Set();
   return tab;
@@ -920,7 +936,6 @@ function buildSftpPanel(tabId) {
   panel.id = 'sftpPanel-' + tabId;
   panel.style.display = 'none';
   const tab = sftpTabState(sftpTab(tabId));
-  panel.classList.toggle('show-owner-cols', tab.showOwnerCols);
 
   // ── search bar (hidden until toggled) ──
   const searchBar = document.createElement('div');
@@ -973,7 +988,7 @@ function buildSftpPanel(tabId) {
   localBox.input.id = 'sftpLocalPath-' + tabId;
   const localList = sftpMakeLocalList(tabId);
   const localStatus = sftpMakeStatusLine();
-  localPane.append(localBox.head, localList.wrap, localList.bar, localStatus, sftpMakeBusySign());
+  localPane.append(localBox.head, localList.wrap, localList.bar, localStatus, localList.says, sftpMakeBusySign());
 
   const remotePane = document.createElement('div');
   remotePane.className = 'sftp-pane sftp-remote';
@@ -985,7 +1000,7 @@ function buildSftpPanel(tabId) {
   fsInfo.className = 'sftp-fsinfo';
   fsInfo.id = 'sftpFsInfo-' + tabId;
   remoteStatus.appendChild(fsInfo);
-  remotePane.append(remoteBox.head, remoteList.wrap, remoteList.bar, remoteStatus, sftpMakeBusySign());
+  remotePane.append(remoteBox.head, remoteList.wrap, remoteList.bar, remoteStatus, remoteList.says, sftpMakeBusySign());
 
   // The side used last: its title is lit (styles.css), and Filter, Ctrl+F and
   // Ctrl+A act on its list (sftpListInUse) when the focus is in neither.
@@ -1098,26 +1113,13 @@ function sftpApplyHidden() {
   }
 }
 
-/// Permissions and Owner of the remote list, where the pane has room for them.
-function sftpToggleOwnerCols(tabId) {
-  const tab = sftpTabState(sftpTab(tabId));
-  const panel = document.getElementById('sftpPanel-' + tabId);
-  if (!tab || !panel) return;
-  const show = (on) => {
-    tab.showOwnerCols = on;
-    panel.classList.toggle('show-owner-cols', on);
-  };
-  const on = !tab.showOwnerCols;
-  show(on);
-  sftpSaveSetting('sftpShowOwnerCols', on ? '1' : '0', () => show(!on));
-}
-
 /// More: what is needed less often. An item that switches something says what
 /// choosing it does now.
 function openSftpMoreMenu(tabId, anchor) {
   const tab = sftpTabState(sftpTab(tabId));
   if (!tab) return;
   const disabled = !tab.sftpReady;
+  const list = sftpListInUse(tab);
   openMenu(anchor, [
     { label: 'Upload files...', icon: 'upload-cloud', disabled: !sftpUploadDir(tab), onSelect: () => sftpUploadSelected(tabId) },
     { label: 'New folder on the server...', icon: 'folder-plus', disabled, onSelect: () => sftpMkdirPrompt(tabId) },
@@ -1125,8 +1127,7 @@ function openSftpMoreMenu(tabId, anchor) {
     'sep',
     { label: tab.sftpPreserveTs ? 'Do not keep file times' : 'Keep file times', sub: 'when files are transferred', icon: 'history',
       onSelect: () => sftpPreserveTsToggle(tabId) },
-    { label: tab.showOwnerCols ? 'Hide permissions and owner' : 'Show permissions and owner', sub: 'where the pane is wide enough', icon: 'columns-2',
-      onSelect: () => sftpToggleOwnerCols(tabId) },
+    { label: 'Columns...', sub: `of the ${list === tab._localList ? 'local' : 'remote'} list`, icon: 'columns-2', onSelect: () => list.openColumns(anchor) },
     { label: 'Speed limit...', sub: 'in Settings', icon: 'settings', onSelect: sftpOpenSpeedLimit },
     'sep',
     { label: 'Search keys, servers and actions...', icon: 'search', key: 'Ctrl+K', onSelect: () => openPalette() },
@@ -1142,16 +1143,39 @@ async function sftpOpenSpeedLimit() {
 
 // ─── UI helpers: entry icons ─────────────────────────────────────────────────
 
-/// Lucide folder/file icon span for listing rows (replaces 📁/📄 emoji).
+/// Icon span for listing rows: a folder, or a file by its kind, which its `name` tells.
 /// `isLink` overlays a small corner badge (CSS ::after, see .sftp-eicon.is-link
 /// in styles.css) - SSH_FXP_READDIR/lstat already told us it's a symlink, so
 /// the badge is free; what it points AT is resolved lazily on interaction,
 /// never here (see sftpResolveSymlink / sftpRemoteEnter).
-function sftpEntryIcon(isDir, isLink) {
+function sftpEntryIcon(isDir, isLink, name = '') {
   const span = document.createElement('span');
   span.className = 'sftp-eicon' + (isDir ? ' is-dir' : '') + (isLink ? ' is-link' : '');
-  span.innerHTML = ico(isDir ? 'folder' : 'file-text');
+  span.innerHTML = ico(isDir ? 'folder' : SFTP_FILE_ICONS.get(sftpExtension(name)) || 'file');
   return span;
+}
+
+/// The icon of a file by its extension; a plain sheet for one that is not here.
+const SFTP_FILE_ICONS = new Map(Object.entries({
+  'file-text': 'txt md log csv conf cfg ini env doc docx odt rtf pdf xls xlsx ods ppt pptx',
+  'file-image': 'png jpg jpeg gif webp avif heic svg ico bmp tif tiff psd',
+  'file-media': 'mp3 wav flac ogg m4a mp4 m4v mkv mov avi webm',
+  'file-archive': 'zip gz tgz bz2 xz zst 7z rar tar jar deb rpm iso',
+  'file-code': 'js mjs cjs ts jsx tsx vue php py rb pl lua go rs c h cc cpp hpp cs java kt swift sh bash ps1 bat sql html htm css scss less json xml yml yaml toml',
+}).flatMap(([icon, extensions]) => extensions.split(' ').map((e) => [e, icon])));
+
+/// The extension of a file name in small letters, or '': letters and digits after the last
+/// dot, ten at most and not digits alone (access.log.1), of a name that does not begin
+/// with that dot.
+const SFTP_EXTENSION = /.\.(?=\d*[a-z])([a-z\d]{1,10})$/i;
+const sftpExtension = (name) => (SFTP_EXTENSION.exec(name) || ['', ''])[1].toLowerCase();
+
+/// What the Type column says: "Folder", "Link", "PHP file", or "File" without an extension.
+function sftpTypeText(e) {
+  if (e.isLink) return 'Link';
+  if (e.isDir) return 'Folder';
+  const extension = sftpExtension(e.name);
+  return extension ? extension.toUpperCase() + ' file' : 'File';
 }
 
 // ─── names as shown ─────────────────────────────────────────────────────────
@@ -1259,7 +1283,7 @@ function sftpNameCell(entry, isLink) {
   const td = document.createElement('td');
   const wrap = document.createElement('span');
   wrap.className = 'sftp-namewrap';
-  wrap.appendChild(sftpEntryIcon(entry.isDir, isLink));
+  wrap.appendChild(sftpEntryIcon(entry.isDir, isLink, entry.name));
   const name = document.createElement('span');
   name.className = 'sftp-name';
   const shown = sftpSpell(entry.name);
@@ -1979,12 +2003,17 @@ function sftpTimeText(d) {
 /// The columns both lists have. The size of a folder or a link is not shown, so
 /// they sort by it as equals.
 const sftpShownSize = (e) => (e.isDir || e.isLink ? 0 : e.size || 0);
-const SFTP_NAME_COLUMN = { key: 'name', label: 'Name', cell: (e) => sftpNameCell(e, e.isLink) };
-const SFTP_SIZE_COLUMN = { key: 'size', label: 'Size', compare: (a, b) => sftpShownSize(a) - sftpShownSize(b) };
-const SFTP_TIME_COLUMN = { key: 'modified', label: 'Modified', compare: (a, b) => (a.modifiedMs || 0) - (b.modifiedMs || 0), cell: sftpTimeCell };
+const SFTP_NAME_COLUMN = { key: 'name', label: 'Name', width: 130, cell: (e) => sftpNameCell(e, e.isLink) };
+const SFTP_SIZE_COLUMN = { key: 'size', label: 'Size', width: 90, className: 'sftp-sizecell', compare: (a, b) => sftpShownSize(a) - sftpShownSize(b) };
+const SFTP_TYPE_COLUMN = { key: 'type', label: 'Type', width: 84, spare: 3, text: sftpTypeText,
+  cell: (e) => {
+    const td = document.createElement('td');
+    td.textContent = td.title = sftpTypeText(e);
+    return td;
+  } };
+const SFTP_TIME_COLUMN = { key: 'modified', label: 'Modified', width: 138, compare: (a, b) => (a.modifiedMs || 0) - (b.modifiedMs || 0), cell: sftpTimeCell };
 
-/// The columns of the remote list. The last two (.col-extra) are shown where the
-/// pane has room, unless More turned them off.
+/// The columns of the remote list.
 const SFTP_REMOTE_COLUMNS = [
   SFTP_NAME_COLUMN,
   { ...SFTP_SIZE_COLUMN,
@@ -1993,19 +2022,18 @@ const SFTP_REMOTE_COLUMNS = [
       sftpFillSizeCell(td, e);
       return td;
     } },
+  SFTP_TYPE_COLUMN,
   SFTP_TIME_COLUMN,
-  { key: 'permissions', label: 'Permissions', className: 'sftp-permcell col-extra', compare: (a, b) => (a.permissions ?? -1) - (b.permissions ?? -1),
+  { key: 'permissions', label: 'Permissions', width: 98, spare: 1, className: 'sftp-permcell', compare: (a, b) => (a.permissions ?? -1) - (b.permissions ?? -1),
     cell: (e) => {
       const td = document.createElement('td');
-      td.className = 'sftp-permcell col-extra';
       td.textContent = formatMode(e.permissions);
       if (e.permissions != null) td.title = '0' + (e.permissions & 0o7777).toString(8);
       return td;
     } },
-  { key: 'owner', label: 'Owner', className: 'sftp-ownercell col-extra', compare: (a, b) => (a.uid ?? -1) - (b.uid ?? -1) || (a.gid ?? -1) - (b.gid ?? -1),
+  { key: 'owner', label: 'Owner', width: 84, spare: 2, className: 'sftp-ownercell', compare: (a, b) => (a.uid ?? -1) - (b.uid ?? -1) || (a.gid ?? -1) - (b.gid ?? -1),
     cell: (e) => {
       const td = document.createElement('td');
-      td.className = 'sftp-ownercell col-extra';
       td.textContent = td.title = (e.uid == null && e.gid == null) ? '-' : `${e.uid ?? '?'}:${e.gid ?? '?'}`; // long in a container
       return td;
     } },
@@ -2029,6 +2057,8 @@ function sftpMakeList(tabId, side, { enter, send, entries, ...o }) {
       else sendAll(picked);
     },
     onSend: sendAll,
+    get layout() { return sftpLayout.columns[side]; },
+    onLayout: sftpKeepLayout, // a tab in the background takes it over when it is shown
     onSort: () => { sftpLayout.sort[side] = { ...o.sort }; sftpKeepLayout(); },
     onChange: () => sftpUpdateStatus(tabId, side),
     onFilter: () => { sftpCmpAfterRefresh(tabId); sftpPaintToolbar(tabId); },
@@ -2517,7 +2547,9 @@ async function sftpCalcDirSize(tabId, name, dir, entry) {
   try {
     const r = await sftpCall('sftp_dir_size', { sessionId: tab.sessionId, path: fullPath });
     show({ state: 'done', bytes: r.bytes || 0, files: r.files || 0, dirs: r.dirs || 0, truncated: !!r.truncated });
-    sftpLog(tabId, `Size of ${sftpInText(fullPath)}: ${r.truncated ? 'more than ' : ''}${formatSftpSize(r.bytes || 0)} in ${plural(r.files, 'file')} and ${plural(r.dirs, 'folder')}`, 'ok');
+    const said = `Size of ${sftpInText(fullPath)}: ${r.truncated ? 'more than ' : ''}${formatSftpSize(r.bytes || 0)} in ${plural(r.files, 'file')} and ${plural(r.dirs, 'folder')}`;
+    sftpLog(tabId, said, 'ok');
+    if (!sftpLogIsOpen(tab) && !tab._remoteList.wrap.querySelector('th.sftp-sizecell')) toast(said, 'ok'); // nothing else would show it
   } catch (e) {
     show({ state: 'error', error: errText(e) });
     sftpLog(tabId, `Could not get the size of ${sftpInText(fullPath)}: ${errSpelled(e)}`, 'error');
@@ -2532,7 +2564,7 @@ async function sftpCalcDirSize(tabId, name, dir, entry) {
 function sftpPatchSizeCell(tabId, name, entry) {
   const tr = document.querySelector(`#sftpTbody-${tabId} tr[data-name="${CSS.escape(name)}"]`);
   if (!tr) return;
-  const td = tr.children[1]; // name, SIZE, modified, permissions, owner
+  const td = tr.querySelector('.sftp-sizecell'); // the user may have hidden it
   if (td) sftpFillSizeCell(td, entry);
 }
 
@@ -2944,7 +2976,7 @@ function sftpOnSearchEvent(ev) {
   if (search.count > 50) return; // render only first 50
   const item = document.createElement('div');
   item.className = 'sftp-searchitem';
-  item.innerHTML = `<span class="sftp-eicon${p.isDir ? ' is-dir' : ''}">${ico(p.isDir ? 'folder' : 'file-text')}</span>${escapeHtml(sftpSpell(p.path))}`;
+  item.append(sftpEntryIcon(p.isDir, false, p.path.split('/').pop()), sftpSpell(p.path));
   item.title = 'Navigate to containing folder';
   const tabId = search.tabId;
   item.addEventListener('click', () => {
@@ -3197,7 +3229,7 @@ async function sftpLocalNavigate(tabId, path) {
   }
 }
 
-/// The columns of the local list: the three its rows fill (A1-31).
+/// The columns of the local list, those that its rows fill (A1-31).
 const SFTP_LOCAL_COLUMNS = [
   SFTP_NAME_COLUMN,
   { ...SFTP_SIZE_COLUMN,
@@ -3206,6 +3238,7 @@ const SFTP_LOCAL_COLUMNS = [
       td.textContent = e.isDir || e.isLink ? '' : formatSftpSize(e.size);
       return td;
     } },
+  SFTP_TYPE_COLUMN,
   SFTP_TIME_COLUMN,
 ];
 

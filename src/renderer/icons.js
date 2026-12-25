@@ -14,6 +14,12 @@ for (const [name, shapes] of Object.entries({
   filter: '<path d="M3.5 5h17L14 12.6V19l-4 2v-8.4z"/>',
   compare: '<rect x="3" y="4" width="7" height="16" rx="1.5"/><rect x="14" y="4" width="7" height="16" rx="1.5"/><path d="M5.5 9h2M5.5 13h2M16.5 9h2M16.5 15h2"/>',
   link: '<path d="M9.5 14.5l5-5M11 7l2-2a4.2 4.2 0 0 1 6 6l-2 2M13 17l-2 2a4.2 4.2 0 0 1-6-6l2-2"/>',
+  check: '<path d="M4.5 12.8l5 5L19.5 7"/>',
+  file: '<path d="M6 3h8.5L19 7.5V21H6zM14 3.5V8h4.5"/>',
+  'file-image': '<rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M3.5 17.5l5.5-5.5 4 4 3-3 4.5 4.5"/><path d="M15.5 8.7v.1"/>',
+  'file-media': '<rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M10 9l5 3-5 3z"/>',
+  'file-archive': '<rect x="3" y="4" width="18" height="5" rx="1"/><path d="M4.8 9v9.5A1.5 1.5 0 0 0 6.3 20h11.4a1.5 1.5 0 0 0 1.5-1.5V9M10 13.2h4"/>',
+  'file-code': '<path d="M8 7l-5 5 5 5M16 7l5 5-5 5M13.6 5l-3.2 14"/>',
   'arrow-right': '<path d="M4 12h16M14.5 6.5L20 12l-5.5 5.5"/>',
   'arrow-left': '<path d="M20 12H4M9.5 6.5L4 12l5.5 5.5"/>',
 })) {

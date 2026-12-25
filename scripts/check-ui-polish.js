@@ -439,7 +439,7 @@ async function scenarioFilesContrast(browser, server) {
     };
     const cells = async (what, name) => {
       await reaches(`the name ${what}`, row(name) + ' .sftp-name');
-      for (const [cell, n] of [['size', 2], ['date', 3], ['permissions', 4], ['owner', 5]]) await reaches(`the ${cell} ${what}`, `${row(name)} td:nth-child(${n})`);
+      for (const [cell, n] of [['size', 2], ['type', 3], ['date', 4], ['permissions', 5], ['owner', 6]]) await reaches(`the ${cell} ${what}`, `${row(name)} td:nth-child(${n})`);
       await reaches(`the icon ${what}`, row(name) + ' .sftp-eicon', 3);
     };
     await page.setViewportSize({ width: 1700, height: 900 }); // with room for every column

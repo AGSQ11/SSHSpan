@@ -2963,7 +2963,7 @@ mod tests {
             "sftpLayout",
             &[
                 "{}",
-                r#"{"size":{"local":41.5,"queue":220,"queueMost":31,"log":6},"closed":{"splitLog":false},"sort":{"local":{"key":"modified","desc":true}}}"#,
+                r#"{"size":{"local":41.5,"queue":220,"queueMost":31,"log":6},"closed":{"splitLog":false},"columns":{"local":{"order":[],"shown":{},"width":{},"rest":0},"remote":{"order":["name","size","owner"],"shown":{"type":false},"width":{"name":260,"size":90},"rest":-25}},"sort":{"local":{"key":"modified","desc":true}}}"#,
             ],
         ),
         ("sftpPreserveTs", &["1", "0"]),
@@ -7512,7 +7512,8 @@ const SETTINGS_KEYS: &[&str] = &[
     "sftpShowHidden",
     "sftpDualPane",
     "sftpShowOwnerCols",
-    // The borders, the parts that are switched off and the sort orders of Files and Split.
+    // The borders, the parts that are switched off, the columns and the sort orders of Files
+    // and Split. The key above is only read, where this one has no columns yet.
     "sftpLayout",
     // FileZilla-parity transfer behavior (renderer mirror only works
     // in-session unless these load at startup).

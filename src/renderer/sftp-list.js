@@ -30,6 +30,21 @@ const SFTP_DEFAULT_ROW_H = 23;
 /// adds up over a long folder.
 const SFTP_ROW_H_SLACK = 0.5;
 
+/// The narrowest and the widest column, in px. Name has a least width of its own.
+const SFTP_COLUMN_MIN = 40;
+const SFTP_COLUMN_MAX = 5000;
+/// What is left for Name and a scroll bar, in px, where one more column is shown.
+const SFTP_NAME_ROOM = 185;
+/// How near to the border of a title the mouse is on it, and how far it goes before a
+/// press there is a drag, in px: a hand moves a little in a double-click.
+const SFTP_BORDER_REACH = 4;
+const SFTP_BORDER_DRAG = 3;
+/// Two presses on a border within this time are a double-click. The webviews do not agree
+/// on the event for it, once the first press may have been the start of a drag.
+const SFTP_DOUBLE_PRESS_MS = 500;
+/// The columns of a list that the user has not changed (sftpListCreate, o.layout).
+const sftpDefaultColumns = () => ({ order: [], shown: {}, width: {}, rest: 0 });
+
 /// Where a list is scrolled to, and a way back there once its rows have been
 /// replaced. Inside a size container (.sftp-pane and those around it, for the
 /// container queries in styles.css) WebKitGTK lays the box out empty first,
@@ -306,9 +321,17 @@ function sftpTypedChar(ev) {
 /// the first entries (the rows' ids are made from it).
 ///
 ///   o.label          what assistive tools call it
-///   o.columns        [{ key, label, cell(entry) -> <td>, compare(a, b),
-///                    className, of the header and of each cell }]; "name"
-///                    comes first and needs no compare
+///   o.columns        [{ key, label, width, spare, cell(entry) -> <td>, className, of the
+///                    title and of each cell, and to sort by it compare(a, b) or
+///                    text(entry) }]; "name" comes first and needs neither. The width is
+///                    in px, for Name the least one. A `spare` column is shown where there
+///                    is room for it, the one with the lowest number first
+///   o.layout         what the user changed of the columns (sftpDefaultColumns): { order }
+///                    of their keys, [] for that of o.columns; { shown }, by key true or
+///                    false for one that was ticked or unticked; { width }, px by key; and
+///                    { rest }, the px left at the right of them, below 0 for those that
+///                    are out of view there
+///   o.onLayout()     the user changed it
 ///   o.sort           { key, desc }, shared with the pane: the order
 ///   o.onSort()       the user chose another one
 ///   o.withFolders(e) whether an entry sorts with the folders
@@ -328,9 +351,9 @@ function sftpTypedChar(ev) {
 ///   o.covered()             whether a dialog is open: keys are not the list's
 ///
 /// The box that scrolls is the list's one Tab stop and holds the focus itself;
-/// aria-activedescendant names the row the keyboard is on (the current row). So
-/// a redraw, which replaces the rows, cannot lose the focus, and nothing here
-/// ever has to take it.
+/// aria-activedescendant names the row the keyboard is on (the current row), or after
+/// F8 the column title. So a redraw, which replaces the rows, cannot lose the focus, and
+/// nothing here ever has to take it.
 function sftpListCreate(o) {
   const wrap = document.createElement('div');
   wrap.className = 'sftp-tablewrap';
@@ -348,19 +371,22 @@ function sftpListCreate(o) {
   for (const part of [thead, tbody]) part.setAttribute('role', 'none');
   const headRow = document.createElement('tr');
   headRow.setAttribute('role', 'row');
-  for (const c of o.columns) {
+  const titles = new Map(o.columns.map((c) => {
     const th = document.createElement('th');
     th.setAttribute('role', 'columnheader');
+    th.setAttribute('aria-keyshortcuts', 'Shift+ArrowLeft Shift+ArrowRight');
     th.dataset.sort = c.key;
     th.textContent = c.label;
     if (c.className) th.className = c.className;
-    headRow.appendChild(th);
-  }
+    return [c.key, th];
+  }));
   thead.appendChild(headRow);
   table.append(thead, tbody);
   wrap.appendChild(table);
 
   const { selected, sort } = o;
+  let shown = [];     // the columns on the screen, in order: Name first
+  let onTitle = null; // the one whose title the keyboard is on; null when it is on a row
   let all = [];     // as the pane gave them
   let sorted = [];  // the same in order
   let entries = []; // those the filter bar lets through
@@ -400,11 +426,7 @@ function sftpListCreate(o) {
       dots.className = 'sftp-name';
       dots.textContent = '..';
       name.append(sftpEntryIcon(true, false), dots);
-      for (const c of o.columns) {
-        const td = document.createElement('td');
-        if (c.className) td.className = c.className;
-        tr.appendChild(td);
-      }
+      for (const c of shown) tr.appendChild(document.createElement('td'));
       tr.firstChild.appendChild(name);
     } else {
       tr.className = 'sftp-entry ' + (row.isDir ? 'sftp-dir' : 'sftp-file');
@@ -415,9 +437,13 @@ function sftpListCreate(o) {
       tr.dataset.isdir = row.isDir ? '1' : '0';
       tr.dataset.islink = row.isLink ? '1' : '0';
       tr.dataset.name = row.name;
-      for (const c of o.columns) tr.appendChild(c.cell(row));
+      for (const c of shown) tr.appendChild(c.cell(row));
     }
-    for (const td of tr.children) td.setAttribute('role', 'gridcell');
+    shown.forEach((c, k) => {
+      const td = tr.children[k];
+      td.setAttribute('role', 'gridcell');
+      if (c.className) td.className = c.className;
+    });
     return tr;
   }
 
@@ -431,8 +457,15 @@ function sftpListCreate(o) {
         tr.classList.toggle('selected', selected.has(entry.name));
         tr.setAttribute('aria-selected', String(selected.has(entry.name)));
       }
-      tr.classList.toggle('sftp-cur', tr._at === sel.current);
-      if (tr._at === sel.current) now = tr;
+      const on = tr._at === sel.current && !onTitle;
+      tr.classList.toggle('sftp-cur', on);
+      if (on) now = tr;
+    }
+    for (const c of shown) {
+      const th = titles.get(c.key);
+      th.id = `${tbody.id}-${c.key}`;
+      th.classList.toggle('sftp-cur', c === onTitle);
+      if (c === onTitle) now = th;
     }
     if (now) wrap.setAttribute('aria-activedescendant', now.id);
     else wrap.removeAttribute('aria-activedescendant');
@@ -440,6 +473,7 @@ function sftpListCreate(o) {
 
   /// The selection changed, not the current row.
   function changed() {
+    onTitle = null;
     paint();
     o.onChange();
   }
@@ -456,11 +490,11 @@ function sftpListCreate(o) {
     if (all.some((e) => !ranks.has(e.name))) {
       ranks = new Map(all.map((e) => e.name).sort(sftpCompareNames).map((name, i) => [name, i]));
     }
-    const col = o.columns.find((c) => c.key === sort.key);
+    const { compare, text } = o.columns.find((c) => c.key === sort.key);
     const dir = sort.desc ? -1 : 1;
-    sorted = all.map((e) => ({ e, folder: !!o.withFolders(e), rank: ranks.get(e.name) }))
+    sorted = all.map((e) => ({ e, folder: !!o.withFolders(e), rank: ranks.get(e.name), text: text && text(e) }))
       .sort((a, b) => dir * (
-        (b.folder - a.folder) || (col.compare ? col.compare(a.e, b.e) : 0) || a.rank - b.rank))
+        (b.folder - a.folder) || (compare ? compare(a.e, b.e) : a.text < b.text ? -1 : a.text > b.text ? 1 : 0) || a.rank - b.rank))
       .map((x) => x.e);
     narrow();
   }
@@ -475,7 +509,7 @@ function sftpListCreate(o) {
   }
 
   function paintHead() {
-    for (const th of headRow.children) {
+    for (const th of titles.values()) { // of a hidden column too: it can come back
       const on = th.dataset.sort === sort.key;
       th.classList.toggle('sorted', on);
       th.classList.toggle('desc', on && sort.desc);
@@ -485,14 +519,187 @@ function sftpListCreate(o) {
   }
 
   function draw() {
+    drawRows();
+    o.onChange();
+  }
+  function drawRows() {
     wrap.setAttribute('aria-rowcount', String(rows.length + 1));
     sftpRenderRows(tbody, rows, buildRow, paint);
     if (!entries.length) {
       const none = `${invert.checked ? 'Every' : 'No'} name contains "${box.value}".`;
       sftpAddEmptyRow(tbody, all.length ? none : o.emptyText());
     }
-    o.onChange();
   }
+
+  // ── the columns ──
+  // What the user ticked is shown and what the user unticked is not, whatever the width of
+  // the list. Each of the other spare ones is there from a width of the list on, and
+  // nothing else changes that: no column comes or goes because of what is done with another
+  // one. The one that the list is sorted by stays too, for its title tells the order. Only
+  // the columns that are shown are built.
+  //
+  // Name takes what the others leave. When the user changes a width all the others stay as
+  // they are, Name too, so that the border goes with the mouse. After that some room is left
+  // at the right, or some is missing there (`rest`), and stays so. When the list gets
+  // narrower what is left goes first, when it gets wider what is missing, and then Name
+  // shrinks or grows.
+  const roomFor = new Map(); // a spare column: from which width of the list on it is shown
+  let room = SFTP_NAME_ROOM;
+  for (const c of o.columns) if (!c.spare && c.key !== 'name') room += c.width;
+  for (const c of o.columns.filter((k) => k.spare).sort((a, b) => a.spare - b.spare)) roomFor.set(c, room += c.width);
+  const inOrder = () => [...new Set(['name', ...o.layout.order, ...titles.keys()])].map((key) => o.columns.find((c) => c.key === key));
+  const widthOf = (c) => Math.max(c.key === 'name' ? c.width : SFTP_COLUMN_MIN, Math.min(SFTP_COLUMN_MAX, o.layout.width[c.key] ?? c.width));
+  const titleWidth = (c) => titles.get(c.key).getBoundingClientRect().width;
+
+  /// Put the titles as they are to be now. Says whether other columns are shown.
+  function placeColumns() {
+    const width = wrap.offsetWidth; // with the scroll bar: a long folder has the same columns
+    if (!width && shown.length) return false; // not on the screen: when it is there again
+    const next = inOrder().filter((c) => o.layout.shown[c.key] ?? (!c.spare || width >= roomFor.get(c) || c.key === sort.key));
+    const other = next.length !== shown.length || next.some((c, i) => c !== shown[i]);
+    if (other) {
+      shown = next;
+      headRow.replaceChildren(...shown.map((c) => titles.get(c.key)));
+      if (onTitle && !shown.includes(onTitle)) onTitle = shown[0];
+    }
+    sizeColumns();
+    return other;
+  }
+  /// How wide the list is inside, in whole px. Not clientWidth, which can be rounded up: a
+  /// table that is wider by a part of a pixel brings both scroll bars, for them Name gets
+  /// narrower, they go, and it all begins again.
+  const roomNow = () => Math.floor(wrap.getBoundingClientRect().width - (wrap.offsetWidth - wrap.clientWidth));
+  let nameNow = 0; // how wide Name is, in whole px
+  function sizeColumns() {
+    const { width, rest } = o.layout;
+    const sized = width.name !== undefined;
+    const [name, ...others] = shown;
+    const taken = others.reduce((sum, c) => sum + widthOf(c), 0);
+    const free = roomNow() - taken;
+    const left = sized ? Math.max(Math.min(rest, 0), Math.min(Math.max(rest, 0), free - widthOf(name))) : 0;
+    nameNow = Math.max(name.width, free - left);
+    for (const c of others) titles.get(c.key).style.width = widthOf(c) + 'px';
+    titles.get('name').style.width = sized ? nameNow + 'px' : '';
+    table.classList.toggle('sized', sized);
+    table.style.minWidth = taken + (sized ? nameNow : name.width) + 'px';
+  }
+  /// The columns, or the room for them, have changed.
+  function relayout() {
+    if (placeColumns() && tbody.firstChild) drawRows();
+  }
+  new ResizeObserver(relayout).observe(wrap);
+
+  function setWidth(c, px) {
+    const { width } = o.layout;
+    width.name = nameNow;
+    width[c.key] = Math.round(px);
+    width[c.key] = widthOf(c); // within the limits
+    o.layout.rest = roomNow() - shown.reduce((sum, k) => sum + widthOf(k), 0);
+    sizeColumns();
+    o.onLayout();
+  }
+  /// As wide as its title and its widest text among the rows that are drawn.
+  function fitWidth(c) {
+    const restoreScroll = sftpHoldScroll(wrap);
+    table.classList.add('measured');
+    const px = Math.ceil(titleWidth(c));
+    table.classList.remove('measured');
+    setWidth(c, px);
+    restoreScroll();
+  }
+  /// One place to the left (-1) or to the right (1), among those that are shown.
+  function moveColumn(c, by) {
+    const order = inOrder().filter((k) => k !== c);
+    order.splice(order.indexOf(shown[shown.indexOf(c) + by]) + (by > 0 ? 1 : 0), 0, c);
+    o.layout.order = order.map((k) => k.key);
+    relayout();
+    o.onLayout();
+  }
+  /// The menu of the columns, at a place { x, y } or an element; with what is for one of
+  /// them when it was opened on its title.
+  function columnMenu(where, c) {
+    const at = shown.indexOf(c);
+    openMenu(where, [
+      ...inOrder().map((k) => ({
+        label: k.label, checked: shown.includes(k), disabled: k.key === 'name',
+        onSelect: () => { o.layout.shown[k.key] = !shown.includes(k); relayout(); o.onLayout(); },
+      })),
+      'sep',
+      ...(c ? [
+        { label: `Move ${c.label} left`, icon: 'arrow-left', disabled: at < 2, onSelect: () => moveColumn(c, -1) },
+        { label: `Move ${c.label} right`, icon: 'arrow-right', disabled: at < 1 || at === shown.length - 1, onSelect: () => moveColumn(c, 1) },
+        { label: `Fit ${c.label} to its content`, icon: 'blank', onSelect: () => fitWidth(c) },
+        'sep',
+      ] : []),
+      { label: 'Default columns', icon: 'rotate-ccw', disabled: JSON.stringify(o.layout) === JSON.stringify(sftpDefaultColumns()),
+        onSelect: () => { Object.assign(o.layout, sftpDefaultColumns()); relayout(); o.onLayout(); } },
+    ], { alignRight: where instanceof Element, label: `Columns: ${o.label}` });
+  }
+
+  /// The column whose right border is at `x`, within reach of the mouse.
+  const borderAt = (x) => shown.find((c) => Math.abs(titles.get(c.key).getBoundingClientRect().right - x) <= SFTP_BORDER_REACH);
+  let border = null;  // the column whose border the last press was on
+  let pressed = null; // that press, { c, at }, as long as it can be the first of a double-click
+  wrap.addEventListener('pointerdown', (ev) => {
+    const before = pressed;
+    pressed = null;
+    border = (ev.button === 0 && !ev.ctrlKey && ev.target.closest('thead') && borderAt(ev.clientX)) || null;
+    if (!border) return;
+    const c = border;
+    if (before && before.c === c && ev.timeStamp - before.at < SFTP_DOUBLE_PRESS_MS) {
+      ev.preventDefault();
+      fitWidth(c);
+      return;
+    }
+    pressed = { c, at: ev.timeStamp };
+    const [from, was, end] = [ev.clientX, titleWidth(c), wrap.scrollLeft + roomNow()];
+    sftpFollowPointer(headRow, ev, (e) => {
+      if (pressed && Math.abs(e.clientX - from) < SFTP_BORDER_DRAG) return;
+      pressed = null;
+      setWidth(c, was + e.clientX - from);
+      // Scrolled to its right end the list would follow a column that gets narrower, and the
+      // border would not go with the mouse. So it keeps its width until the button is up.
+      if (parseFloat(table.style.minWidth) < end) table.style.minWidth = end + 'px';
+    });
+    headRow.addEventListener('lostpointercapture', sizeColumns, { once: true });
+  });
+  const tellTitles = (onBorder) => {
+    headRow.classList.toggle('on-border', onBorder);
+    headRow.title = onBorder ? 'Drag to change the width, double-click to fit the content' : 'Click to sort, right-click to choose and move columns';
+  };
+  thead.addEventListener('pointermove', (ev) => tellTitles(!!borderAt(ev.clientX)));
+  tellTitles(false);
+
+  /// Go to a title with the keyboard (F8), or with null back to the rows.
+  function goToTitle(c) {
+    onTitle = c;
+    paint();
+    if (c) titles.get(c.key).scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  }
+  /// Do what a key means on a title; false for one that is for the rows.
+  function titleKey(ev, c) {
+    if (ev.altKey || ev.ctrlKey || ev.metaKey) return false;
+    const at = shown.indexOf(c);
+    const to = { ArrowLeft: at - 1, ArrowRight: at + 1, Home: 0, End: shown.length - 1 }[ev.key];
+    if (ev.key === 'ContextMenu' || (ev.key === 'F10' && ev.shiftKey)) {
+      const r = titles.get(c.key).getBoundingClientRect();
+      columnMenu({ x: r.left + 12, y: r.bottom }, c);
+      goToTitle(c); // the menu took the focus, and gives it back
+    } else if (ev.shiftKey && ['ArrowLeft', 'ArrowRight'].includes(ev.key)) {
+      setWidth(c, titleWidth(c) + (ev.key === 'ArrowLeft' ? -10 : 10));
+      goToTitle(c); // its border stays in view
+      says.textContent = `${c.label}: ${o.layout.width[c.key]} pixels wide`;
+    } else if (ev.shiftKey) return false;
+    else if (to !== undefined) goToTitle(shown[to] || c);
+    else if (ev.key === 'Enter' || ev.key === ' ') { if (!ev.repeat) sortBy(c.key); }
+    else if (ev.key === 'ArrowDown' || ev.key === 'Escape') goToTitle(null);
+    else if (ev.key !== 'ArrowUp') return false;
+    return true;
+  }
+  /// What a screen reader is told of a width.
+  const says = document.createElement('div');
+  says.className = 'sftp-live';
+  says.setAttribute('role', 'status');
 
   // ── the current row in view ──
   const rowDrawn = (i) => [...tbody.children].find((tr) => tr._at === i) || null;
@@ -575,6 +782,7 @@ function sftpListCreate(o) {
     }[ev.key] : {
       Enter: () => enter(opened(), selected.size > 0),
       Backspace: o.onUp,
+      F8: () => goToTitle(shown[0]),
       F2: () => { if (entryAt(sel.current)) o.onRename(entryAt(sel.current)); },
       Delete: () => { if (chosen().length) o.onDelete(chosen()); },
     }[ev.key];
@@ -607,17 +815,20 @@ function sftpListCreate(o) {
     stepping = again && to < 0;
     if (stepping) to = find(ch, here + 1);
     typed = stepping ? ch : text;
-    if (to >= 0) sel.move(to);
+    if (to >= 0) { sel.move(to); wrap.scrollLeft = 0; } // a name was looked for
     return true;
   }
   wrap.addEventListener('keydown', (ev) => {
     // Typed ahead of a dialog that has yet to take the focus: not for the list.
     if (o.covered()) return;
     const char = sftpTypedChar(ev);
-    if (!char || !jump(char, ev.timeStamp)) {
-      if (!useKey(ev)) return;
+    const title = onTitle;
+    // On a title Rename, Delete and Backspace do nothing. A key that goes to a row does.
+    if (!(onTitle && titleKey(ev, onTitle)) && (!char || !jump(char, ev.timeStamp))) {
+      if (!(onTitle ? sel.key(ev) : useKey(ev))) return;
       typed = ''; // the next character begins a text
     }
+    if (title && !onTitle) wrap.scrollLeft = 0; // back on a row, whose name is there
     ev.preventDefault();
     ev.stopPropagation(); // the page has uses of its own for keys (Escape, Ctrl+A)
   });
@@ -639,17 +850,27 @@ function sftpListCreate(o) {
     return row ? { key: keyOf(row), before: new Set(selected) } : null;
   };
   const rowOf = (click) => rows.findIndex((row) => keyOf(row) === click.key);
-  wrap.addEventListener('blur', () => { first = null; });
+  wrap.addEventListener('blur', () => {
+    first = null;
+    if (onTitle) goToTitle(null);
+  });
   wrap.addEventListener('click', (ev) => {
     typed = '';
-    const th = ev.target.closest('th');
-    if (th) { first = null; sortBy(th.dataset.sort); return; }
+    if (onTitle) goToTitle(null);
+    if (border && ev.detail) { first = null; return; } // of the press on a border
+    if (ev.target.closest('thead')) {
+      first = null;
+      const th = ev.target.closest('th'); // none in what is left at the right of the titles
+      if (th) sortBy(th.dataset.sort);
+      return;
+    }
     if (ev.detail < 2 || ev.detail % 2) first = firstClick(ev); // else the second of a pair
     const i = first ? rowOf(first) : rowUnder(ev);
     if (i < 0) { selected.clear(); changed(); return; }
     sel.click(i, ev);
   });
   wrap.addEventListener('dblclick', (ev) => {
+    if (border && ev.detail) return;
     const click = ev.detail ? first : firstClick(ev); // no count: not from a mouse
     first = null;
     const row = click && rows[rowOf(click)];
@@ -663,6 +884,8 @@ function sftpListCreate(o) {
   });
   wrap.addEventListener('contextmenu', (ev) => {
     ev.preventDefault(); // no webview menu anywhere in the list
+    const th = ev.target.closest('th');
+    if (ev.target.closest('thead')) { columnMenu({ x: ev.clientX, y: ev.clientY }, shown.find((c) => titles.get(c.key) === th)); return; }
     menuFor(rowUnder(ev), ev.clientX, ev.clientY);
   });
 
@@ -745,6 +968,7 @@ function sftpListCreate(o) {
     if (key === sort.key) sort.desc = !sort.desc; // another column keeps the direction
     else sort.key = key;
     paintHead();
+    placeColumns();
     const on = rows[sel.current];
     const from = rows[sel.anchor];
     arrange();
@@ -797,7 +1021,7 @@ function sftpListCreate(o) {
   /// row is the entry called `on`, or the first one.
   function open(next, on) {
     selected.clear();
-    first = null;
+    first = onTitle = null;
     all = next;
     arrange();
     sel.anchor = -1;
@@ -806,14 +1030,19 @@ function sftpListCreate(o) {
     place();
   }
 
-  /// Scroll a folder just opened to its top, then to its current row.
+  /// Scroll a folder just opened to its top left, then to its current row.
   const place = sftpPlacer(wrap, () => {
-    wrap.scrollTop = 0;
+    wrap.scrollTop = wrap.scrollLeft = 0;
     reveal(sel.current);
   });
 
+  placeColumns();
   paintHead();
-  /// The entries that are shown.
-  const shown = () => entries;
-  return { wrap, bar, tbody, open, update, shown, picked, openBar, closeBar, selectAll: sel.all };
+  return {
+    wrap, bar, says, tbody, open, update, picked, openBar, closeBar, selectAll: sel.all, relayout,
+    /// The entries that are shown.
+    shown: () => entries,
+    /// The menu of the columns, not of one of them, from a button.
+    openColumns: (at) => columnMenu(at),
+  };
 }

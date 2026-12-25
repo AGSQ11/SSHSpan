@@ -611,7 +611,7 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   are only paused. Disconnect ends the session of the tab, its shell included, and asks first. The
   question counts the transfers and open edits that end with it, also when you close the tab or
   restart its session. What is needed less often is under More: upload, new folder and file, the
-  file times, the permission and owner columns, the speed limit and the command palette.
+  file times, the columns, the speed limit and the command palette.
 - **Path boxes** - each side shows its folder in a box: type a path, or open the drop-down with the
   folders above and up to 20 recent folders of this tab. Of a long path the end is in view.
 - **Status lines** - under each list: how many files, folders and links it shows or you selected, the
@@ -624,10 +624,18 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   and the Queue button closes it; the file list always keeps its minimum height. The lower edge of
   the activity log resizes the log in the same way, line by line. Both splitters (between the two
   sides, and between files and terminal in Split) are separators the arrow keys move.
-- **The layout stays as you made it** - all these borders, what you switched off with Log, Local and
-  Queue, and the column that each side is sorted by are the same after a restart. In a smaller window
-  a size gives way, so that the lists stay of use, and it comes back when there is room again. Every
-  tab has the same borders; a new tab starts with the sort order that you chose last.
+- **Your columns** - drag the border of a column title to change its width, or double-click it to fit
+  the content. Right-click on the titles to show, hide and move columns: Size, Type, Modified, and on
+  the remote side Permissions and Owner. Name is always there and wide enough to read; a list that is
+  too narrow scrolls sideways. Until you tick or untick them, Permissions, Owner and Type show where
+  there is room. The column that the list is sorted by shows even without room, until you sort by
+  another one or untick it. "Default columns" in the same menu brings back the first state. Each
+  side has its own columns.
+- **The layout stays as you made it** - all these borders, the columns, what you switched off with
+  Log, Local and Queue, and the column that each side is sorted by are the same after a restart. In a
+  smaller window a size gives way, so that the lists stay of use, and it comes back when there is
+  room again. Every tab has the same borders and columns; a new tab starts with the sort order that
+  you chose last.
 - **Both lists from the keyboard** - Enter or a double-click opens a folder, and sends everything
   selected to the other side, folders included. The ".." row on top goes to the parent folder and
   shows the folder you came from. Column titles sort a list, names with their numbers in order
@@ -647,12 +655,13 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   | F3 | search this folder and its subfolders |
   | F5 | refresh |
   | F6, F7 | path boxes in turn, the other list |
+  | F8 | column titles: Left and Right, Enter sorts, Shift+Left/Right changes the width, Shift+F10 menu |
   | Down or Alt+Down in a path box | folders above and recent folders |
   | Ctrl+O | compare: by size, by time, off |
   | Ctrl+Y | synchronized browsing on or off |
   | Ctrl+P | pause all transfers, or resume all when none runs or waits |
 
-  The keys from the letters down to Menu work in the list that has the focus. In the list of
+  The keys from the letters down to Menu, and F8, work in the list that has the focus. In the list of
   transfers the same keys move, select and open the menu. Delete there removes the selected rows
   from the list. In the queue it asks first when there is more than one or when the file has begun,
   and in every tab when the one file is out of view. It leaves a row alone that only has the frame,

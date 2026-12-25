@@ -51,7 +51,9 @@
  * come;
  * and the layout ("layout: ..."): that the borders, what is switched off and the order of
  * the lists are the same after a restart, in a smaller window and in another tab, and what
- * damaged values and a refused save do.
+ * damaged values and a refused save do;
+ * and the columns ("columns: ..."): their borders, their menu, the keys for them, which are
+ * shown in a window of any width, the types and the icons, and what is there after a restart.
  *
  * Run with `npm run test:sftp`. Needs playwright (see check-renderer-ui.js);
  * without it this skips with exit 0. `--only <text>` runs the scenarios whose
@@ -198,7 +200,7 @@ const clickMenuItem = (page, label) => page.evaluate((l) => {
 }, label);
 /// The items of More, as they read at first.
 const MORE = ['Upload files...', 'New folder on the server...', 'New file on the server...', 'Keep file times when files are transferred',
-  'Hide permissions and owner where the pane is wide enough', 'Speed limit... in Settings', 'Search keys, servers and actions...'];
+  'Columns... of the remote list', 'Speed limit... in Settings', 'Search keys, servers and actions...'];
 const moreItems = async (page) => { await page.click('#sftpPanel-t1 .sftp-tb-more'); return menuItems(page); };
 /// Choose an item of More; false when there is no such item.
 const chooseMore = async (page, label) => { await moreItems(page); return clickMenuItem(page, label); };
@@ -2268,11 +2270,9 @@ async function scenarioLayout(browser, server) {
     }
     const saved = async () => (await app.calls('settings_set')).map((c) => [c.args.key, c.args.value]);
     await chooseMore(page, 'Keep file times when files are transferred');
-    await chooseMore(page, 'Hide permissions and owner where the pane is wide enough');
     await settle(page);
-    check('the two switches are saved', await saved(), [['sftpPreserveTs', '1'], ['sftpShowOwnerCols', '0']]);
-    check('and say what the next click does', (await moreItems(page)).slice(3, 5),
-      ['Do not keep file times when files are transferred', 'Show permissions and owner where the pane is wide enough']);
+    check('the switch is saved', await saved(), [['sftpPreserveTs', '1']]);
+    check('and says what the next click does', (await moreItems(page))[3], 'Do not keep file times when files are transferred');
     await page.keyboard.press('Escape');
     await chooseMore(page, 'Search keys, servers and actions...');
     yes('Search keys, servers and actions... opens the command palette', await waitVisible(page, '#paletteModal'));
@@ -2480,7 +2480,7 @@ async function scenarioTableCells(browser, server) {
       shownHead: [...document.querySelectorAll('#sftpLocalPane-t1 thead th')].filter((th) => th.getClientRects().length > 0).length,
       cells: [...new Set([...document.querySelectorAll('#sftpLocalTbody-t1 tr.sftp-entry')].map((r) => r.children.length))],
     }));
-    check('A1-31 the local table has only the columns its rows fill (with Columns on)', [local.head, local.shownHead, local.cells], [3, 3, [3]]);
+    check('A1-31 the local table has only the columns its rows fill', [local.head, local.shownHead, local.cells], [4, 4, [4]]);
     check('no page errors', app.errors, []);
   });
 
@@ -3549,9 +3549,8 @@ async function scenarioExistsRules(browser, server) {
   }
 }
 
-/// Item 8 (final review): EVERY preference the file browser saves - the
-/// permissions and owner columns, the file times, the local side and the
-/// comparison - is put back on screen, with the backend's message, when
+/// Item 8 (final review): EVERY switch of the file browser that is saved - the
+/// file times, the local side and the comparison - is put back on screen, with the backend's message, when
 /// settings_set refuses it. Before, only the message was shown (or nothing),
 /// and the screen disagreed with what the next launch would restore.
 async function scenarioEverySettingReverts(browser, server) {
@@ -3565,19 +3564,18 @@ async function scenarioEverySettingReverts(browser, server) {
       window.__replies.settings_set = (a) => { throw `Could not save ${a.key}: the settings store is read-only.`; };
     });
     const looks = async () => {
-      const [columns, keepTimes, local, compare] = await page.evaluate(() => {
+      const [keepTimes, local, compare] = await page.evaluate(() => {
         const t = state.sessions.get('t1');
-        return [[!!t.showOwnerCols, document.getElementById('sftpPanel-t1').classList.contains('show-owner-cols')], !!t.sftpPreserveTs,
-          [!!t.dualPane, !document.getElementById('sftpLocalPane-t1').hidden], sftpCmpModeOf('t1')];
+        return [!!t.sftpPreserveTs, [!!t.dualPane, !document.getElementById('sftpLocalPane-t1').hidden], sftpCmpModeOf('t1')];
       });
-      const offers = (await moreItems(page)).slice(3, 5);
+      const offers = (await moreItems(page))[3];
       await page.keyboard.press('Escape');
       return {
-        columns: [...columns, offers[1]], keepTimes: [keepTimes, offers[0]],
+        keepTimes: [keepTimes, offers],
         local: [...local, await pressed(page, 'local')], compare: [compare, await pressed(page, 'compare')],
       };
     };
-    const saved = () => page.evaluate(() => ['sftpShowOwnerCols', 'sftpPreserveTs', 'sftpDualPane', 'sftpCmpMode', 'sftpConflictUpload']
+    const saved = () => page.evaluate(() => ['sftpPreserveTs', 'sftpDualPane', 'sftpCmpMode', 'sftpConflictUpload']
       .map((k) => state.settings[k] === undefined ? null : state.settings[k]));
     const savedBefore = await saved();
     // Each refusal is checked as it happens: toasts expire.
@@ -3586,16 +3584,12 @@ async function scenarioEverySettingReverts(browser, server) {
       if (!(await toasts(page)).includes(`Could not save ${key}: the settings store is read-only.`)) unsaid.push(key);
     };
     const before = await looks();
-    check('(set-up) the columns on, the file times off, one pane, no comparison', before, {
-      columns: [true, true, MORE[4]], keepTimes: [false, MORE[3]], local: [false, false, false], compare: [null, false] });
+    check('(set-up) the file times off, one pane, no comparison', before, {
+      keepTimes: [false, MORE[3]], local: [false, false, false], compare: [null, false] });
 
-    await chooseMore(page, MORE[4]);
-    await settle(page, 150);
-    check('item 8 columns that could not be saved are put back', (await looks()).columns, before.columns);
-    await said('sftpShowOwnerCols');
     await chooseMore(page, MORE[3]);
     await settle(page, 150);
-    check('item 8 so is Keep file times', (await looks()).keepTimes, before.keepTimes);
+    check('item 8 Keep file times that could not be saved is put back', (await looks()).keepTimes, before.keepTimes);
     await said('sftpPreserveTs');
     await page.click('#sftpPanel-t1 .sftp-tb-local');
     await settle(page, 200);
@@ -5307,7 +5301,7 @@ async function scenarioEmptyFolder(browser, server) {
       check(`a filter that matches nothing says so, ${P.side}`, [await P.names(page), await emptyText(page, P.side)], [[], 'No name contains "zz".']);
       check('and so does its bar', await filterOf(page, P), ['zz', false, count]);
     }
-    await page.setViewportSize({ width: 880, height: 560 });
+    await resize(page, 880, 560); // the columns go with the picture of the new size
     const textFits = () => page.evaluate((s) => {
       const span = document.querySelector(s);
       return [span.scrollWidth <= span.clientWidth, span.closest('.sftp-tablewrap').scrollWidth];
@@ -5600,7 +5594,7 @@ const PANES = ['local', 'remote'].map((side) => {
     folderMenu: local ? ['Parent directory', 'Copy current path', 'New folder...', 'Filter...', 'Refresh']
       : ['Parent directory', 'Copy current path', 'Upload...', 'New folder...', 'New file...', 'Filter...', 'Refresh'],
     label: local ? 'Local files' : 'Remote files',
-    columns: local ? 3 : 5,
+    columns: local ? 4 : 5,
   };
 });
 const [LOCAL, REMOTE] = PANES;
@@ -6250,7 +6244,7 @@ async function scenarioListSort(browser, server, P) {
   await withFiles(browser, server, spec, 'sorting', async (app) => {
     const { page } = app;
     await openList(page, P);
-    const heads = () => page.evaluate((s) => Object.fromEntries([...document.querySelectorAll(s + ' th')].slice(0, 3).map((th) => [th.dataset.sort, [
+    const heads = () => page.evaluate((s) => Object.fromEntries(['name', 'size', 'modified'].map((key) => [key, document.querySelector(`${s} th[data-sort="${key}"]`)]).map(([key, th]) => [key, [
       th.getAttribute('aria-sort'), getComputedStyle(th, '::after').content.replace(/[" ]/g, '')]])), P.list);
     const ASC = ['ascending', '\u2191'], DESC = ['descending', '\u2193'], NONE = [null, 'none'];
     check('names in natural order, without regard to case, folders first', await listRows(page, P),
@@ -7962,14 +7956,10 @@ async function scenarioRemoteSort(browser, server) {
     check('by owner: the user, then the group', await by('owner'), ['..', 'lnk', 'd9', 'd10', 'c.txt', 'a.txt', 'b.txt']);
     check('and reversed', await by('owner'), ['..', 'b.txt', 'a.txt', 'c.txt', 'd10', 'd9', 'lnk']);
     check('by size, the folders by name: theirs is not shown', await by('size'), ['..', 'c.txt', 'b.txt', 'a.txt', 'lnk', 'd10', 'd9']);
-    check('the hidden columns are there to sort by when they come back', await page.evaluate((s) => {
-      const heads = () => [...document.querySelectorAll(s + ' th')].filter((th) => th.getClientRects().length).map((th) => th.dataset.sort);
-      const all = heads();
-      sftpToggleOwnerCols('t1');
-      const some = heads();
-      sftpToggleOwnerCols('t1');
-      return [all, some, heads().length];
-    }, REMOTE.list), [['name', 'size', 'modified', 'permissions', 'owner'], ['name', 'size', 'modified'], 5]);
+    const heads = [await keysOf(page, 'remote')];
+    for (let i = 0; i < 2; i++) { await onTitleMenu(page, 'remote', 'size', 'Owner'); heads.push(await keysOf(page, 'remote')); }
+    check('a hidden column is there to sort by when it comes back', [heads, await by('owner')],
+      [[['name', 'size', 'modified', 'permissions', 'owner'], ['name', 'size', 'modified', 'permissions'], ['name', 'size', 'modified', 'permissions', 'owner']], ['..', 'b.txt', 'a.txt', 'c.txt', 'd10', 'd9', 'lnk']]);
     check('no page errors', app.errors, []);
   });
 
@@ -9365,12 +9355,11 @@ async function scenarioWholeRows(browser, server) {
     const { page } = app;
     await resize(page, 1100, 720);
     await connect(page);
-    // Permissions and Owner off: what is hidden takes no room.
-    await page.evaluate(() => sftpToggleOwnerCols(state.activeTabId));
+    // In the lowest window here the scroll bar that Name needs takes a row of Split.
     const single = {};
     for (const jobs of [false, true]) {
       if (jobs) await emitJobs(page, LAYOUT_JOBS);
-      for (const [w, h, files, split, name] of [[704, 448, [10, 4], [4, 2], 85], [880, 560, [14, 8], [6, 2], 175], [1100, 720, [20, 14], [10, 4], 185], [1600, 1000, [32, 26], [16, 9], 400]]) {
+      for (const [w, h, files, split, name] of [[704, 448, [10, 4], [4, 1], 130], [880, 560, [14, 8], [6, 2], 175], [1100, 720, [20, 14], [10, 4], 185], [1600, 1000, [32, 26], [16, 9], 400]]) {
         await resize(page, w, h);
         for (const [mode, least] of [['sftp', files[+jobs]], ['split', split[+jobs]]]) {
           await page.evaluate((m) => setSessionMode(m), mode);
@@ -9379,7 +9368,8 @@ async function scenarioWholeRows(browser, server) {
           const at = `${mode === 'sftp' ? 'Files' : 'Split'} at ${w}x${h}${jobs ? ' with transfers' : ''}`;
           yes(`${at}: ${least} whole rows or more, as many on both sides`, l.whole >= least && r.whole === l.whole, JSON.stringify([l.whole, r.whole]));
           check('each 23 px high', [l.heights, r.heights], [[23], [23]]);
-          yes(`Name is ${name} px wide or more, beside a scroll bar, and nothing scrolls sideways`, l.bar > 5 && r.bar > 5 && l.name >= name && r.name >= name && l.sideways === 0 && r.sideways === 0, JSON.stringify([l, r]));
+          yes(`Name is ${name} px wide or more, beside a scroll bar, and nothing scrolls sideways${w < 880 ? ', but in this window for Name' : ''}`,
+            [l, r].every((side) => side.bar > 5 && side.name >= name && (side.sideways === 0 || (w < 880 && side.name === 130))), JSON.stringify([l, r]));
           single[w + mode + jobs] = l.first;
         }
       }
@@ -9392,7 +9382,7 @@ async function scenarioWholeRows(browser, server) {
       const [l, r] = await listsOf(page);
       return [l.first, r.first, await page.evaluate(() => [...document.getElementById('sftpBody').children].filter((n) => n.getClientRects().length).map((n) => n.className.split(' ')[0]))];
     }, [single['1600sftptrue'], single['1600sftptrue'], ['sftp-panel', 'sftp-queuepanel']]);
-  });
+  }, { settings: { sftpShowOwnerCols: '0' } }); // what is hidden takes no room
 }
 
 /// The two lists start at one height, whatever is in the heads of the panes.
@@ -10038,15 +10028,15 @@ async function scenarioCells(browser, server) {
       const wrap = document.querySelector(`#sftpPanel-${state.activeTabId} .sftp-${s} .sftp-tablewrap`);
       return [...wrap.querySelectorAll('tr')].map((tr) => [...tr.cells].filter((c) => c.getClientRects().length).map((c) => [c.textContent, c.scrollWidth > c.clientWidth]));
     }, side);
-    for (const [w, h, columns] of [[1100, 720, ['Name', 'Size', 'Modified', 'Permissions']], [1600, 1000, ['Name', 'Size', 'Modified', 'Permissions', 'Owner']]]) {
+    for (const [w, h, columns] of [[1100, 720, ['Name', 'Size', 'Modified', 'Permissions']], [1600, 1000, ['Name', 'Size', 'Type', 'Modified', 'Permissions', 'Owner']]]) {
       await resize(page, w, h);
       const [local, remote] = [await cells('local'), await cells('remote')];
-      check(`${w}x${h}: the columns there is room for`, [local[0].map((c) => c[0]), remote[0].map((c) => c[0])], [['Name', 'Size', 'Modified'], columns]);
+      check(`${w}x${h}: the columns there is room for`, [local[0].map((c) => c[0]), remote[0].map((c) => c[0])], [['Name', 'Size', 'Type', 'Modified'], columns]);
       for (const [side, all] of [['local', local], ['remote', remote]]) {
         const row = (name) => all.find((r) => r[0][0] === name);
         check(`the ${side} sizes are whole; a folder has none before it is counted, a link has none`, [...Object.keys(sizes), 'docs', 'current'].map((n) => row(n)[1]),
           [...['1000.5 KB', '1023.9 MB', '511.99 GB', '1238.40 GB', '811 B', '', ''].map((t) => [t, false])]);
-        check('so is every other cell but Name and Owner', all.flatMap((r) => r.slice(1, 4)).filter((c) => c[1]), []);
+        check('so is every other cell but Name and Owner', all.flatMap((r) => r.slice(1, 5)).filter((c) => c[1]), []);
       }
     }
     // The date is that of this computer, in the order that sorts.
@@ -10056,9 +10046,9 @@ async function scenarioCells(browser, server) {
     }, entries.find((e) => e.name === 'e.txt').modifiedMs);
     for (const side of ['local', 'remote']) {
       const all = await cells(side);
-      check(`the ${side} date is short, and - when it is not known`, ['e.txt', 'unknown'].map((n) => all.find((r) => r[0][0] === n)[2][0]), [`${date[0]}-${date[1]}-${date[2]} ${date[3]}:${date[4]}`, '-']);
+      check(`the ${side} date is short, and - when it is not known`, ['e.txt', 'unknown'].map((n) => all.find((r) => r[0][0] === n)[3][0]), [`${date[0]}-${date[1]}-${date[2]} ${date[3]}:${date[4]}`, '-']);
     }
-    check('its tooltip has the seconds', await page.evaluate((s) => /:06\b/.test(document.querySelector(`#sftpPanel-${s} .sftp-remote tr[data-name="e.txt"]`).cells[2].title), id), true);
+    check('its tooltip has the seconds', await page.evaluate((s) => /:06\b/.test(document.querySelector(`#sftpPanel-${s} .sftp-remote tr[data-name="e.txt"]`).cells[3].title), id), true);
     const drawnAt = await page.evaluate((t) => ['local', 'remote'].map((side) => {
       const wrap = document.querySelector(`#sftpPanel-${t} .sftp-${side} .sftp-tablewrap`);
       const r1 = (x) => Math.round(x * 10) / 10;
@@ -10084,7 +10074,7 @@ async function scenarioCells(browser, server) {
     check('the texts of a row stand on one line, in every row the same, so do the icons, and the sizes end at one place', drawnAt, [one, one]);
     check('the owner has a tooltip, for it can be cut', await page.evaluate((t) => { const c = document.querySelector(`#sftpPanel-${t} .sftp-remote tr[data-name="e.txt"] .sftp-ownercell`); return [c.getClientRects().length > 0, c.textContent, c.title]; }, id), [true, '100000:100000', '100000:100000']);
     for (const side of ['local', 'remote']) {
-      for (const key of side === 'local' ? ['name', 'size', 'modified'] : ['name', 'size', 'modified', 'permissions', 'owner']) {
+      for (const key of side === 'local' ? LOCAL_FIT : REMOTE_ALL) {
         const title = `#sftpPanel-${id} .sftp-${side} th[data-sort="${key}"]`;
         const arrows = [];
         for (let i = 0; i < 2; i++) {
@@ -10101,8 +10091,11 @@ async function scenarioCells(browser, server) {
     await connect(page);
     const titles = () => page.evaluate(() => [...document.querySelectorAll(`#sftpPanel-${state.activeTabId} .sftp-remote th`)].filter((t) => t.getClientRects().length).map((t) => t.textContent));
     check('they stay off in the widest window', await titles(), ['Name', 'Size', 'Modified']);
-    yes('More offers to show them', await (async () => { await page.click(tool('more')); return clickMenuItem(page, 'Show permissions and owner where the pane is wide enough'); })());
-    await soon('and shows them', titles, ['Name', 'Size', 'Modified', 'Permissions', 'Owner']);
+    for (const name of ['Permissions', 'Owner']) {
+      yes('(set-up) More has the columns', await (async () => { await page.click(tool('more')); return clickMenuItem(page, 'Columns... of the remote list'); })());
+      await clickMenuItem(page, name);
+    }
+    await soon('a tick shows each of them', titles, ['Name', 'Size', 'Modified', 'Permissions', 'Owner']);
   }, { settings: { sftpShowOwnerCols: '0' } });
 }
 
@@ -14999,6 +14992,7 @@ async function scenarioLayoutTabs(browser, server) {
     await page.click(chip(web) + ' .term-tab-name');
     await bordersAre(page, 'the other tab has the same borders at once', at);
     check('its lists keep their order', await ordersOf(page), BY_NAME);
+    await dragColumn(page, 'remote', 'size', 12); // this saves the layout, and not the order of this tab
     await page.focus(SIDES);
     yes('and its splitter says where it is', Math.abs(Number(await page.getAttribute(SIDES, 'aria-valuenow')) - at.local / (await page.evaluate(() => [...document.querySelectorAll('.sftp-panes')].find((n) => n.getClientRects().length).getBoundingClientRect().width)) * 100) <= 1);
     await connect(page);
@@ -15006,6 +15000,689 @@ async function scenarioLayoutTabs(browser, server) {
     await page.click(chip(db) + ' .term-tab-name');
     check('(set-up) so has the tab it was chosen in', await ordersOf(page), [['name', 'ascending'], ['modified', 'ascending']]);
   });
+}
+
+// ─── the columns ────────────────────────────────────────────────────────────
+
+/// The columns of a list in the active tab as they are drawn, in order: [key, px].
+const columnsOf = (page, side) => page.evaluate((s) => {
+  const wrap = [...document.querySelectorAll(`.sftp-${s} .sftp-tablewrap`)].find((n) => n.getClientRects().length);
+  return [...wrap.querySelectorAll('th')].map((th) => [th.dataset.sort, Math.round(th.getBoundingClientRect().width)]);
+}, side);
+const keysOf = async (page, side) => (await columnsOf(page, side)).map(([key]) => key);
+const widthsOf = async (page, side) => Object.fromEntries(await columnsOf(page, side));
+/// How far a list goes past its right end, how far it is scrolled, and what is blank there.
+const sidewaysOf = (page, side) => page.evaluate((s) => {
+  const wrap = [...document.querySelectorAll(`.sftp-${s} .sftp-tablewrap`)].find((n) => n.getClientRects().length);
+  const taken = [...wrap.querySelectorAll('th')].reduce((sum, th) => sum + th.getBoundingClientRect().width, 0);
+  return { over: wrap.scrollWidth - wrap.clientWidth, at: Math.round(wrap.scrollLeft), blank: Math.max(0, Math.round(wrap.clientWidth - taken)) };
+}, side);
+const titleOf = (side, key) => `.sftp-${side} th[data-sort="${key}"]:visible`;
+/// The right border of a title.
+const borderOf = async (page, side, key) => {
+  const box = await page.locator(titleOf(side, key)).boundingBox();
+  return { x: box.x + box.width, y: box.y + box.height / 2 };
+};
+/// Drag it by `dx` px, in steps; `each` runs after every one, with how far the mouse is.
+const dragColumn = async (page, side, key, dx, each) => {
+  const at = await borderOf(page, side, key);
+  await page.mouse.move(at.x, at.y);
+  await page.mouse.down();
+  for (let i = 1; i <= 8; i++) {
+    await page.mouse.move(at.x + dx * i / 8, at.y);
+    if (each) await each(dx * i / 8, at);
+  }
+  await page.mouse.up();
+  await drawn(page);
+};
+/// Press on it twice, with `shake` px of movement in the first press.
+const doublePress = async (page, side, key, shake = 0) => {
+  const at = await borderOf(page, side, key);
+  await page.mouse.move(at.x, at.y);
+  await page.mouse.down();
+  if (shake) await page.mouse.move(at.x + shake, at.y);
+  await page.mouse.up();
+  await page.mouse.down();
+  await page.mouse.up();
+  await drawn(page);
+};
+/// The menu that is open: its name and its items, "[x] " before one that is ticked, "[ ] "
+/// before one that is not, " (off)" after one that cannot be chosen.
+const openMenuOf = (page) => page.evaluate(() => {
+  const menu = document.getElementById('keyConnectMenu');
+  return menu && [menu.getAttribute('aria-label'), ...[...menu.querySelectorAll('.ctx-item')].map((b) => {
+    const tick = { true: '[x] ', false: '[ ] ' }[b.getAttribute('aria-checked')] || '';
+    if ((b.getAttribute('role') === 'menuitemcheckbox') !== !!tick) return `${b.textContent}: role ${b.getAttribute('role')}`;
+    return tick + b.textContent + (b.disabled ? ' (off)' : '');
+  })];
+});
+/// Open the menu of a title and choose an item of it.
+const onTitleMenu = async (page, side, key, item) => {
+  await page.click(titleOf(side, key), { button: 'right' });
+  yes(`(set-up) the menu of ${key} has ${item}`, await clickMenuItem(page, item));
+  await drawn(page);
+};
+const LOCAL_FIT = ['name', 'size', 'type', 'modified'];
+const REMOTE_ALL = ['name', 'size', 'type', 'modified', 'permissions', 'owner'];
+const WITHOUT = (keys, ...out) => keys.filter((k) => !out.includes(k));
+
+/// The mouse on the border of a title.
+async function scenarioColumnBorder(browser, server) {
+  await withSessions(browser, server, 'the border of a title', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page);
+    for (const side of ['local', 'remote']) {
+      const row = `.sftp-${side} tr[data-name="file-03.txt"]:visible`;
+      await page.click(row);
+      await keptLayout(page).catch(() => {});
+      const writes = await layoutWrites(app);
+      const look = async () => [await columnsOf(page, side), await ordersOf(page), await tabField(page, side === 'local' ? 'localSelected' : 'sftpSelected', await page.evaluate(() => state.activeTabId))];
+      const before = await look();
+      for (const shake of [0, 1, 2]) {
+        const at = await borderOf(page, side, 'size');
+        await page.mouse.move(at.x, at.y);
+        await page.mouse.down();
+        if (shake) await page.mouse.move(at.x + shake, at.y);
+        await page.mouse.up();
+        await afterScheduledTimers(page, LAYOUT_WAIT_MS); // no double-click with the next one
+      }
+      check(`${side}: a click on a border, also with a hand that shakes, sorts, selects and changes nothing`, [await look(), await layoutWrites(app)], [before, writes]);
+      const tips = [];
+      for (const dx of [-20, -3, 0, 3, 20]) {
+        const at = await borderOf(page, side, 'size');
+        await page.mouse.move(at.x + dx, at.y);
+        tips.push(await page.evaluate(([x, y]) => { const n = document.elementFromPoint(x, y); return [getComputedStyle(n).cursor, n.closest('tr').title]; }, [at.x + dx, at.y]));
+      }
+      const [SORT, BORDER] = [['pointer', 'Click to sort, right-click to choose and move columns'], ['col-resize', 'Drag to change the width, double-click to fit the content']];
+      check(`${side}: near the border the mouse says that it can be dragged, on the title what a click does`, tips, [SORT, BORDER, BORDER, BORDER, SORT]);
+
+      await page.evaluate((s) => { for (const tr of document.querySelectorAll(`.sftp-${s} tbody tr`)) tr._mine = true; }, side);
+      const was = await widthsOf(page, side);
+      const off = [];
+      await dragColumn(page, side, 'size', 40, async (dx, at) => { if (dx >= 3) off.push(Math.abs((await borderOf(page, side, 'size')).x - at.x - dx)); });
+      check(`${side}: a drag makes this column wider and leaves the others as they are`, await widthsOf(page, side), { ...was, size: was.size + 40 });
+      yes('its border is where the mouse is', off.length > 5 && off.every((d) => d <= 1), JSON.stringify(off));
+      check('no row was drawn again for it, and the list is not sorted by the title', [await page.evaluate((s) => [...document.querySelectorAll(`.sftp-${s} tbody tr`)].filter((n) => n.getClientRects().length).every((tr) => tr._mine), side), (await look())[1]], [true, before[1]]);
+      check('what has no room now scrolls sideways', (await sidewaysOf(page, side)).over, 40);
+      await page.evaluate((s) => document.querySelector(`.sftp-${s} th[data-sort="modified"]`).click(), side);
+      check('a click that is not of the mouse still sorts after it', (await ordersOf(page))[side === 'local' ? 0 : 1], ['modified', 'ascending']);
+      await page.click(titleOf(side, 'name'));
+
+      await dragColumn(page, side, 'size', -300);
+      check(`${side}: a column stays 40 px wide or more`, (await widthsOf(page, side)).size, 40);
+      await dragColumn(page, side, 'name', -500);
+      check('and Name 130 px', (await widthsOf(page, side)).name, 130);
+      const { blank } = await sidewaysOf(page, side);
+      yes('(set-up) now there is blank room at the right', blank > 60, String(blank));
+      const box = await page.locator(listOf(side)).boundingBox();
+      const end = box.x + box.width - 40;
+      const y = (await page.locator(`.sftp-${side} tr[data-name="file-07.txt"]:visible`).boundingBox()).y + 10;
+      check('the bar of the titles goes on across it', await page.evaluate(([x, h]) => { const n = document.elementFromPoint(x, h); return [n.closest('thead') !== null, getComputedStyle(n.closest('tr'), '::after').backgroundColor === getComputedStyle(document.querySelector('.sftp-table th')).backgroundColor]; }, [end, box.y + 8]), [true, true]);
+      await page.mouse.click(end, y);
+      check('and a click there is one on the row', (await look())[2], ['file-07.txt']);
+      await page.mouse.click(end, box.y + 8);
+      check('one in the bar of the titles leaves the selection and the order', [(await look())[2], (await look())[1]], [['file-07.txt'], (await ordersOf(page))]);
+    }
+  });
+
+  await withSessions(browser, server, 'a drag, and what comes meanwhile', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page);
+    await page.click(titleOf('local', 'modified'), { button: 'right' });
+    const { x, y } = await borderOf(page, 'local', 'size');
+    await page.mouse.move(x, y);
+    const menu = [(await openMenuOf(page)) !== null];
+    await page.mouse.down();
+    menu.push((await openMenuOf(page)) !== null);
+    check('a press on a border closes the menu of the titles', menu, [true, false]);
+    await page.mouse.move(x + 20, y);
+    const { width, rest } = await page.evaluate(() => JSON.parse(JSON.stringify(sftpLayout.columns.local)));
+    await press(page, 'Control+Shift+Digit1');
+    check('(set-up) Shell is there, and the button is still down', [await page.evaluate(() => state.sessions.get(state.activeTabId).mode), width.size], ['ssh', 110]);
+    for (const dx of [40, 60]) await page.mouse.move(x + dx, y);
+    await page.mouse.up();
+    check('a list that is not on the screen any more keeps its widths', await page.evaluate(() => { const c = sftpLayout.columns.local; return [c.width, c.rest]; }), [width, rest]);
+  });
+
+  await withSessions(browser, server, 'a finger on a border', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page);
+    // A drag with a finger, after which no mousedown comes.
+    await page.evaluate(({ x, y }) => {
+      const say = (type, dx) => document.elementFromPoint(x, y).dispatchEvent(new PointerEvent(type, { pointerId: 1, button: 0, clientX: x + dx, clientY: y, bubbles: true, cancelable: true }));
+      for (const [type, dx] of [['pointerdown', 0], ['pointermove', 10], ['pointerup', 10]]) say(type, dx);
+    }, await borderOf(page, 'local', 'size'));
+    check('(set-up) it changes the width', (await widthsOf(page, 'local')).size, 100);
+    await page.click(titleOf('local', 'modified'));
+    check('the next click on a title gives the list the focus, as ever', [await focusOf(page), (await ordersOf(page))[0]], ['local list', ['modified', 'ascending']]);
+    // Touches as the browser itself gets them: it can take a drag for a pan of the list.
+    const cdp = await page.context().newCDPSession(page);
+    const finger = async ({ x, y }, dx, dy) => {
+      const touch = (type, ...touchPoints) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints });
+      await touch('touchStart', { x, y });
+      for (let i = 1; i <= 8; i++) await touch('touchMove', { x: x + dx * i / 8, y: y + dy * i / 8 });
+      await touch('touchEnd');
+    };
+    const { x, y } = await page.locator('.sftp-local tr[data-name="file-05.txt"]:visible').boundingBox();
+    await finger(await borderOf(page, 'local', 'size'), 60, 0);
+    await finger({ x: x + 60, y }, 0, -80);
+    await soon('a finger drags a border all the way, and pans the list from the rows', async () => [(await widthsOf(page, 'local')).size, await page.locator(listOf('local')).evaluate((n) => n.scrollTop > 40)], [160, true]);
+  });
+
+  await withSessions(browser, server, 'the widest window', async (app) => {
+    const { page } = app;
+    await resize(page, 3840, 1200);
+    await connect(page);
+    await page.click(tool('local'));
+    await drawn(page);
+    const was = await widthsOf(page, 'remote');
+    yes('(set-up) Name is very wide there', was.name > 3000, JSON.stringify(was));
+    await dragColumn(page, 'remote', 'size', 10);
+    check('a drag leaves it as it is there too', await widthsOf(page, 'remote'), { ...was, size: 100 });
+  });
+
+  // A list as wide as half a pixel more than its clientWidth says, and as high as its rows.
+  const nine = { remote: SCREEN_SPEC.remote, local: { ...SCREEN_SPEC.local, '/home/me': MANY(9) } };
+  await withSessions(browser, server, 'rows that just fit', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page);
+    const box = () => page.evaluate(() => {
+      const wrap = [...document.querySelectorAll('.sftp-local .sftp-tablewrap')].find((n) => n.getClientRects().length);
+      return { part: wrap.getBoundingClientRect().width % 1, spare: wrap.clientHeight - wrap.firstChild.offsetHeight, bars: [wrap.offsetWidth - wrap.clientWidth, wrap.offsetHeight - wrap.clientHeight] };
+    });
+    for (let i = 0; i < 2; i++) await resize(page, 1100, page.viewportSize().height - (await box()).spare + 5); // the log gives way too
+    check('(set-up) the width has a part of a pixel, and a scroll bar would cover the last row', [Math.round((await box()).part * 100), (await box()).spare], [98, 5]);
+    /// The scroll bars of the list and the width of its table, picture after picture.
+    const still = async () => new Set(await page.evaluate(async () => {
+      const wrap = [...document.querySelectorAll('.sftp-local .sftp-tablewrap')].find((n) => n.getClientRects().length);
+      const seen = [];
+      for (let i = 0; i < 12; i++) {
+        await new Promise((r) => requestAnimationFrame(r));
+        seen.push([wrap.offsetWidth - wrap.clientWidth, wrap.offsetHeight - wrap.clientHeight, wrap.firstChild.style.minWidth].join(' '));
+      }
+      return seen;
+    }));
+    const bars = [];
+    for (const dx of [-20, 20]) {
+      await dragColumn(page, 'local', 'size', dx, async () => { await drawn(page); bars.push(...(await box()).bars); });
+      check('after a drag there is no scroll bar, and the list is still', [(await box()).bars, (await still()).size], [[0, 0], 1]);
+    }
+    check('nor was there one in the drag, for all of it fits', [...new Set(bars)], [0]);
+  }, { spec: nine, settings: { sftpLayout: '{"size":{"local":51.9}}' } });
+
+  await withSessions(browser, server, 'a list that is scrolled sideways', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page);
+    await dragColumn(page, 'remote', 'name', 200);
+    const toEnd = () => page.evaluate(() => { const w = [...document.querySelectorAll('.sftp-remote .sftp-tablewrap')].find((n) => n.getClientRects().length); w.scrollLeft = 9999; });
+    await toEnd();
+    await drawn(page);
+    const off = [];
+    await dragColumn(page, 'remote', 'modified', -48, async (dx, at) => { if (dx <= -3) off.push(Math.abs((await borderOf(page, 'remote', 'modified')).x - at.x - dx)); });
+    yes('at its right end too the border goes with the mouse', off.length > 5 && off.every((d) => d <= 1), JSON.stringify(off));
+    check('and after it nothing is left there', [(await sidewaysOf(page, 'remote')).over, (await sidewaysOf(page, 'remote')).blank], [152, 0]);
+    await toEnd();
+    await page.focus(listOf('remote'));
+    await press(page, 'ArrowDown', 'ArrowDown');
+    yes('(set-up) the arrow keys leave it there', (await sidewaysOf(page, 'remote')).at > 100);
+    await page.keyboard.type('file-2');
+    check('typing to a name shows the names', (await sidewaysOf(page, 'remote')).at, 0);
+    await toEnd();
+    await page.dblclick(inRow('remote', 'docs'));
+    await soon('another folder begins at the left', async () => [(await placeOf(page))[3][1], (await sidewaysOf(page, 'remote')).at], ['in-docs.txt', 0]);
+  });
+}
+
+/// A double-click on a border: as wide as the content.
+async function scenarioColumnFit(browser, server) {
+  /// Whether a text of the column is cut, and whether one is when it is 10 px narrower: 8 px
+  /// are the padding after a text, which counts as room for it here. After a title it is 20,
+  /// the place of the arrow of the order.
+  const cuts = (page, side, key) => page.evaluate(([s, k]) => {
+    const wrap = [...document.querySelectorAll(`.sftp-${s} .sftp-tablewrap`)].find((n) => n.getClientRects().length);
+    const th = wrap.querySelector(`th[data-sort="${k}"]`);
+    const title = document.createRange();
+    title.selectNodeContents(th);
+    const cut = () => title.getBoundingClientRect().width > th.clientWidth - 28 || [...wrap.querySelectorAll('tbody tr[role="row"]')].map((tr) => tr.cells[th.cellIndex])
+      .some((c) => { const n = c.querySelector('.sftp-name') || c; return n.scrollWidth > n.clientWidth; });
+    const px = parseFloat(th.style.width);
+    const now = cut();
+    th.style.width = px - 10 + 'px';
+    const less = cut();
+    th.style.width = px + 'px';
+    return [now, less];
+  }, [side, key]);
+  await withSessions(browser, server, 'to the content', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page);
+    for (const [side, key, shake] of [['remote', 'size', 1], ['remote', 'permissions', 2], ['remote', 'name', 0], ['local', 'type', 0], ['local', 'modified', 1]]) {
+      const was = await widthsOf(page, side);
+      await doublePress(page, side, key, shake);
+      const now = await widthsOf(page, side);
+      check(`${side} ${key}: all of it can be read, and it is no wider than that`, await cuts(page, side, key), [false, true]);
+      check('the other columns are as they were', { ...now, [key]: 0 }, { ...was, [key]: 0 });
+    }
+    await onTitleMenu(page, 'local', 'size', 'Fit Size to its content');
+    check('the menu of the title does the same', await cuts(page, 'local', 'size'), [false, true]);
+  });
+  await withSessions(browser, server, 'without a file', async (app) => {
+    const { page } = app;
+    await resize(page, 1600, 1000);
+    await connect(page);
+    await typeRemote(page, '/empty');
+    await soon('(set-up) a folder without a file', () => page.textContent('.sftp-remote .sftp-emptyrow:visible'), 'This folder is empty.');
+    await page.click(listOf('local'));
+    await press(page, 'Control+f');
+    await page.keyboard.type('zz');
+    for (const [side, what] of [['remote', 'an empty folder'], ['local', 'a filter that nothing passes']]) {
+      await doublePress(page, side, 'name');
+      check(`${what}: the text that says so is no name, so Name is as narrow as it can be`, [(await widthsOf(page, side)).name, (await sidewaysOf(page, side)).over], [130, 0]);
+    }
+  }, { spec: { remote: { ...SCREEN_SPEC.remote, '/empty': [] }, local: SCREEN_SPEC.local } });
+
+  await withSessions(browser, server, 'the arrow of the order', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page);
+    /// How many points of a title are blue: its arrow is.
+    const blue = async (side, key) => {
+      const png = (await page.locator(titleOf(side, key)).screenshot()).toString('base64');
+      return page.evaluate(async (b) => {
+        const img = await createImageBitmap(new Blob([Uint8Array.from(atob(b), (c) => c.charCodeAt(0))]));
+        const g = new OffscreenCanvas(img.width, img.height).getContext('2d');
+        g.drawImage(img, 0, 0);
+        const px = g.getImageData(0, 0, img.width, img.height).data;
+        let n = 0;
+        for (let i = 0; i < px.length; i += 4) if (px[i + 2] - px[i] > 80) n++;
+        return n;
+      }, png);
+    };
+    await doublePress(page, 'remote', 'permissions');
+    await dragColumn(page, 'remote', 'modified', -300);
+    await dragColumn(page, 'remote', 'size', -300);
+    for (const key of ['permissions', 'modified', 'size']) {
+      const seen = [await blue('remote', key) > 0];
+      for (let i = 0; i < 2; i++) { await page.click(titleOf('remote', key), { position: { x: 12, y: 10 } }); await page.mouse.move(5, 5); seen.push(await blue('remote', key) > 5); }
+      check(`${key}, ${(await widthsOf(page, 'remote'))[key]} px wide: both arrows are in view`, seen, [false, true, true]);
+    }
+  });
+
+  const many = Array.from({ length: 20000 }, (_, i) => `file-${i}${i === 15000 ? '-' + 'x'.repeat(60) : ''}.txt`);
+  await withSessions(browser, server, 'in a folder of 20,000 files', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page);
+    await typeRemote(page, '/many');
+    await soon('(set-up) they are listed', () => page.textContent('.sftp-remote .sftp-status-text:visible'), '20000 files. Total size: 195.3 KB');
+    const top = (y) => page.evaluate((v) => { const w = [...document.querySelectorAll('.sftp-remote .sftp-tablewrap')].find((n) => n.getClientRects().length); if (v) w.scrollTop = v; return Math.round(w.scrollTop); }, y);
+    await top(15000 * 23 - 100);
+    await drawn(page);
+    const at = await top();
+    await doublePress(page, 'remote', 'name');
+    check('it fits the rows that are drawn, and the list stays where it is', [await cuts(page, 'remote', 'name'), (await widthsOf(page, 'remote')).name > 400, await top()], [[false, true], true, at]);
+  }, { spec: { remote: { ...SCREEN_SPEC.remote, '/many': many }, local: SCREEN_SPEC.local } });
+}
+
+/// The menu of the titles.
+async function scenarioColumnMenu(browser, server) {
+  await withSessions(browser, server, 'the menu of the titles', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page);
+    await page.click(titleOf('local', 'size'), { button: 'right' });
+    check('it has a tick for each column that is shown, and what can be done with this one', await openMenuOf(page),
+      ['Columns: Local files', '[x] Name (off)', '[x] Size', '[x] Type', '[x] Modified', 'Move Size left (off)', 'Move Size right', 'Fit Size to its content', 'Default columns (off)']);
+    yes('whole in the window', await menuInWindow(page));
+    await press(page, 'Escape');
+    check('a right-click sorts nothing', await ordersOf(page), BY_NAME);
+    const START = ['name', 'size', 'modified', 'permissions'];
+    check('(set-up) the remote columns at first', await keysOf(page, 'remote'), START);
+    await onTitleMenu(page, 'remote', 'size', 'Modified');
+    check('without its tick a column is gone, and no other one comes for it', await keysOf(page, 'remote'), WITHOUT(START, 'modified'));
+    check('its cells too', await page.evaluate((s) => [...new Set([...document.querySelectorAll(s)].map((tr) => tr.cells.length))], '.sftp-remote tbody tr[role="row"]'), [3]);
+    for (const w of [1150, 1100]) await resize(page, w, 720);
+    check('the local side is as it was', await keysOf(page, 'local'), LOCAL_FIT);
+    await onTitleMenu(page, 'remote', 'size', 'Owner');
+    await onTitleMenu(page, 'remote', 'size', 'Type');
+    check('a tick brings a column to its place', await keysOf(page, 'remote'), WITHOUT(REMOTE_ALL, 'modified'));
+    await onTitleMenu(page, 'remote', 'size', 'Move Size right');
+    check('Move goes past one column', await keysOf(page, 'remote'), ['name', 'type', 'size', 'permissions', 'owner']);
+    await onTitleMenu(page, 'remote', 'permissions', 'Move Permissions left');
+    await onTitleMenu(page, 'remote', 'size', 'Modified');
+    check('also past one that is hidden', await keysOf(page, 'remote'), ['name', 'type', 'permissions', 'size', 'modified', 'owner']);
+    const under = await page.evaluate(() => {
+      const row = document.querySelector('.sftp-remote tr[data-name="file-03.txt"]');
+      return [...document.querySelectorAll('.sftp-remote th')].map((th) => {
+        const [t, c] = [th, row.cells[th.cellIndex]].map((n) => n.getBoundingClientRect());
+        return [th.dataset.sort, row.cells[th.cellIndex].textContent.slice(0, 8), Math.abs(t.left - c.left) < 1 && Math.abs(t.right - c.right) < 1];
+      });
+    });
+    check('each cell is under its title', under, [['name', 'file-03.', true], ['type', 'TXT file', true], ['permissions', '-rw-r--r', true], ['size', '10 B', true], ['modified', '2023-11-', true], ['owner', '1000:100', true]]);
+    await page.click(titleOf('remote', 'owner'), { button: 'right' });
+    check('the last one cannot go further', (await openMenuOf(page)).slice(7, 10), ['Move Owner left', 'Move Owner right (off)', 'Fit Owner to its content']);
+    await press(page, 'Escape');
+    await page.click(titleOf('remote', 'name'), { button: 'right' });
+    check('Name stays the first one', (await openMenuOf(page)).slice(7, 9), ['Move Name left (off)', 'Move Name right (off)']);
+    await press(page, 'Escape');
+
+    await page.click(titleOf('remote', 'size'));
+    await page.click(titleOf('remote', 'size'));
+    const order = () => page.evaluate(() => [...document.querySelectorAll('.sftp-remote tr.sftp-entry')].map((r) => r.dataset.name));
+    const sorted = await order();
+    await onTitleMenu(page, 'remote', 'size', 'Size');
+    check('the rows keep their order when the column they are sorted by is hidden', [await order(), (await ordersOf(page))[1]], [sorted, undefined]);
+    await page.click(titleOf('remote', 'modified'));
+    await onTitleMenu(page, 'remote', 'name', 'Size');
+    check('when it comes back its title has no old arrow', [(await ordersOf(page))[1][0], await page.evaluate(() => document.querySelectorAll('.sftp-remote th.sorted').length)], ['modified', 1]);
+    await onTitleMenu(page, 'remote', 'size', 'Default columns');
+    check('Default columns brings back what was there first', await columnsOf(page, 'remote'), (await columnsOf(page, 'remote')).map(([k, px]) => [k, { size: 90, modified: 138, permissions: 98 }[k] || px]));
+    check('in the same order', await keysOf(page, 'remote'), START);
+
+    await page.click(tool('more'));
+    yes('(set-up) More has the columns of the list used last', await clickMenuItem(page, 'Columns... of the remote list'));
+    check('it opens the same menu, without a title', await openMenuOf(page), ['Columns: Remote files', '[x] Name (off)', '[x] Size', '[ ] Type', '[x] Modified', '[x] Permissions', '[ ] Owner', 'Default columns (off)']);
+    await clickMenuItem(page, 'Size');
+    await page.click(tool('log'));
+    await clearToasts(page);
+    await replies(page, 'sftp_dir_size', { bytes: 2048, files: 3, dirs: 1, truncated: false });
+    await page.click(inRow('remote', 'docs'), { button: 'right' });
+    await clickMenuItem(page, 'Calculate size');
+    await soon('without the column Size and the log a message has the size of a folder', async () => (await toasts(page)).map(plain), ['Size of /home/u/docs: 2.0 KB in 3 files and 1 folder']);
+    await page.focus(listOf('local'));
+    await page.click(tool('more'));
+    check('More goes with the side', (await menuItems(page))[4], 'Columns... of the local list');
+  });
+}
+
+/// Which columns there is room for, and what becomes of those that the user chose.
+async function scenarioColumnRoom(browser, server) {
+  const short = { remote: { ...SCREEN_SPEC.remote, '/short': ['a.txt'] }, local: SCREEN_SPEC.local };
+  await withSessions(browser, server, 'the columns that nobody has changed', async (app) => {
+    const { page } = app;
+    await connect(page);
+    for (const [w, h, local, remote] of [[440, 280, 3, ['name', 'size', 'modified']], [704, 448, 3, ['name', 'size', 'modified']], [880, 560, 3, ['name', 'size', 'modified']],
+      [1100, 720, 4, WITHOUT(REMOTE_ALL, 'type', 'owner')], [1366, 768, 4, WITHOUT(REMOTE_ALL, 'type')], [1600, 1000, 4, REMOTE_ALL]]) {
+      await resize(page, w, h);
+      check(`${w}x${h}: those that there is room for`, [await keysOf(page, 'local'), await keysOf(page, 'remote')], [local === 4 ? LOCAL_FIT : WITHOUT(LOCAL_FIT, 'type'), remote]);
+      for (const side of ['local', 'remote']) {
+        const { name } = await widthsOf(page, side);
+        const { over, blank } = await sidewaysOf(page, side);
+        yes(`the ${side} list is full, and Name has 130 px or more; only then it scrolls sideways`, name >= 130 && blank === 0 && (over <= 0 || name === 130), JSON.stringify([name, over, blank]));
+      }
+    }
+    await resize(page, 1090, 720); // here the scroll bar makes the difference for Permissions
+    const long = await keysOf(page, 'remote');
+    await typeRemote(page, '/short');
+    await soon('a short folder, without a scroll bar, has the same columns', async () => [(await placeOf(page))[3][1], await keysOf(page, 'remote')], ['a.txt', long]);
+    await resize(page, 440, 480);
+    const lies = await page.evaluate(() => {
+      const wrap = [...document.querySelectorAll('.sftp-local .sftp-tablewrap')].find((n) => n.getClientRects().length);
+      wrap.scrollTo(60, 200);
+      return new Promise((done) => requestAnimationFrame(() => {
+        const row = [...wrap.querySelectorAll('tr.sftp-entry')].find((r) => r.getBoundingClientRect().top > wrap.getBoundingClientRect().top + 40);
+        done([wrap.scrollLeft, wrap.scrollTop, Math.round(wrap.querySelector('th').getBoundingClientRect().top - wrap.getBoundingClientRect().top),
+          [...wrap.querySelectorAll('th')].every((th) => Math.abs(th.getBoundingClientRect().left - row.cells[th.cellIndex].getBoundingClientRect().left) < 1)]);
+      }));
+    });
+    check('scrolled sideways and down the titles stay on top, over their cells', lies, [60, 200, 0, true]);
+  }, { spec: short });
+
+  let settings;
+  await withSessions(browser, server, 'a width changed in a large window', async (app) => {
+    const { page } = app;
+    await resize(page, 1920, 1080);
+    await connect(page);
+    for (const side of ['local', 'remote']) await dragColumn(page, side, 'size', 10);
+    settings = await keptLayout(page);
+  });
+  await withSessions(browser, server, 'and used in a small one', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page);
+    for (const [side, keys] of [['local', LOCAL_FIT], ['remote', WITHOUT(REMOTE_ALL, 'type', 'owner')]]) {
+      const now = await widthsOf(page, side);
+      check(`${side}: the width is there, and the columns that there is room for`, [now.size, Object.keys(now)], [100, keys]);
+      const seen = await page.evaluate((s) => { const wrap = document.querySelector(`.sftp-${s} .sftp-tablewrap`).getBoundingClientRect(); return [...document.querySelectorAll(`.sftp-${s} th`)].slice(0, 3).every((th) => th.getBoundingClientRect().right <= wrap.right); }, side);
+      yes('Name gives the room, and is readable', now.name >= 130 && now.name < 300 && seen, JSON.stringify(now));
+    }
+  }, { settings });
+
+  await withSessions(browser, server, 'a width changed in a small window', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page);
+    await dragColumn(page, 'remote', 'size', 10);
+    const small = await columnsOf(page, 'remote');
+    await resize(page, 1920, 1080);
+    check('the columns that had no room come in a large one', await keysOf(page, 'remote'), REMOTE_ALL);
+    check('Name takes the rest, and nothing is out of view', [(await widthsOf(page, 'remote')).size, await sidewaysOf(page, 'remote')], [100, { over: 0, at: 0, blank: 0 }]);
+    await resize(page, 1100, 720);
+    check('back in the small one it is as before', await columnsOf(page, 'remote'), small);
+    await dragColumn(page, 'remote', 'name', -30);
+    const { blank } = await sidewaysOf(page, 'remote');
+    await resize(page, 1366, 768);
+    check('room that was left blank stays so', [blank > 10, (await sidewaysOf(page, 'remote')).blank], [true, blank]);
+    // Room for another column is a matter of the window alone.
+    await onTitleMenu(page, 'remote', 'size', 'Default columns');
+    const keys = await keysOf(page, 'remote');
+    await dragColumn(page, 'remote', 'size', 200);
+    for (const w of [1376, 1366]) await resize(page, w, 768);
+    check('no column goes because another one gets wider', await keysOf(page, 'remote'), keys);
+    await onTitleMenu(page, 'remote', 'size', 'Default columns');
+    await dragColumn(page, 'remote', 'size', -8);
+    await clearToasts(page);
+    for (const dx of [160, -160]) await dragBorder(page, SIDES, dx, 0);
+    check('the border between the sides can be moved then without a word', [await toasts(page), await page.evaluate(() => window.__bootErrors)], [[], []]);
+  });
+
+  await withSessions(browser, server, 'the columns that the user chose', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page);
+    await onTitleMenu(page, 'remote', 'size', 'Type');
+    await onTitleMenu(page, 'remote', 'size', 'Permissions');
+    for (const [w, h] of [[440, 280], [880, 560], [1920, 1080]]) {
+      await resize(page, w, h);
+      check(`${w}x${h}: one that was ticked stays, one that was unticked does not come`, (await keysOf(page, 'remote')).filter((k) => ['type', 'permissions'].includes(k)), ['type']);
+    }
+    await resize(page, 1600, 1000);
+    await page.click(titleOf('local', 'type'));
+    await page.click(titleOf('remote', 'owner'));
+    await resize(page, 880, 560);
+    check('the column that a list is sorted by stays in a small window', [await ordersOf(page), (await keysOf(page, 'local')).length], [[['type', 'ascending'], ['owner', 'ascending']], 4]);
+    settings = await keptLayout(page);
+    await page.click(titleOf('local', 'name'));
+    check('and goes when the list is sorted by another one', await keysOf(page, 'local'), WITHOUT(LOCAL_FIT, 'type'));
+  });
+  await withSessions(browser, server, 'after a restart in a small window', async (app) => {
+    const { page } = app;
+    await resize(page, 880, 560);
+    await connect(page);
+    check('no list is in an order that no title shows', await ordersOf(page), [['type', 'ascending'], ['owner', 'ascending']]);
+    await onTitleMenu(page, 'remote', 'owner', 'Owner');
+    check('(set-up) the column of the order is hidden', (await ordersOf(page))[1], undefined);
+    await connect(page, DB);
+    check('then a new tab begins by name', await ordersOf(page), [['type', 'ascending'], ['name', 'ascending']]);
+  }, { settings });
+}
+
+/// The titles with the keyboard: F8.
+async function scenarioColumnKeys(browser, server) {
+  await withSessions(browser, server, 'the titles from the keyboard', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page);
+    await page.focus(listOf('remote'));
+    await press(page, 'ArrowDown', 'ArrowDown');
+    /// What the keyboard is on, as a screen reader has it, whether it is framed, and the
+    /// selection.
+    const on = () => page.evaluate(() => {
+      const wrap = document.activeElement;
+      if (!wrap.matches('.sftp-tablewrap')) return wrap.className || wrap.id;
+      const n = document.getElementById(wrap.getAttribute('aria-activedescendant'));
+      const framed = [...wrap.querySelectorAll('.sftp-cur')];
+      return [n.dataset.sort || n.dataset.name || '..', n.getAttribute('role'), framed.length === 1 && framed[0] === n && getComputedStyle(n).outlineStyle === 'solid', wrap.querySelectorAll('tr.selected').length];
+    });
+    const ROW = ['src', 'row', true, 1];
+    const title = (key) => [key, 'columnheader', true, 1];
+    check('(set-up) on a row', await on(), ROW);
+    await press(page, 'F8');
+    check('F8 goes to the titles, and the selection stays', await on(), title('name'));
+    const seen = [];
+    for (const key of ['ArrowRight', 'End', 'ArrowRight', 'ArrowLeft', 'Home', 'ArrowLeft']) { await press(page, key); seen.push((await on())[0]); }
+    check('Left, Right, Home and End go from one to the other', seen, ['size', 'permissions', 'permissions', 'modified', 'name', 'name']);
+    await press(page, 'ArrowRight', 'Enter');
+    check('Enter sorts by it', (await ordersOf(page))[1], ['size', 'ascending']);
+    await press(page, 'Space');
+    check('Space too', (await ordersOf(page))[1], ['size', 'descending']);
+    const says = () => page.evaluate(() => { const n = document.activeElement.closest('.sftp-pane').querySelector('.sftp-live'); return [n.getAttribute('role'), n.textContent]; });
+    await press(page, 'Shift+ArrowRight', 'Shift+ArrowRight', 'Shift+ArrowLeft');
+    check('Shift with Left and Right changes the width, and says it', [(await widthsOf(page, 'remote')).size, await says()], [100, ['status', 'Size: 100 pixels wide']]);
+    const calls = await app.count();
+    await press(page, 'Delete', 'F2', 'Backspace');
+    await afterScheduledTimers(page, 100);
+    check('Delete, F2 and Backspace do nothing on a title', [await app.openIds(), (await app.calls()).slice(calls).filter((c) => !/settings_set|terminal_|sftp_queue/.test(c.cmd)).map((c) => c.cmd), await on()], [[], [], title('size')]);
+    await press(page, 'Shift+F10');
+    check('Shift+F10 opens the menu of the title', (await openMenuOf(page)).slice(0, 2).concat((await openMenuOf(page))[7]), ['Columns: Remote files', '[x] Name (off)', 'Move Size left (off)']);
+    await press(page, 'Escape');
+    check('and after it the keyboard is on the title again', await on(), title('size'));
+    await press(page, 'Shift+F10');
+    await clickMenuItem(page, 'Size');
+    check('when that column goes it is on Name', await on(), title('name'));
+    await press(page, 'ArrowDown');
+    check('Down goes back to the row', await on(), ROW);
+    await press(page, 'F8', 'Escape');
+    check('so does Escape', await on(), ROW);
+    await press(page, 'F8', 'Tab', 'Shift+Tab');
+    check('and leaving the list', await on(), ROW);
+    await press(page, 'F8', 'f');
+    check('a letter goes to a name', await on(), ['file-44.txt', 'row', true, 1]);
+    await press(page, 'F8', 'Control+a');
+    const [cur, role, , selected] = await on();
+    check('Ctrl+A selects all rows, and Delete is for them again', [cur, role, selected > 40], ['file-44.txt', 'row', true]);
+    await press(page, 'Delete');
+    yes('it asks', await waitVisible(page, '#deleteModal'));
+    await press(page, 'Escape');
+    await resize(page, 440, 480);
+    const at = async () => (await sidewaysOf(page, 'remote')).at;
+    for (const key of ['Escape', 'ArrowDown', 'PageDown', 'Control+a']) {
+      await press(page, 'F8', 'End');
+      yes('(set-up) the last title is out at the right', (await at()) > 30);
+      await press(page, key);
+      check(`${key} goes back to the rows, and to their names`, [(await on())[1], await at()], ['row', 0]);
+    }
+    await press(page, 'F8', 'End', ...Array(3).fill('Shift+ArrowRight'));
+    const inside = () => page.evaluate(() => { const w = document.activeElement; const [a, b] = [w, w.querySelector('th.sftp-cur')].map((n) => n.getBoundingClientRect()); return [b.left >= a.left - 1, b.right <= a.left + w.clientWidth + 1]; });
+    check('a title that gets wider with the keys stays in view', await inside(), [true, true]);
+    check('a list is still one Tab stop', await page.evaluate(() => document.querySelector('.sftp-remote .sftp-tablewrap').querySelectorAll('[tabindex], a, button, input').length), 0);
+    check('the keys are told of the titles', await page.evaluate(() => [...new Set([...document.querySelectorAll('.sftp-remote th')].map((th) => th.getAttribute('aria-keyshortcuts')))]), ['Shift+ArrowLeft Shift+ArrowRight']);
+  });
+}
+
+/// The column Type, and the icon of a file.
+async function scenarioColumnType(browser, server) {
+  const F = (name, more) => Object.assign({ name, isDir: false, isLink: false, size: 1, modifiedMs: 1700000000000, permissions: 0o100644, uid: 0, gid: 0 }, more);
+  const TYPES = [
+    ['dir.zip', 'Folder', 'folder', { isDir: true }], ['link.php', 'Link', 'file-code', { isLink: true }],
+    ['a.php', 'PHP file', 'file-code'], ['photo.JPG', 'JPG file', 'file-image'], ['song.mp3', 'MP3 file', 'file-media'], ['site.tar.gz', 'GZ file', 'file-archive'], ['read me.txt', 'TXT file', 'file-text'], ['data.xyz', 'XYZ file', 'file'],
+    ['Makefile', 'File', 'file'], ['.bashrc', 'File', 'file'], ['.env.local', 'LOCAL file', 'file'], ['access.log.1', 'File', 'file'], ['x.', 'File', 'file'], ['Dr. Smith', 'File', 'file'], ['a.7z', '7Z file', 'file-archive'],
+    ['a.verylongending', 'File', 'file'], ['report.\u202egnp', 'File', 'file'], ['b.<b>', 'File', 'file'],
+  ];
+  const entries = TYPES.map(([name, , , more]) => F(name, more));
+  await withSessions(browser, server, 'the types', async (app) => {
+    const { page } = app;
+    await resize(page, 1600, 1000);
+    const tabId = await connect(page);
+    for (const side of ['local', 'remote']) {
+      const seen = await page.evaluate((s) => Object.fromEntries([...document.querySelectorAll(`.sftp-${s} tr.sftp-entry`)].map((tr) => {
+        const at = document.querySelector(`.sftp-${s} th[data-sort="type"]`).cellIndex;
+        const svg = tr.querySelector('.sftp-eicon svg').innerHTML;
+        const plain = document.createElement('div');
+        const icon = ['folder', 'file', 'file-text', 'file-image', 'file-media', 'file-archive', 'file-code'].find((n) => { plain.innerHTML = ico(n); return plain.firstChild.innerHTML === svg; });
+        return [tr.dataset.name, [tr.cells[at].textContent, icon, tr.cells[at].title === tr.cells[at].textContent]];
+      })), side);
+      check(`the ${side} types and icons`, TYPES.map(([name]) => [name, ...(seen[name] || [])]), TYPES.map(([name, type, icon]) => [name, type, icon, true]));
+    }
+    check('the seven icons are seven pictures', await page.evaluate(() => new Set(['folder', 'file', 'file-text', 'file-image', 'file-media', 'file-archive', 'file-code'].map(ico)).size), 7);
+    await page.click(titleOf('remote', 'type'));
+    check('by type: folders and links first, then the texts in order', await page.evaluate(() => [...new Set([...document.querySelectorAll('.sftp-remote tr.sftp-entry')].map((tr) => tr.cells[document.querySelector('.sftp-remote th[data-sort="type"]').cellIndex].textContent))]),
+      ['Folder', 'Link', ...[...new Set(TYPES.map(([, type]) => type).filter((t) => !['Folder', 'Link'].includes(t)))].sort()]);
+    await page.evaluate((t) => { const tab = state.sessions.get(t); sftpRenameShown(tab, 'remote', 'a.php', 'a.aaa'); }, tabId);
+    check('a file with another name has another type at once', (await page.evaluate(() => [...document.querySelectorAll('.sftp-remote tr.sftp-file:not([data-islink="1"])')].map((tr) => tr.dataset.name))).slice(0, 2), ['a.7z', 'a.aaa']);
+  }, { spec: { remote: { ...SCREEN_SPEC.remote, '/home/u': entries }, local: { ...SCREEN_SPEC.local, '/home/me': entries } } });
+}
+
+/// What the user made of the columns is there after a restart, for each side.
+async function scenarioColumnsKept(browser, server) {
+  let settings, before;
+  await withSessions(browser, server, 'before the restart', async (app) => {
+    const { page } = app;
+    await resize(page, 1600, 1000);
+    await connect(page);
+    await dragColumn(page, 'local', 'name', -120);
+    await onTitleMenu(page, 'local', 'modified', 'Move Modified left');
+    await dragColumn(page, 'remote', 'modified', 25);
+    await onTitleMenu(page, 'remote', 'type', 'Type');
+    await onTitleMenu(page, 'remote', 'owner', 'Move Owner left');
+    before = [await columnsOf(page, 'local'), await columnsOf(page, 'remote')];
+    const writes = await layoutWrites(app);
+    await dragColumn(page, 'remote', 'owner', 15);
+    before[1] = await columnsOf(page, 'remote');
+    settings = await keptLayout(page);
+    yes('a drag is saved once', (await layoutWrites(app)) - writes <= 1);
+    yes('it is small', settings.sftpLayout.length < 1000, settings.sftpLayout);
+  });
+  await withSessions(browser, server, 'after the restart', async (app) => {
+    const { page } = app;
+    await resize(page, 1600, 1000);
+    await connect(page);
+    check('each side has its widths, its order and its columns again', [await columnsOf(page, 'local'), await columnsOf(page, 'remote')], before);
+    await connect(page, DB);
+    check('so has every tab', [await columnsOf(page, 'local'), await columnsOf(page, 'remote')], before);
+    await dragColumn(page, 'local', 'size', 20);
+    const now = await columnsOf(page, 'local');
+    await page.click(chip(await page.evaluate(() => [...state.sessions.keys()][0])) + ' .term-tab-name');
+    await drawn(page);
+    check('and what is done in one is done in all', await columnsOf(page, 'local'), now);
+    await afterScheduledTimers(page, LAYOUT_WAIT_MS);
+    const { sftpLayout } = await page.evaluate(() => window.__backend.settings);
+    for (const [what, remote] of [['no columns', undefined], ['a text', 'x'], ['values of another kind', { order: 'name', shown: [], width: { size: 'x', name: null }, rest: {} }],
+      ['a rest that is a text', { width: { name: 700 }, rest: '-500' }],
+      ['absurd ones', { order: [1, null, 'gone'], shown: { name: false, gone: true, size: 'no' }, width: { size: -5, modified: 1e300, gone: 80 }, rest: 1e300 }]]) {
+      await page.evaluate(([kept, r]) => applyStoredSettings({ sftpLayout: JSON.stringify({ ...JSON.parse(kept), columns: { remote: r } }) }), [sftpLayout, remote]);
+      await drawn(page);
+      check(`${what}: the columns of a first start`, [await keysOf(page, 'remote'), (await widthsOf(page, 'remote')).size, (await sidewaysOf(page, 'remote')).over], [REMOTE_ALL, 90, 0]);
+    }
+    await page.evaluate(() => applyStoredSettings({ sftpLayout: JSON.stringify({ columns: { remote: { order: ['owner', 'owner', 'new', 'name'], width: { name: 1, size: 3, modified: 9000 } } } }) }));
+    await drawn(page);
+    const odd = await widthsOf(page, 'remote');
+    check('widths that no column can have are brought to the nearest one', [odd.name, odd.size, odd.modified], [130, 40, 5000]);
+    check('of an order what is known counts, with Name first', await keysOf(page, 'remote'), ['name', 'owner', 'size', 'type', 'modified', 'permissions']);
+  }, { settings });
+
+  for (const [stored, what, want] of [['0', 'turned off', WITHOUT(REMOTE_ALL, 'type', 'permissions', 'owner')], ['1', 'left on', REMOTE_ALL]]) {
+    await withSessions(browser, server, `Permissions and Owner ${what} in an earlier version`, async (app) => {
+      const { page } = app;
+      await resize(page, 1600, 1000);
+      await connect(page);
+      check('the remote list has the columns that go with it', [await keysOf(page, 'remote'), await keysOf(page, 'local')], [want, LOCAL_FIT]);
+      if (stored === '1') return;
+      await onTitleMenu(page, 'remote', 'size', 'Owner');
+      settings = await keptLayout(page);
+      check('from then on the choice for each column counts', [await keysOf(page, 'remote'), settings.sftpShowOwnerCols], [[...want, 'owner'], '0']);
+      await page.evaluate((v) => applyStoredSettings(v), settings);
+      check('also when it is read again', await keysOf(page, 'remote'), [...want, 'owner']);
+      await onTitleMenu(page, 'remote', 'size', 'Default columns');
+      await page.evaluate((v) => applyStoredSettings(v), await keptLayout(page));
+      check('and Default columns ends it', await keysOf(page, 'remote'), REMOTE_ALL);
+    }, { settings: { sftpShowOwnerCols: stored } });
+  }
 }
 
 // ─── runner ─────────────────────────────────────────────────────────────────
@@ -15171,6 +15848,13 @@ const SCENARIOS = [
   ['layout: the border of the log', scenarioLogBorder],
   ['layout: a press on a border', scenarioBorderPress],
   ['layout: several tabs', scenarioLayoutTabs],
+  ['columns: the border of a title', withScrollBars(scenarioColumnBorder)],
+  ['columns: as wide as the content', scenarioColumnFit],
+  ['columns: the menu of the titles', withScrollBars(scenarioColumnMenu)],
+  ['columns: the room for them, and those that the user chose', withScrollBars(scenarioColumnRoom)],
+  ['columns: the titles from the keyboard', scenarioColumnKeys],
+  ['columns: Type, and the icons of files', scenarioColumnType],
+  ['columns: the same after a restart', scenarioColumnsKept],
 ];
 
 (async () => {

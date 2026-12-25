@@ -1415,8 +1415,9 @@ async function addCategoryPrompt(parentId) {
 /// The open menu's bookkeeping: { anchor, opener, onClose, cleanup }, or null.
 let activeMenu = null;
 
-/// items: { label, icon, sub, title, danger, disabled, key, onSelect } or 'sep'.
-/// title: the tooltip, for a label that is cut. key: the key that does the same
+/// items: { label, icon, sub, title, danger, disabled, checked, key, onSelect } or 'sep'.
+/// title: the tooltip, for a label that is cut. checked: true or false for an item that
+/// is ticked or not; the tick takes the place of the icon. key: the key that does the same
 /// without the menu ("Ctrl+F", "Alt+Down", "Del"), drawn at the item's right end
 /// (styles.css).
 /// at: the anchor element (the menu opens below it; above with opts.above,
@@ -1446,11 +1447,12 @@ function openMenu(at, items, opts) {
     const b = document.createElement('button');
     b.type = 'button';
     b.className = 'ctx-item' + (it.danger ? ' danger' : '');
-    b.setAttribute('role', 'menuitem');
+    b.setAttribute('role', it.checked === undefined ? 'menuitem' : 'menuitemcheckbox');
+    if (it.checked !== undefined) b.setAttribute('aria-checked', String(it.checked));
     b.tabIndex = -1;
     b.disabled = !!it.disabled;
     if (it.title) b.title = it.title;
-    b.innerHTML = ico(it.icon);
+    b.innerHTML = ico(it.checked === undefined ? it.icon : it.checked ? 'check' : 'blank');
     const text = document.createElement('span');
     text.textContent = it.label;
     if (it.sub) {
@@ -9938,6 +9940,9 @@ async function loadAppInfo() {
   // Persistent boot-error log - readable via CDP even after the toast fades.
   window.__bootErrors = window.__bootErrors || [];
   window.addEventListener('error', (ev) => {
+    // No fault: an observer changed a size that is observed too, and the webview tells it so
+    // with the next picture. A narrower file list does that when its scroll bar goes.
+    if (/^ResizeObserver loop/.test(ev.message)) return;
     const msg = 'JS error: ' + (ev.message || 'unknown');
     window.__bootErrors.push(msg + (ev.filename ? ' @ ' + ev.filename + ':' + ev.lineno : ''));
     toast(msg, 'err');

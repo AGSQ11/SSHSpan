@@ -61,6 +61,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that you set in a large window gives way in a small one, the log first, so that the lists stay of
   use, and it comes back in the large window. If the layout cannot be saved, a message says why, and
   the screen stays as it is.
+- **Columns that you can change**, in both file lists. Drag the border of a title for another width,
+  double-click it to fit the content. Right-click on the titles shows, hides and moves columns, and
+  "Default columns" goes back. F8 does all of this from the keyboard. Name cannot be hidden and stays
+  wide enough to read: a list that is too narrow scrolls sideways. The widths, the order and the
+  choice are kept for each side after a restart. When the window gets another size, Name takes the
+  difference.
+- **A Type column and icons by kind of file.** Type says "Folder", "Link" or for example "PHP file".
+  Text, pictures, sound and film, archives and code have an icon each.
 - **The same path box on both sides.** Type a path, or open the drop-down: it has the folders above
   the present one, the recent folders of this tab, and Copy path; on the local side also the home
   folder. Down opens it from the keyboard. Escape puts the path back. Of a long path the end is in
@@ -162,7 +170,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The path box replaces the clickable path** of the remote side. The folders above are the first
   items of its drop-down, and Backspace, Alt+Up or a double-click on ".." go up one folder.
 - **Some buttons of the file browser are under More now**: Upload, New folder, New file, Keep file
-  times (it was "Keep times"), and the permission and owner columns. More also leads to the speed
+  times (it was "Keep times"), and the columns. More also leads to the speed
   limit and to the command palette. The parent folder and Copy current path are in the menu of the
   remote folder, as in the local one.
 - **The transfers are not grouped by server and folder any more.** The path is in each row. There is
@@ -185,8 +193,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   again. A batch of many small files is quicker, also with the log open.
 - **Dates in the file lists are short**, such as 2026-12-20 09:14. The tooltip has the seconds.
   Sizes are right aligned. A link shows no size, because it is only the length of a name.
-- **Permissions and owner show where there is room.** In a narrow list the owner goes first, then
-  the permissions. If you had hidden them, they stay hidden.
+- **Permissions, owner and type show where there is room.** In a narrow list the type goes first,
+  then the owner, then the permissions. A column that you ticked stays, and so does the one that the
+  list is sorted by, unless you untick it. If you had hidden permissions and owner, they stay
+  hidden, and Type is hidden on the remote side too.
 - **The free space is what your account can use**, as `df` shows it. It included the part that a
   server keeps for root. It is under the remote list, and the total is in its tooltip.
 - **Typing in the remote file list no longer filters it.** It now goes to the next name that begins
