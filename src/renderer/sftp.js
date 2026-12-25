@@ -1775,15 +1775,19 @@ document.addEventListener('keydown', (ev) => {
   if (!ev.repeat) act(tab);
 });
 
-// Ctrl+A with no element in particular focused (the page body), or with the focus in
-// the transfers, selects all in the list last used. A list that has the focus takes
-// the key itself (sftp-list.js).
+// Ctrl+A with no element in particular focused (the page body) selects all in the list
+// last used, and beside the list of transfers all of its open tab, if that list is not
+// closed. A list that has the focus takes the key itself (sftpSelecting).
 document.addEventListener('keydown', (ev) => {
   if (!(ev.ctrlKey || ev.metaKey) || ev.shiftKey || ev.altKey || ev.key.toLowerCase() !== 'a') return;
   const active = sftpShortcutTab(ev);
-  if (!active || !([document, document.body, document.documentElement].includes(ev.target) || ev.target.closest('#sftpQueuePanel'))) return;
+  const none = [document, document.body, document.documentElement].includes(ev.target);
+  const queue = !none && ev.target.closest('#sftpQueuePanel');
+  if (!active || !(none || queue)) return;
   ev.preventDefault();
-  sftpListInUse(active).selectAll();
+  if (none || sftpQueueClosed) { sftpListInUse(active).selectAll(); return; }
+  queue._q.list.focus({ preventScroll: true });
+  queue._q.sel.all();
 });
 
 // F5 lists the folders on screen again. F7 goes to the other list, or to the
@@ -4044,6 +4048,9 @@ let queueWired = false;
 /// The tab that is open: queued | failed | done. A cancelled job is under failed,
 /// where its Retry button is.
 let queueTab = 'queued';
+/// The jobs selected in the open tab, by id. All of it can be selected: more than
+/// there are rows for.
+const sftpQueueSelected = new Set();
 /// Whether the user closed the list of transfers, for the app session. The line
 /// under it stays, so a failure is seen; an empty queue is only that line anyway.
 let sftpQueueClosed = false;
@@ -4053,8 +4060,9 @@ let sftpUiQueueH = null; // persisted queue-panel height (px) set by the drag ha
 /// fewer; past the cap a line says how many were left out.
 const SFTP_QUEUE_ROW_CAP = 100;
 
-/// How long a row that came to the place of another one takes no click. After the
-/// user's own click, which brought it there, only a double-click must not count twice.
+/// How long the buttons of a row that came to the place of another one take no click.
+/// After the user's own click, which brought it there, only a double-click must not
+/// count twice.
 const SFTP_QUEUE_AIM_MS = 500;
 const SFTP_QUEUE_NEXT_MS = 250;
 
@@ -4352,24 +4360,27 @@ function buildQueuePanel() {
   };
   const pauseAll = allBtn('pause', 'Pause all', 'Pause every active and queued transfer', 'Ctrl+P', sftpQueuePauseAll);
   const resumeAll = allBtn('play', 'Resume all', 'Resume every paused transfer whose server is connected (Ctrl+P when none runs or waits)', '', () => sftpQueueResumeAllResumable());
-  // The answer is an sftp-queue event with the list that is left.
-  const clear = allBtn('trash-2', '', '', '', () => call('sftp_queue_clear_finished', { list: queueTab }).catch((e) => toast(errSpelled(e), 'err')));
+  const cancelAll = allBtn('trash-2', 'Cancel all', 'Stop and remove every transfer in the queue', '', sftpQueueCancelAll);
+  const retryAll = allBtn('refresh-cw', 'Retry all', 'Retry every failed transfer whose server is connected, but not the cancelled ones', '', sftpQueueRetryAll);
+  const clear = allBtn('trash-2', '', '', '', sftpQueueClear);
+  retryAll.classList.add('keeps-word'); // its sign is that of Refresh in the toolbar
   const summary = document.createElement('span');
   summary.className = 'sftp-queuesummary';
   summary.id = 'sftpQueueSummary';
   foot.append(tabs, all, summary);
 
-  // The rows of the open tab. Its focus is where the keyboard goes when a row
-  // that had it leaves the list.
+  // The rows of the open tab. It holds the focus for all of them, as a file list
+  // does, and is where the keyboard goes when a row that had it leaves the list.
   const list = document.createElement('div');
   list.className = 'sftp-queuelist';
   list.id = 'sftpQueueList';
   list.tabIndex = 0;
-  list.setAttribute('role', 'tabpanel');
+  list.setAttribute('role', 'grid');
   list.setAttribute('aria-label', 'Transfers');
-  // Another row, or another button, has just come under the pointer: the click was
-  // meant for the one that was there. A key (detail 0) goes with its row. As long as
-  // the row under the pointer takes no click, its buttons look so.
+  list.setAttribute('aria-multiselectable', 'true');
+  // Another row, or another button, has just come under the pointer: a click on a
+  // button was meant for the one that was there. A key (detail 0) goes with its row. As
+  // long as the buttons of the row under the pointer take no click, they look so.
   const held = (row) => {
     const ms = row._q.free - performance.now();
     row.classList.toggle('held', ms > 0);
@@ -4388,8 +4399,8 @@ function buildQueuePanel() {
   }, true);
   list.addEventListener('scroll', () => { panel._q.scrolled = list.scrollTop > 0; });
   list.innerHTML = `
-    <table class="sftp-table sftp-queuetable">
-      <thead><tr>
+    <table class="sftp-table sftp-queuetable" role="rowgroup">
+      <thead role="none"><tr role="row">
         <th class="q-path q-from">Local file</th>
         <th class="q-dir" aria-label="Direction"></th>
         <th class="q-path q-to">Remote file</th>
@@ -4400,16 +4411,211 @@ function buildQueuePanel() {
         <th class="q-time">Ended</th>
         <th class="q-act" aria-label="Actions"></th>
       </tr></thead>
-      <tbody></tbody>
+      <tbody role="none"></tbody>
     </table>
     <div class="sftp-queuenote hint"></div>`;
+  for (const th of list.querySelectorAll('th')) th.setAttribute('role', 'columnheader');
 
   panel.append(handle, foot, list);
   panel._q = {
-    tabs: [...tabs.children], pauseAll, resumeAll, clear, summary, list, scrolled: false, set: null,
+    tabs: [...tabs.children], pauseAll, resumeAll, cancelAll, retryAll, clear, summary, list, scrolled: false, set: null,
     rows: list.querySelector('tbody'), statusTitle: list.querySelector('th.q-status'), note: list.querySelector('.sftp-queuenote'),
+    ids: [], // of the jobs of the rows, in order
+    doubt: null, // the job whose row had only just come under the pointer when it was pressed
   };
+  panel._q.sel = sftpQueueWireRows(panel._q);
   return panel;
+}
+
+/// Selecting rows, the keys and the menu of the list of transfers.
+function sftpQueueWireRows(q) {
+  const { list } = q;
+  const showCurrent = () => {
+    const row = q.rows.children[sel.current];
+    if (row) row.scrollIntoView({ block: 'nearest' });
+  };
+  const sel = sftpSelecting({
+    selected: sftpQueueSelected,
+    count: () => q.ids.length,
+    keyAt: (i) => q.ids[i],
+    all: () => sftpQueueIds(sftpQueueJobs()),
+    page: () => Math.max(1, Math.floor((list.clientHeight - list.querySelector('thead').offsetHeight) / q.rows.firstChild.offsetHeight) - 1),
+    moved: () => { renderQueuePanel(); showCurrent(); },
+    changed: renderQueuePanel,
+  });
+  const rowOf = (ev) => [...q.rows.children].indexOf(ev.target.closest('.sftp-queueitem'));
+  // The mouse was pressed at row `i`: was that the row the user aimed at?
+  const aimed = (i) => { q.doubt = i >= 0 && q.rows.children[i]._q.free > performance.now() ? q.ids[i] : null; };
+  // A click is for the row that the mouse was pressed on. In a list in motion another
+  // one, or none, can be under the pointer when it is released. Pressed on a button or a
+  // title and released beside it, it is for none.
+  let pressed; // the id of that row's job; null for a button or a title
+  list.addEventListener('mousedown', (ev) => {
+    const i = rowOf(ev);
+    aimed(i);
+    pressed = ev.target.closest('button, th') ? null : q.ids[i];
+  });
+  // Dragged off the rows, WebKit marks the text of the whole screen, though that of a row
+  // cannot be marked.
+  list.addEventListener('selectstart', (ev) => ev.preventDefault());
+  list.addEventListener('click', (ev) => {
+    if (ev.target.closest('button, th')) return;
+    const id = ev.detail ? pressed : q.ids[rowOf(ev)]; // no count: not from a mouse
+    if (id === undefined) { sftpQueueSelected.clear(); renderQueuePanel(); }
+    else if (q.ids.includes(id)) sel.click(q.ids.indexOf(id), ev);
+  });
+  list.addEventListener('contextmenu', (ev) => {
+    ev.preventDefault();
+    const i = rowOf(ev);
+    aimed(i); // Windows opens the menu when the button is released
+    if (i >= 0) sel.menu(i);
+    openQueueMenu(ev.clientX, ev.clientY, i >= 0 ? sftpQueuePicked() : []);
+  });
+  list.addEventListener('keydown', (ev) => {
+    if (sftpDialogOpen()) return; // it has yet to take the focus
+    if (ev.target !== list) { // on a button of a row
+      if (ev.key === ' ') return;
+      sel.current = rowOf(ev);
+    }
+    if (sel.key(ev)) {
+      list.focus({ preventScroll: true });
+      if (sel.current === q.ids.length - 1) { // the end: also how many have no row
+        q.note.scrollIntoView({ block: 'nearest' });
+        showCurrent();
+      }
+    } else if (ev.key === 'ContextMenu' || (ev.key === 'F10' && ev.shiftKey)) {
+      if (sel.current >= 0) sel.menu(sel.current); // none after Ctrl+A alone: the menu is for all then
+      const box = (q.rows.children[sel.current] || list).getBoundingClientRect();
+      openQueueMenu(box.left + 12, box.top + 12, sftpQueuePicked());
+    } else if (ev.key === 'Delete' && !(ev.ctrlKey || ev.metaKey || ev.altKey || ev.shiftKey)) {
+      // The selection only: the row the keyboard is on may have come there by itself. A
+      // button is for its own row, as with the menu key.
+      if (ev.target !== list && !sftpQueueSelected.has(q.ids[sel.current])) {
+        sel.only(sel.current);
+        renderQueuePanel();
+      }
+      if (!ev.repeat) sftpQueueRemove(sftpQueuePicked());
+    } else return;
+    ev.preventDefault();
+    ev.stopPropagation();
+  });
+  return sel;
+}
+
+/// The tab that lists a job.
+const sftpQueueTabOf = (j) => (j.state === 'done' ? 'done' : j.state === 'failed' || j.state === 'cancelled' ? 'failed' : 'queued');
+/// The jobs of the open tab, and those of them that are selected.
+const sftpQueueJobs = () => [...queueJobs.values()].filter((j) => sftpQueueTabOf(j) === queueTab);
+const sftpQueuePicked = () => sftpQueueJobs().filter((j) => sftpQueueSelected.has(j.id));
+const sftpQueueIds = (jobs) => jobs.map((j) => j.id);
+
+/// The menu of `picked`, rows of the open tab, with what fits them, and of the whole tab.
+function openQueueMenu(x, y, picked) {
+  const all = sftpQueueJobs();
+  if (!all.length) return;
+  const items = [];
+  // An item is for `jobs`, those of the rows that it fits. With more than one row
+  // selected it says how many. It acts on what they are when it is chosen: files begin
+  // and end while the menu is open.
+  const mk = (label, icon, jobs, act, o) => {
+    const ids = new Set(sftpQueueIds(jobs));
+    const onSelect = () => {
+      const now = sftpQueueJobs().filter((j) => ids.has(j.id));
+      if (now.length) act(now);
+    };
+    if (jobs.length) items.push({ label, icon, onSelect, ...o });
+  };
+  const of = (verb, jobs) => (picked.length > 1 ? `${verb} ${plural(jobs.length, 'transfer')}` : verb);
+  const send = (go) => (jobs) => go(sftpQueueIds(jobs)).catch((e) => toast(errSpelled(e), 'err'));
+  const is = (...states) => picked.filter((j) => states.includes(j.state));
+  const going = is('active', 'queued').filter((j) => !j.stopping);
+  mk(of('Pause', going), 'pause', going, send((jobIds) => call('sftp_queue_pause', { jobIds })));
+  const paused = is('paused');
+  const ready = paused.filter(sftpQueueJobResumable);
+  if (ready.length) mk(of('Resume', ready), 'play', ready, send((jobIds) => call('sftp_queue_resume', { jobIds })));
+  else mk(of('Resume', paused), 'play', paused, null, { disabled: true, title: 'Reconnect to the server first' });
+  const over = is('failed', 'cancelled');
+  mk(of('Retry', over), 'refresh-cw', over, sftpQueueRetry);
+  const held = picked.filter((j) => j.exists);
+  mk(picked.length > 1 ? `Replace ${plural(held.length, 'existing file')}` : 'Replace the existing file', 'replace', held, sftpQueueReplace);
+  mk(of('Remove', picked), 'trash-2', picked, sftpQueueRemove, { danger: queueTab === 'queued', key: 'Del' });
+  if (picked.length) items.push('sep');
+  if (queueTab === 'queued') mk('Cancel all', 'trash-2', all, sftpQueueCancelAll, { danger: true });
+  else {
+    if (queueTab === 'failed') mk('Retry all failed', 'refresh-cw', all, sftpQueueRetryAll, { disabled: !all.some((j) => j.state === 'failed') });
+    mk('Remove all', 'trash-2', all, sftpQueueClear);
+  }
+  openMenu({ x, y }, items, { label: 'Transfers' });
+}
+
+/// Whether the user knows which file it is that is selected: its row is in view, and was
+/// not one that had only just come under the pointer.
+function sftpQueueKnown(j) {
+  const { list, doubt } = document.getElementById('sftpQueuePanel')._q;
+  const row = sftpQueueRows.get(j.id);
+  if (!row || doubt === j.id) return false;
+  const [box, view, titles] = [row, list, list.querySelector('th')].map((n) => n.getBoundingClientRect());
+  const middle = (box.top + box.bottom) / 2;
+  return middle > titles.bottom && middle < view.bottom;
+}
+
+/// Take `jobs` of the open tab off the list. From the queue that cancels them, and a
+/// question comes first when there is more than one, when one has begun, and for `all` of
+/// them. In every tab one comes first, and names the file, when the user may not know
+/// which one it is. One that ends meanwhile stays, in the tab it has come to.
+async function sftpQueueRemove(jobs, all) {
+  if (!jobs.length) return;
+  try {
+    const queued = queueTab === 'queued';
+    const begun = !queued ? 0 : jobs.filter((j) => j.state === 'active' || j.bytesDone > 0).length;
+    const one = jobs.length === 1;
+    const what = one ? `the transfer to ${sftpQueueTargetText(jobs[0])}` : `${all ? 'all ' : ''}${jobs.length} transfers from the queue`;
+    const lost = !begun ? '' : one ? ' It has begun, and its progress is lost.' : ` ${begun} ${begun === 1 ? 'has begun, and its' : 'have begun, and their'} progress is lost.`;
+    const ask = all || begun || (one ? !sftpQueueKnown(jobs[0]) : queued);
+    if (ask && !(await confirmModal(one ? 'Remove transfer' : 'Remove transfers', `Remove ${what}?${lost}`, 'Remove'))) return;
+    // The next row comes to its place by the user's own act.
+    for (const j of jobs) if (sftpQueueRows.has(j.id)) sftpQueueRows.get(j.id)._q.clicked = true;
+    if (!queued) { await call('sftp_queue_remove', { jobIds: sftpQueueIds(jobs) }); return; }
+    sftpQueueSelected.clear(); // a running one stays for a moment
+    if (all) await call('sftp_queue_cancel_all'); // also those that have come since
+    else await call('sftp_queue_cancel', { jobIds: sftpQueueIds(jobs), remove: true });
+  } catch (e) { toast(errSpelled(e), 'err'); }
+}
+const sftpQueueCancelAll = () => sftpQueueRemove(sftpQueueJobs(), true);
+
+/// Empty the open tab, Failed or Successful. The answer is an sftp-queue event with
+/// the list that is left.
+function sftpQueueClear() {
+  call('sftp_queue_clear_finished', { list: queueTab }).catch((e) => toast(errSpelled(e), 'err'));
+}
+
+/// Retry those of `jobs` whose server is connected, and say how many are not: these
+/// keep their reason in the list. With `replace` the files are held back because they
+/// exist, and a question comes first. Its answer does not cover a link; the backend
+/// holds that back again.
+async function sftpQueueRetry(jobs, replace) {
+  const ready = jobs.filter(sftpQueueJobResumable);
+  const one = ready.length === 1;
+  if (replace && ready.length && !(await confirmModal(one ? 'Replace file' : 'Replace files',
+    one ? `Replace ${sftpQueueTargetText(ready[0])}? Its present content is lost.` : `Replace ${ready.length} files? Their present content is lost.`, 'Replace'))) return;
+  try {
+    if (ready.length) await call('sftp_queue_retry', { jobIds: sftpQueueIds(ready), onExists: replace ? 'overwrite' : null });
+  } catch (e) { toast(errSpelled(e), 'err'); return; }
+  if (jobs.length === 1 && !ready.length) {
+    const [j] = jobs;
+    const name = sftpQueueServerLive(j.serverId) ? j.targetServerName : j.serverName; // of a "Send to" the other one can be missing
+    toast(`Reconnect to "${serverInText(name || 'the server')}" to retry.`, 'info');
+  } else sftpQueueSayApart('failed', 'Retried', ready.length, jobs.length - ready.length);
+}
+const sftpQueueReplace = (jobs) => sftpQueueRetry(jobs, true);
+/// Not the cancelled ones: the user did not want those.
+const sftpQueueRetryAll = () => sftpQueueRetry([...queueJobs.values()].filter((j) => j.state === 'failed'));
+
+/// Say how many transfers could not go on because their server is not connected.
+function sftpQueueSayApart(state, done, went, apart) {
+  if (!apart) return;
+  if (!went) toast(`Those ${state} transfers need a reconnect first.`, 'info');
+  else toast(`${done} ${went} - ${apart} more need a reconnect first.`, 'info');
 }
 
 async function sftpQueuePauseAll() {
@@ -4438,8 +4644,7 @@ async function sftpQueueResumeAllResumable() {
   try {
     await call('sftp_queue_resume_all');
   } catch (e) { toast(errSpelled(e), 'err'); return; }
-  if (skipped === paused.length) toast('Those paused transfers need a reconnect first.', 'info');
-  else if (skipped) toast(`Resumed ${paused.length - skipped} - ${skipped} more need a reconnect first.`, 'info');
+  sftpQueueSayApart('paused', 'Resumed', paused.length - skipped, skipped);
 }
 
 // ─── transfer queue: rows, patched in place ─────────────────────────────────
@@ -4456,12 +4661,15 @@ async function sftpQueueResumeAllResumable() {
 /// jobId -> the row element showing it.
 const sftpQueueRows = new Map();
 
-/// Where a job stands in the Queued tab: 0 running, 1 waiting its turn, 2 paused,
-/// 3 paused with its server not connected. Within one the order is the queue's.
+/// Where a job stands in the Queued tab: 0 running, 1 paused after it had begun,
+/// 2 waiting its turn, 3 paused before it began, 4 paused with its server not connected.
+/// Within one the order is the queue's. A file that the user pauses while it runs stays
+/// near its place, and its Resume button in view.
 function sftpQueuePlace(j) {
   if (j.state === 'active') return 0;
-  if (j.state === 'paused') return sftpQueueJobResumable(j) ? 2 : 3;
-  return 1;
+  if (j.state !== 'paused') return 2;
+  if (!sftpQueueJobResumable(j)) return 4;
+  return j.bytesDone > 0 ? 1 : 3;
 }
 
 /// Set a text only when it is another one: the same text again would lay out the
@@ -4511,9 +4719,12 @@ function sftpQueuePath(cell, path, spell, server, show) {
 function sftpQueueBuildRow(j) {
   const row = document.createElement('tr');
   row.className = 'sftp-queueitem';
+  row.id = 'sftpQueueRow-' + j.id;
+  row.setAttribute('role', 'row');
   const cell = (cls) => {
     const td = document.createElement('td');
     td.className = cls;
+    td.setAttribute('role', 'gridcell');
     row.appendChild(td);
     return td;
   };
@@ -4568,6 +4779,7 @@ function sftpQueueReason(j, note) {
 function sftpQueueStatus(j, place) {
   const note = spellOut(j.error);
   if (j.state === 'active') {
+    if (j.stopping) return ['Stopping', '', note];
     if (sftpQueueCopied(j)) return [j.verify ? 'Checking the copy' : 'Finishing', '', note];
     if (!j.speed) return ['Starting', '', note];
     if (!j.size) return [sftpFormatRate(j.speed), '', note];
@@ -4582,7 +4794,7 @@ function sftpQueueStatus(j, place) {
     const [, now, most] = /\((\d+)\/(\d+)\)\s*$/.exec(note) || [];
     return [`Retry in ${secs} s${most ? ` (${now} of ${most})` : ''}`, 'warn', note];
   }
-  if (j.state === 'paused') return [place === 3 ? 'Paused, not connected' : 'Paused', '', note];
+  if (j.state === 'paused') return [place === 4 ? 'Paused, not connected' : 'Paused', '', note];
   if (j.state === 'failed') return [sftpQueueReason(j, note) || 'Failed', 'bad', note];
   if (j.state === 'cancelled') return [note || 'Cancelled', '', note];
   if (note) return [note, sftpQueueSkipped(j) ? '' : 'warn', note]; // or what an overwrite could not keep
@@ -4620,13 +4832,13 @@ function sftpQueueFillRow(row, j, place) {
   // The buttons are rebuilt only when what they OFFER changes - not on every
   // state change: queued -> active offers the same Pause/Cancel, and
   // replacing them under a pressed pointer ate the click.
-  const actionsKey = j.state === 'active' || j.state === 'queued' ? 'pause'
-    : j.state === 'paused' ? (place === 3 ? `reconnect:${j.serverName || ''}` : 'resume')
+  const actionsKey = j.stopping ? 'none' : j.state === 'active' || j.state === 'queued' ? 'pause'
+    : j.state === 'paused' ? (place === 4 ? `reconnect:${j.serverName || ''}` : 'resume')
       : j.state === 'failed' || j.state === 'cancelled' ? (j.exists ? 'replace' : 'retry') : 'none';
   if (q.actionsKey !== actionsKey) {
     q.swapped = q.actionsKey !== null;
     q.actionsKey = actionsKey;
-    q.actions.replaceChildren(...sftpQueueActionButtons(j, place !== 3));
+    q.actions.replaceChildren(...sftpQueueActionButtons(j, place !== 4));
   }
 }
 
@@ -4649,36 +4861,32 @@ function sftpQueueActionButtons(j, resumable) {
     if (send) b.addEventListener('click', () => send().catch((e) => toast(errSpelled(e), 'err')));
     return b;
   };
-  const cancel = () => btn('Cancel', ico('x'), () => call('sftp_queue_cancel', { jobId: j.id }));
+  if (j.stopping) return [];
+  const cancel = () => btn('Cancel', ico('x'), () => call('sftp_queue_cancel', { jobIds: [j.id], remove: false }));
   if (j.state === 'active' || j.state === 'queued') {
-    return [btn('Pause', ico('pause'), () => call('sftp_queue_pause', { jobId: j.id })), cancel()];
+    return [btn('Pause', ico('pause'), () => call('sftp_queue_pause', { jobIds: [j.id] })), cancel()];
   }
   if (j.state === 'paused') {
     let resume;
     if (resumable) {
-      resume = btn('Resume', ico('play'), () => call('sftp_queue_resume', { jobId: j.id }));
+      resume = btn('Resume', ico('play'), () => call('sftp_queue_resume', { jobIds: [j.id] }));
     } else {
-      // No connected tab on the job's server - resume_job would leave it
+      // No connected tab on the job's server - resume_jobs would leave it
       // paused anyway. Disabled, not wired.
       resume = btn(`Reconnect to "${j.serverName ? serverInText(j.serverName) : 'the server'}" to resume`, ico('play'), null);
       resume.className = 'icon-btn disabled';
       resume.disabled = true;
     }
     // Cancel is the way off a paused row that can never resume - a job
-    // restored from a previous run whose server is gone. cancel_job
+    // restored from a previous run whose server is gone. cancel_jobs
     // transitions Paused as well as Queued, so this is not a no-op.
     return [resume, cancel()];
   }
   if (j.state === 'failed' || j.state === 'cancelled') {
-    const retry = btn('Retry', ico('refresh-cw'), () => call('sftp_queue_retry', { jobId: j.id }));
+    const retry = btn('Retry', ico('refresh-cw'), () => call('sftp_queue_retry', { jobIds: [j.id] }));
     if (!j.exists) return [retry];
-    // Nothing was replaced because nobody chose to: here it can be chosen. The
-    // answer does not cover a link; the backend holds that back again.
-    const replace = btn('Replace the existing file', ico('replace'), async () => {
-      const go = await confirmModal('Replace file', `Replace ${sftpQueueTargetText(j)}? Its present content is lost.`, 'Replace');
-      if (go) await call('sftp_queue_retry', { jobId: j.id, onExists: 'overwrite' });
-    });
-    return [replace, retry];
+    // Nothing was replaced because nobody chose to: here it can be chosen.
+    return [btn('Replace the existing file', ico('replace'), () => sftpQueueReplace([j])), retry];
   }
   return [];
 }
@@ -4725,6 +4933,33 @@ function sftpQueuePlaceRows(q, rows, view) {
   });
 }
 
+/// The selection follows the jobs: one that has left the open tab is not selected any
+/// more, and passes the keyboard and the start of a range on to the next row that is
+/// still there, or the one before. Another tab has none of them. `ids`: the jobs of the
+/// rows, `at`: the place of each.
+function sftpQueuePaintSelection(q, ids, at) {
+  for (const id of sftpQueueSelected) {
+    const j = queueJobs.get(id);
+    if (!j || sftpQueueTabOf(j) !== queueTab) sftpQueueSelected.delete(id);
+  }
+  const { sel } = q;
+  for (const which of ['current', 'anchor']) {
+    if (sel[which] < 0) continue;
+    const near = [...q.ids.slice(sel[which]), ...q.ids.slice(0, sel[which]).reverse()];
+    sel[which] = at.get(near.find((id) => at.has(id))) ?? -1;
+  }
+  q.ids = ids;
+  [...q.rows.children].forEach((row, i) => {
+    const on = sftpQueueSelected.has(ids[i]);
+    if (row.getAttribute('aria-selected') !== String(on)) row.setAttribute('aria-selected', String(on));
+    row.classList.toggle('selected', on);
+    row.classList.toggle('sftp-cur', i === sel.current);
+  });
+  const current = q.rows.children[sel.current];
+  if (!current) q.list.removeAttribute('aria-activedescendant');
+  else if (q.list.getAttribute('aria-activedescendant') !== current.id) q.list.setAttribute('aria-activedescendant', current.id);
+}
+
 /// Where a list that the user has scrolled stands, and the height of its rows, which is
 /// 0 while it is not on screen; else null. At an interface scale under 100% WebKit gives
 /// back up to 1 px less than was set: the list would creep.
@@ -4736,10 +4971,11 @@ function sftpQueueView(q) {
 
 /// The line beside the tabs: the failures first, and always, because with the list
 /// closed nothing else on screen may say them, and the files that wait for the user to
-/// connect. Then what runs and what is left of all that runs or waits.
-function sftpQueueSummary([running, waiting, paused, apart], failures, cancelled) {
-  const going = [...running, ...waiting];
-  const speed = running.reduce((sum, j) => sum + (sftpQueueCopied(j) ? 0 : j.speed || 0), 0);
+/// connect. Then what runs and what is left of all that runs or waits, but not of a file
+/// that was cancelled and has yet to stop.
+function sftpQueueSummary([running, begun, waiting, paused, apart], failures, cancelled) {
+  const going = [...running, ...waiting].filter((j) => !j.stopping);
+  const speed = going.reduce((sum, j) => sum + (sftpQueueCopied(j) ? 0 : j.speed || 0), 0);
   const left = going.reduce((sum, j) => sum + sftpQueueLeft(j), 0);
   return [
     failures && `${failures} failed`,
@@ -4748,8 +4984,8 @@ function sftpQueueSummary([running, waiting, paused, apart], failures, cancelled
     speed && sftpFormatRate(speed),
     left && `${formatSftpSize(left)} left`,
     left && speed && sftpAboutTime(left / speed),
-    paused.length && `${paused.length} paused`,
-    cancelled && !going.length && `${cancelled} cancelled`,
+    begun.length + paused.length && `${begun.length + paused.length} paused`,
+    cancelled && !running.length && !waiting.length && `${cancelled} cancelled`,
   ].filter(Boolean).join(' · ');
 }
 
@@ -4775,8 +5011,10 @@ function sftpQueueShowRows(panel, all, shown, place, view) {
       ? `+ ${left} more paused or queued transfer${left === 1 ? '' : 's'} not shown.`
       : `+ ${left} earlier transfer${left === 1 ? '' : 's'} not shown.`);
   sftpQueuePlaceRows(q, shown.map((j) => sftpQueueRows.get(j.id)), view);
-  const listed = new Set(shown.map(j => j.id));
-  for (const id of sftpQueueRows.keys()) if (!listed.has(id)) sftpQueueRows.delete(id);
+  const ids = sftpQueueIds(shown);
+  const at = new Map(ids.map((id, i) => [id, i]));
+  for (const id of sftpQueueRows.keys()) if (!at.has(id)) sftpQueueRows.delete(id);
+  sftpQueuePaintSelection(q, ids, at);
 }
 
 /// Show the queue as it is now. Called several times a second: a text that has not
@@ -4793,14 +5031,15 @@ function renderQueuePanel() {
   panel.classList.toggle('closed', sftpQueueClosed);
   // Read before a text is written: after that it would lay out the page once more.
   const view = sftpQueueView(q);
-  const places = [[], [], [], []]; // see sftpQueuePlace
+  const places = [[], [], [], [], []]; // see sftpQueuePlace
   const lists = { failed: [], done: [] };
   for (const j of queueJobs.values()) {
-    if (j.state === 'done') lists.done.push(j);
-    else if (j.state === 'failed' || j.state === 'cancelled') lists.failed.push(j);
-    else places[sftpQueuePlace(j)].push(j);
+    const tab = sftpQueueTabOf(j);
+    if (tab === 'queued') places[sftpQueuePlace(j)].push(j);
+    else lists[tab].push(j);
   }
   lists.queued = places.flat();
+  const [running, begun, waiting, paused, apart] = places;
   const failures = lists.failed.filter((j) => j.state === 'failed').length;
 
   sftpPaintToolbar(state.activeTabId);
@@ -4821,8 +5060,12 @@ function renderQueuePanel() {
     b.classList.toggle('bad', b.dataset.tab === 'failed' && failures > 0);
   }
   const all = lists[queueTab];
-  q.pauseAll.disabled = !(places[0].length + places[1].length);
-  q.resumeAll.disabled = !(places[2].length + places[3].length);
+  q.pauseAll.disabled = !(running.length + waiting.length);
+  q.resumeAll.disabled = !(begun.length + paused.length + apart.length);
+  q.cancelAll.hidden = queueTab !== 'queued';
+  q.cancelAll.disabled = !all.length;
+  q.retryAll.hidden = queueTab !== 'failed';
+  q.retryAll.disabled = !failures;
   q.clear.hidden = queueTab === 'queued';
   q.clear.disabled = !all.length;
   sftpSay(q.clear.lastChild, queueTab === 'failed' ? 'Clear failed' : 'Clear finished');
@@ -4838,9 +5081,10 @@ function renderQueuePanel() {
   if (queueTab !== 'queued') all.sort((a, b) => endedPlace(b) - endedPlace(a));
   // Of a long queue the last ones that wait are left out first: a paused file needs its
   // row to go on by itself. But half of the rows are for those that run or wait.
-  const [running, waiting, paused] = places;
-  const cut = Math.max(0, SFTP_QUEUE_ROW_CAP - running.length - Math.min(paused.length, SFTP_QUEUE_ROW_CAP / 2));
-  const shown = (queueTab === 'queued' ? [...running, ...waiting.slice(0, cut), ...paused, ...places[3]] : all).slice(0, SFTP_QUEUE_ROW_CAP);
+  const room = SFTP_QUEUE_ROW_CAP - running.length;
+  const most = Math.max(SFTP_QUEUE_ROW_CAP / 2, room - waiting.length); // rows for paused files
+  const cut = Math.max(0, room - Math.min(begun.length + paused.length, most));
+  const shown = (queueTab === 'queued' ? [...running, ...begun.slice(0, most), ...waiting.slice(0, cut), ...paused, ...apart] : all).slice(0, SFTP_QUEUE_ROW_CAP);
   // A scrolled list that is not on screen has no place to go by. Its rows wait until it
   // is shown, which draws the queue.
   if (!view || view.row) sftpQueueShowRows(panel, all, shown, queueTab === 'queued' ? sftpQueuePlace : endedPlace, view);

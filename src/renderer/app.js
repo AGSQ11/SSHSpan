@@ -2132,11 +2132,17 @@ function confirmModal(title, message, okLabel, opts) {
     // The second click of a double-click is no answer (detail > 1): a
     // question can open under the pointer within milliseconds of the click
     // that asked it (a menu item under OK), and the double-click's second half
-    // then landed on OK and said yes. A single click (detail 1) and the
-    // keyboard (detail 0) answer as always. No timing guard: none is needed.
+    // then landed on OK and said yes, or beside the question and said no. A
+    // single click (detail 1) and the keyboard (detail 0) answer as always. No
+    // timing guard: none is needed.
     const onOk = (ev) => { if (ev && ev.detail > 1) return; settle(true); };
     const onCancel = () => settle(false);
-    const onBackdrop = (ev) => { if (ev.target === modal) settle(false); };
+    const focusSafe = () => (opts && opts.focusOk ? okBtn : cancelBtn).focus();
+    const onBackdrop = (ev) => {
+      if (ev.target !== modal) return;
+      if (ev.detail > 1) focusSafe(); // the press took it away
+      else settle(false);
+    };
     okBtn.addEventListener('click', onOk);
     cancelBtn.addEventListener('click', onCancel);
     modal.addEventListener('click', onBackdrop);
@@ -2146,7 +2152,7 @@ function confirmModal(title, message, okLabel, opts) {
     modal.hidden = false;
     // After the modal manager has noted what had the focus (it is the control
     // focus returns to), then onto the safe button.
-    setTimeout(() => { if (!settled) (opts && opts.focusOk ? okBtn : cancelBtn).focus(); }, 0);
+    setTimeout(() => { if (!settled) focusSafe(); }, 0);
   });
 }
 

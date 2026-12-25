@@ -5,7 +5,8 @@
  * the entries it is given, keeps the selection and the current row, and turns
  * keys and clicks into calls of the pane that owns it. It calls no backend and
  * knows no tab: what opening, renaming or deleting an entry means is the pane's
- * (sftp.js). Above it, the windowed drawing of long lists, and sftpPlacer.
+ * (sftp.js). Above it, the windowed drawing of long lists, sftpPlacer, and
+ * sftpSelecting, which the list of transfers uses too.
  *
  * Loaded dynamically by app.js just before sftp.js.
  */
@@ -165,6 +166,91 @@ function sftpPlacer(wrap, place) {
   return run;
 }
 
+// ─── selecting ──────────────────────────────────────────────────────────────
+
+/// Selecting rows with the mouse and the keyboard, the same in every list.
+///
+///   o.selected   a Set, shared with the list: the keys of the rows selected
+///   o.count()    how many rows there are
+///   o.keyAt(i)   the key of row i; undefined for one that cannot be selected
+///   o.all()      the keys that Ctrl+A selects
+///   o.page()     how many rows PageDown goes on
+///   o.moved()    the current row changed, or something was done to it
+///   o.changed()  the selection changed, not the current row
+///
+/// It knows rows by their index. A list whose rows move corrects both of its own.
+function sftpSelecting(o) {
+  const s = {
+    current: -1, // the row the keyboard is on
+    anchor: -1,  // the row a Shift range starts from
+    only(i) {
+      o.selected.clear();
+      if (o.keyAt(i) !== undefined) o.selected.add(o.keyAt(i));
+      s.current = s.anchor = i;
+    },
+    toggle(i) {
+      s.current = i;
+      const key = o.keyAt(i);
+      if (key === undefined) return;
+      s.anchor = i;
+      if (!o.selected.delete(key)) o.selected.add(key);
+    },
+    /// Select from the start of the range to row `i`, along with the rest of the
+    /// selection when `add`. A row that cannot be selected ends no range, unless it
+    /// is the start as well: the one below it does.
+    extendTo(i, add) {
+      s.current = o.keyAt(i) === undefined && o.count() > 1 && i !== s.anchor ? i + 1 : i;
+      if (!add) o.selected.clear();
+      for (let k = Math.min(s.anchor, s.current); k <= Math.max(s.anchor, s.current); k++) {
+        if (o.keyAt(k) !== undefined) o.selected.add(o.keyAt(k));
+      }
+    },
+    all() {
+      for (const key of o.all()) o.selected.add(key);
+      o.changed();
+    },
+    move(to, extend, keep) {
+      const i = Math.max(0, Math.min(o.count() - 1, to));
+      if (extend) {
+        if (s.anchor < 0) s.anchor = s.current;
+        s.extendTo(i, keep);
+      } else if (keep) s.current = i;
+      else s.only(i);
+      o.moved();
+    },
+    click(i, ev) {
+      const mod = ev.ctrlKey || ev.metaKey;
+      if (ev.shiftKey && s.anchor >= 0) s.extendTo(i, mod);
+      else if (mod) s.toggle(i);
+      else s.only(i);
+      o.moved();
+    },
+    /// The menu of row `i` opens. A row that is not selected becomes the selection,
+    /// so the menu acts on what it was opened on.
+    menu(i) {
+      if (!o.selected.has(o.keyAt(i)) && o.keyAt(i) !== undefined) s.only(i);
+      s.current = i;
+      o.moved();
+    },
+    /// Do what a key means here; false for one that selects nothing and goes nowhere.
+    key(ev) {
+      if (ev.altKey) return false;
+      const mod = ev.ctrlKey || ev.metaKey;
+      const to = {
+        ArrowUp: () => s.current - 1, ArrowDown: () => s.current + 1, Home: () => 0, End: () => o.count() - 1,
+        PageUp: () => s.current - o.page(), PageDown: () => s.current + o.page(),
+      }[ev.key];
+      if (to) { if (o.count()) s.move(to(), ev.shiftKey, mod); }
+      else if (!mod || ev.shiftKey) return false;
+      else if (ev.key === ' ') { s.toggle(s.current); o.moved(); }
+      else if (ev.key.toLowerCase() === 'a') s.all();
+      else return false;
+      return true;
+    },
+  };
+  return s;
+}
+
 // ─── the list ───────────────────────────────────────────────────────────────
 
 /// The first row of a folder that has a parent: the way up. A thing of its
@@ -278,8 +364,6 @@ function sftpListCreate(o) {
   let sorted = [];  // the same in order
   let entries = []; // those the filter bar lets through
   let rows = [];    // as drawn: '..' first, then the entries
-  let current = -1; // the index in `rows` of the current row
-  let anchor = -1;  // ...and of the row a Shift range starts from
   let left = null;  // the row the keyboard was on before it was on none
   let typed = '';   // the text typed last, folded, and when
   let typedAt = 0;
@@ -291,11 +375,11 @@ function sftpListCreate(o) {
   const entryAt = (i) => (rows[i] && rows[i] !== SFTP_UP_ROW ? rows[i] : null);
   const picked = () => rows.filter((r) => r !== SFTP_UP_ROW && selected.has(r.name));
   /// What Delete is about: the selection, or the current row when there is none.
-  const chosen = () => (selected.size ? picked() : entryAt(current) ? [entryAt(current)] : []);
+  const chosen = () => (selected.size ? picked() : entryAt(sel.current) ? [entryAt(sel.current)] : []);
   /// What Enter is about: the selection, or a folder or link the keyboard is on.
   /// Not a file: the row it is on may have come there by itself, in the place
   /// of one that is gone, and a file nobody chose must not be sent.
-  const folderHere = () => [entryAt(current)].filter((e) => e && (e.isDir || e.isLink));
+  const folderHere = () => [entryAt(sel.current)].filter((e) => e && (e.isDir || e.isLink));
   const opened = () => (selected.size ? picked() : folderHere());
 
   // ── drawing ──
@@ -346,8 +430,8 @@ function sftpListCreate(o) {
         tr.classList.toggle('selected', selected.has(entry.name));
         tr.setAttribute('aria-selected', String(selected.has(entry.name)));
       }
-      tr.classList.toggle('sftp-cur', tr._at === current);
-      if (tr._at === current) now = tr;
+      tr.classList.toggle('sftp-cur', tr._at === sel.current);
+      if (tr._at === sel.current) now = tr;
     }
     if (now) wrap.setAttribute('aria-activedescendant', now.id);
     else wrap.removeAttribute('aria-activedescendant');
@@ -360,7 +444,7 @@ function sftpListCreate(o) {
   }
   /// The current row changed, or something was done to it.
   function moved() {
-    reveal(current);
+    reveal(sel.current);
     changed();
   }
 
@@ -442,32 +526,15 @@ function sftpListCreate(o) {
   }
 
   // ── selecting and moving ──
-  function selectOnly(i) {
-    selected.clear();
-    if (entryAt(i)) selected.add(entryAt(i).name);
-    current = anchor = i;
-  }
-  function toggle(i) {
-    current = i;
-    const entry = entryAt(i);
-    if (!entry) return;
-    anchor = i;
-    if (!selected.delete(entry.name)) selected.add(entry.name);
-  }
-  /// Select from the start of the range to row `i`, along with the rest of the
-  /// selection when `add`. ".." ends no range, unless it is the start as well:
-  /// the entry below it does.
-  function extendTo(i, add) {
-    current = rows[i] === SFTP_UP_ROW && rows.length > 1 && i !== anchor ? i + 1 : i;
-    if (!add) selected.clear();
-    for (let k = Math.min(anchor, current); k <= Math.max(anchor, current); k++) {
-      if (entryAt(k)) selected.add(entryAt(k).name);
-    }
-  }
-  function selectAll() {
-    for (const e of entries) selected.add(e.name);
-    changed();
-  }
+  const sel = sftpSelecting({
+    selected,
+    count: () => rows.length,
+    keyAt: (i) => entryAt(i)?.name, // of ".." none: it is no entry
+    all: () => entries.map((e) => e.name),
+    page: () => page(),
+    moved: () => moved(),
+    changed: () => changed(),
+  });
 
   // ── keys ──
   /// One screen of rows, less the one that stays in view.
@@ -476,26 +543,9 @@ function sftpListCreate(o) {
     const h = (tbody._sftpWin && tbody._sftpWin.rowH) || (tr && tr.getBoundingClientRect().height) || SFTP_DEFAULT_ROW_H;
     return Math.max(1, Math.floor((wrap.clientHeight - headHeight()) / h) - 1);
   };
-  function move(to, extend, keep) {
-    if (!rows.length) return;
-    const i = Math.max(0, Math.min(rows.length - 1, to));
-    if (extend) {
-      if (anchor < 0) anchor = current;
-      extendTo(i, keep);
-    } else if (keep) current = i;
-    else selectOnly(i);
-    moved();
-  }
-  /// The menu of row `i`. A row that is not selected becomes the selection, so
-  /// the menu acts on what it was opened on.
   function menuFor(i, x, y) {
-    const entry = entryAt(i);
-    if (i >= 0) {
-      if (entry && !selected.has(entry.name)) selectOnly(i);
-      current = i;
-      moved();
-    }
-    o.onMenu(x, y, entry);
+    if (i >= 0) sel.menu(i);
+    o.onMenu(x, y, entryAt(i));
   }
   /// Do what a key means here; false for one the list has no use for.
   function useKey(ev) {
@@ -505,26 +555,17 @@ function sftpListCreate(o) {
       closeBar();
       return true;
     }
-    const mod = ev.ctrlKey || ev.metaKey;
-    const to = {
-      ArrowUp: () => current - 1, ArrowDown: () => current + 1, Home: () => 0, End: () => rows.length - 1,
-      PageUp: () => current - page(), PageDown: () => current + page(),
-    }[ev.key];
-    if (to && !ev.altKey) { move(to(), ev.shiftKey, mod); return true; }
-    if (mod && !ev.altKey && !ev.shiftKey) {
-      if (ev.key === ' ') { toggle(current); moved(); return true; }
-      if (ev.key.toLowerCase() === 'a') { selectAll(); return true; }
-    }
-    if (mod) return false;
+    if (sel.key(ev)) return true;
+    if (ev.ctrlKey || ev.metaKey) return false;
     if (ev.key === 'ContextMenu' || (ev.key === 'F10' && ev.shiftKey)) {
-      reveal(current);
-      const row = (rowDrawn(current) || wrap).getBoundingClientRect();
+      reveal(sel.current);
+      const row = (rowDrawn(sel.current) || wrap).getBoundingClientRect();
       // From the list's edge: a row scrolled sideways begins outside it.
-      menuFor(current, wrap.getBoundingClientRect().left + 12, row.top + 12);
+      menuFor(sel.current, wrap.getBoundingClientRect().left + 12, row.top + 12);
       return true;
     }
     if (ev.shiftKey) return false;
-    const enter = (what, chosen) => { if (rows[current] === SFTP_UP_ROW) o.onUp(); else if (what.length) o.onOpen(what, chosen); };
+    const enter = (what, chosen) => { if (rows[sel.current] === SFTP_UP_ROW) o.onUp(); else if (what.length) o.onOpen(what, chosen); };
     const act = ev.altKey ? {
       ArrowUp: o.onUp,
       ArrowLeft: o.onUp,
@@ -533,7 +574,7 @@ function sftpListCreate(o) {
     }[ev.key] : {
       Enter: () => enter(opened(), selected.size > 0),
       Backspace: o.onUp,
-      F2: () => { if (entryAt(current)) o.onRename(entryAt(current)); },
+      F2: () => { if (entryAt(sel.current)) o.onRename(entryAt(sel.current)); },
       Delete: () => { if (chosen().length) o.onDelete(chosen()); },
     }[ev.key];
     if (!act) return false;
@@ -557,7 +598,7 @@ function sftpListCreate(o) {
       }
       return -1;
     };
-    const here = Math.max(0, current);
+    const here = Math.max(0, sel.current);
     const again = !!typed && !typed.replaceAll(ch, '');
     // Folded again: the accent of a letter may have been typed after it.
     const text = sftpFold(typed + ch);
@@ -565,7 +606,7 @@ function sftpListCreate(o) {
     stepping = again && to < 0;
     if (stepping) to = find(ch, here + 1);
     typed = stepping ? ch : text;
-    if (to >= 0) move(to);
+    if (to >= 0) sel.move(to);
     return true;
   }
   wrap.addEventListener('keydown', (ev) => {
@@ -605,10 +646,7 @@ function sftpListCreate(o) {
     if (ev.detail < 2 || ev.detail % 2) first = firstClick(ev); // else the second of a pair
     const i = first ? rowOf(first) : rowUnder(ev);
     if (i < 0) { selected.clear(); changed(); return; }
-    if (ev.ctrlKey || ev.metaKey) toggle(i);
-    else if (ev.shiftKey && anchor >= 0) extendTo(i, true);
-    else selectOnly(i);
-    moved();
+    sel.click(i, ev);
   });
   wrap.addEventListener('dblclick', (ev) => {
     const click = ev.detail ? first : firstClick(ev); // no count: not from a mouse
@@ -670,7 +708,7 @@ function sftpListCreate(o) {
     box.value = '';
     invert.checked = false;
     refilter(false);
-    reveal(current);
+    reveal(sel.current);
     wrap.focus();
   }
   /// Open the bar, or go back to it, with its text selected.
@@ -693,7 +731,7 @@ function sftpListCreate(o) {
       // with the Enter that chose "Filter..." in a menu and is still held.
       if (!ev.repeat) {
         wrap.focus();
-        selectOnly(entries.length ? rows.length - entries.length : -1);
+        sel.only(entries.length ? rows.length - entries.length : -1);
         moved();
       }
     } else return;
@@ -706,21 +744,21 @@ function sftpListCreate(o) {
     if (key === sort.key) sort.desc = !sort.desc; // another column keeps the direction
     else sort.key = key;
     paintHead();
-    const on = rows[current];
-    const from = rows[anchor];
+    const on = rows[sel.current];
+    const from = rows[sel.anchor];
     arrange();
-    current = rows.indexOf(on);
-    anchor = rows.indexOf(from);
+    sel.current = rows.indexOf(on);
+    sel.anchor = rows.indexOf(from);
     draw();
-    reveal(current);
+    reveal(sel.current);
   }
 
   // ── what the pane calls ──
   /// What outlasts a change of the rows, taken before it (settle).
   const hold = () => {
-    const none = !!left && current < 0; // the filter had no match
-    const held = { seen: none || inView(current), from: rows[anchor], was: none ? [left] : rows };
-    left = rows[current] || left;
+    const none = !!left && sel.current < 0; // the filter had no match
+    const held = { seen: none || inView(sel.current), from: rows[sel.anchor], was: none ? [left] : rows };
+    left = rows[sel.current] || left;
     return held;
   };
   /// Draw the changed rows. The current row, the start of a range, the
@@ -734,14 +772,14 @@ function sftpListCreate(o) {
     // If all are gone the first entry: nobody chose the way up. For the same
     // reason it is none when the filter has no match, until it has one again.
     const kept = (row) => at.has(keyOf(row));
-    const here = Math.max(0, current);
+    const here = Math.max(0, sel.current);
     const on = was.slice(here).find(kept) || was.slice(0, here).reverse().find((row) => row !== SFTP_UP_ROW && kept(row));
-    if (!entries.length && all.length) current = -1;
-    else current = on ? at.get(keyOf(on)) : was.length && entries.length ? rows.length - entries.length : 0;
-    anchor = from && at.has(keyOf(from)) ? at.get(keyOf(from)) : -1;
+    if (!entries.length && all.length) sel.current = -1;
+    else sel.current = on ? at.get(keyOf(on)) : was.length && entries.length ? rows.length - entries.length : 0;
+    sel.anchor = from && at.has(keyOf(from)) ? at.get(keyOf(from)) : -1;
     if (top) wrap.scrollTop = 0;
     draw();
-    if (seen && !top) reveal(current);
+    if (seen && !top) reveal(sel.current);
   }
 
   /// Show the entries of the folder listed before, read again, or others of
@@ -760,8 +798,8 @@ function sftpListCreate(o) {
     first = null;
     all = next;
     arrange();
-    anchor = -1;
-    current = Math.max(0, rows.findIndex((r) => r !== SFTP_UP_ROW && r.name === on));
+    sel.anchor = -1;
+    sel.current = Math.max(0, rows.findIndex((r) => r !== SFTP_UP_ROW && r.name === on));
     draw();
     place();
   }
@@ -769,11 +807,11 @@ function sftpListCreate(o) {
   /// Scroll a folder just opened to its top, then to its current row.
   const place = sftpPlacer(wrap, () => {
     wrap.scrollTop = 0;
-    reveal(current);
+    reveal(sel.current);
   });
 
   paintHead();
   /// The entries that are shown.
   const shown = () => entries;
-  return { wrap, bar, tbody, open, update, shown, picked, openBar, closeBar, selectAll };
+  return { wrap, bar, tbody, open, update, shown, picked, openBar, closeBar, selectAll: sel.all };
 }

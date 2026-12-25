@@ -52,14 +52,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   transfers are only paused.
 - **One list of transfers that you can read.** Each file is one row: the local path, an arrow, the
   remote path, size, speed and time left, a bar with the percent, and its buttons. Running files are
-  on top. Then come the waiting ones in the order in which they will run, and the paused ones last.
-  Of a long path the folders are cut first, so you can read the name of the file. With more than one
-  server there is a column for it. In a narrow window you see only the remote path, and the tooltip
-  of the arrow has the other one. The default window shows five whole transfers, and three in Split.
+  on top, and those that you paused after they had begun are right under them. Then come the waiting
+  ones in the order in which they will run, and the other paused ones last. Of a long path the
+  folders are cut first, so you can read the name of the file. With more than one server there is a
+  column for it. In a narrow window you see only the remote path, and the tooltip of the arrow has
+  the other one. The default window shows five whole transfers, and three in Split.
 - **What failed, and why.** The line under the transfers has three tabs with their counts: Queued
   files, Failed transfers and Successful transfers. Failed is red when a file failed, and its rows
   show the reason and the time. The successful ones show the time and how long the transfer took, or
   in amber what the server did not keep of a replaced file.
+- **Work with several transfers at once.** Select them as in the file lists: click, Ctrl+click,
+  Shift+click, the arrow keys, Ctrl+A. This works in all three tabs, and Ctrl+A also takes the files
+  that have no row. The menu (right click, the Menu key or Shift+F10) then pauses, resumes, retries,
+  replaces or removes all of them and says how many. Delete removes them too. In the queue a question
+  comes first when there is more than one file, or when the file has begun. A file whose row is out
+  of view, or had only just come under the pointer, is named in a question too. Removed files leave
+  the list. The X on a row keeps its file under Failed, where Retry starts it again.
+- **Cancel all and Retry all.** Cancel all stops every transfer and takes it off the list, after a
+  question. If a folder is still being read for an upload, a download or "Send to", its other files do
+  not come any more, and a message says so.
+  Retry all is in the tab of the failed transfers. It leaves out what you cancelled, and files whose
+  server is not connected, which a message counts. A running file that was cancelled says "Stopping"
+  until it has stopped.
 - **How much is left.** The same line says how many files run, how fast, how much is left of all of
   them and for how long, such as "4 active, 27.9 MB/s, 716.3 MB left, under 1 min".
 - **One message when all transfers are over**, such as "Transfers finished: 14 files, 2 failed.". A
@@ -128,13 +142,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The transfers are not grouped by server and folder any more.** The path is in each row. There is
   no line about paused files of a server that is not connected: their rows say it, and the tooltip
   says what to do.
+- **Shift+click in a file list selects the range and nothing else.** It added the range to what was
+  selected, so a second Shift+click could not make it smaller. Ctrl+Shift+click adds one.
 - **"Clear finished" clears only the tab that is open.** Clearing the successful transfers leaves
   the failed, cancelled and held-back ones, which have their own "Clear failed". The transfer that
   ended last is on top, where the first one was.
-- **A click on a transfer does nothing for half a second after another row has moved to its place**,
-  so that you do not cancel the wrong file. The buttons are dim until then. When your own click has
+- **The buttons of a transfer take no click for half a second after another row has moved to its
+  place**, so that you do not cancel the wrong file. They are dim until then. When your own click has
   moved the row there, it takes a quarter of a second. A list that you have scrolled stays where it
   is while files end.
+- **Thousands of transfers are saved in one step.** Each file was saved on its own, so adding,
+  pausing or resuming 5,000 of them, or locking the vault meanwhile, took seconds.
 - **Dates in the file lists are short**, such as 2026-12-20 09:14. The tooltip has the seconds.
   Sizes are right aligned. A link shows no size, because it is only the length of a name.
 - **Permissions and owner show where there is room.** In a narrow list the owner goes first, then
@@ -233,6 +251,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A paused transfer stays in the list when more than 100 wait.** It could fall out of the rows that
   are drawn, and then only "Resume all" started it again.
 - **A cancelled transfer says so.** It kept the note of its last retry.
+- **A cancelled transfer does not come back as paused.** It did when the app was closed before the
+  transfer had stopped, or when Cancel came right after Pause.
 - **No key reloads the window.** F5 and Ctrl+R, also with Shift or Ctrl, are the webview's reload
   keys, and a reload drops every open tab. They are stopped in every view. So are the webview's keys
   for find, print, downloads and caret browsing. In a focused terminal they go to the shell as

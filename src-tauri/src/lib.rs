@@ -267,6 +267,8 @@ pub fn run() {
             sftp_queue_add,
             sftp_queue_list,
             sftp_queue_cancel,
+            sftp_queue_cancel_all,
+            sftp_queue_remove,
             sftp_queue_retry,
             sftp_queue_pause,
             sftp_queue_resume,
@@ -474,6 +476,9 @@ fn exit_teardown(app: &tauri::AppHandle) {
         .is_some_and(|store| store.is_set());
     if unlocked && first_time(&EXIT_TEARDOWN_DONE) {
         commands::lock_vault_internal(app);
+    }
+    if let Some(queue) = app.try_state::<sftp::queue::TransferQueue>() {
+        queue.finish_save();
     }
     if let Some(mcp) = app.try_state::<assistant::mcp::McpState>() {
         finish_mcp_teardowns(&mcp, EXIT_TEARDOWN_BUDGET);

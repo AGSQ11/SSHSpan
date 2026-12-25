@@ -218,6 +218,8 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [dev-dependencies]
+# An app without a window, for the tests that run the transfer queue as it is.
+tauri = { version = "2", features = ["test"] }
 # Unit-test support for the Bitwarden HTTP hardening: building synthetic
 # reqwest Response values from http::Response (version already in the
 # dependency tree via reqwest/hyper).

@@ -4,7 +4,7 @@
 **Status:** describes v1.10.0, the PuTTY session import, Quick connect and the PMXSpan
 integration, none of which is released yet (Unreleased in the CHANGELOG). Quick connect and the
 PMXSpan integration - their lines in the system diagram, their rows in the module table, the IPC
-count (121) and its groups, the new event, the schema rows and the "Quick connect and PMXSpan
+count (123) and its groups, the new event, the schema rows and the "Quick connect and PMXSpan
 links" section - are described from the working tree that adds them. The import's passages - its line in the system diagram, its row in the module
 table, the IPC count at that commit (111, before Quick connect and the PMXSpan integration
 added theirs) and the Servers group, its mention where the renderer shows
@@ -68,7 +68,7 @@ can use normal development tooling.
 | --- | --- | --- |
 | `src/renderer/app.js` | boot, routing, vault gate and auto-lock, keys, categories, deploy sheet, servers and connect, Quick connect, the PMXSpan link dialogs and actions, settings (Integrations included), Bitwarden, backups, audit view, dialogs, menus, palette, updater | every renderer module; Tauri core/event APIs |
 | `src/renderer/sftp.js` | remote/local browser with its toolbar, path boxes, status lines, splitters and pointer drag and drop, names as shown, queue UI, overwrite and edit-conflict prompts, chmod, search, bookmarks | `app.js` (menus, dialogs, `beginPointerDrag`), SFTP commands/events |
-| `src/renderer/sftp-list.js` | the rows of a file list: sorting, the filter bar, the selection, the current row, typing to a name, keys and clicks, the ".." row, and the windowed drawing of long lists. It calls no backend and knows no tab. Both panes use it; what opening, renaming or deleting an entry means, the columns and the Hidden switch are in `sftp.js` | loaded just before `sftp.js`, whose name cell and icons it uses |
+| `src/renderer/sftp-list.js` | the rows of a file list: sorting, the filter bar, the selection, the current row, typing to a name, keys and clicks, the ".." row, and the windowed drawing of long lists. It calls no backend and knows no tab. Both panes use it, and the list of transfers uses `sftpSelecting` of it, which is what clicks and keys do to a selection; what opening, renaming or deleting an entry means, the columns and the Hidden switch are in `sftp.js` | loaded just before `sftp.js`, whose name cell and icons it uses |
 | `src/renderer/terminal.js` | xterm lifecycle, terminal input/output, links, paste, fit and tab records | vendored xterm/addons, terminal commands |
 | `src/renderer/assistant.js` | per-tab conversation, provider loop, built-in tools, approval cards | terminal state, assistant commands, `mcp.js` |
 | `src/renderer/mcp.js` | MCP server/settings/tool registry UI | MCP commands, assistant tool merge |
@@ -128,7 +128,7 @@ Tauri-managed state created in `lib.rs`:
 
 ## IPC surface
 
-`tauri::generate_handler!` registers **121 commands**. Default Tauri parameter mapping uses
+`tauri::generate_handler!` registers **123 commands**. Default Tauri parameter mapping uses
 camelCase on the JavaScript wire. `mcp_save_server` and `mcp_set_tool_state` explicitly use snake_case;
 `scripts/check-ipc-args.js` is the enforced source of truth and also rejects renderer calls to
 commands absent from `generate_handler!`. A command that takes `Option<T>` silently reads a
@@ -144,7 +144,7 @@ misspelled key as `None`, which is why that check exists.
 | Servers (14) | `server_list`, `server_save`, `putty_list_sessions`, `server_delete`, `quick_connect_open`, `quick_connect_forget`, `handoff_take_pending`, `category_ensure_host_path`, `pmxspan_status`, `pmxspan_pick_path`, `pmxspan_clear_path`, `pmxspan_manage_server`, `pmxspan_add_key`, `deep_link_set_registered` |
 | Terminal/host keys (8) | `terminal_connect`, `terminal_send`, `terminal_resize`, `terminal_disconnect`, `terminal_list`, `server_test`, `known_hosts_list`, `known_hosts_forget` |
 | Activity (1) | `heartbeat` |
-| SFTP (37) | `sftp_open`, `sftp_list_dir`, `sftp_resolve_link`, `sftp_dir_size`, `sftp_mkdir`, `sftp_remove`, `sftp_rename`, `sftp_download`, `sftp_open_for_edit`, `sftp_close_edit`, `sftp_edit_resolve`, `sftp_chmod`, `sftp_get_permissions`, `sftp_touch`, `sftp_fs_info`, `sftp_keepalive_start`, `sftp_queue_add`, `sftp_queue_list`, `sftp_queue_cancel`, `sftp_queue_retry`, `sftp_queue_pause`, `sftp_queue_resume`, `sftp_queue_pause_all`, `sftp_queue_resume_all`, `sftp_queue_set_rate_limit`, `sftp_queue_clear_finished`, `sftp_server_copy`, `sftp_search`, `sftp_search_cancel`, `sftp_bookmarks_list`, `sftp_bookmarks_save`, `sftp_local_list`, `sftp_local_mkdir`, `sftp_local_rename`, `sftp_local_remove`, `sftp_local_open_folder`, `sftp_close` |
+| SFTP (39) | `sftp_open`, `sftp_list_dir`, `sftp_resolve_link`, `sftp_dir_size`, `sftp_mkdir`, `sftp_remove`, `sftp_rename`, `sftp_download`, `sftp_open_for_edit`, `sftp_close_edit`, `sftp_edit_resolve`, `sftp_chmod`, `sftp_get_permissions`, `sftp_touch`, `sftp_fs_info`, `sftp_keepalive_start`, `sftp_queue_add`, `sftp_queue_list`, `sftp_queue_cancel`, `sftp_queue_cancel_all`, `sftp_queue_remove`, `sftp_queue_retry`, `sftp_queue_pause`, `sftp_queue_resume`, `sftp_queue_pause_all`, `sftp_queue_resume_all`, `sftp_queue_set_rate_limit`, `sftp_queue_clear_finished`, `sftp_server_copy`, `sftp_search`, `sftp_search_cancel`, `sftp_bookmarks_list`, `sftp_bookmarks_save`, `sftp_local_list`, `sftp_local_mkdir`, `sftp_local_rename`, `sftp_local_remove`, `sftp_local_open_folder`, `sftp_close` |
 | Bitwarden (5) | `bitwarden_get_config`, `bitwarden_save_config`, `bitwarden_test_connection`, `bitwarden_sync`, `bitwarden_allow_sync` |
 | Assistant (8) | `assistant_get_config`, `assistant_save_config`, `assistant_test_connection`, `assistant_chat`, `assistant_set_level`, `assistant_get_level`, `assistant_exec`, `assistant_type_text` |
 | MCP (6) | `mcp_list_servers`, `mcp_save_server`, `mcp_remove_server`, `mcp_test_connection`, `mcp_set_tool_state`, `mcp_call_tool` |
@@ -692,10 +692,22 @@ older event brings one back. A job that starts or ends sends an event of its own
 change. `sftp_queue_clear_finished` empties one of the page's two lists of ended jobs (`EndedList`):
 `failed`, with the cancelled and the held-back ones, or `done`.
 
-In the table `transfer_queue` no older state replaces a newer one either: a save does not get a row,
-but reads the job itself (`TransferQueue::save`), one save at a time, and removes the row of a job
-that was cleared. Only the first row of a new job is written directly, before the job is in the list
-(`TransferQueue::add`).
+In the table `transfer_queue` no older state replaces a newer one either: a save does not get rows,
+but reads the jobs itself (`TransferQueue::save`), one save at a time, and removes the rows of jobs
+that have left the list. Only the first row of a new job is written directly, before the job is in the
+list (`TransferQueue::add`). Many rows are one transaction (`Database::save_queue_jobs`).
+
+The commands for cancel, remove, retry, pause and resume take a list of job ids and run on a worker
+thread. `change_jobs` makes the change for all of them under one lock, then sends one event and saves
+once, in this order: the page shows the change at once, and the exit waits for a save that runs
+(`exit_teardown`). `sftp_queue_cancel` takes jobs that are not over. They are listed as cancelled, or
+with `remove` they leave the list; `sftp_queue_remove` takes those that are over. A running job stops
+at its next chunk. Until then its snapshot has `stopping: true` and its row says cancelled, and a
+removed one leaves with its end (`remove_stopped`). `sftp_queue_cancel_all` also raises a counter.
+`sftp_queue_add` and `sftp_server_copy` read folders before or while they queue their files, and add
+files only while that counter is what it was at the start (`enqueue_more`); otherwise they end with an
+error that says so. Retry and Resume change nothing after a `pause_all` that ran since they looked for
+live sessions (`run_again`): the vault lock ends the sessions and then pauses all.
 
 #### Existing destinations
 

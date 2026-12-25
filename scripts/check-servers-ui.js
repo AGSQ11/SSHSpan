@@ -1015,7 +1015,7 @@ async function scenarioSpelledNames(browser, server) {
       const j = { id: 'j3', kind: 'download', serverName: a, remotePath: '/srv/notes.txt', state: 'paused', size: 10, bytesDone: 2,
         error: `Session closed before restart - reconnect to "${a}" and resume.` };
       const row = sftpQueueBuildRow(j);
-      sftpQueueFillRow(row, j, 3);
+      sftpQueueFillRow(row, j, sftpQueuePlace(j));
       const cell = row.querySelector('.q-status');
       return [cell.textContent, cell.title];
     }, RLO_NAME), [

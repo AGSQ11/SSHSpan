@@ -5,6 +5,7 @@
 //! `sftp_tx` oneshot), so browsing stays responsive during transfers.
 //! Progress is streamed to the renderer as `sftp-queue` Tauri events.
 
+use std::collections::HashSet;
 use std::io::SeekFrom;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -59,7 +60,7 @@ pub enum JobState {
     /// `restore_pending`) with its position intact: an Active job's `.part`
     /// is left exactly where it was, a Queued job (including one sitting out
     /// an auto-retry backoff) is simply parked. Never started by `dispatch`;
-    /// only `resume_job`/`resume_all` move a job out of this state.
+    /// only [`resume_jobs`] moves a job out of this state.
     Paused,
     Done,
     Failed,
@@ -1233,6 +1234,9 @@ pub struct TransferJob {
     /// moment a job goes Active, mirroring `cancel`.
     #[serde(skip)]
     pub pause: Option<Arc<AtomicBool>>,
+    /// The user took it off the list while it ran: it goes when its worker has stopped.
+    #[serde(skip)]
+    remove: bool,
     /// When it last began to run (`dispatch`): anew after a pause and for every retry.
     /// Not saved, like `ended_at`: after a restart both are unknown.
     pub started_at: Option<std::time::SystemTime>,
@@ -1313,6 +1317,25 @@ impl TransferJob {
         }
     }
 
+    /// Whether it was cancelled and its worker has yet to stop, at its next chunk.
+    fn stopping(&self) -> bool {
+        self.state == JobState::Active
+            && self
+                .cancel
+                .as_ref()
+                .is_some_and(|c| c.load(Ordering::SeqCst))
+    }
+
+    /// The state that a job comes to when its worker reports `state`: one that was
+    /// cancelled after its worker had seen a pause is cancelled.
+    fn end_state(&self, state: JobState) -> JobState {
+        if state == JobState::Paused && self.stopping() {
+            JobState::Cancelled
+        } else {
+            state
+        }
+    }
+
     /// Put the job in a state, with the time if that state ends it.
     fn settle(&mut self, state: JobState) {
         self.state = state;
@@ -1335,6 +1358,7 @@ impl TransferJob {
             "size": self.size,
             "bytesDone": self.bytes_done,
             "state": self.state,
+            "stopping": self.stopping(),
             "error": self.error,
             "speed": speed,
             "targetSessionId": self.target_session_id,
@@ -1375,6 +1399,9 @@ impl TransferJob {
             bytes_done: self.bytes_done as i64,
             state: if self.exists {
                 HELD_STATE.to_string()
+            } else if self.stopping() {
+                // Should the app end before its worker does.
+                JobState::Cancelled.as_db_str().to_string()
             } else {
                 self.state.as_db_str().to_string()
             },
@@ -1453,7 +1480,7 @@ impl Default for RateBucket {
 ///
 /// The page can get two events in the wrong order. A thread can be held up between
 /// its look at the jobs and the send. And Tauri runs an event of the main thread,
-/// where commands such as Pause run, at once, but queues one of a worker: a lock
+/// where the vault lock runs, at once, but queues one of a worker: a lock
 /// around the look and the send would not help there. So the page keeps, of each
 /// job, the state with the highest `seq` (`queueEventJobs` in app.js).
 #[derive(Debug, Clone, Serialize)]
@@ -1465,6 +1492,15 @@ struct QueueEvent {
     jobs: Vec<serde_json::Value>,
 }
 
+/// What a command does to a job (see [`change_jobs`]).
+#[derive(PartialEq)]
+enum Change {
+    Nothing,
+    Made,
+    /// The job leaves the list, and its row the table.
+    Remove,
+}
+
 /// Global queue state (Tauri-managed).
 pub struct TransferQueue {
     jobs: Mutex<Vec<TransferJob>>,
@@ -1473,8 +1509,9 @@ pub struct TransferQueue {
     next_id: AtomicU64,
     /// The next [`QueueEvent::seq`].
     next_event: AtomicU64,
-    /// How often [`pause_all`] ran (see [`TransferQueue::add`]).
+    /// How often [`pause_all`] and [`cancel_all`] ran (see [`TransferQueue::add`]).
     pauses: AtomicU64,
+    cancels: AtomicU64,
     /// Generation counter - dispatcher restart when jobs are added.
     generation: AtomicU64,
     /// Shared bytes/sec cap for every worker combined (0 = unlimited). Lives
@@ -1495,6 +1532,7 @@ impl Default for TransferQueue {
             next_event: AtomicU64::new(0),
             generation: AtomicU64::new(0),
             pauses: AtomicU64::new(0),
+            cancels: AtomicU64::new(0),
             rate_bps: AtomicU64::new(0),
             rate_bucket: Mutex::new(RateBucket::default()),
         }
@@ -1530,21 +1568,30 @@ impl TransferQueue {
 
     /// Put new jobs in the list, after `save` has stored the first row of each. A
     /// row stored later could replace the last one of a job that has ended by then.
-    /// Saving many takes seconds: jobs that were all paused meanwhile, by the user
+    /// Saving many takes a moment: jobs that were all paused meanwhile, by the user
     /// or by the vault lock, are added paused. Their rows still say queued, which a
-    /// restart brings back as paused too.
-    fn add(&self, mut new: Vec<TransferJob>, save: impl Fn(crate::db::QueueJobRow)) {
+    /// restart brings back as paused too. False, and none is added, if all jobs were
+    /// cancelled since `cancels` was read: the caller then removes their rows.
+    fn add(
+        &self,
+        mut new: Vec<TransferJob>,
+        cancels: u64,
+        save: impl FnOnce(&[crate::db::QueueJobRow]),
+    ) -> bool {
         let pauses = self.pauses.load(Ordering::SeqCst);
-        for job in &new {
-            save(job.to_row());
-        }
+        let rows: Vec<_> = new.iter().map(TransferJob::to_row).collect();
+        save(&rows);
         let mut jobs = self.jobs.lock().unwrap();
+        if self.cancels.load(Ordering::SeqCst) != cancels {
+            return false;
+        }
         if self.pauses.load(Ordering::SeqCst) != pauses {
             for job in &mut new {
                 job.state = JobState::Paused;
             }
         }
         jobs.extend(new);
+        true
     }
 
     /// Run `act`, which changes saved rows, with no other such change beside it.
@@ -1562,20 +1609,51 @@ impl TransferQueue {
         })
     }
 
-    /// Save a job after a change: `write` gets its row, or `None` when it was
-    /// cleared. The row is read here and not where the change was made. So the last
-    /// save of a job writes its newest state, whichever thread comes last.
-    fn save(&self, job_id: u64, write: impl FnOnce(Option<crate::db::QueueJobRow>)) {
+    /// Wait for the save that runs. For the exit: the page shows a change before it is
+    /// saved, and a job that was removed would come back at the next start. A save that
+    /// has yet to begin is not waited for: it does so as soon as the page was told.
+    pub fn finish_save(&self) {
+        self.alone(|| ());
+    }
+
+    /// Save jobs after a change: `write` gets their rows, and the ids of those that
+    /// have left the list. The rows are read here and not where the change was made. So
+    /// the last save of a job writes its newest state, whichever thread comes last.
+    fn save(&self, ids: &[u64], write: impl FnOnce(&[crate::db::QueueJobRow], &[u64])) {
         self.alone(|| {
-            let row = self
+            let mut gone: HashSet<u64> = ids.iter().copied().collect();
+            let rows: Vec<_> = self
                 .jobs
                 .lock()
                 .unwrap()
                 .iter()
-                .find(|j| j.id == job_id)
-                .map(TransferJob::to_row);
-            write(row);
+                .filter(|j| gone.remove(&j.id))
+                .map(TransferJob::to_row)
+                .collect();
+            write(&rows, &Vec::from_iter(gone));
         });
+    }
+
+    /// Change the jobs of `ids`, or all, in one turn: `change` says what it does to
+    /// each. The ids of those that it changed.
+    fn change(
+        &self,
+        ids: Option<&[u64]>,
+        mut change: impl FnMut(&mut TransferJob) -> Change,
+    ) -> Vec<u64> {
+        let ids: Option<HashSet<u64>> = ids.map(|ids| ids.iter().copied().collect());
+        let mut changed = Vec::new();
+        self.jobs.lock().unwrap().retain_mut(|j| {
+            if ids.as_ref().is_some_and(|ids| !ids.contains(&j.id)) {
+                return true;
+            }
+            let done = change(j);
+            if done != Change::Nothing {
+                changed.push(j.id);
+            }
+            done != Change::Remove
+        });
+        changed
     }
 
     /// Take the jobs of `ended` out of the list, and with `delete` out of the table. A
@@ -1683,26 +1761,23 @@ pub fn emit_queue<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
 // it must never fail (or roll back) the transfer it's shadowing. Persistence
 // only exists to survive a restart (see `restore_pending`).
 
-/// Save one job as it is now (see [`TransferQueue::save`]). Called after every
+/// Save jobs as they are now (see [`TransferQueue::save`]). Called after every
 /// meaningful state transition (dispatch → Active, pause/resume, cancel/retry,
 /// completion) and, throttled, on progress - never anywhere hotter than that.
 /// Only [`TransferQueue::add`] saves rows itself, because its jobs are not in the
 /// list yet.
-fn persist_job<R: tauri::Runtime>(app: &tauri::AppHandle<R>, job_id: u64) {
+fn persist_jobs<R: tauri::Runtime>(app: &tauri::AppHandle<R>, ids: &[u64]) {
     let state = app.state::<crate::AppState>();
     app.state::<TransferQueue>()
-        .save(job_id, |row| write_row(&state.db, job_id, row));
+        .save(ids, |rows, gone| write_rows(&state.db, rows, gone));
 }
 
-/// Write the row of a job, or remove the one of a job that was cleared: its last
-/// row can say "active", which "Clear finished" leaves in the table.
-fn write_row(db: &crate::db::Database, job_id: u64, row: Option<crate::db::QueueJobRow>) {
-    let written = match &row {
-        Some(row) => db.upsert_queue_job(row),
-        None => db.delete_queue_job(job_id as i64),
-    };
-    if let Err(e) = written {
-        log::warn!("[sshspan-sftp] queue persistence: save of job {job_id} failed: {e}");
+/// Write the rows of jobs, and remove those of the jobs that have left the list: the
+/// last row of one can say "active", which "Clear finished" leaves in the table.
+fn write_rows(db: &crate::db::Database, rows: &[crate::db::QueueJobRow], gone: &[u64]) {
+    if let Err(e) = db.save_queue_jobs(rows, gone) {
+        let n = rows.len() + gone.len();
+        log::warn!("[sshspan-sftp] queue persistence: save of {n} job(s) failed: {e}");
     }
 }
 
@@ -1711,7 +1786,7 @@ fn write_row(db: &crate::db::Database, job_id: u64, row: Option<crate::db::Queue
 /// (after a pause, a restart or a lost connection) looks again.
 fn answer_used_up<R: tauri::Runtime>(app: &tauri::AppHandle<R>, job_id: u64) {
     if app.state::<TransferQueue>().use_up_answer(job_id) {
-        persist_job(app, job_id);
+        persist_jobs(app, &[job_id]);
     }
 }
 
@@ -1851,6 +1926,23 @@ impl QueuedItem {
 /// Add jobs and kick the dispatcher. `items` are fully-expanded file pairs
 /// (directories were expanded by the caller).
 pub fn enqueue<R: tauri::Runtime>(app: &tauri::AppHandle<R>, items: Vec<QueuedItem>) {
+    enqueue_more(app, items, cancels(app));
+}
+
+/// How often all transfers were cancelled, for [`enqueue_more`].
+pub fn cancels<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> u64 {
+    let q = app.state::<TransferQueue>();
+    q.cancels.load(Ordering::SeqCst)
+}
+
+/// [`enqueue`] for the files of folders, which take a while to find. False, and nothing
+/// is added, if the user cancelled all transfers since `cancels` was read, which is when
+/// the search began.
+pub fn enqueue_more<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    items: Vec<QueuedItem>,
+    cancels: u64,
+) -> bool {
     let q = app.state::<TransferQueue>();
     let verify = verify_enabled(app);
     // Remember which SAVED SERVER each session belongs to: the session ids die
@@ -1866,12 +1958,17 @@ pub fn enqueue<R: tauri::Runtime>(app: &tauri::AppHandle<R>, items: Vec<QueuedIt
         let id = q.next_id.fetch_add(1, Ordering::SeqCst);
         jobs.push(new_job(id, item, server_id, target_server_id, verify));
     }
+    let ids: Vec<u64> = jobs.iter().map(|j| j.id).collect();
     let state = app.state::<crate::AppState>();
-    q.add(jobs, |row| write_row(&state.db, row.id as u64, Some(row)));
+    if !q.add(jobs, cancels, |rows| write_rows(&state.db, rows, &[])) {
+        persist_jobs(app, &ids);
+        return false;
+    }
     q.generation.fetch_add(1, Ordering::SeqCst);
     drop(q);
     emit_queue(app);
     dispatch(app);
+    true
 }
 
 /// The saved-server id of each item's session and, for a server copy, of its
@@ -1918,6 +2015,7 @@ fn new_job(
         error: None,
         cancel: None,
         pause: None,
+        remove: false,
         started_at: None,
         ended_at: None,
         target_session_id: item.target.as_ref().map(|t| t.session_id.clone()),
@@ -1953,8 +2051,7 @@ fn next_jobs(jobs: &[TransferJob], limit: usize, now: std::time::SystemTime) -> 
         .iter()
         .filter(|j| j.state == JobState::Active)
         .collect();
-    let mut writing: std::collections::HashSet<_> =
-        running.iter().flat_map(|j| j.writes()).collect();
+    let mut writing: HashSet<_> = running.iter().flat_map(|j| j.writes()).collect();
     let capacity = limit.saturating_sub(running.len());
     let mut next = Vec::new();
     for (i, job) in jobs.iter().enumerate() {
@@ -2041,9 +2138,7 @@ pub fn dispatch<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
 
     // Without it the page had them waiting until their first progress.
     let _ = app.emit("sftp-queue", event);
-    for job in &to_start {
-        persist_job(app, job.0);
-    }
+    persist_jobs(app, &to_start.iter().map(|job| job.0).collect::<Vec<_>>());
 
     for (
         id,
@@ -2301,7 +2396,7 @@ fn update_progress<RT: tauri::Runtime>(
         let _ = app.emit("sftp-queue", event);
     }
     if due {
-        persist_job(app, job_id);
+        persist_jobs(app, &[job_id]);
     }
 }
 
@@ -2321,6 +2416,7 @@ fn finish_job<RT: tauri::Runtime>(
         let mut guard = q.jobs.lock().unwrap();
         match guard.iter_mut().find(|j| j.id == job_id) {
             Some(j) => {
+                let state = j.end_state(state);
                 j.settle(state);
                 j.error = error;
                 if state == JobState::Done {
@@ -2343,7 +2439,8 @@ fn finish_job<RT: tauri::Runtime>(
     drop(q);
     if let Some(event) = event {
         let _ = app.emit("sftp-queue", event);
-        persist_job(app, job_id);
+        change_jobs(app, Some(&[job_id]), remove_stopped);
+        persist_jobs(app, &[job_id]);
     }
     // Something finished (or paused) - try to start the next queued job.
     dispatch(app);
@@ -3247,9 +3344,8 @@ fn handle_job_failure<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, job_id: u6
         let Some(j) = guard.iter_mut().find(|j| j.id == job_id) else {
             return;
         };
-        let cancelled = j.cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst));
         let paused = j.pause.as_ref().is_some_and(|p| p.load(Ordering::SeqCst));
-        if cancelled {
+        if j.stopping() {
             j.settle(JobState::Cancelled);
             j.error = None;
         } else if paused {
@@ -3289,44 +3385,108 @@ fn handle_job_failure<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, job_id: u6
         q.event(std::slice::from_ref(j), None)
     };
     drop(q);
-    persist_job(app, job_id);
     let _ = app.emit("sftp-queue", event);
+    change_jobs(app, Some(&[job_id]), remove_stopped);
+    persist_jobs(app, &[job_id]);
     // A retry frees no slot (the job stays Queued/counted-not-Active only
     // once dispatched again), but Failed/Cancelled/Paused all do - cheap to
     // call unconditionally, same as `finish_job`.
     dispatch(app);
 }
 
-/// Cancel one job (active jobs abort at their next chunk; queued flip state).
-pub fn cancel_job<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, job_id: u64) {
-    let q = app.state::<TransferQueue>();
-    let found = {
-        let mut guard = q.jobs.lock().unwrap();
-        match guard.iter_mut().find(|j| j.id == job_id) {
-            Some(j) => {
-                if let Some(c) = &j.cancel {
-                    c.store(true, Ordering::SeqCst);
-                }
-                // Queued and Paused both have no worker to wind down, so the
-                // transition happens here; an Active job is finalized by its
-                // worker when it notices the flag. Paused matters especially
-                // for a job restored from a previous run whose session is
-                // gone: resume cannot start it, so without this it could
-                // never leave the queue at all.
-                if matches!(j.state, JobState::Queued | JobState::Paused) {
-                    j.settle(JobState::Cancelled);
-                    j.error = None; // the note of its retry or its pause
-                }
-                true
-            }
-            None => false,
-        }
-    };
-    drop(q);
-    if found {
-        persist_job(app, job_id);
+/// Change jobs for the user (see [`TransferQueue::change`]), with one event and one
+/// save for all of them.
+fn change_jobs<RT: tauri::Runtime>(
+    app: &tauri::AppHandle<RT>,
+    ids: Option<&[u64]>,
+    change: impl FnMut(&mut TransferJob) -> Change,
+) {
+    let changed = app.state::<TransferQueue>().change(ids, change);
+    if !changed.is_empty() {
+        emit_queue(app);
+        persist_jobs(app, &changed);
     }
-    emit_queue(app);
+}
+
+/// [`change_jobs`] for jobs that are to run again, on the sessions that are live, and
+/// start them. None is changed after a [`pause_all`]: the vault lock ends the sessions
+/// and then pauses all, and a job queued after that would fail.
+fn run_again<RT: tauri::Runtime>(
+    app: &tauri::AppHandle<RT>,
+    ids: Option<&[u64]>,
+    mut change: impl FnMut(&mut TransferJob, &[LiveSession]) -> Change,
+) {
+    let q = app.state::<TransferQueue>();
+    let pauses = q.pauses.load(Ordering::SeqCst);
+    let live = live_sessions(app);
+    change_jobs(app, ids, |j| {
+        if q.pauses.load(Ordering::SeqCst) == pauses {
+            change(j, &live)
+        } else {
+            Change::Nothing
+        }
+    });
+    dispatch(app);
+}
+
+/// Cancel those of the jobs that are not over. They are listed as cancelled, or with
+/// `remove` not any more.
+pub fn cancel_jobs<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, ids: &[u64], remove: bool) {
+    change_jobs(app, Some(ids), |j| cancel(j, remove));
+}
+
+/// Cancel all jobs that are not over and take them off the list, and end the folders
+/// that are still being queued (see [`enqueue_more`]).
+pub fn cancel_all<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>) {
+    let q = app.state::<TransferQueue>();
+    q.cancels.fetch_add(1, Ordering::SeqCst);
+    change_jobs(app, None, |j| cancel(j, true));
+}
+
+fn cancel(j: &mut TransferJob, remove: bool) -> Change {
+    match j.state {
+        // Its worker stops at the next chunk, and then the job ends.
+        JobState::Active => {
+            if let Some(c) = &j.cancel {
+                c.store(true, Ordering::SeqCst);
+            }
+            j.remove |= remove;
+            Change::Made
+        }
+        // No worker to wind down. Paused matters especially for a job restored from a
+        // previous run whose session is gone: resume cannot start it, so without this
+        // it could never leave the queue at all.
+        JobState::Queued | JobState::Paused if remove => Change::Remove,
+        JobState::Queued | JobState::Paused => {
+            j.settle(JobState::Cancelled);
+            j.error = None; // the note of its retry or its pause
+            Change::Made
+        }
+        JobState::Done | JobState::Failed | JobState::Cancelled => Change::Nothing,
+    }
+}
+
+/// A job that was removed while it ran leaves the list when it has ended. One that was
+/// done before its worker saw that is listed as done.
+fn remove_stopped(j: &mut TransferJob) -> Change {
+    if j.remove && j.state == JobState::Cancelled {
+        Change::Remove
+    } else {
+        Change::Nothing
+    }
+}
+
+/// Take those of the jobs that are over off the list. One that was retried since the
+/// page looked stays.
+pub fn remove_jobs<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, ids: &[u64]) {
+    change_jobs(app, Some(ids), remove_ended);
+}
+
+fn remove_ended(j: &mut TransferJob) -> Change {
+    match j.state {
+        JobState::Done | JobState::Failed | JobState::Cancelled => Change::Remove,
+        JobState::Queued | JobState::Active | JobState::Paused => Change::Nothing,
+    }
 }
 
 /// Failed/Cancelled → Queued. A user-initiated retry is a fresh start for the
@@ -3348,6 +3508,7 @@ fn retry_failed(j: &mut TransferJob, live: &[LiveSession], on_exists: Option<OnE
         return;
     }
     j.settle(JobState::Queued);
+    j.remove = false;
     j.started_at = None;
     j.error = None;
     let had = if j.exists && j.on_exists.rule().is_none() {
@@ -3386,30 +3547,24 @@ fn resume_paused(j: &mut TransferJob, live: &[LiveSession]) {
     j.resume = j.resume.map(|_| ResumeMode::Resume);
 }
 
-/// Re-queue a failed/cancelled job - see [`retry_failed`].
-pub fn retry_job<RT: tauri::Runtime>(
+/// Re-queue failed/cancelled jobs - see [`retry_failed`]. An answer is only for those
+/// that were held back: of no other one was the user told which file it replaces.
+pub fn retry_jobs<RT: tauri::Runtime>(
     app: &tauri::AppHandle<RT>,
-    job_id: u64,
+    ids: &[u64],
     on_exists: Option<OnExists>,
 ) {
-    let live = live_sessions(app);
-    let q = app.state::<TransferQueue>();
-    let changed = {
-        let mut guard = q.jobs.lock().unwrap();
-        match guard.iter_mut().find(|j| j.id == job_id) {
-            Some(j) if matches!(j.state, JobState::Failed | JobState::Cancelled) => {
-                retry_failed(j, &live, on_exists);
-                true
-            }
-            _ => false,
+    run_again(app, Some(ids), |j, live| retry(j, live, on_exists));
+}
+
+fn retry(j: &mut TransferJob, live: &[LiveSession], on_exists: Option<OnExists>) -> Change {
+    match j.state {
+        JobState::Failed | JobState::Cancelled if j.exists || on_exists.is_none() => {
+            retry_failed(j, live, on_exists);
+            Change::Made
         }
-    };
-    drop(q);
-    if changed {
-        persist_job(app, job_id);
+        _ => Change::Nothing,
     }
-    emit_queue(app);
-    dispatch(app);
 }
 
 /// Remove the jobs of one list (and their persisted rows, so a restart's
@@ -3443,7 +3598,7 @@ struct LiveSession {
 }
 
 /// Snapshot of the live sessions. Callers take it BEFORE they lock the queue
-/// (`resume_job`, `resume_all`, `retry_job`; `enqueue` does the same for its
+/// (`run_again`; `enqueue` does the same for its
 /// server-id lookup), so the session-registry lock is never held inside the
 /// queue lock.
 fn live_sessions<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Vec<LiveSession> {
@@ -3510,118 +3665,55 @@ fn reconnect_note(server_name: &str, then: &str) -> String {
     format!("Reconnect to \"{server_name}\" to {then}.")
 }
 
-/// Pause one job. An Active job winds down at its next chunk boundary - only
+/// Pause jobs, or all. An Active job winds down at its next chunk boundary - only
 /// the flag is raised here; `copy_with_progress` observes it and `run_job`
 /// finalizes the state to `Paused` once the worker actually exits, leaving
 /// its `.part` (or partial ServerCopy leg) exactly where it stood. A Queued
 /// job (including one sitting out an auto-retry backoff) has no worker to
 /// observe a flag, so it is paused immediately. Any other state
 /// (Done/Failed/Cancelled/already Paused) is left untouched.
-pub fn pause_job<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, job_id: u64) {
-    let q = app.state::<TransferQueue>();
-    let changed = {
-        let mut guard = q.jobs.lock().unwrap();
-        let Some(j) = guard.iter_mut().find(|j| j.id == job_id) else {
-            return;
-        };
-        match j.state {
-            JobState::Active => {
-                if let Some(p) = &j.pause {
-                    p.store(true, Ordering::SeqCst);
-                }
-                false
-            }
-            JobState::Queued => {
-                j.state = JobState::Paused;
-                j.retry_at = None;
-                true
-            }
-            _ => return,
-        }
-    };
-    drop(q);
-    if changed {
-        persist_job(app, job_id);
-    }
-    emit_queue(app);
+pub fn pause_jobs<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, ids: Option<&[u64]>) {
+    change_jobs(app, ids, pause);
 }
 
-/// Resume one paused job: `Paused` → `Queued` (see [`resume_paused`]), then
-/// kick the dispatcher. Any state other than `Paused` is a no-op.
-pub fn resume_job<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, job_id: u64) {
-    let live = live_sessions(app);
-    let q = app.state::<TransferQueue>();
-    let changed = {
-        let mut guard = q.jobs.lock().unwrap();
-        match guard.iter_mut().find(|j| j.id == job_id) {
-            Some(j) if j.state == JobState::Paused => {
-                resume_paused(j, &live);
-                true
+fn pause(j: &mut TransferJob) -> Change {
+    match j.state {
+        JobState::Active => {
+            if let Some(p) = &j.pause {
+                p.store(true, Ordering::SeqCst);
             }
-            _ => false,
+            Change::Nothing
         }
-    };
-    drop(q);
-    if changed {
-        persist_job(app, job_id);
+        JobState::Queued => {
+            j.state = JobState::Paused;
+            j.retry_at = None;
+            Change::Made
+        }
+        _ => Change::Nothing,
     }
-    emit_queue(app);
-    dispatch(app);
 }
 
-/// Pause every Active/Queued job - see [`pause_job`] for the per-state
-/// behavior applied to each.
+/// Pause every Active/Queued job, and those that are being added (see
+/// [`TransferQueue::add`]).
 pub fn pause_all<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>) {
     let q = app.state::<TransferQueue>();
-    let mut ids = Vec::new();
-    {
-        let mut guard = q.jobs.lock().unwrap();
-        q.pauses.fetch_add(1, Ordering::SeqCst);
-        for j in guard.iter_mut() {
-            match j.state {
-                JobState::Active => {
-                    if let Some(p) = &j.pause {
-                        p.store(true, Ordering::SeqCst);
-                    }
-                }
-                JobState::Queued => {
-                    j.state = JobState::Paused;
-                    j.retry_at = None;
-                    ids.push(j.id);
-                }
-                _ => {}
-            }
-        }
-    }
-    drop(q);
-    for id in ids {
-        persist_job(app, id);
-    }
-    emit_queue(app);
+    q.pauses.fetch_add(1, Ordering::SeqCst);
+    pause_jobs(app, None);
 }
 
-/// Resume every Paused job - see [`resume_paused`] for the forced-`Resume`
-/// rationale and the reconnect handling applied to each: jobs whose server is
-/// not connected stay Paused (with a note), so this is safe to call blindly.
-pub fn resume_all<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>) {
-    let live = live_sessions(app);
-    let q = app.state::<TransferQueue>();
-    let mut ids = Vec::new();
-    {
-        let mut guard = q.jobs.lock().unwrap();
-        for j in guard.iter_mut() {
-            if j.state == JobState::Paused {
-                resume_paused(j, &live);
-                ids.push(j.id);
-            }
-        }
+/// Resume paused jobs, or all: `Paused` → `Queued` (see [`resume_paused`]), then
+/// kick the dispatcher. Jobs whose server is not connected stay Paused (with a
+/// note), so this is safe to call blindly.
+pub fn resume_jobs<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, ids: Option<&[u64]>) {
+    run_again(app, ids, resume);
+}
+
+fn resume(j: &mut TransferJob, live: &[LiveSession]) -> Change {
+    if j.state != JobState::Paused {
+        return Change::Nothing;
     }
-    drop(q);
-    for id in ids {
-        persist_job(app, id);
-    }
-    emit_queue(app);
-    dispatch(app);
+    resume_paused(j, live);
+    Change::Made
 }
 
 /// Rebuild a job from its persisted row as a PAUSED job carrying a "needs
@@ -3662,6 +3754,7 @@ fn job_from_row(row: crate::db::QueueJobRow) -> Result<TransferJob, String> {
         error,
         cancel: None,
         pause: None,
+        remove: false,
         started_at: None,
         ended_at: None,
         target_session_id: row.target_session_id,
@@ -3697,7 +3790,7 @@ fn job_from_row(row: crate::db::QueueJobRow) -> Result<TransferJob, String> {
 /// ones), so silently reconnecting and resuming writes at startup would
 /// surprise a user who never asked for it; surfacing the job as Paused with
 /// an explicit "needs reconnect" error lets them resume it deliberately
-/// (`resume_job`) once they've reopened the right connection - `resume_job`
+/// ([`resume_jobs`]) once they've reopened the right connection, which
 /// then re-points the job at that new session by its persisted saved-server id
 /// (see `rebind_job`). Returns the number of jobs restored.
 ///
@@ -3743,16 +3836,13 @@ pub fn restore_pending<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> usize {
     }
     drop(q);
 
-    let n = restored.len();
-    for id in restored {
-        // Normalize the persisted rows to the restored Paused state/error so
-        // a second restart doesn't need to re-derive it.
-        persist_job(app, id);
-    }
-    if n > 0 {
+    // Normalize the persisted rows to the restored Paused state/error so
+    // a second restart doesn't need to re-derive it.
+    persist_jobs(app, &restored);
+    if !restored.is_empty() {
         emit_queue(app);
     }
-    n
+    restored.len()
 }
 
 /// For the folder tests in `commands::sftp`.
@@ -4010,22 +4100,17 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let new = |ids: [u64; 2]| ids.map(|id| test_job(id, JobState::Queued)).to_vec();
-        let saved = Mutex::new(Vec::new());
-        q.add(new([1, 2]), |row| {
-            assert_eq!(listed(), [], "job {} could run already", row.id);
-            saved.lock().unwrap().push((row.id, row.state));
+        let mut saved = Vec::new();
+        q.add(new([1, 2]), 0, |rows| {
+            assert_eq!(listed(), [], "they could run already");
+            saved.extend(rows.iter().map(|row| (row.id, row.state.clone())));
         });
-        assert_eq!(
-            saved.into_inner().unwrap(),
-            [(1, "queued".into()), (2, "queued".into())]
-        );
+        assert_eq!(saved, [(1, "queued".into()), (2, "queued".into())]);
         let queued = [(1, JobState::Queued), (2, JobState::Queued)];
         assert_eq!(listed(), queued);
         // "Pause all" and the vault lock mean the new ones too.
-        q.add(new([3, 4]), |row| {
-            if row.id == 3 {
-                q.pauses.fetch_add(1, Ordering::SeqCst);
-            }
+        q.add(new([3, 4]), 0, |_| {
+            q.pauses.fetch_add(1, Ordering::SeqCst);
         });
         assert_eq!(listed()[..2], queued);
         assert_eq!(
@@ -4035,13 +4120,98 @@ mod tests {
         let source = include_str!("queue.rs");
         let code = source.split("\nmod tests {").next().unwrap();
         assert_eq!(
-            code.matches("q.add(jobs, |row| write_row(&state.db, row.id as u64, Some(row)));")
+            code.matches("q.add(jobs, cancels, |rows| write_rows(&state.db, rows, &[]))")
                 .count(),
             1
         );
         let pause_all = code.split("pub fn pause_all<").nth(1).unwrap();
         let pause_all = pause_all.split("\n}\n").next().unwrap();
         assert!(pause_all.contains("q.pauses.fetch_add(1, Ordering::SeqCst);"));
+    }
+
+    /// "Cancel all" while a folder is still being queued: neither the files that are
+    /// being saved then nor those found later get into the list, or come back after a
+    /// restart. What is queued after it is.
+    #[test]
+    fn cancel_all_ends_what_is_still_being_queued() {
+        let (q, db, dir) = saved_queue(1);
+        let began = q.cancels.load(Ordering::SeqCst);
+        let add = |id, cancels, meanwhile: u64| {
+            q.add(vec![test_job(id, JobState::Queued)], cancels, |rows| {
+                write_rows(&db, rows, &[]);
+                q.cancels.fetch_add(meanwhile, Ordering::SeqCst);
+            })
+        };
+        assert!(add(2, began, 0));
+        assert!(!add(3, began, 1), "cancelled while it was saved");
+        assert!(!add(4, began, 0), "found after that");
+        assert!(add(5, began + 1, 0), "queued anew");
+        q.save(&[3, 4], |rows, gone| write_rows(&db, rows, gone)); // as `enqueue_more` does
+        let listed: Vec<_> = q.jobs.lock().unwrap().iter().map(|j| j.id).collect();
+        assert_eq!(listed, [1, 2, 5]);
+        let ids: Vec<_> = unfinished(&db).iter().map(|row| row.0).collect();
+        assert_eq!(ids, [1, 2, 5]);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+        let source = include_str!("queue.rs");
+        let code = source.split("\nmod tests {").next().unwrap();
+        // Counted before the list is changed: a file added in between is in it by then.
+        assert!(body(code, "pub fn cancel_all<").contains(
+            "fetch_add(1, Ordering::SeqCst);\n    change_jobs(app, None, |j| cancel(j, true));"
+        ));
+        // An upload or a download of folders: counted before they are read.
+        let add = body(
+            include_str!("../commands/sftp.rs"),
+            "pub async fn sftp_queue_add(",
+        );
+        let at = |text| add.find(text).expect(text);
+        assert!(at("let cancels = tfq::cancels(&app);") < at("expand_upload_batch("));
+        assert!(at("expand_download_batch(") < at("if !tfq::enqueue_more(&app, jobs, cancels) {"));
+    }
+
+    /// The text of the function that begins with `head`.
+    fn body<'a>(code: &'a str, head: &str) -> &'a str {
+        let from = code.split(head).nth(1).expect(head);
+        from.split("\n}\n").next().unwrap()
+    }
+
+    /// One call for many jobs is one event and one save. The commands run on a worker
+    /// thread: the window does not wait for that save.
+    #[test]
+    fn a_command_for_many_jobs_sends_one_event_and_saves_once() {
+        let source = include_str!("queue.rs");
+        let code = source.split("\nmod tests {").next().unwrap();
+        let change = body(code, "fn change_jobs<");
+        for text in ["emit_queue(app);", "persist_jobs(app, &changed);"] {
+            assert_eq!(change.matches(text).count(), 1, "{text}");
+        }
+        assert!(!change.contains("for "));
+        // Outside a loop, which would have them deeper.
+        let start =
+            "\n    persist_jobs(app, &to_start.iter().map(|job| job.0).collect::<Vec<_>>());";
+        assert!(body(code, "pub fn dispatch<").contains(start));
+        assert!(
+            body(code, "pub fn restore_pending<").contains("\n    persist_jobs(app, &restored);")
+        );
+        let commands = include_str!("../commands/sftp.rs");
+        for name in [
+            "cancel",
+            "cancel_all",
+            "remove",
+            "retry",
+            "pause",
+            "resume",
+            "pause_all",
+            "resume_all",
+            "clear_finished",
+        ] {
+            let (before, _) = commands
+                .split_once(&format!("\npub fn sftp_queue_{name}("))
+                .expect(name);
+            assert!(before.ends_with("command(async)]"), "{name}");
+        }
+        assert!(body(commands, "pub fn sftp_queue_cancel(")
+            .contains("tfq::cancel_jobs(&app, &job_ids, remove);"));
     }
 
     // ── the saved rows ───────────────────────────────────────────────────────
@@ -4052,7 +4222,7 @@ mod tests {
         let db = crate::db::Database::open_at(dir.join("queue.db")).expect("open test db");
         let q = TransferQueue::new();
         let jobs = (1..=n).map(|id| test_job(id, JobState::Active)).collect();
-        q.add(jobs, |row| write_row(&db, row.id as u64, Some(row)));
+        q.add(jobs, 0, |rows| write_rows(&db, rows, &[]));
         (q, db, dir)
     }
 
@@ -4072,13 +4242,13 @@ mod tests {
         }
     }
 
-    /// "Resume all" changes many jobs and then saves them one by one, which takes
-    /// seconds. Some end meanwhile. Their last rows were replaced by what "Resume all"
-    /// had seen: after a restart they were listed as paused, and Resume did them again.
+    /// "Resume all" changes many jobs and then saves them. Some end meanwhile. Their last
+    /// rows were replaced by what "Resume all" had seen: after a restart they were listed
+    /// as paused, and Resume did them again.
     #[test]
     fn a_save_writes_what_the_job_is_now() {
         let (q, db, dir) = saved_queue(2);
-        let save = |id| q.save(id, |row| write_row(&db, id, row));
+        let save = |ids: &[u64]| q.save(ids, |rows, gone| write_rows(&db, rows, gone));
         let (looked, ended) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
         std::thread::scope(|s| {
             // `resume_all`, held up before its saves.
@@ -4090,13 +4260,13 @@ mod tests {
                 }
                 looked.wait();
                 ended.wait();
-                ids.into_iter().for_each(save);
+                save(&ids);
             });
             // `finish_job` of job 2 meanwhile.
             s.spawn(|| {
                 looked.wait();
                 q.jobs.lock().unwrap()[1].state = JobState::Done;
-                save(2);
+                save(&[2]);
                 ended.wait();
             });
         });
@@ -4105,10 +4275,10 @@ mod tests {
         let source = include_str!("queue.rs");
         let code = source.split("\nmod tests {").next().unwrap();
         for (text, times) in [
-            ("save(job.to_row());", 1),
-            (".map(TransferJob::to_row);", 1),
-            ("to_row(", 2), // the first one, and the function
-            ("upsert_queue_job(", 1),
+            ("new.iter().map(TransferJob::to_row)", 1),
+            ("TransferJob::to_row", 2), // that one, and the one in `save`
+            ("to_row(", 1),             // the function
+            ("save_queue_jobs(", 1),
         ] {
             assert_eq!(code.matches(text).count(), times, "{text}");
         }
@@ -4124,7 +4294,7 @@ mod tests {
         q.jobs.lock().unwrap().push(test_job(1, JobState::Active));
         std::thread::scope(|s| {
             let mut jobs = q.jobs.lock().unwrap();
-            s.spawn(|| q.save(1, |row| assert_eq!(row.unwrap().state, "done")));
+            s.spawn(|| q.save(&[1], |rows, _| assert_eq!(rows[0].state, "done")));
             wait_for_a_turn(&q);
             jobs[0].state = JobState::Done;
         });
@@ -4137,17 +4307,17 @@ mod tests {
         let (q, db, dir) = saved_queue(1);
         let ended = std::sync::Barrier::new(2);
         std::thread::scope(|s| {
-            q.save(1, |row| {
+            q.save(&[1], |rows, gone| {
                 s.spawn(|| {
                     q.jobs.lock().unwrap()[0].state = JobState::Done;
                     ended.wait();
-                    q.save(1, |row| write_row(&db, 1, row));
+                    q.save(&[1], |rows, gone| write_rows(&db, rows, gone));
                 });
                 ended.wait();
-                assert_eq!(row.as_ref().unwrap().state, "active");
+                assert_eq!(rows[0].state, "active");
                 assert!(q.saving.try_lock().is_err(), "the newer row can be first");
                 assert!(q.jobs.try_lock().is_ok(), "the list waits for the disk");
-                write_row(&db, 1, row);
+                write_rows(&db, rows, gone);
             });
         });
         assert_eq!(unfinished(&db), []);
@@ -4180,9 +4350,7 @@ mod tests {
             s.spawn(|| q.clear(EndedList::Failed, delete));
             wait_for_a_turn(&q);
         });
-        for id in [1, 2] {
-            q.save(id, |row| write_row(&db, id, row));
-        }
+        q.save(&[1, 2], |rows, gone| write_rows(&db, rows, gone));
         assert_eq!(unfinished(&db), [(2, "held".into()), (3, "active".into())]);
         let source = include_str!("queue.rs");
         let code = source.split("\nmod tests {").next().unwrap();
@@ -4193,9 +4361,36 @@ mod tests {
             assert_eq!(code.matches(text).count(), 1, "{text}");
         }
         // The look and the removal are one turn.
-        assert_eq!(code.matches("self.alone(").count(), 2, "save and clear");
+        assert_eq!(code.matches("self.alone(").count(), 3, "and `finish_save`");
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The page shows a change before it is saved. A user who quits then has a save that
+    /// still runs, and transfers that were removed came back at the next start.
+    #[test]
+    fn the_exit_waits_for_the_save_that_runs() {
+        let q = TransferQueue::new();
+        let saved = AtomicBool::new(false);
+        let (runs, running) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                q.save(&[1], |_, _| {
+                    runs.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    saved.store(true, Ordering::SeqCst);
+                })
+            });
+            running.recv().unwrap();
+            q.finish_save();
+            assert!(saved.load(Ordering::SeqCst));
+        });
+        let exit = body(include_str!("../lib.rs"), "fn exit_teardown(");
+        let (lock, save) = (
+            exit.find("lock_vault_internal("),
+            exit.find(".finish_save()"),
+        );
+        assert!(lock.is_some() && lock < save, "the lock saves too");
     }
 
     /// "Clear finished" empties one list, in memory and in the table, and leaves the
@@ -4222,9 +4417,8 @@ mod tests {
                 job.settle(state);
                 job.exists = job.id == 7;
             }
-            for id in 1..=7 {
-                q.save(id, |row| write_row(&db, id, row));
-            }
+            let all: Vec<u64> = (1..=7).collect();
+            q.save(&all, |rows, gone| write_rows(&db, rows, gone));
             q.clear(list, || {
                 db.delete_queue_jobs_in(list.saved_states()).unwrap()
             });
@@ -4235,6 +4429,173 @@ mod tests {
             drop(db);
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    /// Cancel and Remove take ids. Cancel is for jobs that are not over and Remove for
+    /// those that are, so one that ends while the page asks is not lost from the list it
+    /// has come to.
+    #[test]
+    fn jobs_are_cancelled_and_removed_by_their_ids() {
+        use JobState::*;
+        let states = [Queued, Paused, Active, Active, Done, Failed, Queued];
+        let picked = [1, 2, 3, 5, 6];
+        let run = |change: fn(&mut TransferJob) -> Change| {
+            let (q, db, dir) = saved_queue(states.len() as u64);
+            let all = q.change(None, |j| {
+                j.settle(states[j.id as usize - 1]);
+                j.cancel = Some(Arc::default());
+                Change::Made
+            });
+            let save = |ids: &[u64]| q.save(ids, |rows, gone| write_rows(&db, rows, gone));
+            save(&all);
+            let changed = q.change(Some(&picked), change);
+            save(&changed);
+            let list = q.jobs.lock().unwrap().clone();
+            let left: Vec<_> = list.iter().map(|j| (j.id, j.state)).collect();
+            let rows: i64 = ["queued", "active", "paused", "done", "failed", "cancelled"]
+                .map(|state| db.count_queue_jobs_in(state))
+                .iter()
+                .sum();
+            assert_eq!(rows, left.len() as i64, "as many rows as jobs");
+            let after_a_restart: Vec<_> = unfinished(&db).iter().map(|row| row.0).collect();
+            drop(db);
+            let _ = std::fs::remove_dir_all(dir);
+            (changed, left, after_a_restart)
+        };
+
+        let (changed, left, again) = run(|j| cancel(j, false));
+        assert_eq!(changed, [1, 2, 3]);
+        assert_eq!(left[..3], [(1, Cancelled), (2, Cancelled), (3, Active)]);
+        assert_eq!(
+            left[3..],
+            [(4, Active), (5, Done), (6, Failed), (7, Queued)]
+        );
+        assert_eq!(
+            again,
+            [4, 7],
+            "3 was cancelled, though its worker still runs"
+        );
+
+        let (changed, left, again) = run(|j| cancel(j, true));
+        assert_eq!(changed, [1, 2, 3]);
+        assert_eq!(
+            left[0],
+            (3, Active),
+            "a running job stays until it has stopped"
+        );
+        assert_eq!(
+            left[1..],
+            [(4, Active), (5, Done), (6, Failed), (7, Queued)]
+        );
+        assert_eq!(again, [4, 7]);
+
+        let (changed, left, again) = run(remove_ended);
+        assert_eq!(changed, [5, 6]);
+        assert_eq!(
+            left.iter().map(|j| j.0).collect::<Vec<_>>(),
+            [1, 2, 3, 4, 7]
+        );
+        assert_eq!(again, [1, 2, 3, 4, 7]);
+    }
+
+    /// What becomes of a running job that was cancelled, when its worker is done with it.
+    #[test]
+    fn a_job_removed_while_it_runs_leaves_with_its_end() {
+        use JobState::*;
+        let q = TransferQueue::new();
+        let running = (1..=4).map(|id| TransferJob {
+            cancel: Some(Arc::default()),
+            ..test_job(id, Active)
+        });
+        q.jobs.lock().unwrap().extend(running);
+        assert!(q.jobs.lock().unwrap().iter().all(|j| !j.stopping()));
+        q.change(Some(&[1, 2]), |j| cancel(j, true));
+        q.change(Some(&[3]), |j| cancel(j, false));
+        let shown = q.list_event();
+        let stopping: Vec<_> = shown.jobs.iter().map(|j| j["stopping"].clone()).collect();
+        assert_eq!(stopping, [true, true, true, false]);
+        // The second one had all its bytes before the worker looked.
+        for (job, end) in q
+            .jobs
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .zip([Cancelled, Done, Cancelled])
+        {
+            job.settle(end);
+        }
+        assert_eq!(q.change(None, remove_stopped), [1]);
+        let list = q.jobs.lock().unwrap();
+        let left: Vec<_> = list.iter().map(|j| (j.id, j.state)).collect();
+        assert_eq!(left, [(2, Done), (3, Cancelled), (4, Active)]);
+        assert!(list.iter().all(|j| !j.stopping()));
+        // A Retry that comes before it has left: the X is an X again.
+        let mut job = test_job(5, Active);
+        cancel(&mut job, true);
+        job.settle(Cancelled);
+        retry(&mut job, &[live("s1", "server-1", 0)], None);
+        job.settle(Active);
+        cancel(&mut job, false);
+        job.settle(Cancelled);
+        assert!(remove_stopped(&mut job) == Change::Nothing);
+        // A running job ends in one of two functions.
+        let source = include_str!("queue.rs");
+        let code = source.split("\nmod tests {").next().unwrap();
+        for end in ["fn finish_job", "fn handle_job_failure"] {
+            let body = code.split(end).nth(1).unwrap();
+            let body = body.split("\n}\n").next().unwrap();
+            assert!(
+                body.contains("(app, Some(&[job_id]), remove_stopped);"),
+                "{end}"
+            );
+        }
+    }
+
+    /// A cancel wins over a pause that the worker had seen just before.
+    #[test]
+    fn a_job_that_is_cancelled_after_its_pause_ends_as_cancelled() {
+        use JobState::*;
+        let mut job = test_job(1, Active);
+        job.cancel = Some(Arc::default());
+        for state in [Paused, Done, Failed] {
+            assert_eq!(job.end_state(state), state);
+        }
+        cancel(&mut job, false);
+        assert_eq!(job.end_state(Paused), Cancelled);
+        assert_eq!(job.end_state(Done), Done, "it had all its bytes");
+        let source = include_str!("queue.rs");
+        let code = source.split("\nmod tests {").next().unwrap();
+        assert!(body(code, "fn finish_job<").contains("let state = j.end_state(state);"));
+    }
+
+    /// Pause, Resume and Retry of a selection change only what they fit. The answer to
+    /// "Replace" is only for files that were held back.
+    #[test]
+    fn pause_resume_and_retry_take_only_the_jobs_that_they_fit() {
+        use JobState::*;
+        let here = [live("s1", "server-1", 0)];
+        let run = |change: &dyn Fn(&mut TransferJob) -> Change| {
+            let q = TransferQueue::new();
+            let states = [Queued, Active, Paused, Done, Failed, Cancelled, Failed];
+            let mut jobs: Vec<_> = (1..).zip(states).map(|(id, s)| test_job(id, s)).collect();
+            jobs[1].pause = Some(Arc::default());
+            jobs[6].exists = true;
+            q.jobs.lock().unwrap().extend(jobs);
+            let changed = q.change(None, change);
+            let jobs = q.jobs.lock().unwrap().clone();
+            (changed, jobs)
+        };
+        let (changed, jobs) = run(&pause);
+        assert_eq!((changed, jobs[0].state), (vec![1], Paused));
+        assert!(jobs[1].pause.as_ref().unwrap().load(Ordering::SeqCst));
+        let (changed, jobs) = run(&|j| resume(j, &here));
+        assert_eq!((changed, jobs[2].state), (vec![3], Queued));
+        let (changed, jobs) = run(&|j| retry(j, &here, None));
+        assert_eq!(changed, [5, 6, 7]);
+        assert!(jobs[4..].iter().all(|j| j.state == Queued));
+        let (changed, jobs) = run(&|j| retry(j, &here, Some(OnExists::Overwrite)));
+        assert_eq!(changed, [7], "no other one was asked about");
+        assert_eq!(jobs[6].on_exists, OnExists::Overwrite);
     }
 
     /// The page asks for a list by one of two words. Any other is refused before the
@@ -4326,13 +4687,47 @@ mod tests {
             .unwrap();
         let q = Arc::new(TransferQueue::new());
         let (other, (ran, runs)) = (q.clone(), std::sync::mpsc::channel());
-        q.save(1, |_| {
+        q.save(&[1], |_, _| {
             // Run in this order.
-            runtime.spawn(async move { other.save(2, |_| {}) });
+            runtime.spawn(async move { other.save(&[2], |_, _| {}) });
             runtime.spawn(async move { ran.send(()).unwrap() });
             runs.recv_timeout(std::time::Duration::from_secs(20))
                 .expect("the worker thread only waits");
         });
+    }
+
+    /// The rows of many jobs are one transaction. Each one waits for the disk: 5,000
+    /// rows on their own took seconds. SQLite counts the transactions in the file.
+    #[test]
+    fn many_jobs_are_saved_in_one_transaction() {
+        let (q, db, dir) = saved_queue(50);
+        let transactions = || {
+            let file = std::fs::read(dir.join("queue.db")).unwrap();
+            u32::from_be_bytes(file[24..28].try_into().unwrap())
+        };
+        let save = |ids: &[u64]| q.save(ids, |rows, gone| write_rows(&db, rows, gone));
+        let before = transactions();
+        // Of every two jobs one is paused, and one leaves the list.
+        let changed = q.change(None, |j| {
+            j.state = JobState::Paused;
+            if j.id % 2 == 0 {
+                Change::Remove
+            } else {
+                Change::Made
+            }
+        });
+        assert_eq!(changed.len(), 50);
+        save(&changed);
+        assert_eq!(transactions() - before, 1);
+        let left: Vec<_> = (1..=50)
+            .step_by(2)
+            .map(|id| (id, "paused".into()))
+            .collect();
+        assert_eq!(unfinished(&db), left);
+        save(&[1, 3]);
+        assert_eq!(transactions() - before, 2);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     // ── a resumed download ───────────────────────────────────────────────────
@@ -5448,7 +5843,7 @@ mod tests {
             let mut job = test_job(id, JobState::Failed);
             job.exists = exists;
             job.error = Some(reason.clone());
-            db.upsert_queue_job(&job.to_row()).unwrap();
+            db.save_queue_jobs(&[job.to_row()], &[]).unwrap();
         }
 
         let mut rows = db.list_pending_queue_jobs().unwrap();
@@ -6767,6 +7162,7 @@ mod tests {
             error: None,
             cancel: None,
             pause: None,
+            remove: false,
             started_at: None,
             ended_at: None,
             target_session_id: None,
@@ -6782,6 +7178,242 @@ mod tests {
             verify: None,
             last_persist_at: None,
         }
+    }
+
+    // ── the queue as it runs in the app ──────────────────────────────────────
+
+    /// The queue with its workers and a server that is a folder: sessions are real
+    /// entries of the registry, and every transfer gets its own channel.
+    #[cfg(unix)]
+    struct Rig {
+        app: tauri::App<tauri::test::MockRuntime>,
+        fx: Arc<crate::sftp::testkit::Fixture>,
+        dir: std::path::PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl Rig {
+        async fn new() -> Self {
+            let dir = scratch();
+            let (_, fx) = crate::sftp::testkit::serve().await;
+            Rig {
+                app: Self::start(&dir),
+                fx: Arc::new(fx),
+                dir,
+            }
+        }
+
+        /// The app with the database in `dir`.
+        fn start(dir: &std::path::Path) -> tauri::App<tauri::test::MockRuntime> {
+            let db = crate::db::Database::open_at(dir.join("app.db")).unwrap();
+            let app = tauri::test::mock_app();
+            app.manage(crate::AppState { db });
+            app.manage(Arc::new(SessionRegistry::new()));
+            app.manage(crate::sftp::SftpRegistry::new());
+            app.manage(TransferQueue::new());
+            app
+        }
+
+        /// A session as `start_interactive` registers it.
+        fn connect(&self, session: &str) {
+            let (input_tx, _) = tokio::sync::mpsc::unbounded_channel();
+            let (resize_tx, _) = tokio::sync::mpsc::unbounded_channel();
+            let (sftp_tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+            let fx = self.fx.clone();
+            tokio::spawn(async move {
+                while let Some(reply) = requests.recv().await {
+                    let reply: tokio::sync::oneshot::Sender<_> = reply;
+                    let _ = reply.send(Ok(crate::sftp::testkit::connect(&fx).await));
+                }
+            });
+            let registry = self.app.state::<Arc<SessionRegistry>>();
+            registry.insert(crate::ssh_client::SessionHandle {
+                session_id: session.into(),
+                server_id: "server-1".into(),
+                server_name: "shop".into(),
+                host: "127.0.0.1".into(),
+                port: 22,
+                started_at_ms: 0,
+                input_tx,
+                resize_tx,
+                sftp_tx,
+            });
+        }
+
+        /// Upload `n` files of `size` bytes over a session.
+        fn upload(&self, session: &str, n: u32, size: usize) {
+            let items = (0..n).map(|i| {
+                let local = self.dir.join(format!("f{i}"));
+                std::fs::write(&local, noise(i, size)).unwrap();
+                QueuedItem::simple(
+                    JobKind::Upload,
+                    session.into(),
+                    "shop".into(),
+                    local.display().to_string(),
+                    format!("/f{i}"),
+                    size as u64,
+                )
+            });
+            enqueue(self.app.handle(), items.collect());
+        }
+
+        fn stall(&self, on: bool) {
+            self.fx.knobs.lock().unwrap().writes_stall = on;
+        }
+
+        fn listed(&self) -> Vec<String> {
+            let jobs = self.app.state::<TransferQueue>().list_event().jobs;
+            jobs.iter()
+                .map(|j| format!("{} {}", j["id"], j["state"].as_str().unwrap()))
+                .collect()
+        }
+
+        async fn until(&self, want: &[&str]) {
+            let start = std::time::Instant::now();
+            while self.listed() != want {
+                assert!(start.elapsed().as_secs() < 20, "{:?}", self.listed());
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+
+        /// Until the table has so many rows, whatever they say.
+        async fn until_saved(&self, rows: i64) {
+            let db = &self.app.state::<crate::AppState>().db;
+            let ended = ["done", "failed", "cancelled"];
+            let start = std::time::Instant::now();
+            loop {
+                let ended = ended.map(|state| db.count_queue_jobs_in(state));
+                let have = unfinished(db).len() as i64 + ended.iter().sum::<i64>();
+                if have == rows {
+                    return;
+                }
+                assert!(start.elapsed().as_secs() < 20, "{have} rows");
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// More bytes than are on their way at once: a worker whose writes get no answer still
+    /// has some to send.
+    #[cfg(unix)]
+    const HALF_WAY: usize = 3_000_000;
+
+    /// Four files run and two wait. One that runs and one that waits are removed, and
+    /// one that runs is cancelled with its X.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_job_that_is_removed_stops_its_worker_and_leaves() {
+        let rig = Rig::new().await;
+        rig.connect("s1");
+        rig.stall(true);
+        rig.upload("s1", 6, HALF_WAY);
+        cancel_jobs(rig.app.handle(), &[0, 4], true);
+        cancel_jobs(rig.app.handle(), &[1], false);
+        assert!(!rig.listed().iter().any(|job| job.starts_with('4')));
+        rig.stall(false);
+        rig.until(&["1 cancelled", "2 done", "3 done", "5 done"])
+            .await;
+        for i in [2, 3, 5] {
+            assert!(rig.fx.read(&format!("/f{i}")) == noise(i, HALF_WAY));
+        }
+        for i in [0, 1, 4] {
+            assert!(!rig.fx.exists(&format!("/f{i}")), "f{i} was not sent");
+        }
+        rig.until_saved(4).await;
+    }
+
+    /// "Cancel all" while "Send to" still reads the folder: the files that it has found
+    /// stop and leave, those that it finds later do not come, and the user is told.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancel_all_ends_a_send_to_that_still_reads_its_folder() {
+        let rig = Rig::new().await;
+        for file in ["one/a", "one/b", "two/a", "two/b"] {
+            rig.fx.write(&format!("/shop/{file}"), &noise(1, HALF_WAY));
+        }
+        rig.connect("s1");
+        rig.connect("s2");
+        rig.stall(true);
+        // The folder itself and the first one in it.
+        rig.fx.knobs.lock().unwrap().listings_left = Some(2);
+        let send = tokio::spawn(crate::commands::sftp::server_copy(
+            rig.app.handle().clone(),
+            "s1".into(),
+            "/shop".into(),
+            "s2".into(),
+            "/backup".into(),
+            None,
+            None,
+        ));
+        rig.until(&["0 active", "1 active"]).await;
+        cancel_all(rig.app.handle());
+        rig.fx.knobs.lock().unwrap().listings_left = None;
+        assert_eq!(
+            send.await.unwrap().unwrap_err().0,
+            "The rest of /shop is not sent: all transfers were removed while it was read."
+        );
+        rig.stall(false);
+        rig.until(&[]).await;
+        rig.until_saved(0).await;
+        for file in ["one/a", "one/b", "two/a", "two/b"] {
+            assert!(!rig.fx.exists(&format!("/backup/shop/{file}")), "{file}");
+        }
+    }
+
+    /// The vault is locked while transfers are being resumed. Those that come after that
+    /// would only fail: their sessions have ended.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn nothing_is_resumed_after_a_lock() {
+        let rig = Rig::new().await;
+        rig.connect("s1");
+        let q = rig.app.state::<TransferQueue>();
+        let paused = |id| test_job(id, JobState::Paused);
+        q.jobs.lock().unwrap().extend([0, 1].map(paused));
+        run_again(rig.app.handle(), None, |j, live| {
+            q.pauses.fetch_add(1, Ordering::SeqCst); // the lock, after the first one
+            resume(j, live)
+        });
+        let jobs = q.jobs.lock().unwrap().clone();
+        assert!(jobs[0].state != JobState::Paused);
+        assert_eq!(jobs[1].state, JobState::Paused);
+    }
+
+    /// A quit while "Cancel all" is still being saved: the next start lists nothing.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_quit_during_the_save_brings_nothing_back() {
+        let rig = Rig::new().await;
+        let q = rig.app.state::<TransferQueue>();
+        let jobs = (0..3000).map(|id| test_job(id, JobState::Paused)).collect();
+        let db = &rig.app.state::<crate::AppState>().db;
+        q.add(jobs, 0, |rows| write_rows(db, rows, &[]));
+        assert_eq!(unfinished(db).len(), 3000);
+        let app = rig.app.handle().clone();
+        let cancel = std::thread::spawn(move || cancel_all(&app));
+        // A save that is over already is no fault.
+        while q.saving.try_lock().is_ok() && !cancel.is_finished() {
+            std::thread::yield_now();
+        }
+        // As `exit_teardown` does. Then the process ends, and the next one finds the
+        // files as they are now. Opened in place they would show no fault, because that
+        // waits for a save that runs.
+        q.finish_save();
+        let left = scratch();
+        for file in std::fs::read_dir(&rig.dir).unwrap().flatten() {
+            std::fs::copy(file.path(), left.join(file.file_name())).unwrap();
+        }
+        let next = Rig::start(&left);
+        assert_eq!(restore_pending(next.handle()), 0);
+        cancel.join().unwrap();
+        let _ = std::fs::remove_dir_all(left);
     }
 
     // ── rebinding to reconnected sessions (A7-17) ────────────────────────────

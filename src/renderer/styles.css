@@ -1870,10 +1870,10 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
 .sftp-table td.sftp-permcell { font-family: var(--mono); font-size: 11px; }
 .sftp-entry, .sftp-up { cursor: pointer; -webkit-user-select: none; user-select: none; }
 /* While a list has the focus (sftp-list.js) its current row, which the
-   keyboard is on, has a frame. A ring around the list itself would be cut by
-   the pane and the header. */
+   keyboard is on, has a frame, in the transfers too. A ring around the list itself
+   would be cut by the pane and the header. */
 .sftp-tablewrap[role="grid"]:focus { outline: none; }
-.sftp-tablewrap[role="grid"]:focus .sftp-cur { outline: 1px solid var(--accent); outline-offset: -1px; }
+:is(.sftp-tablewrap, .sftp-queuelist)[role="grid"]:focus .sftp-cur { outline: 1px solid var(--accent); outline-offset: -1px; }
 /* Icon and name sit in a wrapper of the Name cell. */
 .sftp-namewrap { display: flex; align-items: center; gap: 7px; min-width: 0; }
 .sftp-name { align-self: baseline; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -2074,14 +2074,19 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
   overflow-anchor: none; /* sftpQueuePlaceRows keeps the rows in view, in every engine */
 }
 .sftp-queuelist:focus-visible { outline-offset: -2px; }
+.sftp-queuelist[aria-activedescendant]:focus { outline: none; } /* its current row has a frame */
 .sftp-queuenote { padding: 6px 8px; }
 .sftp-queuenote:empty { display: none; }
 /* The table of the file lists, with columns of its own. What is left goes to the
    paths, and to the text of a transfer that ended. */
 .sftp-queuetable th { cursor: default; }
 .sftp-queuetable td:first-child { color: var(--text-dim); font-size: 12px; }
-.sftp-queueitem { scroll-margin-top: 22px; } /* the titles stay over the list */
+.sftp-queueitem {
+  scroll-margin-top: 22px; /* the titles stay over the list */
+  -webkit-user-select: none; user-select: none;
+}
 .sftp-queueitem:hover { background: var(--hover); }
+.sftp-queueitem.selected { background: rgba(var(--accent-rgb), 0.24); }
 .sftp-queuetable :is(th, td).q-dir { width: 38px; padding: 0; text-align: center; }
 .sftp-queuetable .q-server { width: 96px; }
 .sftp-queuetable .q-size { width: 88px; text-align: right; }
@@ -2115,6 +2120,7 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
 .q-verify svg { width: 12px; height: 12px; vertical-align: -2px; }
 .sftp-queuetable td.q-status.warn { color: var(--warn); } /* a retry is expected, no failure */
 .sftp-queuetable td.q-status.bad { color: var(--danger); }
+.sftp-queueitem.selected td.q-status.bad { color: #f78b95; } /* --danger, lighter: 4.5:1 there too */
 .q-progwrap { display: flex; align-items: center; gap: 8px; }
 .sftp-queuebar { flex: 1; height: 6px; margin-top: 1px; border-radius: 3px; background: var(--panel-3); overflow: hidden; }
 .sftp-queuefill { display: block; height: 100%; background: var(--accent); }
@@ -2128,13 +2134,14 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
 
 .sftp-queuepanel:not([data-tab="queued"]) .q-status { width: auto; }
 
-/* Less room: first the words beside the icons go, as in the toolbar; then the second
-   word of the tabs, most of the bar, and with Server there the size; then the bar, the
-   size and the local path, or both paths would be cut before two names differ; then
-   Ended and the server. The reason of a failure needs the room of the local path
-   earlier. The tooltips have the paths, the server and the size. */
+/* Less room: first the words beside the icons go, as in the toolbar, but not yet that
+   of Retry all; then the second word of the tabs, most of the bar, and with
+   Server there the size; then the bar, the last word beside an icon, the size and the
+   local path, or both paths would be cut before two names differ; then Ended and the
+   server. The reason of a failure needs the room of the local path earlier. The
+   tooltips have the paths, the server and the size. */
 @container sftp-queue (max-width: 74.9375rem) {
-  .sftp-queueall .btn-label {
+  .sftp-queueall .sftp-tb:not(.keeps-word) .btn-label {
     position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0;
     overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
   }
@@ -2151,6 +2158,10 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
   .sftp-queuetable .q-act { width: 56px; }
 }
 @container sftp-queue (max-width: 43.75rem) {
+  .sftp-queueall .btn-label {
+    position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0;
+    overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+  }
   .sftp-queuebar, .q-on, .sftp-queuetable :is(.q-from, .q-size),
   .sftp-queuepanel:not([data-tab="queued"]) .sftp-queuetable .q-server { display: none; }
   .sftp-queuetable .q-prog { width: 50px; }
@@ -2158,7 +2169,8 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
 }
 @container sftp-queue (max-width: 40rem) { .sftp-queuepanel .sftp-queuetable :is(.q-server, .q-time) { display: none; } }
 @container sftp-queue (max-width: 30rem) {
-  .sftp-queuetab { padding: 0 7px; }
+  .sftp-queuetab { padding: 0 5px; }
+  .sftp-queueall .sftp-tb { min-width: 24px; padding: 0 4px; }
   .sftp-queuepanel[data-tab="queued"] .q-status { width: 132px; }
 }
 .icon-btn.disabled, .icon-btn:disabled { opacity: 0.35; cursor: not-allowed; }

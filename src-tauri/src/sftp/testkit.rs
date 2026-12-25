@@ -48,6 +48,10 @@ pub struct Knobs {
     pub read_delay: Option<std::time::Duration>,
     /// Fail a WRITE at or past this offset.
     pub write_fail_at: Option<u64>,
+    /// Answer no WRITE while this is set (a line that went silent).
+    pub writes_stall: bool,
+    /// Answer only so many more OPENDIRs, until this is set to another number.
+    pub listings_left: Option<usize>,
     /// Server paths (spelled as the client sends them) whose OPENDIR is refused
     /// with "permission denied" - a folder the user may not list.
     pub unlistable: Vec<String>,
@@ -173,21 +177,26 @@ pub async fn serve() -> (SftpSession, Fixture) {
         rename_refuses_existing: true,
         ..Knobs::default()
     }));
+    let fx = Fixture { root, knobs };
+    (connect(&fx).await, fx)
+}
+
+/// Another client of the same server: each transfer has its own.
+pub async fn connect(fx: &Fixture) -> SftpSession {
     let (client_io, server_io) = tokio::io::duplex(1 << 20);
     russh_sftp::server::run(
         server_io,
         FsHandler {
-            root: root.clone(),
-            knobs: knobs.clone(),
+            root: fx.root.clone(),
+            knobs: fx.knobs.clone(),
             handles: HashMap::new(),
             next: 1,
         },
     )
     .await;
-    let sftp = SftpSession::new(client_io)
+    SftpSession::new(client_io)
         .await
-        .expect("sftp handshake with the test server");
-    (sftp, Fixture { root, knobs })
+        .expect("sftp handshake with the test server")
 }
 
 enum Open {
@@ -394,6 +403,9 @@ impl russh_sftp::server::Handler for FsHandler {
         {
             return Err(StatusCode::Failure);
         }
+        while self.knobs.lock().unwrap().writes_stall {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         let Some(Open::File { file, .. }) = self.handles.get(&handle) else {
             return Err(StatusCode::Failure);
         };
@@ -495,6 +507,12 @@ impl russh_sftp::server::Handler for FsHandler {
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
         if self.knobs.lock().unwrap().unlistable.contains(&path) {
             return Err(StatusCode::PermissionDenied);
+        }
+        while self.knobs.lock().unwrap().listings_left == Some(0) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        if let Some(left) = &mut self.knobs.lock().unwrap().listings_left {
+            *left -= 1;
         }
         let swap = {
             let mut knobs = self.knobs.lock().unwrap();

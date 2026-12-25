@@ -582,10 +582,15 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   browsing stays responsive while files are transferred. Directories expand recursively in both
   directions; four transfers run in parallel by default (1-4 configurable).
 - **One list of transfers** - one row per file, with its local and its remote path, size, speed,
-  time left and percent. Running files are on top, then the waiting ones in the order in which they
-  will run. Each row has buttons to pause, resume, cancel or retry. The line below has three tabs
-  with their counts: queued files, failed transfers with the reason, and successful transfers. It
-  also says how much is left and for how long. One message tells you when all transfers are over.
+  time left and percent. Running files are on top, then those you paused after they had begun, the
+  waiting ones in the order in which they will run, and the other paused ones. Each row has buttons
+  to pause, resume, cancel or retry. The line below has three tabs with their counts: queued files,
+  failed transfers with the reason, and successful transfers. It also says how much is left and for
+  how long. One message tells you when all transfers are over.
+- **Several transfers at once** - select rows as in a file list, and pause, resume, retry, replace or
+  remove them from the menu. Cancel all empties the queue and asks first. Retry all tries the failed
+  ones again, but not those you cancelled. A file cancelled with the X on its row stays under Failed
+  transfers, where Retry starts it again; removed files leave the list.
 - **Local and remote files side by side** - the local files are on the left and the remote files on
   the right from the start; the Local button closes the local side, and SSHSpan remembers it. Drag or
   double-click a local file to upload, double-click folders to navigate, drop files from your OS onto
@@ -635,9 +640,12 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   | Ctrl+Y | synchronized browsing on or off |
   | Ctrl+P | pause all transfers, or resume all when none runs or waits |
 
-  The keys from the letters down to Menu work in the list that has the focus. On a Mac, Cmd works as
-  Ctrl. In a text field these letters keep their usual meaning, and in the terminal the keys go to
-  the shell.
+  The keys from the letters down to Menu work in the list that has the focus. In the list of
+  transfers the same keys move, select and open the menu. Delete there removes the selected rows
+  from the list. In the queue it asks first when there is more than one or when the file has begun,
+  and in every tab when the one file is out of view. It leaves a row alone that only has the frame,
+  while in a file list it takes that one when nothing is selected. On a Mac, Cmd works as Ctrl. In a
+  text field these letters keep their usual meaning, and in the terminal the keys go to the shell.
 - **Filter bar** - Ctrl+F opens a bar under the list. It shows only the names that contain the text,
   or with Invert only the others, and counts them ("3 of 40"). It stays with its text when you open
   another folder. What it hides is not selected, sent or deleted.

@@ -3685,8 +3685,8 @@ pub fn sftp_close(app: AppHandle, session_id: String) -> CmdResult<serde_json::V
 // ─── transfer queue ────────────────────────────────────────────────────────
 
 use crate::sftp::queue::{
-    self as tfq, clear_finished as q_clear, emit_queue, enqueue as q_enqueue, retry_job as q_retry,
-    JobKind, OnExists, QueuedItem,
+    self as tfq, clear_finished as q_clear, emit_queue, enqueue as q_enqueue, JobKind, OnExists,
+    QueuedItem,
 };
 
 /// The page's answer to "this file already exists". No word, or an empty one:
@@ -5133,6 +5133,7 @@ pub async fn sftp_queue_add(
             )))
         }
     };
+    let cancels = tfq::cancels(&app);
     // The protected locations are resolved once for the whole batch
     // (filesystem work, off the async runtime).
     let sensitive = tokio::task::spawn_blocking(SensitiveLocations::current)
@@ -5202,7 +5203,11 @@ pub async fn sftp_queue_add(
             "ok": true, "added": 0, "warnings": warnings, "items": outcomes,
         }));
     }
-    q_enqueue(&app, jobs);
+    if !tfq::enqueue_more(&app, jobs, cancels) {
+        return Err(CmdError(
+            "Nothing was queued: all transfers were removed while the files were looked up.".into(),
+        ));
+    }
     Ok(serde_json::json!({
         "ok": true, "added": count, "warnings": warnings, "items": outcomes,
     }))
@@ -5469,50 +5474,74 @@ pub fn sftp_queue_list(app: AppHandle) -> CmdResult<serde_json::Value> {
     Ok(serde_json::json!({ "ok": true }))
 }
 
-#[tauri::command]
-pub fn sftp_queue_cancel(app: AppHandle, job_id: u64) -> CmdResult<serde_json::Value> {
-    tfq::cancel_job(&app, job_id);
+// The commands that change jobs take any number of them, and run on a worker thread
+// (`async`): on the main one the window would wait for the save of all the rows.
+
+/// Cancel transfers that are not over. With `remove` they leave the list; without it
+/// they are listed as cancelled.
+#[tauri::command(async)]
+pub fn sftp_queue_cancel(
+    app: AppHandle,
+    job_ids: Vec<u64>,
+    remove: bool,
+) -> CmdResult<serde_json::Value> {
+    tfq::cancel_jobs(&app, &job_ids, remove);
     Ok(serde_json::json!({ "ok": true }))
 }
 
-#[tauri::command]
+/// Cancel every transfer that is not over and take it off the list. Files that a
+/// "Send to" still finds in its folder do not come any more.
+#[tauri::command(async)]
+pub fn sftp_queue_cancel_all(app: AppHandle) -> CmdResult<serde_json::Value> {
+    tfq::cancel_all(&app);
+    Ok(serde_json::json!({ "ok": true }))
+}
+
+/// Take transfers that are over off the list.
+#[tauri::command(async)]
+pub fn sftp_queue_remove(app: AppHandle, job_ids: Vec<u64>) -> CmdResult<serde_json::Value> {
+    tfq::remove_jobs(&app, &job_ids);
+    Ok(serde_json::json!({ "ok": true }))
+}
+
+#[tauri::command(async)]
 pub fn sftp_queue_retry(
     app: AppHandle,
-    job_id: u64,
-    on_exists: Option<String>, // the answer for a job held back because its destination exists
+    job_ids: Vec<u64>,
+    on_exists: Option<String>, // the answer for jobs held back because their destination exists
 ) -> CmdResult<serde_json::Value> {
     require_unlocked(&app)?;
-    q_retry(&app, job_id, parse_on_exists(on_exists.as_deref())?);
+    tfq::retry_jobs(&app, &job_ids, parse_on_exists(on_exists.as_deref())?);
     Ok(serde_json::json!({ "ok": true }))
 }
 
-/// Suspend one transfer without losing its place: an active job winds down at
+/// Suspend transfers without losing their place: an active job winds down at
 /// the next chunk boundary and its `.part` is left where it stands, so
 /// resuming continues rather than restarting. Distinct from cancel, which
 /// abandons the partial.
-#[tauri::command]
-pub fn sftp_queue_pause(app: AppHandle, job_id: u64) -> CmdResult<serde_json::Value> {
-    tfq::pause_job(&app, job_id);
+#[tauri::command(async)]
+pub fn sftp_queue_pause(app: AppHandle, job_ids: Vec<u64>) -> CmdResult<serde_json::Value> {
+    tfq::pause_jobs(&app, Some(&job_ids));
     Ok(serde_json::json!({ "ok": true }))
 }
 
-#[tauri::command]
-pub fn sftp_queue_resume(app: AppHandle, job_id: u64) -> CmdResult<serde_json::Value> {
+#[tauri::command(async)]
+pub fn sftp_queue_resume(app: AppHandle, job_ids: Vec<u64>) -> CmdResult<serde_json::Value> {
     require_unlocked(&app)?;
-    tfq::resume_job(&app, job_id);
+    tfq::resume_jobs(&app, Some(&job_ids));
     Ok(serde_json::json!({ "ok": true }))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn sftp_queue_pause_all(app: AppHandle) -> CmdResult<serde_json::Value> {
     tfq::pause_all(&app);
     Ok(serde_json::json!({ "ok": true }))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn sftp_queue_resume_all(app: AppHandle) -> CmdResult<serde_json::Value> {
     require_unlocked(&app)?;
-    tfq::resume_all(&app);
+    tfq::resume_jobs(&app, None);
     Ok(serde_json::json!({ "ok": true }))
 }
 
@@ -5528,7 +5557,7 @@ pub fn sftp_queue_set_rate_limit(
 }
 
 /// Clear one list of ended transfers: `list` is "failed" or "done".
-#[tauri::command]
+#[tauri::command(async)]
 pub fn sftp_queue_clear_finished(
     app: AppHandle,
     list: tfq::EndedList,
@@ -5562,6 +5591,29 @@ pub async fn sftp_server_copy(
     on_exists: Option<String>,   // as in sftp_queue_retry
 ) -> CmdResult<serde_json::Value> {
     require_unlocked(&app)?;
+    server_copy(
+        app,
+        from_session_id,
+        remote,
+        target_session_id,
+        target_dir,
+        target_name,
+        on_exists,
+    )
+    .await
+}
+
+/// What [`sftp_server_copy`] does when the vault is unlocked. For any runtime, so that
+/// a test can run it.
+pub(crate) async fn server_copy<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    from_session_id: String,
+    remote: String,
+    target_session_id: String,
+    target_dir: String,
+    target_name: Option<String>,
+    on_exists: Option<String>,
+) -> CmdResult<serde_json::Value> {
     let on_exists = parse_on_exists(on_exists.as_deref())?.unwrap_or_default();
     if from_session_id == target_session_id {
         return Err(CmdError(
@@ -5613,11 +5665,19 @@ pub async fn sftp_server_copy(
         // while already-queued jobs keep running.
         let visited = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
         let scanned = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let enqueue = |batch: Vec<QueuedItem>| q_enqueue(&app, batch);
+        let cancels = tfq::cancels(&app);
+        let enqueue = |batch: Vec<QueuedItem>| {
+            if tfq::enqueue_more(&app, batch, cancels) {
+                return Ok(());
+            }
+            Err(format!(
+                "The rest of {remote} is not sent: all transfers were removed while it was read."
+            ))
+        };
         let walk = expand_server_copy(
             &enqueue,
             &sftp,
-            remote,
+            remote.clone(),
             base_target.clone(),
             from_session_id,
             source_server,
@@ -5717,9 +5777,10 @@ pub async fn sftp_server_copy(
 /// - A path-prefix visited-set breaks directory cycles that survive the above.
 /// - A hard cap on scanned files prevents a pathological tree from flooding
 ///   the queue.
+/// - An error of `enqueue` ends the walk: the user cancelled all transfers.
 #[allow(clippy::too_many_arguments)]
 fn expand_server_copy<'a>(
-    enqueue: &'a (dyn Fn(Vec<QueuedItem>) + Send + Sync),
+    enqueue: &'a (dyn Fn(Vec<QueuedItem>) -> Result<(), String> + Send + Sync),
     sftp: &'a russh_sftp::client::SftpSession,
     remote_dir: String,
     target_base: String,
@@ -5801,7 +5862,7 @@ fn expand_server_copy<'a>(
                 // breadth-friendly and the queue keeps filling.
                 if !batch.is_empty() {
                     scanned.fetch_add(batch.len(), std::sync::atomic::Ordering::SeqCst);
-                    enqueue(std::mem::take(&mut batch));
+                    enqueue(std::mem::take(&mut batch))?;
                 }
                 expand_server_copy(
                     enqueue,
@@ -5836,13 +5897,13 @@ fn expand_server_copy<'a>(
                 });
                 if batch.len() >= FLUSH_EVERY {
                     scanned.fetch_add(batch.len(), std::sync::atomic::Ordering::SeqCst);
-                    enqueue(std::mem::take(&mut batch));
+                    enqueue(std::mem::take(&mut batch))?;
                 }
             }
         }
         if !batch.is_empty() {
             scanned.fetch_add(batch.len(), std::sync::atomic::Ordering::SeqCst);
-            enqueue(batch);
+            enqueue(batch)?;
         }
         Ok(())
     })
@@ -11480,6 +11541,30 @@ mod tests {
         assert_eq!(server_copy_root_is_dir(&sftp, "/t/f").await, Ok(false));
     }
 
+    /// The user cancelled all transfers while a folder was read for "Send to": the
+    /// walk ends with the first files that the queue does not take.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_send_to_walk_ends_when_the_queue_takes_no_more() {
+        let (sftp, fx) = crate::sftp::testkit::serve().await;
+        for folder in 1..=5 {
+            fx.write(&format!("/t/{folder}/f"), b"1");
+        }
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let enqueue = |_: Vec<QueuedItem>| {
+            // The second one is refused.
+            match calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => Ok(()),
+                _ => Err("cancelled".to_string()),
+            }
+        };
+        assert_eq!(
+            walk_to(&sftp, "/t", &enqueue).await,
+            Err("cancelled".into())
+        );
+        assert_eq!(calls.into_inner(), 2);
+    }
+
     /// `expand_server_copy` from `root` to `/dest/<name>`: (source, target)
     /// pairs of the queued jobs, sorted.
     #[cfg(unix)]
@@ -11494,11 +11579,24 @@ mod tests {
                 assert_eq!(item.on_exists, OnExists::Newer, "the folder's rule");
                 let target = item.target.map(|t| t.remote_path).unwrap_or_default();
                 (item.remote_path, target)
-            }))
+            }));
+            Ok(())
         };
+        walk_to(sftp, root, &enqueue).await.unwrap();
+        let mut got = queued.lock().unwrap().clone();
+        got.sort();
+        got
+    }
+
+    #[cfg(unix)]
+    async fn walk_to(
+        sftp: &russh_sftp::client::SftpSession,
+        root: &str,
+        enqueue: &(dyn Fn(Vec<QueuedItem>) -> Result<(), String> + Send + Sync),
+    ) -> Result<(), String> {
         let name = root.rsplit('/').next().unwrap();
         expand_server_copy(
-            &enqueue,
+            enqueue,
             sftp,
             root.to_string(),
             format!("/dest/{name}"),
@@ -11511,10 +11609,6 @@ mod tests {
             Arc::default(),
         )
         .await
-        .unwrap();
-        let mut got = queued.lock().unwrap().clone();
-        got.sort();
-        got
     }
 
     /// A recursive delete on a server without type bits unlinked folders as

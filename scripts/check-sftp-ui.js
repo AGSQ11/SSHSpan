@@ -40,7 +40,8 @@
  * and that every control can be reached, from 440x280 to 1600x1000;
  * and the table of transfers ("transfers: ..."): its order, what an event changes,
  * clicks and focus while rows move, the counts, the message at the end, long paths,
- * and that it fits in every window.
+ * that it fits in every window, and work with several transfers at once: selecting,
+ * the menu, Delete, Cancel all and Retry all.
  *
  * Run with `npm run test:sftp`. Needs playwright (see check-renderer-ui.js);
  * without it this skips with exit 0. `--only <text>` runs the scenarios whose
@@ -116,7 +117,7 @@ function installFs(spec) {
   R.sftp_chmod = { ok: true, changed: 1, failed: [], failedCount: 0, skippedLinks: 0 };
   R.sftp_search = { ok: true };
   R.sftp_search_cancel = { ok: true, cancelled: true };
-  for (const c of ['sftp_queue_cancel', 'sftp_queue_pause', 'sftp_queue_resume', 'sftp_queue_resume_all',
+  for (const c of ['sftp_queue_cancel', 'sftp_queue_cancel_all', 'sftp_queue_remove', 'sftp_queue_pause', 'sftp_queue_resume', 'sftp_queue_resume_all',
     'sftp_queue_retry', 'sftp_queue_pause_all', 'sftp_queue_clear_finished', 'sftp_remove', 'sftp_rename',
     'sftp_mkdir', 'sftp_touch', 'sftp_local_remove', 'sftp_local_mkdir', 'sftp_local_rename',
     'sftp_close_edit', 'sftp_close', 'sftp_keepalive_start', 'system_open_external']) {
@@ -845,7 +846,7 @@ async function scenarioQueue(browser, server) {
     await page.mouse.up();
     await settle(page);
     check('A3-03 a Cancel click held across progress events reaches the queue',
-      (await app.calls('sftp_queue_cancel')).map((c) => c.args), [{ jobId: 7 }]);
+      (await app.calls('sftp_queue_cancel')).map((c) => c.args), [{ jobIds: [7], remove: false }]);
     // The list's structure changing under the press (another job arriving)
     // must not detach the row either.
     const pause = await page.locator('#sftpQueueList .sftp-queueitem button[title="Pause"]').boundingBox();
@@ -858,7 +859,7 @@ async function scenarioQueue(browser, server) {
     await page.mouse.up();
     await settle(page);
     check('A3-03 a Pause click held while another job arrives reaches the queue',
-      (await app.calls('sftp_queue_pause')).map((c) => c.args), [{ jobId: 7 }]);
+      (await app.calls('sftp_queue_pause')).map((c) => c.args), [{ jobIds: [7] }]);
     check('and the new job is listed after it', await queueRowNames(page), ['big.iso', 'zz-late.bin']);
     // Every state still renders, in the right tab.
     await emitJobs(page, [JOB(7, 'big.iso', 'paused', { bytesDone: 600 })]);
@@ -894,9 +895,9 @@ async function scenarioQueue(browser, server) {
     check('Clear failed empties that one', await queueRowNames(page), []);
     check('each names its list to the backend', (await app.calls('sftp_queue_clear_finished')).map((c) => c.args), [{ list: 'done' }, { list: 'failed' }]);
     await showQueueTab(page, 'queued');
-    check('what waits is still there, and is not offered to be cleared', [await queueRowNames(page), await page.evaluate(() =>
+    check('what waits is still there, with buttons of its own', [await queueRowNames(page), await page.evaluate(() =>
       [...document.querySelectorAll('#sftpQueuePanel .sftp-queueall button')].filter((b) => b.getClientRects().length).map((b) => b.textContent))],
-      [['zz-late.bin'], ['Pause all', 'Resume all']]);
+      [['zz-late.bin'], ['Pause all', 'Resume all', 'Cancel all']]);
     check('no page errors', app.errors, []);
   });
 
@@ -1023,7 +1024,7 @@ async function scenarioQueue(browser, server) {
       await page.textContent('#sftpQueueSummary'));
     await page.click('#sftpQueueList .sftp-queueitem button[title="Retry"]');
     await settle(page);
-    check('A3-33 and its Retry button works', (await app.calls('sftp_queue_retry')).map((c) => c.args), [{ jobId: 40 }]);
+    check('A3-33 and its Retry button works', (await app.calls('sftp_queue_retry')).map((c) => c.args), [{ jobIds: [40] }]);
     await emitJobs(page, [JOB(41, 'broken.bin', 'failed', { error: 'disk full' })]);
     await settle(page);
     yes('A3-33 the summary counts failed and cancelled jobs together',
@@ -1050,7 +1051,7 @@ async function scenarioQueue(browser, server) {
     check('A3-21 it is only paused, and its tooltip says why', await says(), [[restored], '1 paused']);
     await page.click(resume);
     await settle(page);
-    check('A3-21 Resume goes to the backend, which rebinds the session', (await app.calls('sftp_queue_resume')).map((c) => c.args), [{ jobId: 31 }]);
+    check('A3-21 Resume goes to the backend, which rebinds the session', (await app.calls('sftp_queue_resume')).map((c) => c.args), [{ jobIds: [31] }]);
     await page.click('#sftpQueuePanel .sftp-queueall button:has-text("Resume all")');
     await settle(page);
     check('Resume all is one sftp_queue_resume_all call', await app.count('sftp_queue_resume_all'), 1);
@@ -1169,7 +1170,7 @@ async function scenarioQueueNames(browser, server) {
         bare('s', 'queued', { kind: 'serverCopy', targetServerName: 'host-b', targetRemotePath: '/srv/s.txt' }),
       ].map((j) => {
         const row = sftpQueueBuildRow(j);
-        sftpQueueFillRow(row, j, 1);
+        sftpQueueFillRow(row, j, sftpQueuePlace(j));
         return ['.q-from', '.q-to', '.q-server', '.q-status'].flatMap((s) => { const n = row.querySelector(s); return [n.textContent, n.title]; });
       });
     }), [
@@ -3313,11 +3314,11 @@ async function scenarioNothingReplacedUnasked(browser, server) {
       await waitVisible(page, '#confirmModal');
       await page.click('#confirmOkBtn');
       await settle(page, 100);
-      check('Replace sends "overwrite", which follows no link', (await retried()).slice(before), [{ jobId: id, onExists: 'overwrite' }]);
+      check('Replace sends "overwrite", which follows no link', (await retried()).slice(before), [{ jobIds: [id], onExists: 'overwrite' }]);
       check('and asks nothing more', await app.open('confirmModal'), false);
     }
     await page.locator('#sftpQueueList .sftp-queueitem', { hasText: 'a.txt' }).locator('button[title="Retry"]').click();
-    check('Retry chooses nothing', (await retried()).pop(), { jobId: 7 });
+    check('Retry chooses nothing', (await retried()).pop(), { jobIds: [7] });
     check('no page errors', app.errors, []);
   });
 }
@@ -5787,6 +5788,10 @@ async function scenarioListKeys(browser, server, P) {
     await page.click(P.row('file-04.txt'));
     await page.click(P.row('file-06.txt'), { modifiers: ['Shift'] });
     check('Shift+click selects a range', await listNow(page, P), ['file-06.txt', fileNo(4, 6)]);
+    await page.click(P.row('file-08.txt'), { modifiers: ['Shift'] });
+    await page.click(P.row('file-05.txt'), { modifiers: ['Shift'] });
+    check('nearer to its start it selects fewer', await listNow(page, P), ['file-05.txt', fileNo(4, 5)]);
+    await page.click(P.row('file-06.txt'), { modifiers: ['Shift'] });
     await press(page, 'Shift+ArrowDown');
     check('which Shift+Down goes on with', await listNow(page, P), ['file-07.txt', fileNo(4, 7)]);
     await page.click(P.row('file-02.txt'), { modifiers: ['Control'] });
@@ -10466,7 +10471,7 @@ const tell = (page, ...jobs) => tellJobs(page, false, jobs);
 const tellAll = (page, ...jobs) => tellJobs(page, true, jobs);
 /// The list of all, with other files under numbers that were used before.
 const tellAnew = async (page, ...jobs) => { await tellAll(page); await tellAll(page, ...jobs); };
-const jobsOf = async (app, cmd) => (await app.calls(cmd)).map((c) => c.args.jobId);
+const jobsOf = async (app, cmd) => (await app.calls(cmd)).flatMap((c) => c.args.jobIds);
 
 const transferButton = (page, name, title) => page.locator('#sftpQueueList .sftp-queueitem')
   .filter({ has: page.locator(`.q-to .q-file bdi:text-is("${name}")`) }).locator(`button[title="${title}"]`);
@@ -10538,11 +10543,21 @@ async function scenarioTransferOrder(browser, server) {
     }
     await tellAll(page, FILE(1, 'paused', ON_OLD), FILE(2, 'paused'), FILE(3, 'queued'), FILE(4, 'active'), FILE(5, 'a-new-state'), FILE(6, 'queued'));
     check('running, waiting, paused, not connected; a state that the page does not know waits', await queueRowNames(page), ['f4', 'f3', 'f5', 'f6', 'f2', 'f1']);
+    const HALF = { bytesDone: 5e5 };
+    await tellAll(page, FILE(1, 'paused', { ...ON_OLD, ...HALF }), FILE(2, 'paused', ON_OLD), FILE(3, 'paused'), FILE(4, 'queued'), FILE(5, 'queued', HALF), FILE(6, 'paused', HALF), FILE(7, 'active', HALF), FILE(8, 'paused', HALF));
+    check('a file that was paused after it had begun is before those that wait, unless its server is not connected', await queueRowNames(page), ['f7', 'f6', 'f8', 'f4', 'f5', 'f3', 'f1', 'f2']);
+    await tellAll(page, ...FILES(1, 4, 'active', HALF), ...FILES(5, 200, 'queued'));
+    await tell(page, FILE(2, 'paused', HALF));
+    await tell(page, FILE(5, 'active'));
+    check('so with 195 that wait it is still in view, with its Resume button', [(await transfersInView(page)).slice(0, 5), await transferButton(page, 'f2', 'Resume').count()], [['f1', 'f3', 'f4', 'f5', 'f2'], 1]);
+
     const rows = async () => { const list = await queueRowNames(page); return [list.length, list[0], list.slice(-3), await page.textContent('#sftpQueueList .sftp-queuenote')]; };
     await tellAll(page, FILE(1, 'active'), FILE(2, 'paused'), FILE(3, 'paused'), ...FILES(4, 200, 'queued'));
     check('in a queue with more files than rows, a paused file has one: it can go on by itself', await rows(), [100, 'f1', ['f100', 'f2', 'f3'], '+ 100 more paused or queued transfers not shown.']);
     await tellAll(page, FILE(1, 'active'), ...FILES(2, 90, 'paused'), ...FILES(91, 200, 'queued'));
     check('with many of them half of the rows are for the others', await rows(), [100, 'f1', ['f49', 'f50', 'f51'], '+ 100 more paused or queued transfers not shown.']);
+    await tellAll(page, FILE(1, 'active'), ...FILES(2, 90, 'paused', HALF), ...FILES(91, 200, 'queued'));
+    check('also when they have all begun', await rows(), [100, 'f1', ['f137', 'f138', 'f139'], '+ 100 more paused or queued transfers not shown.']);
 
     const ended = (n) => ({ startedAt: 1, endedAt: 1000 + n });
     await tellAll(page, ...FILES(1, 3, 'done', ended), ...FILES(4, 5, 'failed', ended), ...FILES(6, 135, 'cancelled', ended));
@@ -10725,6 +10740,17 @@ async function scenarioTransferClicks(browser, server) {
     await app.tick(150);
     await pressMouse(page);
     check('a click after that does', await jobsOf(app, 'sftp_queue_resume'), [5]);
+
+    // The last one of those that run, when it is paused, keeps its row.
+    const begun = { ...HERE, bytesDone: 5e5 };
+    await page.evaluate((job) => {
+      window.__replies.sftp_queue_pause = () => { window.__emit('sftp-queue', { seq: ++window.__queueSeq, all: false, jobs: [job] }); return { ok: true }; };
+    }, FILE(5, 'paused', begun));
+    await tellAll(page, FILE(4, 'active', HERE), FILE(5, 'active', begun), ...FILES(6, 9, 'queued'));
+    await app.tick(1000);
+    await twice('f5', 'Pause');
+    check('(set-up) a file that has begun is paused in its place, with Resume where Pause was', [await queueRowNames(page), await transferButton(page, 'f5', 'Resume').count()], [['f4', 'f5', 'f6', 'f7', 'f8', 'f9'], 1]);
+    check('a double-click on Pause does not resume that one either', [await paused(), await jobsOf(app, 'sftp_queue_resume')], [[2, 5, 5, 5], [5]]);
     check('no page errors', app.errors, []);
   });
 
@@ -10856,11 +10882,20 @@ async function scenarioTransferFocus(browser, server) {
     await pressMouse(page);
     await tell(page, FILE(2, 'cancelled', { endedAt: 2 }));
     check('(set-up) after a click on Cancel the focus is in the transfers', await focused(), 'sftpQueueList');
+    const selected = () => page.evaluate(() => [document.querySelectorAll('#sftpQueueList tr.selected').length, document.querySelectorAll('.sftp-panel tr.selected').length, String(getSelection())]);
     await press(page, 'Control+a');
-    check('Ctrl+A there selects the files of the list used last, and not the text of the window', await page.evaluate(() => {
-      const list = document.querySelector('.sftp-remote .sftp-tablewrap');
-      return [list.querySelectorAll('tr.selected').length === list.querySelectorAll('tr.sftp-entry').length, String(getSelection())];
-    }), [true, '']);
+    check('Ctrl+A there selects the transfers, no file in the lists above, and not the text of the window', await selected(), [4, 0, '']);
+    await showQueueTab(page, 'failed');
+    await press(page, 'Control+a');
+    check('so it does right after a click on a tab, and the focus is in the list then', [await selected(), await focused()], [[1, 0, ''], 'sftpQueueList']);
+    await showQueueTab(page, 'queued');
+    await page.click(tool('queue'));
+    await page.focus('#sftpQueuePanel .sftp-queueall button:has-text("Pause all")');
+    await press(page, 'Control+a');
+    await page.click(tool('queue'));
+    await drawn(page);
+    const files = await page.evaluate(() => document.querySelectorAll('.sftp-remote tr.sftp-entry').length);
+    check('beside a list that is closed it selects the files, and no transfer that nobody sees', await selected(), [0, files, '']);
   });
 }
 
@@ -10896,10 +10931,44 @@ async function scenarioTransferCounts(browser, server) {
           .map((b) => [b.textContent, Math.round(b.getBoundingClientRect().left - document.querySelector('.sftp-queueall').getBoundingClientRect().left)])));
       }
       const [queued, failed, done] = at.map((list) => list.map(([name]) => name));
-      check(`${w}x${h}: Pause all and Resume all are on every tab, and Clear is after them`, [queued, failed, done],
-        [['Pause all', 'Resume all'], ['Pause all', 'Resume all', 'Clear failed'], ['Pause all', 'Resume all', 'Clear finished']]);
-      check('each in one place', [at[1].slice(0, 2), at[2].slice(0, 2)], [at[0], at[0]]);
+      check(`${w}x${h}: Pause all and Resume all are on every tab, and what is about the open one is after them`, [queued, failed, done],
+        [['Pause all', 'Resume all', 'Cancel all'], ['Pause all', 'Resume all', 'Retry all', 'Clear failed'], ['Pause all', 'Resume all', 'Clear finished']]);
+      check('each in one place', [at[1].slice(0, 2), at[2].slice(0, 2)], [at[0].slice(0, 2), at[0].slice(0, 2)]);
     }
+    // The sign of "Retry all" is that of Refresh in the toolbar, so its word stays longest.
+    const words = async () => {
+      await showQueueTab(page, 'failed');
+      return page.evaluate(() => [...document.querySelectorAll('#sftpQueuePanel .sftp-queueall .btn-label')].filter((n) => n.getBoundingClientRect().width > 1).map((n) => n.textContent));
+    };
+    for (const [w, h, want] of [[1600, 1000, ['Pause all', 'Resume all', 'Retry all', 'Clear failed']], [1100, 720, ['Retry all']], [880, 560, ['Retry all']], [704, 448, []]]) {
+      await resize(page, w, h);
+      check(`${w}x${h}: the words that can be read beside the signs`, await words(), want);
+    }
+    // What the summary has room for beside them.
+    await tellAll(page, FILE(1, 'active', { size: 7e8, speed: 29255270 }), ...FILES(2, 4, 'active', { size: 17e6 }), ...FILES(5, 6, 'failed', { endedAt: 5 }), FILE(7, 'paused'), FILE(8, 'done', { startedAt: 1, endedAt: 6 }));
+    /// The parts at its end that are cut off. A wider font counts as if it were the one that
+    /// the panel was made for.
+    const cut = () => page.evaluate(() => {
+      const n = document.getElementById('sftpQueueSummary');
+      const all = n.textContent.split(' \u00B7 ');
+      const probe = n.parentElement.appendChild(document.createElement('span'));
+      probe.style.cssText = 'position: absolute; font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums';
+      const width = (text) => { probe.textContent = text; return probe.getBoundingClientRect().width; };
+      const wide = Math.max(1, width('988.8 KB/s, 1:02:58 left') / 137);
+      const room = n.clientWidth - parseFloat(getComputedStyle(n).paddingLeft) + 0.5;
+      let whole = all.length;
+      while (whole && width(all.slice(0, whole).join(' \u00B7 ')) / wide > room) whole--;
+      probe.remove();
+      return all.slice(whole);
+    });
+    for (const [w, h, last] of [[1100, 720, []], [880, 560, ['1 paused']]]) {
+      await resize(page, w, h);
+      for (const t of ['queued', 'failed', 'done']) {
+        await showQueueTab(page, t);
+        check(`${w}x${h}, ${t}: what the summary has no room for`, await cut(), t === 'failed' ? last : []);
+      }
+    }
+    await tellAll(page, FILE(1, 'done', { startedAt: 1, endedAt: 2 }), FILE(2, 'cancelled', { endedAt: 4 }), FILE(3, 'failed', { endedAt: 5, error: 'Permission denied' }));
     await resize(page, 880, 560);
     check('in a small window the tabs have one word each', await transferTabs(page), ['Queued', 'Failed (2)!', 'Successful (1)']);
   });
@@ -11295,6 +11364,8 @@ async function scenarioTransferTexts(browser, server) {
       ['all its bytes are there', 'active', { bytesDone: 1000, speed: 100 }, ['Finishing', 'Finishing', '1000 B', '100%']],
       ['and are checked', 'active', { bytesDone: 1000, speed: 100, verify: true }, ['Checking the copy', 'Checking the copy', '1000 B', '100%']],
       ['it waits', 'queued', {}, ['Queued', 'Queued', '1000 B', null]],
+      ['it was cancelled, and has yet to stop', 'active', { bytesDone: 299, speed: 100, stopping: true }, ['Stopping', 'Stopping', '1000 B', '29%']],
+      ['also when all its bytes are there', 'active', { bytesDone: 1000, verify: true, stopping: true }, ['Stopping', 'Stopping', '1000 B', '100%']],
       ['it waits for its next try', 'queued', { attempts: 1, retryAt: now + 9000, error: note, bytesDone: 299 }, ['Retry in 9 s (1 of 3)', note, '1000 B', '29%', 'warn']],
       ['that time has come, and it waits for its turn', 'queued', { attempts: 1, retryAt: now - 9000, error: note }, ['Queued', note, '1000 B', null]],
       ['it is paused, and its server is not connected', 'paused', { bytesDone: 299, error: 'Session closed before restart' }, ['Paused, not connected', 'Session closed before restart', '1000 B', '29%']],
@@ -11340,6 +11411,7 @@ async function scenarioTransferTexts(browser, server) {
     check('the summary: a file that is checked has no speed any more', await summary(FILE(1, 'active', { bytesDone: 1e6, speed: 5e6, verify: true }), FILE(2, 'active', { size: 1000 * KB, bytesDone: 500 * KB, speed: KB })), '2 active \u00B7 1.0 KB/s \u00B7 500.0 KB left \u00B7 about 8 min');
     check('what waits counts, what is paused does not', await summary(FILE(1, 'active', { size: MB, speed: MB }), FILE(2, 'queued', { size: 2 * MB }), FILE(3, 'paused', { size: 700 * MB })), '1 not connected \u00B7 1 active \u00B7 1.0 MB/s \u00B7 3.0 MB left \u00B7 under 1 min');
     check('a "Send to" moves its bytes twice', await summary(COPY(9, 'a.iso', 'web-1', 'db-1', { size: 4 * MB, bytesDone: MB, speed: KB })), '1 active \u00B7 1.0 KB/s \u00B7 7.0 MB left \u00B7 about 1 h 59 min');
+    check('a file that has yet to stop counts as one that runs, but its rest is not sent', await summary(FILE(1, 'active', { size: 9 * MB, speed: 5 * MB, stopping: true }), FILE(2, 'active', { size: MB, speed: MB })), '2 active \u00B7 1.0 MB/s \u00B7 1.0 MB left \u00B7 under 1 min');
     check('without a size there is no time left', await summary(FILE(1, 'active', { size: 0, bytesDone: 5000, speed: 2048 })), '1 active \u00B7 2.0 KB/s');
     check('no page errors', app.errors, []);
   });
@@ -11457,6 +11529,982 @@ async function scenarioTransferBurst(browser, server) {
       yes(`the list is ${what}: eight files that end one after another are laid out once, as one is`, one > 0 && eight <= one + 2, JSON.stringify({ one, eight }));
       check('and all of them are gone from it', [(await queueRowNames(page)).length, (await queueRowNames(page))[0]], [81, 'f10']);
     }
+  });
+}
+
+// ─── several transfers at once ──────────────────────────────────────────────
+
+/// The queue behind the page, with these jobs and the rules of queue.rs: one event per
+/// command. A running file that is paused or cancelled goes on until transferIs says
+/// what became of it.
+const serveTransfers = async (page, ...jobs) => {
+  await page.evaluate((all) => {
+    const queue = window.__transfers = { jobs: all, removed: new Set() };
+    const tell = (whole, list) => {
+      window.__queueSeq = (window.__queueSeq || 0) + 1;
+      window.__emit('sftp-queue', { seq: window.__queueSeq, all: whole, jobs: JSON.parse(JSON.stringify(list)) });
+    };
+    const over = (j) => ['done', 'failed', 'cancelled'].includes(j.state);
+    /// `f` changes a job. What it answers is true for a changed one, 'gone' for one that leaves.
+    const change = (ids, f) => {
+      let changed = false;
+      queue.jobs = queue.jobs.filter((j) => {
+        const answer = (!ids || ids.includes(j.id)) && f(j);
+        changed = changed || !!answer;
+        return answer !== 'gone';
+      });
+      if (changed) tell(true, queue.jobs);
+      return { ok: true };
+    };
+    const to = (j, state) => { Object.assign(j, { state, error: null, endedAt: state === 'cancelled' ? 9 : null }); return true; };
+    queue.add = (list) => { queue.jobs.push(...list); tell(true, queue.jobs); };
+    queue.set = (id, now) => {
+      const j = Object.assign(queue.jobs.find((x) => x.id === id), { stopping: false }, now);
+      tell(false, [j]);
+      if (j.state === 'cancelled' && queue.removed.has(id)) change([id], () => 'gone');
+    };
+    const R = window.__replies;
+    R.sftp_queue_cancel = ({ jobIds, remove }) => change(jobIds, (j) => {
+      if (over(j)) return false;
+      if (j.state !== 'active') return remove ? 'gone' : to(j, 'cancelled');
+      if (remove) queue.removed.add(j.id);
+      j.stopping = true;
+      return true;
+    });
+    R.sftp_queue_cancel_all = () => R.sftp_queue_cancel({ jobIds: null, remove: true });
+    R.sftp_queue_remove = ({ jobIds }) => change(jobIds, (j) => over(j) && 'gone');
+    R.sftp_queue_clear_finished = ({ list }) => change(null, (j) => over(j) && (j.state === 'done') === (list === 'done') && 'gone');
+    R.sftp_queue_pause = ({ jobIds }) => change(jobIds, (j) => j.state === 'queued' && to(j, 'paused'));
+    R.sftp_queue_resume = ({ jobIds }) => change(jobIds, (j) => j.state === 'paused' && to(j, 'queued'));
+    R.sftp_queue_pause_all = () => R.sftp_queue_pause({ jobIds: null });
+    R.sftp_queue_resume_all = () => change(null, (j) => j.state === 'paused' && sftpQueueJobResumable(j) && to(j, 'queued'));
+    R.sftp_queue_retry = ({ jobIds, onExists }) => change(jobIds, (j) => ['failed', 'cancelled'].includes(j.state) && (!onExists || j.exists) && to(Object.assign(j, { exists: false }), 'queued'));
+    tell(true, all);
+  }, jobs);
+  await nextPicture(page);
+};
+/// The backend says that a transfer is something else now.
+const transferIs = async (page, id, now) => {
+  await page.evaluate(([i, n]) => window.__transfers.set(i, n), [id, now]);
+  await nextPicture(page);
+};
+const DONE = { state: 'done', startedAt: 1, endedAt: 2 };
+/// A big window, with the list of transfers so high that it shows more rows than there are.
+const manyRowsInView = async (page) => {
+  await resize(page, 1600, 1000);
+  await page.focus('.sftp-queuehandle');
+  await press(page, ...Array(8).fill('ArrowUp'));
+};
+
+const statusCell = (page, name) => page.locator('#sftpQueueList .sftp-queueitem')
+  .filter({ has: page.locator(`.q-to .q-file bdi:text-is("${name}")`) }).locator('.q-status');
+const transferClick = async (page, name, o) => { await statusCell(page, name).click(o); await drawn(page); };
+/// Keys, and the page as it is after them.
+const keys = async (page, ...list) => { await press(page, ...list); await drawn(page); };
+/// The files that are selected, and the one with the frame.
+const selectedTransfers = (page) => page.evaluate(() => [...document.querySelectorAll('#sftpQueueList .sftp-queueitem.selected .q-to .q-file')].map((n) => n.textContent));
+const framedTransfer = (page) => page.evaluate(() => {
+  const list = document.querySelectorAll('#sftpQueueList .sftp-cur .q-to .q-file');
+  return list.length > 1 ? 'more than one' : list.length ? list[0].textContent : null;
+});
+/// The file of the row that screen readers are told of.
+const toldTransfer = (page) => page.evaluate(() => {
+  const id = document.getElementById('sftpQueueList').getAttribute('aria-activedescendant');
+  const row = id && document.getElementById(id);
+  return id && (row ? row.querySelector('.q-to .q-file').textContent : 'a row that is gone');
+});
+/// Its menu, "(off)" for an item that cannot be used; null without one. Closes it.
+const transferMenu = async (page) => {
+  const items = await page.evaluate(() => {
+    const menus = document.querySelectorAll('.ctx-menu');
+    if (menus.length !== 1) return menus.length ? 'more than one' : null;
+    return [...menus[0].children].map((n) => (n.matches('.ctx-sep') ? '-' : n.textContent.trim() + (n.disabled ? ' (off)' : '')));
+  });
+  if (items) await keys(page, 'Escape');
+  return items;
+};
+const chooseTransferItem = async (page, name, item) => {
+  if (name) await transferClick(page, name, { button: 'right' });
+  if (!await clickMenuItem(page, item)) throw new Error(`the menu has no "${item}"`);
+  await drawn(page);
+};
+/// The question on screen: its title, its text, its buttons with the one that has the
+/// focus in brackets; null without one.
+const asks = (page) => page.evaluate(() => {
+  const modal = document.getElementById('confirmModal');
+  if (modal.hidden) return null;
+  const buttons = [...modal.querySelectorAll('button:not(.modal-close)')].filter((b) => b.getClientRects().length && b.textContent.trim());
+  return [document.getElementById('confirmTitle').textContent, document.getElementById('confirmMessage').textContent.replace(/[\u2068\u2069]/g, ''),
+    ...buttons.map((b) => (b === document.activeElement ? `[${b.textContent.trim()}]` : b.textContent.trim()))];
+});
+const answer = async (page) => { await page.click('#confirmOkBtn'); await drawn(page); };
+const argsOf = async (app, cmd) => (await app.calls(cmd)).map((c) => c.args);
+/// Press the button of the last line.
+const transferButtonAll = async (page, text) => { await page.click(`#sftpQueuePanel .sftp-queueall button:has-text("${text}")`); await drawn(page); };
+
+/// The buttons of the last line that can be used.
+const transferButtonsOn = (page) => page.evaluate(() => [...document.querySelectorAll('#sftpQueuePanel .sftp-queueall button')].filter((b) => b.getClientRects().length && !b.disabled).map((b) => b.textContent));
+
+/// f1 and f2 run, f3 to f5 wait, f6 is paused half way, f7 is on a server that is not
+/// connected. f11 has failed, f12 and f13 are held back, f14 was cancelled, f15 has
+/// failed on that other server. f21 to f23 are done. As listed: f1, f2, f6, f3, f4, f5, f7.
+const SOME = () => [
+  ...FILES(1, 2, 'active', { bytesDone: 4e5, speed: 1e5 }), ...FILES(3, 5, 'queued'), FILE(6, 'paused', { bytesDone: 5e5 }), FILE(7, 'paused', ON_OLD),
+  FILE(11, 'failed', { error: 'Permission denied', endedAt: 5 }), ...FILES(12, 13, 'failed', (n) => ({ error: `Not replaced: /home/me/f${n} already exists.`, exists: true, endedAt: 16 - n })),
+  FILE(14, 'cancelled', { endedAt: 9 }), FILE(15, 'failed', { error: 'quota exceeded', endedAt: 2, ...ON_OLD }), ...FILES(21, 23, 'done', (n) => ({ startedAt: 1, endedAt: 30 - n })),
+];
+
+/// Selecting: the mouse and the keys do in the transfers what they do in a file list.
+async function scenarioTransferSelect(browser, server) {
+  await withSessions(browser, server, 'selecting transfers', async (app) => {
+    const { page } = app;
+    await connect(page);
+    await serveTransfers(page, ...SOME());
+    await manyRowsInView(page);
+    const now = async () => [await selectedTransfers(page), await framedTransfer(page)];
+    check('(set-up) nothing is selected', [await queueRowNames(page), await now()], [['f1', 'f2', 'f6', 'f3', 'f4', 'f5', 'f7'], [[], null]]);
+    await transferClick(page, 'f3');
+    check('a click selects a file, and the list has the focus', [await now(), await focusOf(page)], [[['f3'], 'f3'], 'sftpQueueList']);
+    await transferClick(page, 'f5', { modifiers: ['Control'] });
+    check('Ctrl+click adds one', await now(), [['f3', 'f5'], 'f5']);
+    await transferClick(page, 'f5', { modifiers: ['Control'] });
+    check('and takes it away again', await now(), [['f3'], 'f5']);
+    await transferClick(page, 'f2');
+    await transferClick(page, 'f4', { modifiers: ['Shift'] });
+    check('Shift+click selects the range', await now(), [['f2', 'f6', 'f3', 'f4'], 'f4']);
+    await transferClick(page, 'f6', { modifiers: ['Shift'] });
+    check('nearer to its start it selects fewer', await now(), [['f2', 'f6'], 'f6']);
+    await transferClick(page, 'f4', { modifiers: ['Control'] });
+    await transferClick(page, 'f7', { modifiers: ['Control', 'Shift'] });
+    check('with Ctrl too it adds the range', await now(), [['f2', 'f6', 'f4', 'f5', 'f7'], 'f7']);
+    await page.mouse.dblclick(...await statusCell(page, 'f3').boundingBox().then((b) => [b.x + 4, b.y + 4]));
+    check('no text is marked by that', await page.evaluate(() => String(getSelection())), '');
+    await transferButton(page, 'f1', 'Pause').click();
+    check('a button of a row selects nothing', await now(), [['f3'], 'f3']);
+    await transferClick(page, 'f4', { modifiers: ['Control'] });
+    /// Press on `from`, release on the row of f2; the calls that this sent.
+    const drag = async (from) => {
+      await from.hover();
+      await page.mouse.down();
+      await statusCell(page, 'f2').hover();
+      await page.mouse.up();
+      await drawn(page);
+      return (await jobsOf(app, 'sftp_queue_cancel')).length;
+    };
+    for (const [what, from] of [['a button of a row', transferButton(page, 'f2', 'Cancel')], ['a title', page.locator('#sftpQueueList th.q-to')]]) {
+      check(`pressed on ${what} and released on a row: nothing is sent, and the selection stays`, [await drag(from), await selectedTransfers(page)], [0, ['f3', 'f4']]);
+    }
+    check('no engine begins to mark text on a row', await statusCell(page, 'f3').evaluate((n) => n.dispatchEvent(new Event('selectstart', { bubbles: true, cancelable: true }))), false);
+    await transferClick(page, 'f3');
+    await transferButton(page, 'f6', 'Cancel').focus();
+    await keys(page, 'ArrowDown');
+    check('a key on such a button goes on from its row, in the list', [await now(), await focusOf(page)], [[['f3'], 'f3'], 'sftpQueueList']);
+    await keys(page, 'Control+a');
+    check('the selection of the file lists is their own', [(await selectedTransfers(page)).length, await page.evaluate(() => document.querySelectorAll('.sftp-panel tr.selected').length)], [7, 0]);
+    const list = await page.locator('#sftpQueueList').boundingBox();
+    const beside = [list.x + 300, list.y + list.height - 8];
+    await page.mouse.click(...beside);
+    check('a click beside the rows clears it', await selectedTransfers(page), []);
+    const both = async () => [await page.evaluate(() => [...document.querySelectorAll('.sftp-panel tr.selected')].map((r) => r.dataset.name)), await selectedTransfers(page)];
+    await page.click('.sftp-local tr[data-name="file-03.txt"]');
+    await transferClick(page, 'f4');
+    check('a file and a transfer can be selected at the same time', await both(), [['file-03.txt'], ['f4']]);
+    await page.click('.sftp-local tr[data-name="file-05.txt"]');
+    check('and a click in one list changes nothing in the other', await both(), [['file-05.txt'], ['f4']]);
+
+    const said = () => page.evaluate(() => {
+      const grid = document.getElementById('sftpQueueList');
+      const at = grid.getAttribute('aria-activedescendant');
+      return [grid.getAttribute('role'), grid.getAttribute('aria-multiselectable'), at && document.getElementById(at).querySelector('.q-to .q-file').textContent,
+        [...grid.querySelectorAll('[role="row"][aria-selected]')].map((row) => row.getAttribute('aria-selected')).join(' '),
+        [...grid.querySelectorAll('tr')].every((row) => row.matches('[role="row"]') && [...row.children].every((c) => c.matches('[role="gridcell"], [role="columnheader"]')))];
+    });
+    await transferClick(page, 'f6');
+    check('screen readers are told', await said(), ['grid', 'true', 'f6', 'false false true false false false false', true]);
+    for (const [tab, one] of [['failed', 'f12'], ['done', 'f22']]) {
+      await showQueueTab(page, tab);
+      check(`${tab}: another tab starts without a selection`, [await now(), (await said())[2]], [[[], null], null]);
+      await transferClick(page, one);
+      check('and has one of its own', await now(), [[one], one]);
+    }
+    for (const tab of ['failed', 'done']) await showQueueTab(page, tab);
+    check('which does not come back', await now(), [[], null]);
+
+    // Dim and red text on the colour of the selection.
+    const contrast = () => page.evaluate(() => {
+      const row = document.querySelector('#sftpQueueList .sftp-queueitem.selected');
+      const rgb = (c) => c.match(/[\d.]+/g).map(Number);
+      const light = (c) => c.map((v) => v / 255).map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)).reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
+      const under = rgb(getComputedStyle(document.getElementById('sftpQueueList')).backgroundColor);
+      const [r, g, b, a] = rgb(getComputedStyle(row).backgroundColor);
+      const ground = light([r, g, b].map((v, i) => v * a + under[i] * (1 - a)));
+      const texts = [...row.querySelectorAll('*')].filter((n) => n.getClientRects().length && [...n.childNodes].some((c) => c.nodeType === 3 && c.textContent.trim()));
+      return Math.min(...texts.map((n) => (light(rgb(getComputedStyle(n).color)) + 0.05) / (ground + 0.05)));
+    });
+    await showQueueTab(page, 'queued');
+    await transferIs(page, 5, { attempts: 1, retryAt: Date.now() + 6e4, error: 'connection reset - retrying (1/3)' });
+    check('(set-up) one waits for its next try, in amber', await statusCell(page, 'f5').evaluate((n) => [n.className.includes('warn'), n.textContent.startsWith('Retry in')]), [true, true]);
+    for (const [tab, one] of [['queued', 'f1'], ['queued', 'f3'], ['queued', 'f5'], ['queued', 'f7'], ['failed', 'f11'], ['failed', 'f14'], ['done', 'f21']]) {
+      await showQueueTab(page, tab);
+      await transferClick(page, one);
+      const ratio = await contrast();
+      yes(`${tab}, ${one}: the text of a selected row is easy to read`, ratio >= 4.5, ratio.toFixed(2));
+    }
+    check('no page errors', app.errors, []);
+  });
+
+  await withSessions(browser, server, 'what a selected transfer looks like', async (app) => {
+    const { page } = app;
+    await connect(page);
+    await serveTransfers(page, ...SOME());
+    await manyRowsInView(page);
+    /// The files with a frame that can be seen, and whether the list has one of its own.
+    const frames = () => page.evaluate(() => {
+      const framed = (n) => getComputedStyle(n).outlineStyle !== 'none' && parseFloat(getComputedStyle(n).outlineWidth) > 0;
+      return [[...document.querySelectorAll('#sftpQueueList .sftp-queueitem')].filter(framed).map((r) => r.querySelector('.q-to .q-file').textContent), framed(document.getElementById('sftpQueueList'))];
+    });
+    const ground = (name) => statusCell(page, name).evaluate((n) => getComputedStyle(n.closest('tr')).backgroundColor);
+    await page.focus('#sftpQueuePanel .sftp-queuetab.active');
+    await press(page, ...Array(4).fill('Tab'));
+    check('Tab goes to the list: no row has the frame yet, so the list has one', [await focusOf(page), await frames()], ['sftpQueueList', [[], true]]);
+    await keys(page, 'ArrowDown', 'Control+ArrowDown');
+    check('then the row that the keyboard is on has it, selected or not', [await selectedTransfers(page), await frames()], [['f1'], [['f2'], false]]);
+    await page.focus('.sftp-local .sftp-tablewrap');
+    check('without the focus none has', [await framedTransfer(page), await frames()], ['f2', [[], false]]);
+    const [selected, plain] = [await ground('f1'), await ground('f3')];
+    await statusCell(page, 'f1').hover();
+    check('a selected row has a colour of its own, also with the mouse on it', [selected !== plain, await ground('f1')], [true, selected]);
+  });
+
+  // The two lists share this code. They must not drift apart.
+  const seven = Array.from({ length: 7 }, (_, i) => 'f' + (i + 1));
+  await withSessions(browser, server, 'the same keys and clicks in a file list and in the transfers', async (app) => {
+    const { page } = app;
+    await resize(page, 1600, 1000);
+    await connect(page);
+    await typePath(page, '/', await page.evaluate(() => state.activeTabId));
+    await serveTransfers(page, ...FILES(1, 7, 'queued'));
+    const at = (rows) => page.evaluate((sel) => {
+      const all = [...document.querySelectorAll(sel)];
+      return [all.length, all.findIndex((r) => r.matches('.sftp-cur')), all.map((r, i) => (r.matches('.selected') ? i : '')).join('')];
+    }, rows);
+    const script = ['Home', 'ArrowDown', 'Shift+ArrowDown', 'Shift+ArrowDown', 'Control+ArrowUp', 'Control+Space', 'Shift+Home', 'End', 'Control+Home', 'Control+Shift+ArrowDown',
+      'ArrowUp', 'Control+a', 'ArrowDown', 'Control+Space', 'Control+Space', 'Shift+End', 'Control+Home', 'Control+ArrowDown', 'Control+Space', 'Control+Shift+End', 'Shift+ArrowUp', 'Home', 'ArrowUp',
+      'click 3', 'Shift+click 5', 'Control+click 1', 'Shift+click 0', 'Shift+ArrowDown', 'Control+click 4', 'Control+click 2', 'ArrowDown', 'Shift+click 6', 'right click 5', 'right click 1', 'Shift+click 4', 'Control+a', 'Shift+click 2', 'Control+Shift+click 5', 'Shift+click 3'];
+    /// A key, or a click on the row of that number.
+    const act = async (step, rows) => {
+      const [, how, , row] = /^(.*?)(\+| )?click (\d)$/.exec(step) || [];
+      if (row === undefined) { await keys(page, step); return; }
+      await page.locator(rows).nth(Number(row)).click(how === 'right' ? { button: 'right' } : { modifiers: how ? how.split('+') : [] });
+      await drawn(page);
+      if (how === 'right') await keys(page, 'Escape');
+    };
+    const saw = [];
+    for (const [focus, rows] of [['.sftp-remote .sftp-tablewrap:visible', '.sftp-remote tr.sftp-entry'], ['#sftpQueueList', '#sftpQueueList .sftp-queueitem']]) {
+      await page.locator(focus).focus();
+      const steps = [];
+      for (const step of script) { await act(step, rows); steps.push([step, ...await at(rows)]); }
+      saw.push(steps);
+    }
+    check('(set-up) both have seven rows, and the keys do something', [saw.map((steps) => steps[0][1]), new Set(saw[0].map((step) => step.slice(2).join())).size > 8], [[7, 7], true]);
+    check('each key and each click does the same in both', saw[1], saw[0]);
+  }, { spec: { remote: { '/home/u': ['a.txt'], '/': seven }, local: HOME_ONLY } });
+
+  await withSessions(browser, server, 'the keys in a long list of transfers', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page);
+    await page.focus('#sftpQueueList').catch(() => {});
+    await serveTransfers(page, FILE(1, 'failed', { endedAt: 1 }));
+    await page.focus('#sftpQueueList');
+    await keys(page, 'PageDown', 'End', 'ArrowUp', 'Shift+ArrowDown', 'Control+Space', 'Control+a', 'Delete', 'Shift+F10');
+    check('in an empty tab the keys do nothing', [await framedTransfer(page), await transferMenu(page), await asks(page), app.errors], [null, null, null, []]);
+    await serveTransfers(page, ...FILES(1, 250, 'queued'));
+    await page.focus('#sftpQueueList');
+    const view = async () => { const seen = await transfersInView(page); const at = await framedTransfer(page); return [at, seen.includes(at)]; };
+    const whole = (await transfersInView(page)).length;
+    await keys(page, 'Home', 'PageDown');
+    check('Page Down goes on by the rows that are in view, less one', await view(), ['f' + whole, true]);
+    await keys(page, 'PageDown', 'PageUp');
+    check('and Page Up back', await view(), ['f' + whole, true]);
+    await keys(page, 'End');
+    check('End: the last row that is drawn, and how many have none', [await view(), await page.evaluate(() => {
+      const [note, list] = ['.sftp-queuenote', '#sftpQueueList'].map((s) => document.querySelector(s).getBoundingClientRect());
+      return note.height > 0 && note.bottom <= list.bottom + 0.5;
+    })], [['f100', true], true]);
+    const position = () => page.evaluate(() => document.getElementById('sftpQueueList').scrollTop);
+    const end = await position();
+    await scrollTransfers(page, end - 28);
+    await transferClick(page, 'f100');
+    check('a click on that row does not scroll it away from the pointer', [await view(), await position()], [['f100', true], end - 28]);
+    await keys(page, 'PageUp', 'PageUp');
+    check('up again: the row is not under the titles', await view(), ['f' + (100 - 2 * (whole - 1)), true]);
+    await keys(page, 'Control+a');
+    check('Ctrl+A selects all of them, also those without a row', await page.evaluate(() => sftpQueueSelected.size), 250);
+  });
+}
+
+/// Delete takes files off the list, and asks when more than a little is lost.
+async function scenarioTransferDelete(browser, server) {
+  await withSessions(browser, server, 'Delete in the transfers', async (app) => {
+    const { page } = app;
+    await connect(page);
+    await serveTransfers(page, ...SOME());
+    await manyRowsInView(page);
+    const cancels = () => argsOf(app, 'sftp_queue_cancel');
+    const known = (id) => page.evaluate((i) => queueJobs.has(i), id);
+    await transferClick(page, 'f3');
+    await keys(page, 'Delete');
+    check('one waiting file goes at once', [await asks(page), await queueRowNames(page), await cancels(), await known(3)], [null, ['f1', 'f2', 'f6', 'f4', 'f5', 'f7'], [{ jobIds: [3], remove: true }], false]);
+    check('the frame is on the next one, which is not selected', [await selectedTransfers(page), await framedTransfer(page), await focusOf(page)], [[], 'f4', 'sftpQueueList']);
+    await keys(page, 'Delete');
+    check('so Delete once more does nothing to it', [await asks(page), (await cancels()).length], [null, 1]);
+
+    for (const [names, title, text] of [
+      [['f1'], 'Remove transfer', 'Remove the transfer to /home/me/f1 on this computer? It has begun, and its progress is lost.'],
+      [['f6'], 'Remove transfer', 'Remove the transfer to /home/me/f6 on this computer? It has begun, and its progress is lost.'],
+      [['f4', 'f5'], 'Remove transfers', 'Remove 2 transfers from the queue?'],
+      [['f4', 'f1'], 'Remove transfers', 'Remove 2 transfers from the queue? 1 has begun, and its progress is lost.'],
+      [['f1', 'f2', 'f6', 'f7'], 'Remove transfers', 'Remove 4 transfers from the queue? 3 have begun, and their progress is lost.'],
+    ]) {
+      await transferClick(page, names[0]);
+      for (const name of names.slice(1)) await transferClick(page, name, { modifiers: ['Control'] });
+      await keys(page, 'Delete');
+      check(`${names.join(', ')}: a question, with the focus on Cancel`, await asks(page), [title, text, '[Cancel]', 'Remove']);
+      await keys(page, 'Escape');
+      check('Escape: nothing is sent, and they stay selected', [(await cancels()).length, (await selectedTransfers(page)).sort(), await focusOf(page)], [1, names.sort(), 'sftpQueueList']);
+    }
+    await keys(page, 'Delete');
+    await transferIs(page, 2, DONE);
+    await answer(page);
+    check('one that ends while it asks is left alone', [await queueRowNames(page), (await cancels()).pop(), await known(2)], [['f1', 'f4', 'f5'], { jobIds: [1, 2, 6, 7], remove: true }, true]);
+    check('one that runs has yet to stop, and says so', [await statusCell(page, 'f1').textContent(), await transferButton(page, 'f1', 'Pause').count(), await transferButton(page, 'f1', 'Cancel').count(), await selectedTransfers(page)], ['Stopping', 0, 0, []]);
+    await transferIs(page, 1, { state: 'cancelled', endedAt: 5 });
+    check('then it goes', [await queueRowNames(page), await known(1)], [['f4', 'f5'], false]);
+    await keys(page, 'Control+a', 'Delete');
+    await answer(page);
+    check('all of them: the list is empty, and keeps the focus', [await queueRowNames(page), await focusOf(page), await page.textContent('.sftp-queuenote')], [[], 'sftpQueueList', 'Nothing runs or waits.']);
+    check('the message at the end counts the one that was sent, not those that were removed', await toasts(page), ['Transfers finished: 1 file.']);
+
+    await showQueueTab(page, 'failed');
+    check('nothing of it is among the failed ones', await queueRowNames(page), ['f11', 'f12', 'f13', 'f15', 'f14']);
+    await transferClick(page, 'f11');
+    await transferClick(page, 'f12', { modifiers: ['Shift'] });
+    await keys(page, 'Delete');
+    check('Failed: they go without a question', [await asks(page), await queueRowNames(page), await argsOf(app, 'sftp_queue_remove')], [null, ['f13', 'f15', 'f14'], [{ jobIds: [11, 12] }]]);
+    await showQueueTab(page, 'done');
+    await page.focus('#sftpQueueList');
+    await keys(page, 'Control+a', 'Delete');
+    check('Successful: so do these', [await asks(page), await queueRowNames(page)], [null, []]);
+    await page.focus('.sftp-local .sftp-tablewrap');
+    await showQueueTab(page, 'failed');
+    await page.focus('#sftpQueueList');
+    await keys(page, 'Control+a', 'Delete');
+    check('nothing is listed any more: the focus is in the file list used last', await focusOf(page), 'local list');
+    check('no page errors', app.errors, []);
+  });
+
+  await withSessions(browser, server, 'Delete is for what the user selected', async (app) => {
+    const { page } = app;
+    await connect(page);
+    await serveTransfers(page, ...SOME(), FILE(8, 'queued', { bytesDone: 3e5 }), COPY(9, 'invoice\u202Etxt.exe', 'web-1', 'db-1', { state: 'queued' }));
+    await manyRowsInView(page);
+    const cancels = () => argsOf(app, 'sftp_queue_cancel');
+    await transferClick(page, 'f3');
+    await keys(page, 'Control+Delete', 'Shift+Delete', 'Alt+Delete', 'Backspace');
+    check('only the key alone removes', [await asks(page), await cancels()], [null, []]);
+    await transferIs(page, 3, DONE);
+    check('(set-up) the selected file ends, and the frame is on the next one', [await selectedTransfers(page), await framedTransfer(page)], [[], 'f4']);
+    await keys(page, 'Delete');
+    check('Delete does nothing to that one', [await asks(page), await cancels()], [null, []]);
+    await transferClick(page, 'f8');
+    await keys(page, 'Delete');
+    check('a file that waits again after it had begun: a question', (await asks(page))?.[1], 'Remove the transfer to /home/me/f8 on this computer? It has begun, and its progress is lost.');
+    await keys(page, 'Escape');
+    const spelled = 'invoice<U+202E>txt.exe';
+    await transferClick(page, spelled);
+    await transferIs(page, 9, { state: 'active' });
+    await keys(page, 'Delete');
+    check('the question of a "Send to" names the file and the server that it goes to, spelled out', (await asks(page))?.[1], `Remove the transfer to /srv/backup/shop/${spelled} on db-1? It has begun, and its progress is lost.`);
+    await keys(page, 'Escape');
+    await page.evaluate(async () => {
+      const list = document.getElementById('sftpQueueList');
+      const press = (key, o) => list.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...o }));
+      press('Delete');
+      await null; // the dialog is known to be open, and the focus still to come
+      press('a', { ctrlKey: true });
+      press('F10', { shiftKey: true });
+    });
+    await drawn(page);
+    check('keys that come before the question has the focus change nothing behind it', [(await asks(page))?.[2], await selectedTransfers(page), await page.evaluate(() => document.querySelectorAll('.ctx-menu').length)], ['[Cancel]', [spelled], 0]);
+    await keys(page, 'Escape');
+
+    await transferClick(page, 'f4');
+    await transferButton(page, 'f1', 'Cancel').focus();
+    await keys(page, 'Delete');
+    check('on a button of a row it is for that row, as the menu key is', [(await asks(page))?.[1], await selectedTransfers(page)], ['Remove the transfer to /home/me/f1 on this computer? It has begun, and its progress is lost.', ['f1']]);
+    await keys(page, 'Escape');
+    await transferClick(page, 'f4');
+    await transferClick(page, 'f6', { modifiers: ['Control'] });
+    await transferButton(page, 'f6', 'Cancel').focus();
+    await keys(page, 'Delete');
+    check('and for all that are selected when that row is', (await asks(page))?.[1], 'Remove 2 transfers from the queue? 1 has begun, and its progress is lost.');
+    await keys(page, 'Escape');
+    await transferClick(page, 'f5', { modifiers: ['Control'] });
+    await settle(page, 600); // rows that have just moved take no click
+    await transferButton(page, 'f5', 'Cancel').click();
+    await drawn(page);
+    check('the X on one of three that are selected is for that one, and the others stay selected', [await asks(page), await cancels(), await selectedTransfers(page)], [null, [{ jobIds: [5], remove: false }], ['f6', 'f4']]);
+    await page.evaluate(() => { window.__replies.sftp_queue_cancel = () => { throw 'The queue is closed.'; }; });
+    await transferClick(page, 'f4');
+    await keys(page, 'Delete');
+    check('the backend refuses: a message says so, and the file is still listed', [await toasts(page), (await queueRowNames(page)).includes('f4')], [['The queue is closed.'], true]);
+
+    await showQueueTab(page, 'failed');
+    await transferClick(page, 'f11');
+    await hold(page, 'sftp_queue_remove');
+    for (let i = 0; i < 4; i++) await page.keyboard.down('Delete'); // the key repeats
+    await page.keyboard.up('Delete');
+    await letGo(page, 'sftp_queue_remove');
+    check('a key that is held sends one call', await argsOf(app, 'sftp_queue_remove'), [{ jobIds: [11] }]);
+  });
+
+  await withSessions(browser, server, 'Delete with more transfers than rows', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page);
+    await serveTransfers(page, ...FILES(1, 250, 'queued'));
+    await page.focus('#sftpQueueList');
+    await keys(page, 'End');
+    await transferIs(page, 200, { state: 'active' });
+    check('(set-up) the selected file has lost its row, and is still selected', [(await queueRowNames(page)).includes('f100'), await selectedTransfers(page), await page.evaluate(() => [...sftpQueueSelected])], [false, [], [100]]);
+    await keys(page, 'Delete');
+    check('Delete asks, for it cannot be seen', await asks(page), ['Remove transfer', 'Remove the transfer to /home/me/f100 on this computer?', '[Cancel]', 'Remove']);
+    await keys(page, 'Escape', 'Control+a', 'Delete');
+    check('Ctrl+A and Delete are about all', (await asks(page))[1], 'Remove 250 transfers from the queue? 1 has begun, and its progress is lost.');
+    await answer(page);
+    check('in one call', (await argsOf(app, 'sftp_queue_cancel')).map((a) => [a.jobIds.length, a.remove]), [[250, true]]);
+  });
+}
+
+/// One file is removed without a question only if the user sees which one it is.
+async function scenarioTransferUnseen(browser, server) {
+  const remove = (name) => ['Remove transfer', `Remove the transfer to /home/me/${name} on this computer?`, '[Cancel]', 'Remove'];
+  await withSessions(browser, server, 'Delete of a file that is out of view', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page);
+    await serveTransfers(page, ...FILES(1, 4, 'active'), ...FILES(5, 60, 'queued'), ...FILES(101, 160, 'failed', (n) => ({ error: 'Permission denied', endedAt: n })));
+    /// What Delete does to the selected file: the question, which is answered with no, and
+    /// the files that were removed.
+    const deleted = async () => {
+      await keys(page, 'Delete');
+      const question = await asks(page);
+      if (question) await keys(page, 'Escape');
+      return [question, await jobsOf(app, 'sftp_queue_cancel'), await jobsOf(app, 'sftp_queue_remove')];
+    };
+    await transferClick(page, 'f5');
+    for (const [what, y] of [['out of view', 700], ['under the titles', 5 * 23]]) {
+      await scrollTransfers(page, y);
+      check(`the list is scrolled, and the file is ${what}: a question names it`, [(await transfersInView(page)).includes('f5'), await deleted()], [false, [remove('f5'), [], []]]);
+    }
+    await transferClick(page, 'f6');
+    await keys(page, 'Control+End');
+    check('so too with the frame on another row', [await framedTransfer(page), await deleted()], ['f60', [remove('f6'), [], []]]);
+    await scrollTransfers(page, 0);
+    await chooseTransferItem(page, 'f5', 'Pause');
+    check('and when Pause has moved it behind all that wait', [(await queueRowNames(page)).pop(), await deleted()], ['f5', [remove('f5'), [], []]]);
+    await settle(page, 600); // rows that have just moved take no click
+    await transferButton(page, 'f6', 'Pause').click();
+    await drawn(page);
+    check('or with the focus on its button', [await focusOf(page) === 'sftpQueueList', await deleted()], [false, [remove('f6'), [], []]]);
+    await settle(page, 600);
+    await transferClick(page, 'f7');
+    check('in view it goes at once', await deleted(), [null, [7], []]);
+    await showQueueTab(page, 'failed');
+    await transferClick(page, 'f159');
+    await scrollTransfers(page, 700);
+    check('Failed: out of view, a question', await deleted(), [remove('f159'), [7], []]);
+    await scrollTransfers(page, 0);
+    check('in view, none', await deleted(), [null, [7], [159]]);
+    check('no page errors', app.errors, []);
+  });
+
+  await withSessions(browser, server, 'Delete of a file that has just come under the pointer', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page);
+    // The time that the page reads stands still, but for `later`.
+    await page.evaluate(() => { let now = performance.now(); performance.now = () => now; window.__later = (ms) => { now += ms; }; });
+    const later = (ms) => page.evaluate((n) => window.__later(n), ms);
+    await later(1000);
+    await serveTransfers(page, ...FILES(1, 4, 'active'), ...FILES(5, 14, 'queued'), ...FILES(21, 26, 'failed', (n) => ({ error: 'Permission denied', endedAt: 30 - n })));
+    const place = async (name) => { const b = await statusCell(page, name).boundingBox(); return [b.x + 9, b.y + b.height / 2]; };
+    const gone = async () => [...await jobsOf(app, 'sftp_queue_cancel'), ...await jobsOf(app, 'sftp_queue_remove')];
+    let at = await place('f5');
+    /// `change` moves the next file to that place. The user clicks there `ms` later, waits a
+    /// little and removes what is selected.
+    const click = async (change, ms, button = 'left') => {
+      if (change) await transferIs(page, ...change);
+      await later(ms);
+      await page.mouse.click(...at, { button });
+      await drawn(page);
+      await later(1000);
+      if (button === 'right') await chooseTransferItem(page, null, 'Remove'); else await keys(page, 'Delete');
+      const question = await asks(page);
+      if (question) await keys(page, 'Escape');
+      return question;
+    };
+    check('a file ends, and a moment later the next one is clicked in its place: a question names it', [await click([5, DONE], 200), await gone()], [remove('f6'), []]);
+    check('so too with a right click and Remove', [await click([6, DONE], 300, 'right'), await gone()], [remove('f7'), []]);
+    check('clicked once more, at rest, it goes without', [await click(null, 1000), await gone()], [null, [7]]);
+    check('a click half a second after the change is for the file that is there', [await click([8, DONE], 550), await gone()], [null, [7, 9]]);
+    check('one after the other: the next file that comes by an own Delete can be clicked sooner', [await click(null, 300), await click(null, 300), await gone()], [null, null, [7, 9, 10, 11]]);
+    await later(1000);
+    await transferIs(page, 1, DONE);
+    await later(200);
+    await statusCell(page, 'f13').dispatchEvent('contextmenu', { button: 2 });
+    await drawn(page);
+    await chooseTransferItem(page, null, 'Remove');
+    check('on Windows the menu opens when the button is released, and a file can end after the press: a question', [await asks(page), (await gone()).length], [remove('f13'), 4]);
+    await keys(page, 'Escape');
+    await showQueueTab(page, 'failed');
+    await later(1000);
+    at = await place('f22');
+    await transferIs(page, 12, { state: 'failed', error: 'Permission denied', endedAt: 99 });
+    check('Failed: one more file has failed, and the click is for the one above', [await click(null, 200), (await gone()).slice(4)], [remove('f21'), []]);
+    check('at rest it goes without', [await click(null, 1000), (await gone()).slice(4)], [null, [21]]);
+    check('no page errors', app.errors, []);
+  });
+}
+
+/// The menu of the transfers has what fits the rows, and says how many it is for.
+async function scenarioTransferMenu(browser, server) {
+  await withSessions(browser, server, 'the menu of the transfers', async (app) => {
+    const { page } = app;
+    await connect(page);
+    await serveTransfers(page, ...SOME());
+    await manyRowsInView(page);
+    const menuOf = async (name) => { await transferClick(page, name, { button: 'right' }); return transferMenu(page); };
+    const QUEUED = ['-', 'Cancel all'];
+    const FAILED = ['-', 'Retry all failed', 'Remove all'];
+    for (const [tab, name, want] of [
+      ['queued', 'f1', ['Pause', 'Remove', ...QUEUED]], ['queued', 'f3', ['Pause', 'Remove', ...QUEUED]], ['queued', 'f6', ['Resume', 'Remove', ...QUEUED]], ['queued', 'f7', ['Resume (off)', 'Remove', ...QUEUED]],
+      ['failed', 'f11', ['Retry', 'Remove', ...FAILED]], ['failed', 'f12', ['Retry', 'Replace the existing file', 'Remove', ...FAILED]], ['failed', 'f14', ['Retry', 'Remove', ...FAILED]],
+      ['done', 'f22', ['Remove', '-', 'Remove all']],
+    ]) {
+      await showQueueTab(page, tab);
+      check(`${tab}, ${name}`, [await menuOf(name), await selectedTransfers(page), await focusOf(page)], [want, [name], 'sftpQueueList']);
+    }
+    await showQueueTab(page, 'queued');
+    const ALL = ['Pause 5 transfers', 'Resume 1 transfer', 'Remove 7 transfers', ...QUEUED];
+    await page.focus('#sftpQueueList');
+    await keys(page, 'Control+a');
+    for (const key of ['Shift+F10', 'ContextMenu']) {
+      await keys(page, key);
+      check(`${key} after Ctrl+A alone: the menu is for all of them`, [await transferMenu(page), (await selectedTransfers(page)).length], [ALL, 7]);
+    }
+    check('a right click on one of them: the same', [await menuOf('f4'), (await selectedTransfers(page)).length], [ALL, 7]);
+    await transferButton(page, 'f5', 'Cancel').focus();
+    await keys(page, 'Shift+F10');
+    check('from a button of one of them too', [await transferMenu(page), await framedTransfer(page)], [ALL, 'f5']);
+    await transferClick(page, 'f3');
+    await transferButton(page, 'f5', 'Cancel').focus();
+    await keys(page, 'Shift+F10');
+    check('from a button of another one: the menu of that row', [await transferMenu(page), await selectedTransfers(page)], [['Pause', 'Remove', ...QUEUED], ['f5']]);
+    await showQueueTab(page, 'failed');
+    await page.focus('#sftpQueueList');
+    await keys(page, 'Shift+F10');
+    check('nothing is selected: what is for the whole list', await transferMenu(page), FAILED.slice(1));
+    await keys(page, 'Control+a', 'Shift+F10');
+    check('all of Failed: each item counts those that it fits', await transferMenu(page), ['Retry 5 transfers', 'Replace 2 existing files', 'Remove 5 transfers', ...FAILED]);
+    await showQueueTab(page, 'done');
+    await transferClick(page, 'f21');
+    await keys(page, 'Shift+ArrowDown', 'Shift+F10');
+    check('two of Successful', await transferMenu(page), ['Remove 2 transfers', '-', 'Remove all']);
+    await showQueueTab(page, 'queued');
+    await transferClick(page, 'f7', { button: 'right' });
+    check('Resume that is off says why', await page.evaluate(() => [...document.querySelectorAll('.ctx-item:disabled')].map((b) => b.title)), ['Reconnect to the server first']);
+    await keys(page, 'Escape');
+    await showQueueTab(page, 'failed');
+    await transferClick(page, 'f12', { button: 'right' });
+    check('the key for Remove is beside it', await page.evaluate(() => [...document.querySelectorAll('.ctx-item[data-key]')].map((b) => [b.textContent.trim(), b.dataset.key])), [['Remove', 'Del']]);
+    await keys(page, 'Escape');
+    const list = await page.locator('#sftpQueueList').boundingBox();
+    const beside = async () => { await page.mouse.click(list.x + 300, list.y + list.height - 8, { button: 'right' }); return transferMenu(page); };
+    check('beside the rows: so too', await beside(), FAILED.slice(1));
+    await chooseTransferItem(page, 'f14', 'Remove all');
+    check('"Remove all" empties the tab', [await queueRowNames(page), await argsOf(app, 'sftp_queue_clear_finished')], [[], [{ list: 'failed' }]]);
+    check('an empty tab has no menu', await beside(), null);
+    await serveTransfers(page, FILE(14, 'cancelled', { endedAt: 9 }));
+    check('only a cancelled one: there is nothing for "Retry all failed"', await beside(), ['Retry all failed (off)', 'Remove all']);
+  });
+
+  await withSessions(browser, server, 'the transfers with the keyboard alone', async (app) => {
+    const { page } = app;
+    await connect(page);
+    await serveTransfers(page, ...SOME());
+    await manyRowsInView(page);
+    /// Press Tab until the list of transfers has the focus.
+    const tabToList = async () => { for (let i = 0; i < 8 && await focusOf(page) !== 'sftpQueueList'; i++) await press(page, 'Tab'); };
+    const item = () => page.evaluate(() => (document.activeElement.matches('.ctx-item') ? document.activeElement.textContent.trim() : null));
+    await tabToList();
+    await keys(page, 'ArrowDown', 'ArrowDown', 'ArrowDown', 'ArrowDown', 'Shift+ArrowDown', 'ContextMenu');
+    check('Tab, the arrows and the Menu key: the menu of two files, on its first item', [await selectedTransfers(page), await item()], [['f3', 'f4'], 'Pause 2 transfers']);
+    await keys(page, 'Enter');
+    check('Enter does it, and the list has the focus again', [await argsOf(app, 'sftp_queue_pause'), await focusOf(page), await selectedTransfers(page)], [[{ jobIds: [3, 4] }], 'sftpQueueList', ['f3', 'f4']]);
+    await keys(page, 'End', 'Shift+F10');
+    check('(set-up) the last file: Resume is off, so the first item is Remove', [await selectedTransfers(page), await item()], [['f7'], 'Remove']);
+    await keys(page, 'Enter', 'Control+a', 'Delete');
+    await keys(page, 'Tab', 'Enter');
+    check('Remove, then Ctrl+A, Delete, and Remove in the question', [await argsOf(app, 'sftp_queue_cancel'), await focusOf(page)], [[{ jobIds: [7], remove: true }, { jobIds: [1, 2, 3, 4, 5, 6], remove: true }], 'sftpQueueList']);
+    await page.focus('#sftpQueuePanel .sftp-queuetab.active');
+    await keys(page, 'ArrowRight');
+    await tabToList();
+    await keys(page, 'End', 'Shift+F10', 'Enter');
+    check('Failed: the last one, which was cancelled, is tried again', await argsOf(app, 'sftp_queue_retry'), [{ jobIds: [14], onExists: null }]);
+  });
+
+  await withSessions(browser, server, 'files that begin and end while their menu is open', async (app) => {
+    const { page } = app;
+    await connect(page);
+    await serveTransfers(page, ...SOME());
+    await manyRowsInView(page);
+    const sent = async () => [...await argsOf(app, 'sftp_queue_cancel'), ...await argsOf(app, 'sftp_queue_pause')];
+    await transferClick(page, 'f3', { button: 'right' });
+    await transferIs(page, 3, { state: 'active', bytesDone: 9e5 });
+    await chooseTransferItem(page, null, 'Remove');
+    check('one that has begun: Remove asks', [(await asks(page))[1], await sent()], ['Remove the transfer to /home/me/f3 on this computer? It has begun, and its progress is lost.', []]);
+    await keys(page, 'Escape');
+    await transferClick(page, 'f4', { button: 'right' });
+    await transferIs(page, 4, DONE);
+    await chooseTransferItem(page, null, 'Pause');
+    check('one that has ended: Pause sends nothing', await sent(), []);
+    await settle(page, 600); // f5 has come to its place just now
+    await transferClick(page, 'f5');
+    await transferClick(page, 'f1', { modifiers: ['Control'] });
+    await transferClick(page, 'f5', { button: 'right' });
+    await transferIs(page, 1, { state: 'failed', error: 'x', endedAt: 5 });
+    await chooseTransferItem(page, null, 'Remove 2 transfers');
+    check('one of two has failed: the other one goes', [await asks(page), await sent(), await page.evaluate(() => queueJobs.get(1).state)], [null, [{ jobIds: [5], remove: true }], 'failed']);
+
+    await transferButton(page, 'f2', 'Cancel').focus();
+    await keys(page, 'Enter');
+    check('the X: the file has yet to stop, without buttons', [await statusCell(page, 'f2').textContent(), await transferButton(page, 'f2', 'Pause').count(), await transferButton(page, 'f2', 'Cancel').count(), await focusOf(page)], ['Stopping', 0, 0, 'sftpQueueList']);
+    await transferClick(page, 'f2', { button: 'right' });
+    check('its menu has no Pause', await transferMenu(page), ['Remove', '-', 'Cancel all']);
+    await keys(page, 'Control+a', 'Shift+F10');
+    check('and Pause does not count it', await transferMenu(page), ['Pause 1 transfer', 'Resume 1 transfer', 'Remove 4 transfers', '-', 'Cancel all']);
+    await transferIs(page, 2, { state: 'cancelled', error: null, endedAt: 6 });
+    await showQueueTab(page, 'failed');
+    check('then it is under Failed, where it can be tried again', [await statusCell(page, 'f2').textContent(), await transferButton(page, 'f2', 'Retry').count()], ['Cancelled', 1]);
+    check('no page errors', app.errors, []);
+  });
+}
+
+/// One command for many files.
+async function scenarioTransferSeveral(browser, server) {
+  await withSessions(browser, server, 'several transfers at once', async (app) => {
+    const { page } = app;
+    await connect(page);
+    await serveTransfers(page, ...SOME(), FILE(16, 'failed', { error: 'Not replaced: /home/me/f16 already exists.', exists: true, endedAt: 1, ...ON_OLD }));
+    await manyRowsInView(page);
+    const all = async () => { await page.focus('#sftpQueueList'); await keys(page, 'Control+a'); };
+    const status = async (...names) => Promise.all(names.map((n) => statusCell(page, n).textContent()));
+    await all();
+    await chooseTransferItem(page, 'f4', 'Pause 5 transfers');
+    check('Pause: one call, and they stay selected', [await argsOf(app, 'sftp_queue_pause'), (await selectedTransfers(page)).length], [[{ jobIds: [1, 2, 3, 4, 5] }], 7]);
+    await transferIs(page, 1, { state: 'paused' });
+    await transferIs(page, 2, { state: 'paused' });
+    await chooseTransferItem(page, 'f4', 'Resume 6 transfers');
+    check('Resume: so too, without the one that is not connected', [await argsOf(app, 'sftp_queue_resume'), await status('f1', 'f6', 'f7')], [[{ jobIds: [1, 2, 3, 4, 5, 6] }], ['Queued', 'Queued', 'Paused, not connected']]);
+
+    await showQueueTab(page, 'failed');
+    await all();
+    await chooseTransferItem(page, 'f11', 'Replace 3 existing files');
+    check('Replace asks once, about those that are connected', await asks(page), ['Replace files', 'Replace 2 files? Their present content is lost.', '[Cancel]', 'Replace']);
+    await keys(page, 'Escape');
+    check('Escape: nothing is sent', await argsOf(app, 'sftp_queue_retry'), []);
+    await chooseTransferItem(page, 'f11', 'Replace 3 existing files');
+    await answer(page);
+    check('one call; the third one keeps its reason, and a message counts it', [await argsOf(app, 'sftp_queue_retry'), await status('f16'), await toasts(page)],
+      [[{ jobIds: [12, 13], onExists: 'overwrite' }], ['Not replaced: it already exists.'], ['Retried 2 - 1 more need a reconnect first.']]);
+    await clearToasts(page);
+    await transferButton(page, 'f16', 'Replace the existing file').focus();
+    await keys(page, 'Enter');
+    check('its own button asks nothing and names the server', [await asks(page), await toasts(page), (await argsOf(app, 'sftp_queue_retry')).length], [null, [`Reconnect to "${inText('old-1')}" to retry.`], 1]);
+    await clearToasts(page);
+
+    await transferButtonAll(page, 'Retry all');
+    check('Retry all: not the cancelled one, nor those that are not connected, which keep their reason', [(await argsOf(app, 'sftp_queue_retry')).pop(), await status('f16', 'f15', 'f14'), await toasts(page)],
+      [{ jobIds: [11], onExists: null }, ['Not replaced: it already exists.', 'quota exceeded', 'Cancelled'], ['Retried 1 - 2 more need a reconnect first.']]);
+    await transferClick(page, 'f14');
+    await chooseTransferItem(page, 'f14', 'Retry');
+    check('a cancelled one can be tried again on its own', (await argsOf(app, 'sftp_queue_retry')).pop(), { jobIds: [14], onExists: null });
+    await clearToasts(page);
+    await transferIs(page, 1, { state: 'failed', error: 'x', endedAt: 5 });
+    await transferIs(page, 2, { state: 'cancelled', endedAt: 5 });
+    await all();
+    await chooseTransferItem(page, 'f1', 'Retry 4 transfers');
+    check('Retry of several, for the cancelled one was selected too', [(await argsOf(app, 'sftp_queue_retry')).pop(), await queueRowNames(page), await toasts(page)],
+      [{ jobIds: [1, 2], onExists: null }, ['f15', 'f16'], ['Retried 2 - 2 more need a reconnect first.']]);
+    await clearToasts(page);
+    await transferIs(page, 1, { state: 'failed', error: 'x', endedAt: 5 });
+    await page.evaluate(() => { for (const c of ['sftp_queue_retry', 'sftp_queue_pause']) window.__replies[c] = () => { throw 'The queue is closed.'; }; });
+    await transferButtonAll(page, 'Retry all');
+    check('the backend refuses: only that is said', await toasts(page), ['The queue is closed.']);
+    await clearToasts(page);
+    await showQueueTab(page, 'queued');
+    await chooseTransferItem(page, 'f3', 'Pause');
+    check('so with an item of the menu', await toasts(page), ['The queue is closed.']);
+    await showQueueTab(page, 'failed');
+    await transferIs(page, 1, { state: 'cancelled' });
+    await transferIs(page, 16, { state: 'cancelled' });
+    await transferIs(page, 15, { state: 'cancelled' });
+    check('without a failed one the button is off', await page.locator('#sftpQueuePanel .sftp-queueall button:has-text("Retry all")').isDisabled(), true);
+    check('no page errors', app.errors, []);
+  });
+
+  await withSessions(browser, server, 'Retry of one file whose server is not connected', async (app) => {
+    const { page } = app;
+    await connect(page);
+    const failed = (extra) => ({ state: 'failed', error: 'quota exceeded', endedAt: 5, ...extra });
+    await serveTransfers(page, FILE(1, 'failed', failed(ON_OLD)), FILE(2, 'failed', failed({ ...ON_OLD, serverName: 'nas\u202Eovh' })), COPY(3, 'f3', 'x', 'y', failed({ ...ON_WEB, targetServerId: 's9', targetServerName: 'old-1' })));
+    await showQueueTab(page, 'failed');
+    for (const [name, missing] of [['f1', 'old-1'], ['f2', 'nas<U+202E>ovh'], ['f3', 'old-1']]) {
+      await chooseTransferItem(page, name, 'Retry');
+      check(`${name}: the message names the server, and the reason stays`, [await toasts(page), await statusCell(page, name).textContent(), await argsOf(app, 'sftp_queue_retry')], [[`Reconnect to "${inText(missing)}" to retry.`], 'quota exceeded', []]);
+      await clearToasts(page);
+    }
+  });
+
+  await withSessions(browser, server, 'Cancel all', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page);
+    await serveTransfers(page, ...SOME());
+    const cancelAll = () => page.locator('#sftpQueuePanel .sftp-queueall button:has-text("Cancel all")');
+    await transferButtonAll(page, 'Cancel all');
+    check('it always asks', await asks(page), ['Remove transfers', 'Remove all 7 transfers from the queue? 3 have begun, and their progress is lost.', '[Cancel]', 'Remove']);
+    await keys(page, 'Escape');
+    check('Escape: nothing', await app.count('sftp_queue_cancel_all'), 0);
+    await cancelAll().dblclick({ delay: 60 });
+    await drawn(page);
+    check('a double-click on the button does not close the question, and Cancel has the focus', (await asks(page))?.slice(2), ['[Cancel]', 'Remove']);
+    await page.mouse.click(20, 20);
+    check('a click beside the question does, and nothing is sent', [await asks(page), await app.count('sftp_queue_cancel_all')], [null, 0]);
+    await transferButtonAll(page, 'Cancel all');
+    await page.evaluate((late) => window.__transfers.add(late), FILES(30, 31, 'queued'));
+    await answer(page);
+    check('one call without ids, so files that have come meanwhile go too', [await app.count('sftp_queue_cancel_all'), await app.count('sftp_queue_cancel'), await queueRowNames(page)], [1, 0, ['f1', 'f2']]);
+    for (const id of [1, 2]) await transferIs(page, id, { state: 'cancelled', endedAt: 7 });
+    check('when the last ones have stopped the list is empty, and the button off', [await queueRowNames(page), await cancelAll().isDisabled(), await toasts(page)], [[], true, []]);
+    await showQueueTab(page, 'failed');
+    check('Failed has what it had, and no more', await queueRowNames(page), ['f11', 'f12', 'f13', 'f15', 'f14']);
+    await serveTransfers(page, FILE(40, 'queued'));
+    await showQueueTab(page, 'queued');
+    await transferButtonAll(page, 'Cancel all');
+    check('it asks for a single file too', (await asks(page))[1], 'Remove the transfer to /home/me/f40 on this computer?');
+    await answer(page);
+    const byKeys = async () => { await cancelAll().focus(); await keys(page, 'Enter'); await keys(page, 'Tab', 'Enter'); };
+    await serveTransfers(page, FILE(11, 'failed', { endedAt: 1 }), ...FILES(1, 250, 'queued').map((j) => ({ ...j, id: j.id + 100 })));
+    await byKeys();
+    check('from the keyboard, with more files than rows: the focus is in the list then', [await queueRowNames(page), await focusOf(page)], [[], 'sftpQueueList']);
+    await page.focus('.sftp-local .sftp-tablewrap');
+    await serveTransfers(page, ...FILES(1, 3, 'queued'));
+    await byKeys();
+    check('or, when nothing at all is listed any more, in the file list used last', [await page.evaluate(() => queueJobs.size), await focusOf(page)], [0, 'local list']);
+    check('no page errors', app.errors, []);
+  });
+}
+
+/// Rows move, begin and end by themselves. The selection is about the files.
+async function scenarioTransferFollow(browser, server) {
+  await withSessions(browser, server, 'the selection while transfers move', async (app) => {
+    const { page } = app;
+    await connect(page);
+    await serveTransfers(page, ...SOME());
+    await manyRowsInView(page);
+    const now = async () => [await selectedTransfers(page), await framedTransfer(page)];
+    await transferClick(page, 'f5');
+    await transferClick(page, 'f3', { modifiers: ['Control'] });
+    await transferClick(page, 'f1', { modifiers: ['Control'] });
+    await transferIs(page, 5, { state: 'active' });
+    check('one that begins takes it along', [await queueRowNames(page), await now()], [['f1', 'f2', 'f5', 'f6', 'f3', 'f4', 'f7'], [['f1', 'f5', 'f3'], 'f1']]);
+    check('(set-up) screen readers are told of the row with the frame', await toldTransfer(page), 'f1');
+    await transferIs(page, 3, { state: 'paused' });
+    check('so does one that is paused', [await queueRowNames(page), await now()], [['f1', 'f2', 'f5', 'f6', 'f4', 'f3', 'f7'], [['f1', 'f5', 'f3'], 'f1']]);
+    await transferIs(page, 1, DONE);
+    check('one that ends is not selected any more; the frame goes on to the next row, which is not selected', await now(), [['f5', 'f3'], 'f2']);
+    check('and screen readers are told', await toldTransfer(page), 'f2');
+    await keys(page, 'End');
+    await transferIs(page, 7, { state: 'failed', error: 'x', endedAt: 3 });
+    check('at the end of the list the frame goes back', await now(), [[], 'f3']);
+    await transferClick(page, 'f6');
+    await transferIs(page, 2, DONE);
+    await keys(page, 'Shift+ArrowDown');
+    check('a range goes on from its file, after a row above has gone', await now(), [['f6', 'f4'], 'f4']);
+    await page.focus('.sftp-local .sftp-tablewrap');
+    await transferIs(page, 4, DONE);
+    check('a focus elsewhere stays there', [await focusOf(page), await now()], ['local list', [['f6'], 'f3']]);
+    for (const id of [3, 5, 6]) await transferIs(page, id, DONE);
+    check('no row is left: none has the frame, and screen readers are told of none', [await now(), await toldTransfer(page)], [[[], null], null]);
+    check('no page errors', app.errors, []);
+  });
+
+  await withSessions(browser, server, 'the start of a range ends', async (app) => {
+    const { page } = app;
+    await connect(page);
+    await serveTransfers(page, ...FILES(1, 9, 'active'));
+    await manyRowsInView(page);
+    const now = async () => [await selectedTransfers(page), await framedTransfer(page)];
+    await transferClick(page, 'f2');
+    await transferClick(page, 'f4', { modifiers: ['Shift'] });
+    await transferIs(page, 2, DONE);
+    await transferClick(page, 'f6', { modifiers: ['Shift'] });
+    check('Shift+click: the range begins at the next row then', await now(), [['f3', 'f4', 'f5', 'f6'], 'f6']);
+    await transferIs(page, 3, DONE);
+    await keys(page, 'Shift+ArrowDown');
+    check('so with the keys', await now(), [['f4', 'f5', 'f6', 'f7'], 'f7']);
+    await transferClick(page, 'f5');
+    await transferIs(page, 5, DONE);
+    await transferClick(page, 'f8', { modifiers: ['Shift'] });
+    check('also when it was the only file selected', await now(), [['f6', 'f7', 'f8'], 'f8']);
+  });
+
+  await withSessions(browser, server, 'a click in a list in motion', async (app) => {
+    const { page } = app;
+    await connect(page);
+    await serveTransfers(page, ...SOME());
+    await manyRowsInView(page);
+    /// Press on a file, let another one end, release.
+    const pressOn = async (name, gone, key) => {
+      const b = await statusCell(page, name).boundingBox();
+      if (key) await page.keyboard.down(key);
+      await page.mouse.move(b.x + 10, b.y + b.height / 2);
+      await page.mouse.down();
+      await transferIs(page, gone, DONE);
+      await page.mouse.up();
+      if (key) await page.keyboard.up(key);
+      await drawn(page);
+      return [await selectedTransfers(page), await framedTransfer(page)];
+    };
+    await transferClick(page, 'f6');
+    check('Ctrl+click, while a file above ends: it is for the file that was pressed, and the others stay', await pressOn('f4', 1, 'Control'), [['f6', 'f4'], 'f4']);
+    check('the pressed file itself ends: nothing is selected or cleared', (await pressOn('f4', 4))[0], ['f6']);
+    await page.evaluate(() => document.querySelector('#sftpQueueList tbody').dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 })));
+    await drawn(page);
+    check('also if the engine then sends a click to the table', await selectedTransfers(page), ['f6']);
+    check('a click without Ctrl: it is for the pressed file too', await pressOn('f5', 2), [['f5'], 'f5']);
+    check('no page errors', app.errors, []);
+  });
+
+  await withFiles(browser, server, { remote: { '/home/u': ['a.txt'] }, local: HOME_ONLY, app: { clock: true } }, 'a button of a row in the first moment of the page', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    // As if the page had just been opened.
+    await page.evaluate(() => { const [now, opened] = [performance.now.bind(performance), performance.now()]; performance.now = () => now() - opened; });
+    await tellAll(page, FILE(1, 'active'));
+    await aimAt(page, 'f1', 'Pause');
+    await pressMouse(page);
+    check('it takes a click', [await page.evaluate(() => performance.now() < 400), await jobsOf(app, 'sftp_queue_pause')], [true, [1]]);
+  });
+}
+
+/// A file that is paused after it had begun is right under those that run, so its
+/// Resume button stays in view. Its worker ends a moment after the click (transferIs).
+async function scenarioTransferBegun(browser, server) {
+  const HALF = { bytesDone: 5e5 };
+  const PAUSED = { state: 'paused' };
+  /// The rows: how many, the first `n` and the last two; and the line under them.
+  const rows = async (page, n) => { const list = await queueRowNames(page); return [list.length, list.slice(0, n), list.slice(-2), await page.textContent('#sftpQueueList .sftp-queuenote')]; };
+  const MORE_LEFT = (n) => `+ ${n} more paused or queued transfers not shown.`;
+
+  await withSessions(browser, server, 'a file that runs is paused, and goes on', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page);
+    await serveTransfers(page, ...FILES(1, 4, 'active', HALF), ...FILES(5, 12, 'queued'));
+    await transferButton(page, 'f2', 'Pause').click();
+    await transferIs(page, 2, PAUSED);
+    await transferIs(page, 5, { state: 'active' });
+    check('it is right under those that run, and above those that wait', await queueRowNames(page), ['f1', 'f3', 'f4', 'f5', 'f2', 'f6', 'f7', 'f8', 'f9', 'f10', 'f11', 'f12']);
+    check('it counts as paused', [(await page.textContent('#sftpQueueSummary')).split(' \u00B7 ').pop(), await transferButtonsOn(page)], ['1 paused', ['Pause all', 'Resume all', 'Cancel all']]);
+    await transferIs(page, 9, PAUSED);
+    check('one that had not begun is behind them', (await queueRowNames(page)).slice(4), ['f2', 'f6', 'f7', 'f8', 'f10', 'f11', 'f12', 'f9']);
+    await transferIs(page, 11, { state: 'paused', ...HALF });
+    check('two that had begun are in the order of the queue', (await queueRowNames(page)).slice(4), ['f2', 'f11', 'f6', 'f7', 'f8', 'f10', 'f12', 'f9']);
+    await settle(page, 600); // rows that have just moved take no click
+    await transferButton(page, 'f11', 'Resume').click();
+    await drawn(page);
+    check('Resume: it waits, and is where its turn is', [await argsOf(app, 'sftp_queue_resume'), (await queueRowNames(page)).slice(4)], [[{ jobIds: [11] }], ['f2', 'f6', 'f7', 'f8', 'f10', 'f11', 'f12', 'f9']]);
+    await transferIs(page, 2, ON_OLD);
+    check('without its server it cannot go on: it is behind all others', (await queueRowNames(page)).slice(-3), ['f12', 'f9', 'f2']);
+    await transferIs(page, 2, ON_WEB);
+    check('and is back when the server is connected again', (await queueRowNames(page))[4], 'f2');
+  });
+
+  await withSessions(browser, server, 'Pause all, and what had begun', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page);
+    await serveTransfers(page, ...FILES(1, 4, 'active', HALF), ...FILES(5, 12, 'queued'), FILE(13, 'paused', HALF), FILE(14, 'queued', HALF));
+    await transferButtonAll(page, 'Pause all');
+    check('those that wait are paused at once, those that run have yet to stop', await queueRowNames(page), ['f1', 'f2', 'f3', 'f4', 'f13', 'f14', 'f5', 'f6', 'f7', 'f8', 'f9', 'f10', 'f11', 'f12']);
+    for (const id of [3, 1, 4, 2]) await transferIs(page, id, PAUSED);
+    check('then all that had begun is on top, in the order of the queue', await queueRowNames(page), ['f1', 'f2', 'f3', 'f4', 'f13', 'f14', 'f5', 'f6', 'f7', 'f8', 'f9', 'f10', 'f11', 'f12']);
+    check('all are paused, and only Resume all is left', [await page.textContent('#sftpQueueSummary'), await transferButtonsOn(page)], ['14 paused', ['Resume all', 'Cancel all']]);
+    await transferButtonAll(page, 'Resume all');
+    check('Resume all: the order of the queue again', await queueRowNames(page), Array.from({ length: 14 }, (_, i) => 'f' + (i + 1)));
+  });
+
+  await withSessions(browser, server, 'the same with more transfers than rows', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page);
+    await serveTransfers(page, ...FILES(1, 4, 'active', HALF), ...FILES(5, 200, 'queued'));
+    await transferIs(page, 150, { state: 'paused', ...HALF });
+    await transferIs(page, 190, PAUSED);
+    check('one from far down that had begun is on top, one that had not has the last row', await rows(page, 6), [100, ['f1', 'f2', 'f3', 'f4', 'f150', 'f5'], ['f98', 'f190'], MORE_LEFT(100)]);
+    await transferButtonAll(page, 'Pause all');
+    for (const id of [2, 4, 1, 3]) await transferIs(page, id, PAUSED);
+    check('Pause all: what had begun is still on top, though 195 others are paused', await rows(page, 6), [100, ['f1', 'f2', 'f3', 'f4', 'f150', 'f5'], ['f98', 'f99'], MORE_LEFT(100)]);
+    check('the five are in view, each with its Resume button', [await transfersInView(page), await Promise.all(['f1', 'f2', 'f3', 'f4', 'f150'].map((n) => transferButton(page, n, 'Resume').count()))], [['f1', 'f2', 'f3', 'f4', 'f150'], [1, 1, 1, 1, 1]]);
+    await transferButtonAll(page, 'Resume all');
+    check('Resume all: the order of the queue again', await rows(page, 6), [100, ['f1', 'f2', 'f3', 'f4', 'f5', 'f6'], ['f99', 'f100'], MORE_LEFT(100)]);
+    await serveTransfers(page, FILE(1, 'active'), ...FILES(2, 151, 'paused', HALF), ...FILES(152, 154, 'queued'));
+    check('150 that had begun and three that wait: the three have a row, and no row is left empty', await rows(page, 2), [100, ['f1', 'f2'], ['f153', 'f154'], MORE_LEFT(54)]);
+  });
+
+  await withSessions(browser, server, 'the same for files that are selected', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page);
+    await serveTransfers(page, ...FILES(1, 4, 'active', HALF), ...FILES(5, 250, 'queued'));
+    const now = async () => [await selectedTransfers(page), await framedTransfer(page), await page.evaluate(() => document.getElementById('sftpQueueList').scrollTop)];
+    await transferClick(page, 'f5');
+    await transferClick(page, 'f2', { modifiers: ['Control'] });
+    await chooseTransferItem(page, 'f2', 'Pause 2 transfers');
+    await transferIs(page, 2, PAUSED);
+    await transferIs(page, 6, { state: 'active' });
+    check('one of two had begun: it is under those that run, the other one has the last row', await rows(page, 6), [100, ['f1', 'f3', 'f4', 'f6', 'f2', 'f7'], ['f100', 'f5'], MORE_LEFT(150)]);
+    check('both are still selected, the frame is with its file, and the list has not scrolled', [await now(), (await transfersInView(page)).includes('f2')], [[['f2', 'f5'], 'f2', 0], true]);
+    await keys(page, 'Shift+F10');
+    check('the menu is for both', await transferMenu(page), ['Resume 2 transfers', 'Remove 2 transfers', '-', 'Cancel all']);
+    await transferClick(page, 'f4');
+    await transferClick(page, 'f7', { modifiers: ['Shift'] });
+    check('a range takes it along, for it is in between', (await now())[0], ['f4', 'f6', 'f2', 'f7']);
+    await transferButtonAll(page, 'Pause all');
+    for (const id of [1, 3, 4, 6]) await transferIs(page, id, PAUSED);
+    check('Pause all: they are other rows now, and the same files are selected', [(await rows(page, 7))[1], await now()], [['f1', 'f2', 'f3', 'f4', 'f5', 'f6', 'f7'], [['f2', 'f4', 'f6', 'f7'], 'f7', 0]]);
+    await transferClick(page, 'f2');
+    await keys(page, 'Delete');
+    check('Delete says that it has begun', (await asks(page))?.[1], 'Remove the transfer to /home/me/f2 on this computer? It has begun, and its progress is lost.');
+    await keys(page, 'Escape');
+    await transferIs(page, 2, ON_OLD);
+    check('its server is not connected any more: it has no row, but is still selected', [(await queueRowNames(page)).includes('f2'), await page.evaluate(() => [...sftpQueueSelected]), (await now())[1]], [false, [2], 'f3']);
+    await transferIs(page, 2, ON_WEB);
+    check('it is connected again: the row is back, and looks selected', [(await rows(page, 3))[1], (await now())[0]], [['f1', 'f2', 'f3'], ['f2']]);
   });
 }
 
@@ -11582,6 +12630,13 @@ const SCENARIOS = [
   ['transfers: a server that is connected again', scenarioTransferReconnect],
   ['transfers: a scrolled list', scenarioTransferScroll],
   ['transfers: many that end at once', scenarioTransferBurst],
+  ['transfers: selecting', scenarioTransferSelect],
+  ['transfers: Delete', scenarioTransferDelete],
+  ['transfers: Delete of a file that is not seen', scenarioTransferUnseen],
+  ['transfers: the menu', scenarioTransferMenu],
+  ['transfers: several at once', scenarioTransferSeveral],
+  ['transfers: a selection while files move', scenarioTransferFollow],
+  ['transfers: a paused file that has begun', scenarioTransferBegun],
 ];
 
 (async () => {
