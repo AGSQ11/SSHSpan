@@ -1821,7 +1821,9 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
 .sftp-pathmenu svg { width: 13px; height: 13px; }
 
 /* panes (dual mode) */
-.sftp-paneswrap { position: relative; display: flex; flex: 1; min-height: 122px; min-width: 0; }
+/* Where the room is short the log gives way first, until the lists have six rows, which
+   take 214px with the path box, the column titles and the status line. */
+.sftp-paneswrap { position: relative; display: flex; flex: 1 1 214px; min-height: 122px; min-width: 0; }
 .sftp-panes { display: flex; flex: 1; min-height: 0; min-width: 0; gap: 0; }
 /* A floor: the path box, the column titles, two whole rows and the status
    line. The busy sign is placed over the pane (position: relative). */
@@ -2001,10 +2003,12 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
 .sftp-searchitem:hover { background: var(--hover); color: var(--accent); }
 
 /* The activity log, above the two sides: one line in Split and in a low window, else
-   three. It scrolls. What does not fit in a line is in its tooltip, but with three
-   lines a failure wraps: its reason is at the end. */
+   three, until the user drags its border (sftp.js sets --log-lines, --split-log-lines).
+   It scrolls. What does not fit in a line is in its tooltip. In a log of three lines or
+   more (.wraps) a failure takes as many as it needs: its reason is at the end. */
 .sftp-log {
-  flex: none; height: 24px; padding: 3px 8px; overflow: hidden auto;
+  --lines: var(--split-log-lines, 1);
+  flex: 0 1000 calc(var(--lines) * 17px + 7px); min-height: 24px; padding: 3px 8px; overflow: hidden auto;
   overflow-anchor: none; /* sftpPaintLog keeps the lines in view, in every engine */
   border-bottom: 1px solid var(--line); font-size: 12px; line-height: 17px; font-variant-numeric: tabular-nums;
   color: var(--text-dim);
@@ -2013,11 +2017,15 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
 .sftp-log > div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sftp-log .log-ok { color: var(--ok); }
 .sftp-log .log-error { color: var(--danger); }
+.session-surface:not(.split) .sftp-log { --lines: var(--log-lines, 1); }
 @media (min-height: 641px) {
-  .session-surface:not(.split) .sftp-log { height: 58px; }
-  .session-surface:not(.split) .log-error { white-space: normal; overflow-wrap: anywhere; }
+  .session-surface:not(.split) .sftp-log { --lines: var(--log-lines, 3); }
 }
+.sftp-log.wraps .log-error { white-space: normal; overflow-wrap: anywhere; }
 .sftp-log:focus-visible { outline-offset: -2px; clip-path: none; }
+/* Its handle lies over its lower edge, taking no room. */
+.sftp-loghandle { flex: none; position: relative; z-index: 2; height: 7px; margin: -4px 0 -3px; cursor: ns-resize; touch-action: none; }
+.sftp-log[hidden] + .sftp-loghandle { display: none; }
 
 /* The transfers: a resizable panel. A1-01: at most about a third of the file
    surface until the user resizes it (sftp.js sets --q-h, and lifts --q-cap, when
@@ -2055,12 +2063,12 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
   position: absolute; left: 0; right: 0; top: -4px; height: 9px; z-index: 2;
   cursor: ns-resize; touch-action: none;
 }
-.sftp-queuehandle::after {
+:is(.sftp-queuehandle, .sftp-loghandle)::after {
   content: ''; position: absolute; left: 50%; top: 3px; transform: translateX(-50%);
   width: 48px; height: 2px; border-radius: 2px; background: var(--line-strong);
 }
-.sftp-queuehandle:hover::after, .sftp-queuehandle:focus-visible::after, .sftp-queuehandle.dragging::after { background: var(--accent); }
-.sftp-queuehandle:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+:is(.sftp-queuehandle, .sftp-loghandle):is(:hover, :focus-visible, .dragging)::after { background: var(--accent); }
+:is(.sftp-queuehandle, .sftp-loghandle):focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
 /* The last line: the tabs, the buttons for all rows, the summary. One line at
    every width; the summary is cut short. */

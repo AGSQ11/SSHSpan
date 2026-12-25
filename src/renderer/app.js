@@ -6320,6 +6320,7 @@ function applyStoredSettings(stored) {
   armAutoLockTimer();
   if (typeof window.terminalApplySettings === 'function') window.terminalApplySettings();
   if (typeof window.sftpApplyHidden === 'function') window.sftpApplyHidden();
+  if (typeof window.sftpApplyLayout === 'function') window.sftpApplyLayout();
 }
 
 // ─── known hosts (Settings panel) ──────────────────────────────────────────

@@ -179,7 +179,7 @@ and say so; `test:assistant` refuses to run.
   order, what an event changes, clicks and focus while rows move, several at once, counts, the
   message at the end, long paths), conflicts, chmod, shortcuts, drops, edit conflicts (one question
   per file, vault locks and closed tabs), the layout at 880x560, 1100x720 and 1600x1000 (the More menu, the transfer
-  panel's height, the splitters, table cells), spelled-out names, pointer-based drag and drop with
+  panel's height, the splitters, table cells), the layout that is remembered, spelled-out names, pointer-based drag and drop with
   its menu alternatives, one `sftp_open` per tab, settings that revert, listings refreshed after a
   change, "Stop editing" and the backend's guard (an Edit of a file whose stop is deciding is
   refused), the backend's texts in the edit flow shown spelled out, the SFTP menus from the

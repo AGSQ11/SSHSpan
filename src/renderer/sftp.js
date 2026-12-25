@@ -120,12 +120,90 @@ function sftpTitle(b, title, key) {
   if (key) b.setAttribute('aria-keyshortcuts', key.replace('Ctrl', 'Control'));
 }
 
+// ─── the layout ─────────────────────────────────────────────────────────────
+
+/// How Files and Split are laid out, for all tabs: the setting sftpLayout. What was
+/// never changed is not in it, and is as the window makes it.
+///
+///   size     the borders: { local, terminal }, a share in percent; { queue }, the
+///            height in px, and { queueMost }, the share in percent that this was where it
+///            was set; { log, splitLog }, the lines it shows
+///   closed   the parts that are switched off: { log, splitLog, queue }
+///   sort     { local, remote }, the order in which a new tab begins
+let sftpLayout; // set at the end of this file, and again by sftpApplyLayout
+
+const SFTP_LAYOUT_SIZES = ['local', 'terminal', 'queue', 'queueMost', 'log', 'splitLog'];
+
+/// Read it from the settings, value by value: one that is damaged, or that this version
+/// does not know, counts as never set, and is gone with the next save.
+function sftpReadLayout() {
+  let from = {};
+  try { from = JSON.parse(sftpSettingGet('sftpLayout', '{}')); } catch { /* the defaults */ }
+  const part = (of, key) => (of && typeof of[key] === 'object' && of[key]) || {};
+  const pick = (of, ok) => Object.fromEntries(Object.entries(of).filter(([k, v]) => ok(k, v)));
+  const layout = {
+    size: pick(part(from, 'size'), (k, v) => SFTP_LAYOUT_SIZES.includes(k) && typeof v === 'number' && v > 0 && v < 10000),
+    closed: pick(part(from, 'closed'), (k, v) => ['log', 'splitLog', 'queue'].includes(k) && typeof v === 'boolean'),
+    sort: {},
+  };
+  for (const [side, columns] of [['local', SFTP_LOCAL_COLUMNS], ['remote', SFTP_REMOTE_COLUMNS]]) {
+    const { key, desc } = part(part(from, 'sort'), side);
+    layout.sort[side] = columns.some((c) => c.key === key) ? { key, desc: desc === true } : { key: 'name', desc: false };
+  }
+  return layout;
+}
+
+/// How long after the last change the layout is saved: a drag is one write.
+const SFTP_KEEP_LAYOUT_MS = 500;
+let sftpLayoutTimer = 0;
+function sftpKeepLayout() {
+  clearTimeout(sftpLayoutTimer);
+  sftpLayoutTimer = setTimeout(async () => {
+    const value = JSON.stringify(sftpLayout);
+    if (value === sftpSettingGet('sftpLayout')) return;
+    try {
+      await call('settings_set', { key: 'sftpLayout', value });
+      state.settings = state.settings || {};
+      state.settings.sftpLayout = value;
+    } catch (e) { toast(`The layout was not saved: ${errSpelled(e)}`, 'err'); } // the screen stays as the user has it
+  }, SFTP_KEEP_LAYOUT_MS);
+}
+
+/// Put the layout of the settings on the screen: after the start, and after a backup was
+/// restored (app.js).
+function sftpApplyLayout() {
+  clearTimeout(sftpLayoutTimer);
+  sftpLayout = sftpReadLayout();
+  sftpPaintBorders();
+  for (const [tabId, tab] of state.sessions) {
+    if (!tab._remoteList) continue; // no panel yet
+    sftpPaintLog(tabId);
+    sftpPaintToolbar(tabId);
+  }
+  renderQueuePanel();
+}
+
+/// The borders, from the layout to the page: one place for all tabs. Of a size only as
+/// much is taken as fits (styles.css), so a low window does not change the choice.
+/// There the transfers take no larger share than where their height was set.
+function sftpPaintBorders() {
+  const root = document.getElementById('sftpBody');
+  const { size } = sftpLayout;
+  const set = (name, value) => (value === undefined ? root.style.removeProperty(name) : root.style.setProperty(name, value));
+  set('--local-pct', size.local && sftpFitLocal(size.local).toFixed(2) + '%');
+  set('--log-lines', size.log);
+  set('--split-log-lines', size.splitLog);
+  set('--q-h', size.queue && size.queue + 'px');
+  set('--q-cap', size.queueMost && `max(35%, ${Math.min(size.queueMost, SFTP_QUEUE_MAX_SHARE * 100)}%)`);
+  sftpApplySplit();
+}
+
 /// Ensure the tab record has all the SFTP fields this module uses.
 function sftpTabState(tab) {
   if (!tab.sftpSelected) tab.sftpSelected = new Set();
   // The order of each list, kept with the tab.
-  if (!tab.sftpSort) tab.sftpSort = { key: 'name', desc: false };
-  if (!tab.localSort) tab.localSort = { key: 'name', desc: false };
+  if (!tab.sftpSort) tab.sftpSort = { ...sftpLayout.sort.remote };
+  if (!tab.localSort) tab.localSort = { ...sftpLayout.sort.local };
   if (tab.dualPane === undefined) tab.dualPane = state.sftpDualPane === true;
   // Both sides begin in the folder last used on this server. '' is the start folder
   // of the side: home on this computer, on the server the one that sftp_open says.
@@ -144,6 +222,9 @@ function sftpTabState(tab) {
 /// that stay while older ordinary lines go: a batch of many files writes two lines
 /// for each of them.
 const SFTP_LOG_MAX = 200;
+/// The height of a line of it, in px (styles.css), and how many lines it shows.
+const SFTP_LOG_LINE = 17;
+const sftpLogLines = (view) => Math.max(1, Math.floor(view.clientHeight / SFTP_LOG_LINE));
 
 /// One line in a tab's activity log: '' for what happens, 'ok' for what is done,
 /// 'error' for what failed. The words say so too, not the colour alone. A name goes
@@ -176,8 +257,10 @@ function sftpFailed(tabId, what, e) {
   toast(why, 'err');
 }
 
-/// Whether the activity log is open, in Files and in Split, for the app session.
-const sftpLogOpen = { sftp: true, split: false };
+/// The activity log has a height of its own in Split, where it is closed at first: its
+/// name in the layout.
+const sftpLogName = (tab) => (tab.mode === 'split' ? 'splitLog' : 'log');
+const sftpLogIsOpen = (tab) => (tab.mode === 'split' ? sftpLayout.closed.splitLog === false : tab.mode === 'sftp' && !sftpLayout.closed.log);
 
 /// Bring the log on screen up to date, or hide it. Only new lines are put in, so a
 /// selection in the others stays. The newest line is in view, unless the user has
@@ -186,7 +269,7 @@ function sftpPaintLog(tabId) {
   const tab = sftpTab(tabId);
   const view = document.getElementById('sftpLog-' + tabId);
   if (!tab || !view) return;
-  view.hidden = !sftpLogOpen[tab.mode];
+  view.hidden = !sftpLogIsOpen(tab);
   if (tabId !== state.activeTabId || !view.clientHeight) return; // drawn when it is shown
   const log = new Set(tab.log);
   const lines = [...view.children];
@@ -251,15 +334,22 @@ function sftpMakeLog(tabId) {
     view._up = view.scrollHeight - view.clientHeight - view.scrollTop > 4;
   });
   // A step of a mouse wheel is four to six lines, so in a log of one line most would never
-  // be in view. Here it is as many as the log shows, one or three.
+  // be in view. Here it is as many as the log shows.
   view.addEventListener('wheel', (ev) => {
     selecting = false;
     if (Math.abs(ev.deltaY) < 30) return; // a touchpad
     const steps = Math.round(ev.deltaY / 100) || Math.sign(ev.deltaY);
-    if (sftpScrollLog(view, steps * Math.floor(view.clientHeight / 17))) ev.preventDefault();
+    if (sftpScrollLog(view, steps * sftpLogLines(view))) ev.preventDefault();
   });
-  // The newest line stays in view when the log gets lower: in Split, in a small window.
-  new ResizeObserver(() => { if (!view._up) view.scrollTop = view.scrollHeight; }).observe(view);
+  // The newest line stays in view when the log gets lower: in Split, in a small window. The
+  // scroll event can come when the log is lower still, so it must not count as the user's.
+  // Its border box: a scroll bar that comes with the wrapping is no other size.
+  new ResizeObserver(() => {
+    view.classList.toggle('wraps', sftpLogLines(view) >= 3); // a failure (styles.css)
+    if (view._up) return;
+    view.scrollTop = view.scrollHeight;
+    view._top = view.scrollTop;
+  }).observe(view, { box: 'border-box' });
   // Without the marks that keep a name to itself in its line (sftpInText): a path
   // pasted with them is another path.
   const plain = (text) => text.replace(/[\u2068\u2069]/g, '');
@@ -297,9 +387,55 @@ function sftpMakeLog(tabId) {
   return view;
 }
 
+/// The border below the log. It goes from line to line, so that no line is cut.
+function sftpMakeLogHandle(tabId) {
+  const handle = document.createElement('div');
+  handle.className = 'sftp-loghandle';
+  handle.title = 'Drag to resize the activity log';
+  handle.setAttribute('role', 'separator');
+  handle.setAttribute('aria-orientation', 'horizontal');
+  handle.setAttribute('aria-label', 'Resize the activity log');
+  handle.setAttribute('aria-controls', 'sftpLog-' + tabId);
+  handle.tabIndex = 0;
+  const lines = () => sftpLogLines(document.getElementById('sftpLog-' + tabId));
+  /// As many as there is room for: the lists keep six rows, or what they have.
+  const most = () => {
+    const panes = document.querySelector(`#sftpPanel-${tabId} .sftp-paneswrap`);
+    const spare = panes.getBoundingClientRect().height - parseFloat(getComputedStyle(panes).flexBasis);
+    return lines() + Math.max(0, Math.floor(spare / SFTP_LOG_LINE));
+  };
+  const paint = () => {
+    const n = lines();
+    for (const [k, v] of [['min', 1], ['max', most()], ['now', n]]) handle.setAttribute('aria-value' + k, String(v));
+    handle.setAttribute('aria-valuetext', plural(n, 'line'));
+  };
+  const set = (n) => {
+    const to = Math.max(1, Math.min(most(), Math.round(n)));
+    if (to === lines()) return; // a height that does not fit now is kept
+    sftpLayout.size[sftpLogName(sftpTab(tabId))] = to;
+    sftpPaintBorders();
+    sftpPaintLog(tabId); // the newest line stays in view
+    sftpKeepLayout();
+    paint();
+  };
+  handle.addEventListener('focus', paint);
+  handle.addEventListener('pointerdown', (ev) => {
+    const [y, n] = [ev.clientY, lines()];
+    sftpFollowPointer(handle, ev, (e) => set(n + (e.clientY - y) / SFTP_LOG_LINE));
+  });
+  handle.addEventListener('keydown', (ev) => {
+    const by = { ArrowUp: -1, ArrowDown: 1 }[ev.key];
+    if (!by) return;
+    ev.preventDefault();
+    set(lines() + by);
+  });
+  return handle;
+}
+
 function sftpToggleLog(tabId) {
-  const { mode } = sftpTab(tabId);
-  sftpLogOpen[mode] = !sftpLogOpen[mode];
+  const tab = sftpTab(tabId);
+  sftpLayout.closed[sftpLogName(tab)] = sftpLogIsOpen(tab);
+  sftpKeepLayout();
   // Opened with its button it begins at the newest line. A surface without the log, such as
   // Shell, does not close it: after that it is still where the user has scrolled it to.
   document.getElementById('sftpLog-' + tabId)._up = false;
@@ -438,8 +574,8 @@ function showSplitForTab(tabId) {
 // - and it writes the one value Split is laid out from, --split-pct (the
 // terminal's share; the file browser takes the rest, see styles.css).
 
-/// The terminal's share of the Split surface, in percent, for the app session.
-let sftpSplitPct = 46;
+/// The terminal's share of the Split surface, in percent.
+const SFTP_SPLIT_PCT = 46;
 /// Neither side is squeezed below these: a terminal of a few lines or a file
 /// list of one row is no use.
 const SFTP_SPLIT_TERM_MIN_PX = 96;
@@ -448,6 +584,8 @@ const SFTP_SPLITTER_PX = 6;
 /// The local pane's share of the dual-pane row, in percent (A1-15).
 const SFTP_LOCAL_PCT_MIN = 20;
 const SFTP_LOCAL_PCT_MAX = 80;
+
+const sftpFitLocal = (pct) => Math.min(SFTP_LOCAL_PCT_MAX, Math.max(SFTP_LOCAL_PCT_MIN, pct));
 
 /// The terminal shares the surface can take at its current height.
 function sftpSplitBounds() {
@@ -465,8 +603,12 @@ function sftpApplySplit(pct) {
   const sp = document.getElementById('surfaceSplitter');
   if (!surface) return;
   const { lo, hi, fit } = sftpSplitBounds();
-  if (pct !== undefined) sftpSplitPct = fit(pct);
-  const shown = fit(sftpSplitPct);
+  let shown = fit(sftpLayout.size.terminal || SFTP_SPLIT_PCT);
+  const to = pct === undefined ? shown : Math.round(fit(pct) * 100) / 100;
+  if (Math.abs(to - shown) >= 0.01) { // else a larger share that does not fit now is kept
+    shown = sftpLayout.size.terminal = to;
+    sftpKeepLayout();
+  }
   surface.style.setProperty('--split-pct', shown.toFixed(2) + '%');
   if (sp) {
     sp.setAttribute('aria-valuenow', String(Math.round(shown)));
@@ -476,21 +618,27 @@ function sftpApplySplit(pct) {
 }
 
 /// Follow a press on a handle until it is let go: `onMove(event)` for each
-/// move. Pointer capture keeps the moves coming outside the handle and needs
+/// move, as long as the handle is on the screen: Shell or another tab can come
+/// meanwhile. Pointer capture keeps the moves coming outside the handle and needs
 /// no document listener idling between drags. Shared by the splitters and the
 /// transfer panel's handle; the handle is marked .dragging meanwhile.
 function sftpFollowPointer(handle, ev, onMove) {
   if (ev.button !== 0) return;
-  ev.preventDefault();
+  // It selects no text and takes no focus. Not said of the press itself: then there
+  // would be no mousedown, with which open menus and drawers close.
+  const quiet = (e) => e.preventDefault();
+  handle.addEventListener('mousedown', quiet);
   handle.setPointerCapture(ev.pointerId);
   handle.classList.add('dragging');
+  const move = (e) => { if (handle.getClientRects().length) onMove(e); };
   const up = () => {
     handle.classList.remove('dragging');
-    handle.removeEventListener('pointermove', onMove);
+    handle.removeEventListener('mousedown', quiet);
+    handle.removeEventListener('pointermove', move);
     handle.removeEventListener('pointerup', up);
     handle.removeEventListener('pointercancel', up);
   };
-  handle.addEventListener('pointermove', onMove);
+  handle.addEventListener('pointermove', move);
   handle.addEventListener('pointerup', up);
   handle.addEventListener('pointercancel', up);
 }
@@ -525,7 +673,7 @@ function sftpWireSurfaceSplitter() {
       return ((r.bottom - e.clientY - SFTP_SPLITTER_PX / 2) / (r.height || 1)) * 100;
     },
     apply: sftpApplySplit,
-    current: () => sftpSplitBounds().fit(sftpSplitPct),
+    current: () => sftpSplitBounds().fit(sftpLayout.size.terminal || SFTP_SPLIT_PCT),
   });
   // At first, and again when there is more or less room.
   new ResizeObserver(() => sftpApplySplit()).observe(document.getElementById('sessionSurface'));
@@ -664,9 +812,9 @@ function sftpPaintToolbar(tabId) {
   const compared = sftpCmpModeOf(tabId);
   const jobs = [...queueJobs.values()];
   const on = {
-    log: !!sftpLogOpen[tab.mode],
+    log: sftpLogIsOpen(tab),
     local: !!tab.dualPane,
-    queue: jobs.length > 0 && !sftpQueueClosed,
+    queue: jobs.length > 0 && !sftpQueueIsClosed(),
     filter: !!sftpOpenFilters(tab).length,
     hidden: sftpHiddenShown(),
     compare: !!compared,
@@ -864,20 +1012,22 @@ function buildSftpPanel(tabId) {
   splitter.setAttribute('aria-valuemin', String(SFTP_LOCAL_PCT_MIN));
   splitter.setAttribute('aria-valuemax', String(SFTP_LOCAL_PCT_MAX));
   splitter.tabIndex = 0;
-  let localPct = 50;
-  const applyLocalPct = (pct) => {
-    localPct = Math.min(SFTP_LOCAL_PCT_MAX, Math.max(SFTP_LOCAL_PCT_MIN, pct));
-    panel.style.setProperty('--local-pct', localPct.toFixed(2) + '%');
-    splitter.setAttribute('aria-valuenow', String(Math.round(localPct)));
-  };
-  applyLocalPct(localPct);
+  const localPct = () => sftpFitLocal(sftpLayout.size.local || 50);
+  const sayLocalPct = () => splitter.setAttribute('aria-valuenow', String(Math.round(localPct())));
+  sayLocalPct();
+  splitter.addEventListener('focus', sayLocalPct); // it may have been moved in another tab
   sftpWireSeparator(splitter, {
     toPct: (e) => {
       const r = splitter.parentElement.getBoundingClientRect();
       return ((e.clientX - r.left) / (r.width || 1)) * 100;
     },
-    apply: applyLocalPct,
-    current: () => localPct,
+    apply: (pct) => {
+      sftpLayout.size.local = Math.round(sftpFitLocal(pct) * 100) / 100;
+      sftpPaintBorders();
+      sftpKeepLayout();
+      sayLocalPct();
+    },
+    current: localPct,
   });
   const panes = document.createElement('div');
   panes.className = 'sftp-panes';
@@ -893,7 +1043,7 @@ function buildSftpPanel(tabId) {
   hint.textContent = 'Drop files to upload to the current remote folder';
   panesWrap.append(panes, hint);
 
-  panel.append(sftpMakeToolbar(tabId), sftpMakeConnectionLine(), searchBar, sftpMakeLog(tabId), panesWrap);
+  panel.append(sftpMakeToolbar(tabId), sftpMakeConnectionLine(), searchBar, sftpMakeLog(tabId), sftpMakeLogHandle(tabId), panesWrap);
   remoteBox.show(); // known before it is listed
   wireSftpDrop(panel, tabId, hint);
   // The saved comparison applies to a tab that opens with both sides.
@@ -1879,6 +2029,7 @@ function sftpMakeList(tabId, side, { enter, send, entries, ...o }) {
       else sendAll(picked);
     },
     onSend: sendAll,
+    onSort: () => { sftpLayout.sort[side] = { ...o.sort }; sftpKeepLayout(); },
     onChange: () => sftpUpdateStatus(tabId, side),
     onFilter: () => { sftpCmpAfterRefresh(tabId); sftpPaintToolbar(tabId); },
     /// Why the folder shows no row, the filter bar aside.
@@ -2068,7 +2219,7 @@ document.addEventListener('keydown', (ev) => {
   const queue = !none && ev.target.closest('#sftpQueuePanel');
   if (!active || !(none || queue)) return;
   ev.preventDefault();
-  if (none || sftpQueueClosed) { sftpListInUse(active).selectAll(); return; }
+  if (none || sftpQueueIsClosed()) { sftpListInUse(active).selectAll(); return; }
   queue._q.list.focus({ preventScroll: true });
   queue._q.sel.all();
 });
@@ -4343,10 +4494,13 @@ let queueTab = 'queued';
 /// The jobs selected in the open tab, by id. All of it can be selected: more than
 /// there are rows for.
 const sftpQueueSelected = new Set();
-/// Whether the user closed the list of transfers, for the app session. The line
-/// under it stays, so a failure is seen; an empty queue is only that line anyway.
-let sftpQueueClosed = false;
-let sftpUiQueueH = null; // persisted queue-panel height (px) set by the drag handle
+/// Whether the user closed the list of transfers. The line under it stays, so a
+/// failure is seen; an empty queue is only that line anyway.
+const sftpQueueIsClosed = () => !!sftpLayout.closed.queue;
+function sftpCloseQueue(closed) {
+  sftpLayout.closed.queue = closed;
+  sftpKeepLayout();
+}
 
 /// Most rows the list draws at once. The running jobs, which come first, are far
 /// fewer; past the cap a line says how many were left out.
@@ -4360,7 +4514,7 @@ const SFTP_QUEUE_NEXT_MS = 250;
 
 /// The Queue button.
 function sftpToggleQueue() {
-  sftpQueueClosed = !sftpQueueClosed;
+  sftpCloseQueue(!sftpQueueIsClosed());
   renderQueuePanel();
 }
 
@@ -4550,19 +4704,12 @@ function sftpAboutTime(seconds) {
   return m < 60 ? `about ${m} min` : `about ${Math.floor(m / 60)} h ${m % 60} min`;
 }
 
-/// The transfer panel's height, for the app session (A1-01). Until the user
+/// The transfer panel's height (A1-01). Until the user
 /// resizes it, it takes at most about a third of the file surface - at the
 /// default window it took 220px of 460 and left the file list no rows - and
 /// while the queue is empty it is only its last line (renderQueuePanel).
 const SFTP_QUEUE_MIN_PX = 96;
 const SFTP_QUEUE_MAX_SHARE = 0.7;
-
-function sftpApplyQueueHeight(panel) {
-  if (sftpUiQueueH === null) return;
-  // A height the user chose may take more than the default third.
-  panel.style.setProperty('--q-h', sftpUiQueueH + 'px');
-  panel.style.setProperty('--q-cap', Math.round(SFTP_QUEUE_MAX_SHARE * 100) + '%');
-}
 
 /// The heights the transfer panel can take in this window, the way
 /// styles.css lays it out: never under --q-least, never so tall that the
@@ -4619,8 +4766,10 @@ function buildQueuePanel() {
     const { lo, hi } = sftpQueueBounds(panel);
     const want = Math.round(Math.max(lo, Math.min(hi, h)));
     if (want !== Math.round(panel.getBoundingClientRect().height)) {
-      sftpUiQueueH = want;
-      sftpApplyQueueHeight(panel);
+      sftpLayout.size.queue = want;
+      sftpLayout.size.queueMost = Math.ceil(want / panel.parentElement.getBoundingClientRect().height * 100);
+      sftpPaintBorders();
+      sftpKeepLayout();
     }
     paintHandle();
   };
@@ -4636,7 +4785,6 @@ function buildQueuePanel() {
     ev.preventDefault();
     resizeTo(panel.getBoundingClientRect().height + step);
   });
-  sftpApplyQueueHeight(panel);
 
   // The last line of the panel. It stands before the list in the page, so the
   // keyboard need not go through the buttons of every row to get to it.
@@ -4657,7 +4805,7 @@ function buildQueuePanel() {
     if (t === 'failed') b.title = 'Failed and cancelled transfers - Retry starts one again';
     b.addEventListener('click', () => {
       queueTab = t;
-      sftpQueueClosed = false;
+      if (sftpQueueIsClosed()) sftpCloseQueue(false);
       renderQueuePanel();
     });
     tabs.appendChild(b);
@@ -5349,7 +5497,7 @@ function renderQueuePanel() {
   const empty = !queueJobs.size;
   if (empty) queueTab = 'queued';
   panel.classList.toggle('empty', empty);
-  panel.classList.toggle('closed', sftpQueueClosed);
+  panel.classList.toggle('closed', sftpQueueIsClosed());
   // Read before a text is written: after that it would lay out the page once more.
   const view = sftpQueueView(q);
   const places = [[], [], [], [], []]; // see sftpQueuePlace
@@ -5427,7 +5575,7 @@ function renderQueuePanel() {
 function sftpFocusQueue() {
   const { list, tabs } = document.getElementById('sftpQueuePanel')._q;
   if (!queueJobs.size) { window.sftpFocusList(state.activeTabId); return; }
-  const to = sftpQueueClosed ? tabs.find((b) => b.dataset.tab === queueTab) : list;
+  const to = sftpQueueIsClosed() ? tabs.find((b) => b.dataset.tab === queueTab) : list;
   to.focus({ preventScroll: true });
 }
 
@@ -5990,4 +6138,6 @@ window.sftpLog = sftpLog;
 window.sftpConflictDefaults = sftpConflictDefaults;
 window.sftpCmpToggle = sftpCmpToggle;
 window.sftpApplyHidden = sftpApplyHidden;
+window.sftpApplyLayout = sftpApplyLayout;
 window.sftpSyncToggle = sftpSyncToggle;
+sftpLayout = sftpReadLayout();

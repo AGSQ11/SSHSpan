@@ -54,6 +54,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the reason; an action on the server that failed was only a message before. You can scroll up,
   select and copy while lines come. Right-click has Copy, Copy all and Clear log. The status line of
   the terminal says why a connection ended too.
+- **The layout of Files and Split is the same after a restart**: the border between the two sides,
+  the heights of the transfers, the activity log and the terminal, what you switched off with Log and
+  Queue, and the column that each side is sorted by. The activity log has a border now: drag its lower
+  edge, or use the arrow keys, for more or fewer lines. In Split it has a height of its own. A height
+  that you set in a large window gives way in a small one, the log first, so that the lists stay of
+  use, and it comes back in the large window. If the layout cannot be saved, a message says why, and
+  the screen stays as it is.
 - **The same path box on both sides.** Type a path, or open the drop-down: it has the folders above
   the present one, the recent folders of this tab, and Copy path; on the local side also the home
   folder. Down opens it from the keyboard. Escape puts the path back. Of a long path the end is in

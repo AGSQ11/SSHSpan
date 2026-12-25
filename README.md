@@ -621,9 +621,13 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   and 11, with transfers 3 and 5. Of the transfers themselves you then see 5 whole rows, and in
   Split 2 or 3. The transfer panel is only one line until the first job, then takes at most 35% of
   the file area by default. Its top edge resizes it, by pointer or with the arrow keys, up to 70%,
-  and the Queue button closes it; the file list always keeps its minimum height. Both splitters
-  (between the two sides, and between files and terminal in Split) are separators the arrow keys
-  move.
+  and the Queue button closes it; the file list always keeps its minimum height. The lower edge of
+  the activity log resizes the log in the same way, line by line. Both splitters (between the two
+  sides, and between files and terminal in Split) are separators the arrow keys move.
+- **The layout stays as you made it** - all these borders, what you switched off with Log, Local and
+  Queue, and the column that each side is sorted by are the same after a restart. In a smaller window
+  a size gives way, so that the lists stay of use, and it comes back when there is room again. Every
+  tab has the same borders; a new tab starts with the sort order that you chose last.
 - **Both lists from the keyboard** - Enter or a double-click opens a folder, and sends everything
   selected to the other side, folders included. The ".." row on top goes to the parent folder and
   shows the folder you came from. Column titles sort a list, names with their numbers in order
@@ -737,7 +741,7 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   reason. The newest line stays in view unless you scroll up or select text. Right-click to copy or
   to clear it. A tab keeps its last 200 lines, failures the longest. They are not saved, and no
   password or key is in them. The Log button opens and closes the log; in Split it is closed at
-  first.
+  first. Drag its lower edge to see more lines. With three lines or more it shows a failure whole.
 - **Local path protection** - transfer and local-pane paths come from the renderer. Every path built
   from a remote name is confined to the folder you chose (`..`, absolute, drive- or UNC-prefixed,
   NUL and reserved Windows names are refused). Nothing may read or write SSHSpan's data directory

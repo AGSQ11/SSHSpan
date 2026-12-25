@@ -48,7 +48,10 @@
  * server, which are stored, and can be gone;
  * and the message log ("message log: ..."): what is said of a connection, a folder, a
  * transfer and an action that fails, and reading, selecting and copying it while lines
- * come.
+ * come;
+ * and the layout ("layout: ..."): that the borders, what is switched off and the order of
+ * the lists are the same after a restart, in a smaller window and in another tab, and what
+ * damaged values and a refused save do.
  *
  * Run with `npm run test:sftp`. Needs playwright (see check-renderer-ui.js);
  * without it this skips with exit 0. `--only <text>` runs the scenarios whose
@@ -9089,7 +9092,7 @@ async function scenarioInReach(browser, server) {
     };
     for (const [w, h] of [[440, 280], [704, 448], ...WINDOWS]) {
       await resize(page, w, h);
-      await fine(`Files at ${w}x${h}`, ['Activity log']);
+      await fine(`Files at ${w}x${h}`, ['Activity log', 'Resize the activity log']);
     }
     for (const [w, h] of [[440, 280], [560, 360], [704, 448], ...WINDOWS]) {
       await resize(page, w, h);
@@ -9111,7 +9114,7 @@ async function scenarioInReach(browser, server) {
         for (const [tab, buttons] of [['failed', ['Clear failed']], ['done', ['Clear finished']], ['queued', ['Pause all', 'Resume all']]]) {
           await page.click(`.sftp-queuetab[data-tab="${tab}"]`);
           await fine(`${mode === 'sftp' ? 'Files' : 'Split'} at ${w}x${h}, the ${tab} transfers`,
-            [...tabs, ...buttons, 'Resize the transfer panel', mode === 'sftp' ? 'Activity log' : 'Resize the terminal and the file browser']);
+            [...tabs, ...buttons, 'Resize the transfer panel', ...(mode === 'sftp' ? ['Activity log', 'Resize the activity log'] : ['Resize the terminal and the file browser'])]);
         }
       }
     }
@@ -14646,6 +14649,365 @@ async function scenarioLineAndLogRoom(browser, server) {
   });
 }
 
+// ─── the layout is remembered ───────────────────────────────────────────────
+
+/// The borders as they are drawn, in px: the width of the local side, the heights of
+/// the log, the transfers and the terminal. Null for one that is not there.
+const bordersOf = (page) => page.evaluate(() => {
+  const at = (s) => [...document.querySelectorAll(s)].find((n) => n.getClientRects().length)?.getBoundingClientRect();
+  return { local: at('.sftp-local')?.width ?? null, log: at('.sftp-log')?.height ?? null, transfers: at('#sftpQueuePanel')?.height ?? null, terminal: at('#terminalBody')?.height ?? null };
+});
+/// The same borders, to the pixel.
+const sameBorders = (a, b) => Object.keys(a).every((k) => (a[k] === null ? b[k] === null : Math.abs(a[k] - b[k]) <= 1));
+const bordersAre = async (page, name, want) => { const is = await bordersOf(page); yes(name, sameBorders(is, want), JSON.stringify([is, want])); };
+/// The title each list is sorted by, and which way.
+const ordersOf = (page) => page.evaluate(() => ['local', 'remote'].map((side) => {
+  const th = [...document.querySelectorAll(`.sftp-${side} th[aria-sort]`)].find((n) => n.getClientRects().length);
+  return th && [th.dataset.sort, th.getAttribute('aria-sort')];
+}));
+const BY_NAME = [['name', 'ascending'], ['name', 'ascending']];
+const LOG_HANDLE = '.sftp-loghandle:visible';
+const TRANSFER_HANDLE = '#sftpQueuePanel .sftp-queuehandle';
+const SIDES = '.sftp-splitter:visible';
+/// Drag a border by `dx`, `dy` px.
+const dragBorder = async (page, sel, dx, dy) => {
+  const box = await page.locator(sel).boundingBox();
+  const at = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+  await mouseDrag(page, at, { x: at.x + dx, y: at.y + dy });
+  await drawn(page);
+};
+/// The settings, once the layout that is on the screen is saved.
+const keptLayout = async (page) => {
+  await page.waitForFunction(() => window.__backend.settings.sftpLayout === JSON.stringify(sftpLayout), null, { polling: 25 });
+  return page.evaluate(() => ({ ...window.__backend.settings }));
+};
+const layoutWrites = async (app) => (await app.calls('settings_set')).filter((c) => c.args.key === 'sftpLayout').length;
+/// Longer than the page waits before it saves the layout.
+const LAYOUT_WAIT_MS = 700;
+
+/// The borders, what is switched off, and the order of the lists are there again.
+async function scenarioLayoutKept(browser, server) {
+  let settings, files, split;
+  await withSessions(browser, server, 'before the restart', async (app) => {
+    const { page } = app;
+    await resize(page, 1600, 1000);
+    await connect(page);
+    await emitJobs(page, LAYOUT_JOBS);
+    await afterScheduledTimers(page, LAYOUT_WAIT_MS);
+    check('a start saves nothing', await layoutWrites(app), 0);
+    const was = await bordersOf(page);
+    await dragBorder(page, SIDES, 200, 0);
+    await dragBorder(page, LOG_HANDLE, 0, 70);
+    await dragBorder(page, TRANSFER_HANDLE, 0, -90);
+    files = await bordersOf(page);
+    yes('(set-up) each border went with the mouse', Math.abs(files.local - was.local - 200) <= 1 && files.log === was.log + 68 && Math.abs(files.transfers - was.transfers - 90) <= 1, JSON.stringify([was, files]));
+    await page.click('.sftp-local th[data-sort="modified"]:visible');
+    await page.click('.sftp-local th[data-sort="modified"]:visible');
+    await page.click('.sftp-remote th[data-sort="size"]:visible');
+    await keptLayout(page);
+    const writes = await layoutWrites(app);
+    await dragBorder(page, SIDES, 30, 0);
+    files = await bordersOf(page);
+    await keptLayout(page);
+    check('a drag is saved once', (await layoutWrites(app)) - writes, 1);
+    await page.click(modeBtn('split'));
+    await page.click(tool('log'));
+    await dragBorder(page, LOG_HANDLE, 0, 34);
+    await dragBorder(page, '#surfaceSplitter', 0, 80);
+    split = await bordersOf(page);
+    check('(set-up) in Split the log has a height of its own', [split.log, files.log], [58, 126]);
+    settings = await keptLayout(page);
+    const text = settings.sftpLayout;
+    check('what is saved is small, and has no path and no server in it', [text.length < 1000, ['home', 'Documents', 'web-1', '10.0.0', 's1', '/'].filter((t) => text.includes(t))], [true, []]);
+  });
+
+  await withSessions(browser, server, 'after a restart', async (app) => {
+    const { page } = app;
+    await resize(page, 1600, 1000);
+    await connect(page);
+    await emitJobs(page, LAYOUT_JOBS);
+    await bordersAre(page, 'every border of Files is where it was', files);
+    check('each list is sorted as it was', await ordersOf(page), [['modified', 'descending'], ['size', 'ascending']]);
+    await page.click(modeBtn('split'));
+    await bordersAre(page, 'so is every border of Split, and its log is open', split);
+    await page.click(modeBtn('sftp'));
+    await afterScheduledTimers(page, LAYOUT_WAIT_MS);
+    check('it saves nothing by itself', await layoutWrites(app), 0);
+    for (const name of ['log', 'queue', 'local']) await page.click(tool(name));
+    settings = await keptLayout(page);
+  }, { settings });
+
+  await withSessions(browser, server, 'after a restart with parts switched off', async (app) => {
+    const { page } = app;
+    await resize(page, 1600, 1000);
+    await connect(page);
+    await emitJobs(page, LAYOUT_JOBS);
+    const on = async () => [await isOn(page, 'log'), await isOn(page, 'queue'), await isOn(page, 'local')];
+    const off = await bordersOf(page);
+    check('the log, the transfers and the local side are off', [await on(), off.log, off.local, off.transfers < 40], [[false, false, false], null, null, true]);
+    for (const name of ['log', 'queue', 'local']) await page.click(tool(name));
+    check('(set-up) on again', await on(), [true, true, true]);
+    await bordersAre(page, 'each with the size it had', files);
+  }, { settings });
+}
+
+/// A size of a large window in small ones: the lists stay of use, and it comes back.
+async function scenarioLayoutFits(browser, server) {
+  const rowsOf = async (page) => (await listsOf(page)).map((l) => l.whole);
+  let plain;
+  await withSessions(browser, server, 'the smallest window with no layout saved', async (app) => {
+    const { page } = app;
+    await resize(page, 440, 280);
+    await connect(page);
+    await emitJobs(page, LAYOUT_JOBS);
+    plain = await rowsOf(page);
+  });
+  await withSessions(browser, server, 'sizes of a large window', async (app) => {
+    const { page } = app;
+    await resize(page, 1600, 1000);
+    await connect(page);
+    await emitJobs(page, LAYOUT_JOBS);
+    await dragBorder(page, LOG_HANDLE, 0, 17 * 12);
+    await dragBorder(page, TRANSFER_HANDLE, 0, -260);
+    const large = await bordersOf(page);
+    check('(set-up) a log of 15 lines and transfers of more than 400 px', [large.log, large.transfers > 400], [17 * 15 + 7, true]);
+    await keptLayout(page);
+    const writes = await layoutWrites(app);
+    await resize(page, 880, 560);
+    yes('at 880x560 each list still has five whole rows or more', (await rowsOf(page)).every((n) => n >= 5), JSON.stringify([await rowsOf(page), await bordersOf(page)]));
+    await resize(page, 440, 280);
+    check('at 440x280 as many as with no layout saved', await rowsOf(page), plain);
+    await resize(page, 1600, 1000);
+    await bordersAre(page, 'in the large window each has its size again', large);
+
+    // There the log and the lists share what there is. What the user does with a border
+    // that cannot go further is no choice of another size.
+    await emitJobs(page, []);
+    await tellAll(page);
+    await resize(page, 1100, 560);
+    const low = await bordersOf(page);
+    yes('(set-up) a low window leaves the log fewer lines', low.log < large.log && low.log > 58, JSON.stringify(low));
+    await page.focus(LOG_HANDLE);
+    check('its border says that it can go no further down', await page.evaluate((s) => { const h = document.querySelector(s); return h.getAttribute('aria-valuenow') === h.getAttribute('aria-valuemax'); }, `#sftpPanel-${await page.evaluate(() => state.activeTabId)} .sftp-loghandle`), true);
+    for (const [what, act] of [['Down', () => press(page, 'ArrowDown')], ['a click', () => dragBorder(page, LOG_HANDLE, 0, 0)], ['a drag down', () => dragBorder(page, LOG_HANDLE, 0, 30)], ['a drag sideways', () => dragBorder(page, LOG_HANDLE, 40, 0)]]) {
+      await act();
+      await bordersAre(page, `${what} on it changes nothing there`, low);
+    }
+    await afterScheduledTimers(page, LAYOUT_WAIT_MS);
+    check('and nothing of it is saved', await layoutWrites(app), writes);
+    await press(page, 'ArrowUp');
+    yes('Up makes it lower from where it is', (await bordersOf(page)).log < low.log && (await bordersOf(page)).log > low.log - 34, JSON.stringify([low, await bordersOf(page)]));
+  });
+  await withSessions(browser, server, 'the terminal of a large window', async (app) => {
+    const { page } = app;
+    await resize(page, 1600, 1000);
+    await connect(page, WEB, 'split');
+    await dragBorder(page, '#surfaceSplitter', 0, -250);
+    const large = await bordersOf(page);
+    await resize(page, 880, 560);
+    const low = await bordersOf(page);
+    await page.focus('#surfaceSplitter');
+    await press(page, 'ArrowUp');
+    await bordersAre(page, '(set-up) the terminal gets no larger there', low);
+    await resize(page, 1600, 1000);
+    await bordersAre(page, 'and in the large window the terminal has its size again', large);
+  });
+}
+
+/// The setting is only text: whatever is in it, the screen is one that works. It is read
+/// anew when a backup is restored.
+async function scenarioLayoutDamaged(browser, server) {
+  await withSessions(browser, server, 'values that are no layout', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page);
+    await emitJobs(page, LAYOUT_JOBS);
+    const plain = await bordersOf(page);
+    check('a damaged setting gives the screen of a first start', [plain.log, await ordersOf(page)], [58, BY_NAME]);
+    const restore = async (sftpLayout) => {
+      await page.evaluate((v) => applyStoredSettings({ sftpLayout: typeof v === 'string' ? v : JSON.stringify(v) }), sftpLayout);
+      await drawn(page);
+      return bordersOf(page);
+    };
+    const moved = await restore({ size: { local: 30, log: 5, queue: 200, queueMost: 60 }, sort: { remote: { key: 'size', desc: true } } });
+    yes('a restored backup shows at once', Math.abs(moved.local / plain.local - 0.6) < 0.02 && moved.log === 92 && moved.transfers === 200, JSON.stringify([plain, moved]));
+    await restore({ closed: { log: true, queue: true } });
+    check('what is switched off too', [(await bordersOf(page)).log, await isOn(page, 'log'), await isOn(page, 'queue')], [null, false, false]);
+    for (const [what, value] of [['nothing', '{}'], ['null', 'null'], ['a list', '[]'], ['a text', '"x"'], ['a number', '7'], ['half an object', '{"size":'], ['an empty text', ''],
+      ['values of another kind', { size: { local: '30', terminal: null, queue: -5, queueMost: 0, log: '3', splitLog: [] }, closed: { log: 1, queue: 'yes' }, sort: { remote: 5, local: { key: 7, desc: 'yes' } } }],
+      ['absurd numbers', { size: { local: 1e9, terminal: -3, queue: 1e300, queueMost: 1e9, log: 1e6 } }],
+      ['names that this version does not know', { v: 9, size: { trees: 40 }, closed: { trees: true }, trees: {}, sort: { remote: { key: 'constructor', desc: true } } }]]) {
+      const now = await restore(value);
+      yes(`${what}: the screen of a first start`, sameBorders(now, plain), JSON.stringify([now, plain]));
+      await connect(page, DB);
+      check('and the order too', await ordersOf(page), BY_NAME);
+    }
+    const partly = await restore({ size: { local: 30, log: 'x', queue: -1 }, closed: 7, sort: { local: { key: 'size', desc: true }, remote: { key: 'gone', desc: true } } });
+    yes('of a partly damaged one the good part counts', Math.abs(partly.local / plain.local - 0.6) < 0.02 && partly.log === 58 && partly.transfers === plain.transfers, JSON.stringify([partly, plain]));
+    await connect(page);
+    check('in the order as well', await ordersOf(page), [['size', 'descending'], ['name', 'ascending']]);
+    const far = await restore({ size: { local: 99, queue: 9999, queueMost: 9999, log: 9999, terminal: 99 } });
+    yes('sizes that no window has leave both sides and the lists', far.local < plain.local * 1.62 && (await listsOf(page)).every((l) => l.whole >= 2), JSON.stringify([far, await listsOf(page)]));
+    await page.focus(TRANSFER_HANDLE);
+    await press(page, 'ArrowUp');
+    await bordersAre(page, 'the transfers are as high as they can be made: Up changes nothing', far);
+  }, { settings: { sftpLayout: '{"size":' } });
+}
+
+/// A layout that cannot be saved.
+async function scenarioLayoutRefused(browser, server) {
+  await withSessions(browser, server, 'a layout that is refused', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page);
+    await refuses(page, 'settings_set', 'the disk is full');
+    await dragBorder(page, SIDES, 100, 0);
+    const moved = await bordersOf(page);
+    await soon('it is said, with the reason', () => toasts(page), ['The layout was not saved: the disk is full']);
+    await bordersAre(page, 'and the screen stays as the user has it', moved);
+    await answers(page, 'settings_set');
+    await dragBorder(page, LOG_HANDLE, 0, 34);
+    const { sftpLayout } = await keptLayout(page);
+    check('the next change saves both', Object.keys(JSON.parse(sftpLayout).size).sort(), ['local', 'log']);
+  });
+}
+
+/// The border of the activity log.
+async function scenarioLogBorder(browser, server) {
+  await withSessions(browser, server, 'the border of the log', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page);
+    await logSay(page, 40, 'line ');
+    const log = async () => (await bordersOf(page)).log;
+    const told = () => page.evaluate(() => {
+      const h = [...document.querySelectorAll('.sftp-loghandle')].find((n) => n.getClientRects().length);
+      return h && [h.getAttribute('role'), h.getAttribute('aria-label'), h.title, h.getAttribute('aria-valuetext'), Number(h.getAttribute('aria-valuenow'))];
+    });
+    const says = (n) => ['separator', 'Resize the activity log', 'Drag to resize the activity log', n === 1 ? '1 line' : `${n} lines`, n];
+    await page.focus(LOG_HANDLE);
+    check('three lines at first, and it says so', [await log(), await told()], [58, says(3)]);
+    await press(page, 'ArrowDown', 'ArrowDown');
+    check('Down gives it a line each', [await log(), await told()], [92, says(5)]);
+    check('the newest line stays in view, above it whole ones', await logView(page), [true, [35, 36, 37, 38, 39].map((n) => 'line ' + n)]);
+    for (let i = 0; i < 6; i++) await press(page, 'ArrowUp');
+    check('Up takes one, down to one line', [await log(), await told(), await logView(page)], [24, says(1), [true, ['line 39']]]);
+    const heights = new Set();
+    const box = await page.locator(LOG_HANDLE).boundingBox();
+    await page.mouse.move(box.x + 300, box.y + 3);
+    await page.mouse.down();
+    for (let dy = 0; dy <= 60; dy += 3) { await page.mouse.move(box.x + 300, box.y + 3 + dy); heights.add(await log()); }
+    await page.mouse.up();
+    check('the mouse moves it from line to line, so that none is cut', [...heights], [24, 41, 58, 75, 92]);
+    const lists = await page.evaluate(() => ['.sftp-log', '.sftp-panes'].map((s) => [...document.querySelectorAll(s)].find((n) => n.getClientRects().length).getBoundingClientRect()).map((r, i) => (i ? r.top : r.bottom)));
+    check('it takes no room of the lists', lists[0], lists[1]);
+    await page.click(tool('log'));
+    check('a closed log has no border', [await log(), await told()], [null, undefined]);
+    await page.click(modeBtn('split'));
+    await page.click(tool('log'));
+    check('in Split it begins with one line', await log(), 24);
+    await page.focus(LOG_HANDLE);
+    await press(page, 'ArrowDown');
+    check('and has a height of its own', [await log(), await told()], [41, says(2)]);
+    await page.click(modeBtn('sftp'));
+    await page.click(tool('log'));
+    check('in Files it is as it was', await log(), 92);
+
+    // A failure has its reason at the end: it wraps where the log has three lines or more.
+    const reason = 'Could not upload ' + 'folder/'.repeat(40) + 'x - disk full ';
+    await logSay(page, 1, reason, 'error');
+    /// Whether the last line, that failure, is cut to one line.
+    const isCut = () => page.evaluate(() => document.getElementById('sftpLog-' + state.activeTabId).lastChild.getBoundingClientRect().height < 20);
+    const seen = [];
+    for (const [mode, keys] of [['sftp', ['ArrowUp', 'ArrowUp']], ['split', ['ArrowDown', 'ArrowDown']]]) {
+      await page.click(modeBtn(mode));
+      await drawn(page);
+      seen.push([mode, await log(), await isCut(), (await logView(page))[0]]);
+      await page.focus(LOG_HANDLE);
+      for (const key of [...keys, keys[0]]) {
+        await press(page, key);
+        await drawn(page);
+        seen.push([mode, await log(), await isCut(), (await logView(page))[0]]);
+      }
+    }
+    check('a failure is cut in a log of one or two lines and whole in a higher one, in Files and in Split; the end stays in view', seen, [
+      ['sftp', 92, false, true], ['sftp', 75, false, true], ['sftp', 58, false, true], ['sftp', 41, true, true],
+      ['split', 41, true, true], ['split', 58, false, true], ['split', 75, false, true], ['split', 92, false, true]]);
+    await page.click(modeBtn('sftp'));
+    await page.focus(LOG_HANDLE);
+    await press(page, 'ArrowUp');
+    await drawn(page);
+    check('of one that is cut the beginning is in view', [await log(), await logView(page)], [24, [true, [reason + '0']]]);
+  });
+}
+
+/// A press on a border: what is open over the files closes, and the border goes with the
+/// mouse only as long as it is on the screen.
+async function scenarioBorderPress(browser, server) {
+  await withSessions(browser, server, 'a press on a border', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page);
+    await emitJobs(page, LAYOUT_JOBS);
+    /// The middle of a border; for the one between the sides a place that no menu covers.
+    const at = async (sel) => { const b = await page.locator(sel).boundingBox(); return { x: b.x + b.width / 2, y: b.y + (sel === SIDES ? b.height - 20 : b.height / 2) }; };
+    for (const [name, sel, dx, dy] of [['the two sides', SIDES, 20, 0], ['the log', LOG_HANDLE, 0, 40], ['the transfers', TRANSFER_HANDLE, 0, -40]]) {
+      const { x, y } = await at(sel);
+      await page.mouse.move(x, y);
+      await page.click('.sftp-remote .sftp-pathmenu:visible');
+      const menu = () => page.evaluate(() => !!document.getElementById('keyConnectMenu'));
+      const open = [await menu()];
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      open.push(await menu());
+      await page.mouse.up();
+      await page.evaluate(() => setServerDrawer(true));
+      open.push(await page.evaluate(() => serverDrawerOpen()));
+      await page.mouse.down();
+      open.push(await page.evaluate(() => serverDrawerOpen()));
+      await page.mouse.up();
+      check(`${name}: a press on the border closes a menu, and the list of servers`, open, [true, false, true, false]);
+
+      await page.focus(listOf('remote'));
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + dx, y + dy);
+      const moved = await bordersOf(page);
+      check('it takes the focus from no list, and selects no text', [await focusOf(page), await page.evaluate(() => String(getSelection()))], ['remote list', '']);
+      await press(page, 'Control+Shift+Digit1');
+      check('(set-up) Shell is there, and the button is still down', await page.evaluate(() => state.sessions.get(state.activeTabId).mode), 'ssh');
+      for (const n of [2, 3]) await page.mouse.move(x + dx * n, y + dy * n);
+      await page.mouse.up();
+      await press(page, 'Control+Shift+Digit2');
+      await drawn(page);
+      await bordersAre(page, 'when Shell comes in the middle of a drag, the border is where it was then', moved);
+    }
+  });
+}
+
+/// The borders are one layout for every tab; the order of the lists is the tab's.
+async function scenarioLayoutTabs(browser, server) {
+  await withSessions(browser, server, 'the layout of two tabs', async (app) => {
+    const { page } = app;
+    await resize(page, 1600, 1000);
+    const web = await connect(page);
+    const db = await connect(page, DB);
+    await dragBorder(page, SIDES, -150, 0);
+    await dragBorder(page, LOG_HANDLE, 0, 51);
+    await page.click('.sftp-remote th[data-sort="modified"]:visible');
+    const at = await bordersOf(page);
+    await page.click(chip(web) + ' .term-tab-name');
+    await bordersAre(page, 'the other tab has the same borders at once', at);
+    check('its lists keep their order', await ordersOf(page), BY_NAME);
+    await page.focus(SIDES);
+    yes('and its splitter says where it is', Math.abs(Number(await page.getAttribute(SIDES, 'aria-valuenow')) - at.local / (await page.evaluate(() => [...document.querySelectorAll('.sftp-panes')].find((n) => n.getClientRects().length).getBoundingClientRect().width)) * 100) <= 1);
+    await connect(page);
+    check('a new tab begins with the order chosen last', await ordersOf(page), [['name', 'ascending'], ['modified', 'ascending']]);
+    await page.click(chip(db) + ' .term-tab-name');
+    check('(set-up) so has the tab it was chosen in', await ordersOf(page), [['name', 'ascending'], ['modified', 'ascending']]);
+  });
+}
+
 // ─── runner ─────────────────────────────────────────────────────────────────
 
 const SCENARIOS = [
@@ -14802,6 +15164,13 @@ const SCENARIOS = [
   ['connection: out of sight, and a lock', scenarioOutOfSight],
   ['connection: what the log says of it', scenarioLineInLog],
   ['connection: the line and the log, in every window', scenarioLineAndLogRoom],
+  ['layout: the same after a restart', scenarioLayoutKept],
+  ['layout: a size of a large window', withScrollBars(scenarioLayoutFits)],
+  ['layout: damaged values, and a restored backup', scenarioLayoutDamaged],
+  ['layout: a refused save', scenarioLayoutRefused],
+  ['layout: the border of the log', scenarioLogBorder],
+  ['layout: a press on a border', scenarioBorderPress],
+  ['layout: several tabs', scenarioLayoutTabs],
 ];
 
 (async () => {

@@ -310,6 +310,7 @@ function sftpTypedChar(ev) {
 ///                    className, of the header and of each cell }]; "name"
 ///                    comes first and needs no compare
 ///   o.sort           { key, desc }, shared with the pane: the order
+///   o.onSort()       the user chose another one
 ///   o.withFolders(e) whether an entry sorts with the folders
 ///   o.selected       a Set, shared with the pane: the names selected
 ///   o.hasUp()        whether the folder has a parent, and so a ".." row
@@ -751,6 +752,7 @@ function sftpListCreate(o) {
     sel.anchor = rows.indexOf(from);
     draw();
     reveal(sel.current);
+    o.onSort();
   }
 
   // ── what the pane calls ──

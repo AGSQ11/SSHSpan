@@ -188,9 +188,9 @@ separate settings file. The project manifests support Windows and Linux only.
 - The master password is not stored; only an Argon2id verifier is persisted.
 - Public keys, fingerprints, key names/comments, categories, server names/hosts/usernames,
   known-host pins, host keys proposed by PMXSpan, where a server lives in PMXSpan (its origin), the
-  PMXSpan program path you set or approved, settings, the local and the remote folder last used on
-  each saved server (kept without being asked for, and deleted with the server), SFTP bookmarks,
-  transfer queue metadata and local/remote paths,
+  PMXSpan program path you set or approved, settings (the layout of the file browser among them),
+  the local and the remote folder last used on each saved server (kept without being asked for, and
+  deleted with the server), SFTP bookmarks, transfer queue metadata and local/remote paths,
   Bitwarden non-secret configuration (including the allowed sync destination: the server URL and
   account email you allowed), the AI provider, base URL and model, MCP server URLs/tool
   definitions with their header and variable names, and audit rows are readable to anyone who can

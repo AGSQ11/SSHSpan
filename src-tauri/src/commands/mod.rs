@@ -1971,6 +1971,7 @@ mod tests {
     fn settings_allowlist_covers_every_renderer_written_key() {
         let renderer = [
             "sftpShowOwnerCols",
+            "sftpLayout",
             "sftpParallel",
             "sftpShowHidden",
             "sftpDualPane",
@@ -2958,6 +2959,13 @@ mod tests {
         ("terminalAppCursorKeys", &["default", "disabled"]),
         ("terminalAppKeypad", &["default", "disabled"]),
         ("sftpShowOwnerCols", &["1", "0"]),
+        (
+            "sftpLayout",
+            &[
+                "{}",
+                r#"{"size":{"local":41.5,"queue":220,"queueMost":31,"log":6},"closed":{"splitLog":false},"sort":{"local":{"key":"modified","desc":true}}}"#,
+            ],
+        ),
         ("sftpPreserveTs", &["1", "0"]),
         ("sftpDualPane", &["1", "0"]),
         // next || '' - empty turns the comparison off
@@ -2998,6 +3006,10 @@ mod tests {
         ("terminalAppCursorKeys", &["", "enabled"]),
         ("terminalAppKeypad", &["", "enabled"]),
         ("sftpShowOwnerCols", &["", "true"]),
+        (
+            "sftpLayout",
+            &["", "[]", "null", "\"{}\"", "{", "{} {}", "{\"size\":}"],
+        ),
         ("sftpPreserveTs", &["", "false"]),
         ("sftpDualPane", &["", "yes"]),
         ("sftpCmpMode", &["off", "SIZE", "hash"]),
@@ -3048,6 +3060,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The layout of Files is bounded, in bytes.
+    #[test]
+    fn settings_set_bounds_the_layout() {
+        let db = test_db();
+        let vault = unlocked_vault();
+        let of = |len: usize| format!("{{\"a\":\"{}\"}}", "x".repeat(len - 8));
+        assert_eq!(of(4096).len(), 4096);
+        settings_set_in(&db, &vault, "sftpLayout", &of(4096)).unwrap();
+        for long in [
+            of(4097),
+            of(5 * 1024),
+            format!("{{\"a\":\"{}\"}}", "\u{e9}".repeat(2045)),
+        ] {
+            let refused = settings_set_in(&db, &vault, "sftpLayout", &long).unwrap_err();
+            assert_eq!(
+                refused.0,
+                "Invalid value for sftpLayout: expected a JSON object of at most 4096 bytes."
+            );
+        }
+        assert_eq!(db.get_config("setting.sftpLayout").unwrap(), Some(of(4096)));
     }
 
     /// A fresh install has nothing stored; the UI must still be told the
@@ -7478,6 +7512,8 @@ const SETTINGS_KEYS: &[&str] = &[
     "sftpShowHidden",
     "sftpDualPane",
     "sftpShowOwnerCols",
+    // The borders, the parts that are switched off and the sort orders of Files and Split.
+    "sftpLayout",
     // FileZilla-parity transfer behavior (renderer mirror only works
     // in-session unless these load at startup).
     "sftpConflictUpload",
@@ -7522,6 +7558,9 @@ const SFTP_MAX_BPS_LIMIT: u64 = 1_000_000 * 1_048_576;
 /// Longest directory accepted for a key of [`SFTP_DIR_PREFIXES`].
 const MAX_DIR_SETTING_BYTES: usize = 32 * 1024;
 
+/// Longest `sftpLayout`: the page writes some hundred bytes.
+const MAX_LAYOUT_SETTING_BYTES: usize = 4096;
+
 /// The values `settings_set` accepts for one key.
 enum SettingDomain {
     /// Digits only (no sign, no spaces), inside `min..=max`.
@@ -7530,6 +7569,9 @@ enum SettingDomain {
     OneOf(&'static [&'static str]),
     /// A directory, local or remote: non-empty, no NUL, bounded length.
     Dir,
+    /// A JSON object of bounded length. What is in it is checked by the page, which
+    /// takes a value that it does not know as not set.
+    Json,
 }
 
 /// Each key's domain, taken from what the renderer writes for it - so nothing
@@ -7537,7 +7579,7 @@ enum SettingDomain {
 /// "true"/"false", others "1"/"0", and their readers compare against exactly
 /// that spelling, so each key accepts only its own.
 fn setting_domain(key: &str) -> Option<SettingDomain> {
-    use SettingDomain::{Dir, OneOf, Whole};
+    use SettingDomain::{Dir, Json, OneOf, Whole};
     const TRUE_FALSE: &[&str] = &["true", "false"];
     const ONE_ZERO: &[&str] = &["1", "0"];
     Some(match key {
@@ -7579,6 +7621,7 @@ fn setting_domain(key: &str) -> Option<SettingDomain> {
         "terminalBackspace" => OneOf(&["default", "backspace"]),
         "terminalHomeEnd" => OneOf(&["default", "rxvt"]),
         "terminalAppCursorKeys" | "terminalAppKeypad" => OneOf(&["default", "disabled"]),
+        "sftpLayout" => Json,
         k if sftp_dir_server(k).is_some() => Dir,
         _ => return None,
     })
@@ -7599,6 +7642,10 @@ fn validate_setting_value(key: &str, value: &str) -> CmdResult<()> {
         Some(SettingDomain::Dir) => {
             !value.is_empty() && value.len() <= MAX_DIR_SETTING_BYTES && !value.contains('\0')
         }
+        Some(SettingDomain::Json) => {
+            value.len() <= MAX_LAYOUT_SETTING_BYTES
+                && serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(value).is_ok()
+        }
         None => false,
     };
     if valid {
@@ -7613,6 +7660,9 @@ fn validate_setting_value(key: &str, value: &str) -> CmdResult<()> {
             format!("one of {}", shown.join(", "))
         }
         Some(SettingDomain::Dir) => "a directory path".to_string(),
+        Some(SettingDomain::Json) => {
+            format!("a JSON object of at most {MAX_LAYOUT_SETTING_BYTES} bytes")
+        }
         None => "a known setting".to_string(),
     };
     Err(format!("Invalid value for {key}: expected {expected}.").into())
