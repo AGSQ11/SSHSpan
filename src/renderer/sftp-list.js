@@ -24,9 +24,9 @@
 
 const SFTP_VIRTUALIZE_THRESHOLD = 300;
 const SFTP_ROW_BUFFER = 8;
-const SFTP_DEFAULT_ROW_H = 31;
-/// How far the row height may be off, in px, before it is corrected. WebKitGTK's
-/// rows are 33: two off the default, which adds up over a long folder.
+const SFTP_DEFAULT_ROW_H = 23;
+/// How far the row height may be off, in px, before it is corrected: a pixel
+/// adds up over a long folder.
 const SFTP_ROW_H_SLACK = 0.5;
 
 /// Where a list is scrolled to, and a way back there once its rows have been
@@ -44,9 +44,8 @@ function sftpHoldScroll(wrap) {
 }
 
 /// Render `entries` into `tbody`. `buildRowFn(entry, index)` builds one <tr>;
-/// `colCount` sizes the spacer rows' single spanning <td>; `onDrawn`, when
-/// given, runs each time rows were drawn - on a scroll too.
-function sftpRenderRows(tbody, entries, buildRowFn, colCount, onDrawn) {
+/// `onDrawn`, when given, runs each time rows were drawn - on a scroll too.
+function sftpRenderRows(tbody, entries, buildRowFn, onDrawn) {
   const wrap = tbody.closest('.sftp-tablewrap');
   if (entries.length <= SFTP_VIRTUALIZE_THRESHOLD) {
     sftpTeardownWindow(tbody);
@@ -71,7 +70,6 @@ function sftpRenderRows(tbody, entries, buildRowFn, colCount, onDrawn) {
   }
   win.entries = entries;
   win.buildRowFn = buildRowFn;
-  win.colCount = colCount;
   win.onDrawn = onDrawn;
   win.lastRange = null; // force a full rebuild of the visible slice
   sftpReflowWindow(tbody);
@@ -86,13 +84,13 @@ function sftpTeardownWindow(tbody) {
   tbody._sftpWin = null;
 }
 
-function sftpMakeSpacerRow(heightPx, colCount) {
+/// One cell and no colspan: the table's layout is fixed, and a cell that spans
+/// columns that are not shown brings them back, empty.
+function sftpMakeSpacerRow(heightPx) {
   const tr = document.createElement('tr');
   tr.className = 'sftp-winspacer';
   tr.style.height = heightPx + 'px';
-  const td = document.createElement('td');
-  td.colSpan = colCount || 1;
-  tr.appendChild(td);
+  tr.appendChild(document.createElement('td'));
   return tr;
 }
 
@@ -115,7 +113,7 @@ function sftpReflowWindow(tbody, measured) {
   tbody.innerHTML = '';
   const topH = start * win.rowH;
   const bottomH = (total - end) * win.rowH;
-  if (topH > 0) tbody.appendChild(sftpMakeSpacerRow(topH, win.colCount));
+  if (topH > 0) tbody.appendChild(sftpMakeSpacerRow(topH));
   const frag = document.createDocumentFragment();
   for (let i = start; i < end; i++) frag.appendChild(win.buildRowFn(entries[i], i));
   tbody.appendChild(frag);
@@ -134,7 +132,7 @@ function sftpReflowWindow(tbody, measured) {
       return;
     }
   }
-  if (bottomH > 0) tbody.appendChild(sftpMakeSpacerRow(bottomH, win.colCount));
+  if (bottomH > 0) tbody.appendChild(sftpMakeSpacerRow(bottomH));
   restoreScroll();
   if (win.onDrawn) win.onDrawn();
 }
@@ -142,12 +140,11 @@ function sftpReflowWindow(tbody, measured) {
 /// The one row of a list with nothing to show: why it is blank. It is no
 /// .sftp-entry, so it is not selected, counted, dragged or a stop for the
 /// keyboard, and a right click or a drop on it is one on the empty area.
-function sftpAddEmptyRow(tbody, text, colCount) {
+function sftpAddEmptyRow(tbody, text) {
   const tr = document.createElement('tr');
   tr.className = 'sftp-emptyrow';
   const td = document.createElement('td');
-  td.colSpan = colCount;
-  // Centred in the pane, not in a table that may be wider (styles.css).
+  // Centred in the pane, across the columns (styles.css).
   const span = document.createElement('span');
   span.textContent = text;
   td.appendChild(span);
@@ -224,7 +221,8 @@ function sftpTypedChar(ev) {
 ///
 ///   o.label          what assistive tools call it
 ///   o.columns        [{ key, label, cell(entry) -> <td>, compare(a, b),
-///                    className }]; "name" comes first and needs no compare
+///                    className, of the header and of each cell }]; "name"
+///                    comes first and needs no compare
 ///   o.sort           { key, desc }, shared with the pane: the order
 ///   o.withFolders(e) whether an entry sorts with the folders
 ///   o.selected       a Set, shared with the pane: the names selected
@@ -239,7 +237,7 @@ function sftpTypedChar(ev) {
 ///   o.onMenu(x, y, entry)   the menu, of an entry or (null) of the folder
 ///   o.onRename(entry), o.onDelete(entries)   F2, Delete
 ///   o.onChange()            the selection changed
-///   o.onFilter()            the filter bar changed what is shown
+///   o.onFilter()            the filter bar opened, closed or changed what is shown
 ///   o.covered()             whether a dialog is open: keys are not the list's
 ///
 /// The box that scrolls is the list's one Tab stop and holds the focus itself;
@@ -313,11 +311,16 @@ function sftpListCreate(o) {
       tr.setAttribute('aria-label', 'Parent folder');
       const name = document.createElement('span');
       name.className = 'sftp-namewrap';
-      name.append(sftpEntryIcon(true, false), '..');
-      const td = document.createElement('td');
-      td.colSpan = o.columns.length;
-      td.appendChild(name);
-      tr.appendChild(td);
+      const dots = document.createElement('span');
+      dots.className = 'sftp-name';
+      dots.textContent = '..';
+      name.append(sftpEntryIcon(true, false), dots);
+      for (const c of o.columns) {
+        const td = document.createElement('td');
+        if (c.className) td.className = c.className;
+        tr.appendChild(td);
+      }
+      tr.firstChild.appendChild(name);
     } else {
       tr.className = 'sftp-entry ' + (row.isDir ? 'sftp-dir' : 'sftp-file');
       const extra = o.rowClass(row);
@@ -398,10 +401,10 @@ function sftpListCreate(o) {
 
   function draw() {
     wrap.setAttribute('aria-rowcount', String(rows.length + 1));
-    sftpRenderRows(tbody, rows, buildRow, o.columns.length, paint);
+    sftpRenderRows(tbody, rows, buildRow, paint);
     if (!entries.length) {
       const none = `${invert.checked ? 'Every' : 'No'} name contains "${box.value}".`;
-      sftpAddEmptyRow(tbody, all.length ? none : o.emptyText(), o.columns.length);
+      sftpAddEmptyRow(tbody, all.length ? none : o.emptyText());
     }
     o.onChange();
   }
@@ -675,6 +678,7 @@ function sftpListCreate(o) {
     bar.hidden = false;
     box.focus();
     box.select();
+    o.onFilter();
   }
   box.addEventListener('input', () => refilter(true));
   invert.addEventListener('change', () => refilter(true));
@@ -771,5 +775,5 @@ function sftpListCreate(o) {
   paintHead();
   /// The entries that are shown.
   const shown = () => entries;
-  return { wrap, bar, tbody, open, update, shown, openBar, selectAll };
+  return { wrap, bar, tbody, open, update, shown, picked, openBar, closeBar, selectAll };
 }

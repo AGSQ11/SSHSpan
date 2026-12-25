@@ -67,19 +67,21 @@ can use normal development tooling.
 | Module | Purpose | Important dependencies |
 | --- | --- | --- |
 | `src/renderer/app.js` | boot, routing, vault gate and auto-lock, keys, categories, deploy sheet, servers and connect, Quick connect, the PMXSpan link dialogs and actions, settings (Integrations included), Bitwarden, backups, audit view, dialogs, menus, palette, updater | every renderer module; Tauri core/event APIs |
-| `src/renderer/sftp.js` | remote/local browser with its splitters and pointer drag and drop, names as shown, queue UI, overwrite and edit-conflict prompts, chmod, search, bookmarks | `app.js` (menus, dialogs, `beginPointerDrag`), SFTP commands/events |
+| `src/renderer/sftp.js` | remote/local browser with its toolbar, path boxes, status lines, splitters and pointer drag and drop, names as shown, queue UI, overwrite and edit-conflict prompts, chmod, search, bookmarks | `app.js` (menus, dialogs, `beginPointerDrag`), SFTP commands/events |
 | `src/renderer/sftp-list.js` | the rows of a file list: sorting, the filter bar, the selection, the current row, typing to a name, keys and clicks, the ".." row, and the windowed drawing of long lists. It calls no backend and knows no tab. Both panes use it; what opening, renaming or deleting an entry means, the columns and the Hidden switch are in `sftp.js` | loaded just before `sftp.js`, whose name cell and icons it uses |
 | `src/renderer/terminal.js` | xterm lifecycle, terminal input/output, links, paste, fit and tab records | vendored xterm/addons, terminal commands |
 | `src/renderer/assistant.js` | per-tab conversation, provider loop, built-in tools, approval cards | terminal state, assistant commands, `mcp.js` |
 | `src/renderer/mcp.js` | MCP server/settings/tool registry UI | MCP commands, assistant tool merge |
-| `src/renderer/icons.js` | local SVG icon table | `app.js` injection helpers |
+| `src/renderer/icons.js` | local SVG icon table: Lucide icons and a few of our own | `app.js` injection helpers |
 | `src/renderer/index.html` | three top-level views and all dialogs | all scripts |
 | `src/renderer/styles.css` | complete renderer stylesheet | CSS custom properties |
 | `src/renderer/vendor/` | pinned xterm 5.5.0, fit 0.10.0, web-links 0.11.0 | `VENDOR.md`, `check-vendor.js` |
 
 The top-level views are **Keys**, **Servers**, and **Settings**. Deploy is a Keys action (a sheet
 over the key list); Shell, Files, and Split are surfaces within a live server tab; the audit log is
-a Settings section.
+a Settings section. Files and Split use the frame class `files-mode` on `#app`, set by
+`applyFilesFrame()` in `app.js` alone: the sidebar becomes a rail of icons, the top bar goes, and the
+servers open as a drawer.
 
 The renderer uses classic scripts in one global scope. `scripts/check-renderer-globals.js` checks
 all of them for undefined project calls and duplicate globals. Dynamic text goes through
@@ -711,7 +713,7 @@ opened local file or what STAT says on the server that is read from; "Send to" a
 copies anything. `judge` answers replace, leave alone, or cannot tell, which holds the job back. A
 file that is left alone ends the job as done, with a note that starts with "Skipped - ". If the job
 has opened a partial file before (its `resume` is set), that file is removed; otherwise one that is
-there belongs to another transfer and stays. "Keep times" on an upload sets the time that was
+there belongs to another transfer and stays. "Keep file times" on an upload sets the time that was
 judged, so a file saved during its upload is still newer than the copy.
 
 `remote_target` and `local_target` check the destination before the first byte moves;
@@ -1027,7 +1029,7 @@ because a mechanical split in the same change as the fixes would have made the f
 | `src-tauri/src/bitwarden/sync.rs` | 5,277 | the test module (under half the file) to `bitwarden/sync/tests.rs`; then the pure planning (`plan_key_row_marked`, `plan_server_row_marked`) to `bitwarden/sync/plan.rs`, the pending lists and the approval (`approval_token`, `clean_item_text`) to `bitwarden/sync/approval.rs`, and the server helpers (`SyncIndex`, `server_changes`, `push_local_server`, `pull_remote_server`) to `bitwarden/sync/servers.rs` |
 | `src-tauri/src/sftp/queue.rs` | 3,853 | no seam proposed yet |
 | `src/renderer/app.js` | 8,448 | along its own section banners: category tree and the pointer drag helper that `sftp.js` shares (`beginPointerDrag`), vault gate and auto-lock, keys view and new-key modal, deploy sheet, Bitwarden sync settings, settings and backup, palette, audit view, servers (connect, server modal, host picker) and the update check |
-| `src/renderer/sftp.js` | 5,439 | along its section banners: per-tab state and mode switching, the Split splitter, panel construction, names as shown, listing cache, the file lists (cells, columns, what their rows do) and context menu, chmod, search and bookmarks, local pane, downloads and uploads, overwrite conflicts, edit conflicts, queue panel, drag and drop (OS drops and pointer drags), compare and synchronized browsing |
+| `src/renderer/sftp.js` | 5,439 | along its section banners: per-tab state and mode switching, the Split splitter, toolbar and panel construction, names as shown, path boxes, status lines, listing cache, the file lists (cells, columns, what their rows do) and context menu, chmod, search and bookmarks, local pane, downloads and uploads, overwrite conflicts, edit conflicts, queue panel, drag and drop (OS drops and pointer drags), compare and synchronized browsing |
 | `src/renderer/styles.css` | 3,102 | no seam proposed yet |
 
 Also past 800 lines (counts at `6c19b1b`): in `src-tauri/src`, `assistant/mod.rs` (3,267),

@@ -454,6 +454,53 @@ async function mouseDrag(page, from, to, o = {}) {
   return seen;
 }
 
+/// The centre of `sel`, in page coordinates.
+const centreOf = (page, sel) => page.evaluate((s) => {
+  const r = document.querySelector(s).getBoundingClientRect();
+  return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+}, sel);
+
+/// What the page hit-tests at `pt`: whether it is `sel` (or inside it), and
+/// what it is, for the failure note.
+const hitAt = (page, sel, pt) => page.evaluate(({ s, x, y }) => {
+  const want = document.querySelector(s);
+  const hit = document.elementFromPoint(x, y);
+  const name = !hit ? 'nothing' : hit.tagName.toLowerCase() + (hit.id ? '#' + hit.id : '')
+    + (String(hit.className || '').trim() ? '.' + String(hit.className).trim().split(/\s+/).join('.') : '');
+  return { ok: !!hit && (hit === want || want.contains(hit)), name: `${name} at ${Math.round(x)},${Math.round(y)}` };
+}, { s: sel, x: pt.x, y: pt.y });
+
+/// The name and description the browser computes for one element (its
+/// accessibility tree node, through the DevTools protocol).
+async function axOf(page, sel) {
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    const { root } = await cdp.send('DOM.getDocument', { depth: 0 });
+    const { nodeId } = await cdp.send('DOM.querySelector', { nodeId: root.nodeId, selector: sel });
+    if (!nodeId) return null;
+    const { nodes } = await cdp.send('Accessibility.getPartialAXTree', { nodeId, fetchRelatives: false });
+    const n = nodes && nodes[0];
+    return n ? { name: (n.name && n.name.value) || '', description: (n.description && n.description.value) || '' } : null;
+  } finally {
+    await cdp.detach().catch(() => {});
+  }
+}
+
+/// WCAG 2.x contrast ratio of two CSS colours ("#rrggbb" or "rgb(r, g, b)").
+function contrast(a, b) {
+  const rgb = (c) => {
+    c = String(c).trim();
+    if (c.startsWith('#')) return [1, 3, 5].map((i) => parseInt(c.slice(i, i + 2), 16));
+    return c.match(/[\d.]+/g).slice(0, 3).map(Number);
+  };
+  const lum = (v) => {
+    const [r, g, bl] = v.map((x) => { x /= 255; return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4); });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * bl;
+  };
+  const [hi, lo] = [lum(rgb(a)), lum(rgb(b))].sort((x, y) => y - x);
+  return Math.round(((hi + 0.05) / (lo + 0.05)) * 100) / 100;
+}
+
 const bytesOf = (c) => String.fromCharCode(...(c.args.bytes || []));
 const sends = async (app) => (await app.calls('terminal_send')).map(bytesOf);
 
@@ -480,5 +527,5 @@ module.exports = {
   openPage,
   stubInit, PASSWORD, T0, KEY, SERVER, CATEGORY, pauseClockAhead,
   openApp, withApp, settled, waitVisible, focusIs, answerConfirm, openLiveTab, afterScheduledTimers, bytesOf, sends,
-  toasts, hold, letGo, emulateWindowsDragDrop, mouseDrag,
+  toasts, hold, letGo, emulateWindowsDragDrop, mouseDrag, centreOf, hitAt, axOf, contrast,
 };

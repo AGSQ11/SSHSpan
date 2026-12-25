@@ -152,7 +152,9 @@ Static checks (no browser):
   corrected, and on an error turned into text by hand in the shapes it knows (`e.message ||
   String(e)` and its forms, `e && e.message ? e.message : ...`, a sentence built with a bare
   `e.message`): `errText` in `app.js` is the shared way, and the check cannot prove that no other
-  shape exists. Run it as `node scripts/check-renderer-hygiene.js` or `npm run check:hygiene`.
+  shape exists. In `styles.css` it fails on two forms that WebKit gets wrong and Chromium does not:
+  a length in px in the condition of an `@container` rule, and `user-select` without its `-webkit-`
+  twin. Run it as `node scripts/check-renderer-hygiene.js` or `npm run check:hygiene`.
 
 Suites. Each prints one `ok` or `FAIL` line per check and exits non-zero on any failure. They
 share `scripts/lib/renderer-harness.js`, which serves the renderer over HTTP.

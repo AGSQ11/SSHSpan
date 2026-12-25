@@ -133,9 +133,9 @@ minisign signature before they run and a missing or invalid signature refuses th
   listings, and a round of renderer/UI fixes.
 - **v1.7.2** - Signed auto-updates (minisign-verified installers, fail-closed), consent-based
   host-key trust with strict refusals, private-key export straight to a file (never through
-  the UI process), brute-force backoff, hardened staging and paths, plus the SFTP
-  FileZilla-parity set: resumable transfers, conflict dialogs, directory comparison with
-  synchronized browsing, drag & drop, and timestamp preservation.
+  the UI process), brute-force backoff, hardened staging and paths, and for SFTP: resumable
+  transfers, conflict dialogs, directory comparison with synchronized browsing, drag & drop, and
+  timestamp preservation.
 - **v1.7.1** - Security patch: real PBES2 PKCS#8 export, SSRF and data-loss fixes, a verified
   auto-update path, and an XSS fix.
 - **v1.7.0** - PuTTY-style terminal utilities: right-click terminal/tab context menu, copy
@@ -147,9 +147,9 @@ minisign signature before they run and a missing or invalid signature refuses th
   counts. Scope is enforced everywhere (assignments, parents, backup/restore) and syncs to
   Bitwarden under a separate `Hosts-` namespace. Plus a compact, keyboard-accessible
   category picker.
-- **v1.5.0** - SFTP reaches FileZilla parity: background transfer queue, dual-pane browsing,
-  chmod dialog, recursive search, per-server bookmarks, multi-select, sorting, remote disk
-  usage, and SFTP keep-alive.
+- **v1.5.0** - SFTP gets a background transfer queue, dual-pane browsing, a chmod dialog,
+  recursive search, per-server bookmarks, multi-select, sorting, remote disk usage, and SFTP
+  keep-alive.
 - Full history in the [changelog](CHANGELOG.md).
 
 ## Known limitations
@@ -206,9 +206,9 @@ which lists every accepted risk; the status of every audit finding is in the
   retry can say that the file already exists although it is complete. Links to folders on the server
   are followed, so files can be replaced or added where such a link leads.
 - **"If newer" trusts the clocks of both computers**, so a wrong clock can make it keep an old file
-  or replace a new one. Without "Keep times", and always after "Send to", a copy has the time of its
-  transfer and counts as newer than its source. So a file that you save again while it is being sent
-  can be left out by the "If" choices; send it again with Overwrite.
+  or replace a new one. Without "Keep file times" (in More), and always after "Send to", a copy has
+  the time of its transfer and counts as newer than its source. So a file that you save again while
+  it is being sent can be left out by the "If" choices; send it again with Overwrite.
 - **A file that changes while its transfer is paused.** Before a transfer goes on, the last 64 KiB
   of its partial file are compared with the source, and it starts over when they differ. A change
   only before that block goes unnoticed: the finished copy then mixes both versions, and the "If"
@@ -280,9 +280,9 @@ which lists every accepted risk; the status of every audit finding is in the
 
 ## Screenshots
 
-A quick tour of the desktop UI. These predate the UX pass described under *What's new* -
-Deploy is now a sheet over the key list and the audit log is a Settings section, so those
-two shots no longer match a view you can navigate to.
+A quick tour of the desktop UI. All but the file browser predate the UX pass described under
+*What's new* - Deploy is now a sheet over the key list and the audit log is a Settings section, so
+those two shots no longer match a view you can navigate to.
 
 <table>
   <tr>
@@ -294,11 +294,11 @@ two shots no longer match a view you can navigate to.
     <td align="center"><strong>Embedded SSH client</strong><br>Connect with a saved server and use the integrated terminal.</td>
   </tr>
   <tr>
-    <td width="50%"><img src="screenshots/sftp-view.png" alt="SSHSpan SFTP dual-pane file browser"></td>
+    <td width="50%"><img src="screenshots/sftp-view.png" alt="SSHSpan file browser with local and remote files side by side"></td>
     <td width="50%"><img src="screenshots/deploy-view.png" alt="SSHSpan SSH deployment view"></td>
   </tr>
   <tr>
-    <td align="center"><strong>SFTP file browser</strong><br>Browse remote files, use the dual-pane view, and queue transfers.</td>
+    <td align="center"><strong>SFTP file browser</strong><br>Local and remote files side by side, with a queue for transfers.</td>
     <td align="center"><strong>SSH deployment</strong><br>Preview and manage generated SSH config entries.</td>
   </tr>
   <tr>
@@ -432,9 +432,11 @@ two shots no longer match a view you can navigate to.
   (GTK on Linux sets none), and only a click on "Accept new key" replaces the pin, so Settings >
   Known hosts > Forget is no longer needed for it. Every answer is recorded in the audit log, and
   a connect with no one to ask is refused.
-- **Shell, Files or Split** - a session shows the terminal, the file browser, or both side
-  by side; the control is labelled with the surface you are on, not the one you would
-  switch to.
+- **Shell, Files or Split** - a session shows the terminal, the file browser, or both: the files
+  above and the terminal below. The control is labelled with the surface you are on, not the one
+  you would switch to. In Files and Split the files get the window: the sidebar is a thin rail of
+  icons, and the servers open as a drawer over the files (Servers in the rail, Ctrl+2, or + beside
+  the tabs).
 - **Right-click any key -> "Use this key to connect..."** - pick a saved server (its username
   + your clicked key) or create a new server pre-filled with that key.
 - **Vault-gated**: locking the vault closes every live session (a lock you start in the window
@@ -580,19 +582,31 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   browsing stays responsive while transfers stream progress, speed, cancel/retry, and
   Queued/Failed/Done tabs. Directories expand recursively in both directions; four transfers
   run in parallel by default (1-4 configurable).
-- **Dual-pane mode** - optional local pane with a draggable splitter; drag or double-click a local
-  file to upload, double-click folders to navigate, drop files from your OS onto the remote pane,
-  and manage the local side directly (new folder, rename, delete, open in your file manager). While
-  the queue is empty the file list shows at least 3 whole rows at the smallest window (880x560) and
-  5 at the default size (1100x720): the transfer panel is only its header until the first job, then
-  takes at most 35% of the file area by default (its top edge resizes it, by pointer or with the
-  arrow keys, up to 70%; the file list always keeps its minimum height), and on a narrow panel the
-  secondary toolbar buttons fold into a More menu. Both splitters (local and remote panes, and
-  terminal and files in Split) are separators the arrow keys move. Rows are dragged with pointer
-  events, not the HTML5 drag events the Windows webview withholds: remote items dropped on a remote
-  folder move there (after a question), local items dropped on the remote side upload, remote items
-  dropped on the local side download, and Escape cancels. The menus offer the same without dragging
-  (Move to..., Download, Upload).
+- **Local and remote files side by side** - the local files are on the left and the remote files on
+  the right from the start; the Local button closes the local side, and SSHSpan remembers it. Drag or
+  double-click a local file to upload, double-click folders to navigate, drop files from your OS onto
+  the remote side, and manage the local side directly (new folder, rename, delete, open in your file
+  manager). Rows are dragged with pointer events, not the HTML5 drag events the Windows webview
+  withholds: remote items dropped on a remote folder move there (after a question), local items
+  dropped on the remote side upload, remote items dropped on the local side download, and Escape
+  cancels. The menus offer the same without dragging (Move to..., Download, Upload).
+- **One line of buttons** - icons in groups, with labels where there is room. A pressed button means
+  on: Log, Local, Queue, Filter, Hidden, Compare, Sync, Search. Pause becomes Resume when transfers
+  are only paused. Disconnect ends the session of the tab, its shell included, and asks first. What
+  is needed less often is under More: upload, new folder and file, the file times, the permission
+  and owner columns, the speed limit and the command palette.
+- **Path boxes** - each side shows its folder in a box: type a path, or open the drop-down with the
+  folders above and up to 20 recent folders of this tab. Of a long path the end is in view.
+- **Status lines** - under each list: how many files, folders and links it shows or you selected, the
+  size of the files, and how many entries the Hidden button or the filter bar leaves out.
+- **Room for the files** - with the queue empty each side shows 15 whole rows in the smallest window
+  (880x560) and 21 at the default size (1100x720), with transfers listed 9 and 15. In Split it is 7
+  and 11, with transfers 3 and 5. The transfer panel is only its header until the first job, then
+  takes at most 35% of the file area by default. Its top edge resizes it, by pointer or with the
+  arrow keys, up to 70%, and the Queue button closes it; the file list always keeps its minimum
+  height. In Split at these two sizes you scroll the panel to see a whole transfer. Both splitters
+  (between the two sides, and between files and terminal in Split) are separators the arrow keys
+  move.
 - **Both lists from the keyboard** - Enter or a double-click opens a folder, and sends everything
   selected to the other side, folders included. The ".." row on top goes to the parent folder and
   shows the folder you came from. Column titles sort a list, names with their numbers in order
@@ -612,6 +626,7 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   | F3 | search this folder and its subfolders |
   | F5 | refresh |
   | F6, F7 | path boxes in turn, the other list |
+  | Down or Alt+Down in a path box | folders above and recent folders |
   | Ctrl+O | compare: by size, by time, off |
   | Ctrl+Y | synchronized browsing on or off |
   | Ctrl+P | pause all transfers, or resume all when none runs or waits |
@@ -644,27 +659,28 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   and cap depth and entry counts.
 - **Compare & synchronized browsing** - diff the local and remote panes and keep them in step. The
   comparison is of what the two lists show: a file that the filter bar of one side hides counts as
-  missing there.
-  "Keep times" keeps the modification time of uploads and downloads (not of "Send to").
+  missing there. With synchronized browsing on, opening a folder or going up moves both sides. When
+  one side goes elsewhere, by a typed path or a recent folder, it is switched off, with a message.
+  "Keep file times" in More keeps the modification time of uploads and downloads (not of "Send to").
 - **File permissions** - chmod dialog with an owner/group/other read/write/execute grid,
   live octal sync, recursion (symlinks are skipped), and files/directories/all targeting.
 - **Recursive remote search** - case-insensitive search across the current directory tree, up to ten
   folder levels down (deeper folders are skipped without a message), with live-streaming results;
   click a result to jump to its folder.
 - **Per-server bookmarks** - the toolbar star saves the remote directory (and the local one while
-  the local pane is open) and returns to it in one click; the star in the local pane's header sets
-  the server's default local folder instead.
-- **File-manager ergonomics** - multi-select (Ctrl-click, Shift-click, Ctrl+A), sortable
-  columns, a Hidden button that shows or hides dotfiles in both lists of every tab (shown until you
-  hide them), context menu (download, move to..., delete,
-  chmod, new file, copy path, copy `sftp://` URL), an Upload button that opens a native multi-file
-  picker and reports each file, double-click to open or enqueue. A file name with control, invisible
-  or text-direction characters is shown spelled out and flagged, and so is a name that shows nothing
-  (blank, mark or format characters only), a name made only of dots, spaces or look-alikes of dots,
-  and the name `~`; single-character emoji, symbols and punctuation are not flagged (an emoji
-  written with a variation selector or a zero-width joiner is spelled out and flagged). Search says
-  why it stopped when it hit a cap (500 matches, 200,000 entries scanned or 2 minutes), and "Send
-  to" says "Queued" when a file is only queued.
+  the local pane is open) and returns to it in one click. The drop-down of the local path box sets
+  the server's default local folder.
+- **File-manager ergonomics** - multi-select (Ctrl-click, Shift-click, Ctrl+A), sortable columns, a
+  Hidden button that shows or hides dotfiles in both lists of every tab (shown until you hide them),
+  context menu (download, move to..., delete, chmod, new file, copy path, copy `sftp://` URL),
+  "Upload files..." in More, which opens a native multi-file picker and reports each file,
+  double-click to open or enqueue. A file name with control, invisible or text-direction characters
+  is shown spelled out and flagged, and so is a name that shows nothing (blank, mark or format
+  characters only), a name made only of dots, spaces or look-alikes of dots, and the name `~`;
+  single-character emoji, symbols and punctuation are not flagged (an emoji written with a variation
+  selector or a zero-width joiner is spelled out and flagged). Search says why it stopped when it
+  hit a cap (500 matches, 200,000 entries scanned or 2 minutes), and "Send to" says "Queued" when a
+  file is only queued.
 - **Refresh with F5** - lists the remote folder again, and the local one when its pane is open. In
   a focused terminal F5 goes to the shell. A slow folder shows "Loading..." over the old rows, an
   empty one says so, and one that cannot be opened is named in a message and in the activity log.
@@ -689,12 +705,14 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   `<name> is being closed - try again when it has stopped.`
   and sends nothing, and the backend refuses it too. Once "Stop editing" has asked, the file opens
   again.
-- **Remote disk usage** - free/total space via `statvfs@openssh.com` at the right of the status bar,
-  hidden automatically when the server lacks support.
+- **Remote disk usage** - the free space via `statvfs@openssh.com`, under the remote list. It is what
+  your account can use, as `df` shows it; the tooltip has the total. Hidden automatically when the
+  server lacks support.
 - **Keep-alive** - a 30-second round-trip keeps idle sessions alive through NATs and
   firewalls; stopped on close, disconnect, or vault lock.
 - **Per-tab activity log** - timestamped connect/transfer/chmod/search/delete events and folders
-  that could not be opened.
+  that could not be opened, in a few lines above the lists. The Log button opens and closes it; in
+  Split it is closed at first.
 - **Local path protection** - transfer and local-pane paths come from the renderer. Every path built
   from a remote name is confined to the folder you chose (`..`, absolute, drive- or UNC-prefixed,
   NUL and reserved Windows names are refused). Nothing may read or write SSHSpan's data directory

@@ -44,7 +44,7 @@ const fs = require('fs');
 const path = require('path');
 const {
   failures, check, yes, loadChromium, rendererDir, serve, part,
-  KEY, SERVER, CATEGORY: CATEGORY_KEY, withApp, settled, waitVisible, focusIs, answerConfirm, openLiveTab, sends, toasts, hold, letGo,
+  KEY, SERVER, CATEGORY: CATEGORY_KEY, withApp, settled, waitVisible, focusIs, answerConfirm, openLiveTab, sends, toasts, hold, letGo, axOf,
 } = require('./lib/renderer-harness');
 
 const ROOT = path.resolve(__dirname, '..');
@@ -81,11 +81,17 @@ const BW_CONFIG = {
 
 // ─── helpers ────────────────────────────────────────────────────────────────
 
-const strip = (page) => page.evaluate(() => document.getElementById('termStrip').textContent);
+/// The text of the status line, or null while it is not on screen.
+const strip = (page) => page.evaluate(() => {
+  const n = document.getElementById('termStrip');
+  return n.getClientRects().length ? n.textContent : null;
+});
 const visible = (page, sel) => page.evaluate((s) => {
   const n = document.querySelector(s);
   return !!n && !n.closest('[hidden]') && n.getClientRects().length > 0;
 }, sel);
+/// A value kept to itself in a sentence of plain text.
+const kept = (s) => '\u2068' + s + '\u2069';
 const exists = (page, sel) => page.evaluate((s) => !!document.querySelector(s), sel);
 const lastArgs = async (app, cmd) => { const c = await app.calls(cmd); return c.length ? c[c.length - 1].args : null; };
 const menuLabels = (page) => page.evaluate(() =>
@@ -173,22 +179,6 @@ async function sftpTab(page, tabId) {
   }, tabId);
 }
 
-/// The name and description the browser computes for one element (its
-/// accessibility tree node, through the DevTools protocol).
-async function axOf(page, sel) {
-  const cdp = await page.context().newCDPSession(page);
-  try {
-    const { root } = await cdp.send('DOM.getDocument', { depth: 0 });
-    const { nodeId } = await cdp.send('DOM.querySelector', { nodeId: root.nodeId, selector: sel });
-    if (!nodeId) return null;
-    const { nodes } = await cdp.send('Accessibility.getPartialAXTree', { nodeId, fetchRelatives: false });
-    const n = nodes && nodes[0];
-    return n ? { name: (n.name && n.name.value) || '', description: (n.description && n.description.value) || '' } : null;
-  } finally {
-    await cdp.detach().catch(() => {});
-  }
-}
-
 /// Answer the connect password prompt (null: Cancel); says whether it showed.
 async function answerPassword(page, value) {
   if (!(await waitVisible(page, '#connectPwModal', 1500))) return false;
@@ -200,13 +190,12 @@ async function answerPassword(page, value) {
   return true;
 }
 
-/// Click the file browser's Upload button (tab "tu"); false when it is missing.
-const clickUpload = (page) => page.evaluate(() => {
-  const b = [...document.querySelectorAll('#sftpPanel-tu .sftp-toolbar button')].find((x) => /^upload/i.test(x.textContent.trim()));
-  if (!b) return false;
-  b.click();
-  return true;
-});
+/// Choose "Upload files..." in More of the file browser (tab "tu"); false when it
+/// is missing.
+const clickUpload = async (page) => {
+  await page.evaluate(() => document.querySelector('#sftpPanel-tu .sftp-tb-more').click());
+  return clickMenuItem(page, /^Upload files\.\.\.$/);
+};
 
 // ─── static checks ──────────────────────────────────────────────────────────
 
@@ -797,8 +786,6 @@ async function scenarioSpelledNames(browser, server) {
   const RLO_HOST_SHOWN = '<U+202E>moc.elpmaxe.bd';
   const ZW_NAME_SHOWN = 'web<U+200B>-1';
   const ZW_USER_SHOWN = 'ro<U+200B>ot';
-  /// A value kept to itself in a sentence of plain text.
-  const kept = (s) => '\u2068' + s + '\u2069';
   /// Direction, isolate and zero-width characters.
   const HIDDEN_CHARS = /[\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]/;
   const TIMED_OUT = `Timed out connecting to ${RLO_HOST}:22.`;
@@ -1007,9 +994,7 @@ async function scenarioSpelledNames(browser, server) {
       state.sessions.set('tx', { tabId: 'tx', sessionId: 'sess-x', serverId: 's1', serverName: n, host: '10.0.0.1', port: 22, mode: 'sftp', sftpReady: true, sftpPath: '/srv', ended: false });
     }, RLO_NAME);
     await page.evaluate(() => sftpSendTo('none', '/srv/notes.txt', state.sessions.get('tx')));
-    check('"Send to" names the target server spelled out and kept to itself', await strip(page),
-      `Queued ${kept('notes.txt')} for sending to ${kept(RLO_NAME_SHOWN)}.`);
-    yes('and so does its toast', (await liveToasts(page)).includes(`Queued ${kept('notes.txt')} for sending to ${kept(RLO_NAME_SHOWN)} - see Transfers.`),
+    yes('"Send to" names the target server spelled out and kept to itself', (await liveToasts(page)).includes(`Queued ${kept('notes.txt')} for sending to ${kept(RLO_NAME_SHOWN)} - see Transfers.`),
       JSON.stringify(await liveToasts(page)));
     check('the transfer queue names the servers spelled out, each in a <bdi>, the tooltips keeping each to itself', await page.evaluate(({ a, b }) => {
       const route = sftpQueueBuildRow({ id: 'j1', kind: 'serverCopy', serverName: a, targetServerName: b, remotePath: '/srv/notes.txt', state: 'queued', size: 10, bytesDone: 0 })
@@ -1442,7 +1427,7 @@ async function scenarioBrowserKeys(browser, server) {
     check('a focused terminal sends each of them to the shell, Ctrl+R and F5 among them', got, BROWSER_KEYS);
     await focusTerm(page, tab);
     check('and none is left to the webview', await leftToWebview(page, keys), []);
-    // Split: the terminal and the file browser side by side.
+    // Split: the file browser with the terminal below it.
     await page.evaluate(() => setSessionMode('split'));
     await page.waitForTimeout(250);
     await focusTerm(page, tab);
@@ -2981,7 +2966,7 @@ async function scenarioUpload(browser, server) {
   await withApp(browser, server, { replies }, 'A5-40 Upload picks files from this computer', async (app) => {
     const { page } = app;
     await sftpTab(page, 'tu');
-    yes('the file browser has an Upload button', await clickUpload(page));
+    yes('More of the file browser has Upload', await clickUpload(page));
     await page.waitForTimeout(400);
     check('A5-40 Upload opens the native picker for several files', await lastArgs(app, 'system_pick_files'), { title: 'Upload to /srv', multiple: true });
     const adds = await app.calls('sftp_queue_add');
@@ -3067,8 +3052,9 @@ async function scenarioRestartCancel(browser, server) {
     check('fix1 #1 nothing was disconnected', await app.count('terminal_disconnect'), 0);
     check('fix1 #1 its file browser stays open', [await app.count('sftp_close'), await page.evaluate((t) => [state.sessions.get(t).mode, !!state.sessions.get(t).sftpReady], tab)], [0, ['split', true]]);
     check('fix1 #1 the assistant is not sent back to Read', (await app.calls('assistant_set_level')).filter((c) => c.args.level === 'read').length, 0);
-    yes('fix1 #1 the status line says the restart was cancelled', /cancel/i.test(await strip(page)), await strip(page));
-    await page.click('#termDisconnectBtn');
+    check('fix1 #1 a message says the restart was cancelled: Split has no status line', [await strip(page), await liveToasts(page)], [null, [`Restart cancelled - still connected to ${kept('10.0.0.1')}:22.`]]);
+    await page.click(`#sftpPanel-${tab} .sftp-tb-disconnect`);
+    yes('fix1 #1 Disconnect asks there: the shell ends too', await answerConfirm(page, 'ok'));
     await page.waitForTimeout(150);
     check('fix1 #1 Disconnect then ends the real session', (await app.calls('terminal_disconnect')).map((c) => c.args.sessionId), ['conn-1']);
     check('no page errors', app.errors, []);
@@ -3113,33 +3099,39 @@ async function scenarioHeadFits(browser, server) {
   await withApp(browser, server, {}, 'fix1 #2 every terminal header control is on screen', async (app) => {
     const { page } = app;
     await openLiveTab(app);
-    for (const [w, h, max] of [[880, 560, false], [1100, 720, false], [1400, 900, false], [880, 560, true]]) {
-      if (max) await page.evaluate(() => toggleTermMax());
-      await page.setViewportSize({ width: w, height: h });
-      await page.waitForTimeout(350);
-      const bad = await page.evaluate(() => {
-        const col = document.querySelector('.terminal-col').getBoundingClientRect();
-        const out = [];
-        let shown = 0;
-        for (const b of document.querySelectorAll('.terminal-head button')) {
-          if (b.closest('[hidden]') || !b.getClientRects().length) continue;
-          shown += 1;
-          const r = b.getBoundingClientRect();
-          const inside = r.left >= col.left - 0.5 && r.right <= col.right + 0.5 && r.top >= col.top - 0.5 && r.bottom <= col.bottom + 0.5;
-          const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-          const clickable = !!hit && (hit === b || b.contains(hit));
-          const uncut = b.scrollWidth <= b.clientWidth + 1;
-          const target = r.width >= 24 && r.height >= 24;
-          const named = !!(b.getAttribute('aria-label') || b.textContent).trim();
-          if (!inside || !clickable || !uncut || !target || !named) {
-            out.push({ id: b.id || b.dataset.mode, inside, clickable, uncut, target, named, left: Math.round(r.left), right: Math.round(r.right), colRight: Math.round(col.right) });
+    // Files and Split have fewer: the three modes and the assistant, and the way
+    // back while maximized.
+    for (const [mode, name, least] of [['ssh', 'fix1 #2 ', 6], ['sftp', 'Files: ', 4], ['split', 'Split: ', 4]]) {
+      await page.evaluate((m) => setSessionMode(m), mode);
+      for (const [w, h, max] of [[880, 560, false], [1100, 720, false], [1400, 900, false], [880, 560, true]]) {
+        if (max) await page.evaluate(() => toggleTermMax());
+        await page.setViewportSize({ width: w, height: h });
+        await page.waitForTimeout(350);
+        const bad = await page.evaluate((min) => {
+          const col = document.querySelector('.terminal-col').getBoundingClientRect();
+          const out = [];
+          let shown = 0;
+          for (const b of document.querySelectorAll('.terminal-head button')) {
+            if (b.closest('[hidden]') || !b.getClientRects().length) continue;
+            shown += 1;
+            const r = b.getBoundingClientRect();
+            const inside = r.left >= col.left - 0.5 && r.right <= col.right + 0.5 && r.top >= col.top - 0.5 && r.bottom <= col.bottom + 0.5;
+            const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+            const clickable = !!hit && (hit === b || b.contains(hit));
+            const uncut = b.scrollWidth <= b.clientWidth + 1;
+            const target = r.width >= 24 && r.height >= 24;
+            const named = !!(b.getAttribute('aria-label') || b.textContent).trim();
+            if (!inside || !clickable || !uncut || !target || !named) {
+              out.push({ id: b.id || b.dataset.mode, inside, clickable, uncut, target, named, left: Math.round(r.left), right: Math.round(r.right), colRight: Math.round(col.right) });
+            }
           }
-        }
-        return shown >= 6 ? out : ['only ' + shown + ' controls shown'];
-      });
-      check(`fix1 #2 ${max ? 'maximized ' : ''}${w}x${h}: every header control is inside the column, uncut, 24 px and clickable`, bad, []);
-      const tall = await page.evaluate(() => Math.round(document.querySelector('.terminal-head').getBoundingClientRect().height));
-      yes(`fix1 #2 ${max ? 'maximized ' : ''}${w}x${h}: and the header stays one row (icons only when narrow), not a stack of wrapped rows`, tall <= 64, tall + ' px');
+          return shown >= min ? out : ['only ' + shown + ' controls shown'];
+        }, least + (max && mode !== 'ssh' ? 1 : 0));
+        check(`${name}${max ? 'maximized ' : ''}${w}x${h}: every header control is inside the column, uncut, 24 px and clickable`, bad, []);
+        const tall = await page.evaluate(() => Math.round(document.querySelector('.terminal-head').getBoundingClientRect().height));
+        yes(`${name}${max ? 'maximized ' : ''}${w}x${h}: and the header stays one row (icons only when narrow), not a stack of wrapped rows`, tall > 20 && tall <= (mode === 'ssh' ? 64 : 34), tall + ' px');
+      }
+      await page.evaluate(() => toggleTermMax());
     }
     check('no page errors', app.errors, []);
   });

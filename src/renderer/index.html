@@ -29,7 +29,7 @@
            longer places you navigate to as a peer of your keys. -->
       <nav class="nav">
         <button data-view="keys" class="nav-item active" title="Keys (Ctrl+1)" aria-label="Keys"><span data-nav-ico="key-round"></span><span class="nav-label">Keys</span><span class="nav-count" id="navKeyCount" hidden></span></button>
-        <button data-view="connect" class="nav-item" title="Servers (Ctrl+2)" aria-label="Servers" data-requires-unlock><span data-nav-ico="monitor-smartphone"></span><span class="nav-label">Servers</span><span class="nav-count live" id="navSessionCount" hidden></span></button>
+        <button data-view="connect" class="nav-item" title="Servers (Ctrl+2)" aria-label="Servers" aria-controls="serverCol" data-requires-unlock><span data-nav-ico="monitor-smartphone"></span><span class="nav-label">Servers</span><span class="nav-count live" id="navSessionCount" hidden></span></button>
         <button data-view="settings" class="nav-item" title="Settings (Ctrl+,)" aria-label="Settings"><span data-nav-ico="settings"></span><span class="nav-label">Settings</span></button>
       </nav>
       <div class="cat-panel" id="catPanel" hidden>
@@ -196,7 +196,7 @@
 
       <div class="view" id="view-connect" hidden>
         <div class="connect-layout">
-          <aside class="server-col">
+          <aside class="server-col" id="serverCol">
             <div class="server-list-head">
               <div class="search-wrap">
                 <span class="search-ico" data-ico="search"></span>
@@ -236,7 +236,7 @@
                 <div class="seg mode-seg" id="termModeSeg" hidden role="tablist" aria-label="Session surface">
                   <button type="button" class="seg-btn active" data-mode="ssh" role="tab" aria-selected="true" aria-controls="sessionSurface" tabindex="0" title="Terminal only (Ctrl+Shift+1)"><span data-ico="terminal"></span><span class="btn-label">Shell</span></button>
                   <button type="button" class="seg-btn" data-mode="sftp" role="tab" aria-selected="false" aria-controls="sessionSurface" tabindex="-1" title="File browser only (Ctrl+Shift+2)"><span data-ico="folder-tree"></span><span class="btn-label">Files</span></button>
-                  <button type="button" class="seg-btn" data-mode="split" role="tab" aria-selected="false" aria-controls="sessionSurface" tabindex="-1" title="Both, side by side (Ctrl+Shift+3)"><span data-ico="columns-2"></span><span class="btn-label">Split</span></button>
+                  <button type="button" class="seg-btn" data-mode="split" role="tab" aria-selected="false" aria-controls="sessionSurface" tabindex="-1" title="Files above, terminal below (Ctrl+Shift+3)"><span data-ico="columns-2"></span><span class="btn-label">Split</span></button>
                 </div>
                 <button id="termTestBtn" class="ghost-btn" title="Test the connection to this server" hidden><span data-ico="plug-zap"></span><span class="btn-label">Test</span></button>
                 <button id="assistantToggleBtn" class="ghost-btn" title="AI assistant (Ctrl+Shift+A)" aria-pressed="false" aria-controls="assistantPanel"><span data-ico="message-square"></span><span class="btn-label">Assistant</span></button>
@@ -254,12 +254,12 @@
             <div class="term-tabs" id="termTabs">
               <button type="button" class="term-tab-add" id="termTabAdd" title="New connection - pick a server from the list" aria-label="New session - pick a server from the list"><span data-ico="plus"></span></button>
             </div>
-            <!-- Wrapper so the two surfaces can sit side by side in split mode;
-                 the column itself stacks, so they could only ever swap before. -->
+            <!-- The two surfaces, both in Split: the files above, the terminal
+                 below. -->
             <div class="session-surface" id="sessionSurface">
-              <div class="terminal-body" id="terminalBody"></div>
-              <div class="surface-splitter" id="surfaceSplitter" hidden></div>
               <div class="sftp-body" id="sftpBody"></div>
+              <div class="surface-splitter" id="surfaceSplitter" hidden></div>
+              <div class="terminal-body" id="terminalBody"></div>
               <aside class="assistant-panel" id="assistantPanel" aria-label="AI assistant" hidden>
                 <header class="ai-head">
                   <span class="ai-title"><span data-ico="message-square"></span>AI assistant</span>

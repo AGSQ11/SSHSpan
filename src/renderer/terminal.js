@@ -15,7 +15,6 @@
  *   tabRecord(tabId).sessionId    - the session that is really open for it
  *   fitActiveTerminal()           - refit the active tab (resize/maximize)
  *   terminalResetActive()         - clear the active terminal
- *   terminalSetStatus(text)       - bottom status strip (app.js decides what)
  *   session end calls window.onSessionClosed(tabId) (implemented in app.js).
  */
 
@@ -684,11 +683,6 @@ function terminalResetActive() {
   requestAnimationFrame(() => { try { rec.fitAddon && rec.fitAddon.fit(); } catch (e) {} });
 }
 
-function terminalSetStatus(text) {
-  const s = document.getElementById('termStrip');
-  if (s) s.textContent = text;
-}
-
 /// Open the SSH session for a tab. Resolves with the sessionId; rejects with
 /// the backend's message spelled out (errSpelled, app.js - it can quote the
 /// host), or with CONNECT_ABANDONED when the attempt was closed, cancelled or
@@ -910,7 +904,6 @@ window.setTabSession = setTabSession;
 window.fitActiveTerminal = fitActiveTerminal;
 window.fitActiveTerminalAndFocus = fitActiveTerminalAndFocus;
 window.terminalResetActive = terminalResetActive;
-window.terminalSetStatus = terminalSetStatus;
 window.tabRecord = tabRecord;
 window.terminalConnectInTab = terminalConnectInTab;
 window.terminalCancelConnect = terminalCancelConnect;

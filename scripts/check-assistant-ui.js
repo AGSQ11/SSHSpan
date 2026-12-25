@@ -15,7 +15,7 @@ const fs = require('fs');
 const path = require('path');
 const {
   failures, check, yes, part, loadChromium, serve, rendererDir, openApp,
-  openLiveTab, waitVisible, answerConfirm, hold, letGo, toasts, SERVER,
+  openLiveTab, waitVisible, answerConfirm, hold, letGo, toasts, hitAt, centreOf, SERVER,
 } = require('./lib/renderer-harness');
 
 const CONFIG = { provider: 'openai', base_url: 'https://api.openai.com/v1', model: 'fixture-model', has_api_key: true };
@@ -912,15 +912,20 @@ async function panelChecks(browser, server) {
     await page.waitForTimeout(200);
     expect('A1-03 terminal retains >=60 columns OR assistant overlays at default width', await page.evaluate((t) =>
       window.tabRecord(t).term.cols >= 60 || getComputedStyle(document.getElementById('assistantPanel')).position === 'absolute', id));
-    await page.evaluate(() => { document.getElementById('sessionSurface').classList.add('split'); document.getElementById('sftpBody').classList.add('visible'); });
+    await page.evaluate(() => setSessionMode('split'));
+    ok('(set-up) Split shows the files and the terminal', await page.evaluate(() => ['sftpBody', 'terminalBody'].map((x) => document.getElementById(x).getClientRects().length > 0)), [true, true]);
     for (const width of [1100, 1600]) {
       await page.setViewportSize({ width, height: 720 }); await page.waitForTimeout(60);
-      expect('A1-03 Split assistant controls fit viewport at ' + width, await page.evaluate(() =>
-        [...document.querySelectorAll('#assistantLevelSeg button, #assistantSendBtn')].every((b) => {
-          const r = b.getBoundingClientRect(); return r.width >= 24 && r.x >= 0 && r.right <= innerWidth && r.y >= 0 && r.bottom <= innerHeight;
-        })));
+      const controls = ['#assistantSendBtn', '#assistantCloseBtn', ...['read', 'draft', 'execute', 'yolo'].map((l) => `#assistantLevelSeg [data-level="${l}"]`)];
+      const out = [];
+      for (const sel of controls) {
+        const r = await page.locator(sel).boundingBox();
+        const hit = await hitAt(page, sel, await centreOf(page, sel));
+        if (r.width < 24 || r.x < 0 || r.x + r.width > width || r.y < 0 || r.y + r.height > 720 || !hit.ok) out.push([sel, r, hit.name]);
+      }
+      ok('A1-03 Split: the assistant\'s controls are in the window and on top at ' + width, out, []);
     }
-    await page.evaluate(() => { document.getElementById('sessionSurface').classList.remove('split'); document.getElementById('sftpBody').classList.remove('visible'); });
+    await page.evaluate(() => setSessionMode('ssh'));
     await page.evaluate((t) => aiAppendMsg(t, 'assistant', '1. first\n2. second\n```bash\nls -la /tmp/*.log\n```\nuse *.log and *.txt; *real italic* and **bold** <img>'), id);
     ok('numbered steps render an ordered list', await page.locator('.ai-msg.assistant ol li').count(), 2);
     ok('fenced code drops only language header', await page.locator('.ai-msg.assistant pre code').last().textContent(), 'ls -la /tmp/*.log\n');

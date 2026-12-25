@@ -1192,6 +1192,76 @@ function onCatDrawerOutside(ev) {
   setCatDrawer(false);
 }
 
+/// The Files frame (styles.css): in Files and Split the file lists get the
+/// window. One class, set from the active tab and the view, wherever one of
+/// them changes: activateSessionSurface, switchView, updateTerminalHead.
+function applyFilesFrame() {
+  const tab = state.sessions.get(state.activeTabId);
+  const on = state.view === 'connect' && !!tab && tab.mode !== 'ssh';
+  if (on === el('app').classList.contains('files-mode')) return;
+  setServerDrawer(false);
+  setCatDrawer(false); // by key, with nothing clicked, it would stay open
+  el('app').classList.toggle('files-mode', on);
+  const nav = document.querySelector('.nav-item[data-view="connect"]');
+  if (on) nav.setAttribute('aria-expanded', 'false'); // it opens the drawer now
+  else nav.removeAttribute('aria-expanded');
+  // Which category the servers are filtered by goes along with their list.
+  document.querySelector(on ? '.server-list-head' : '.topbar-head').append(el('breadcrumb'));
+  for (const type of FRAME_CLICKS) window.addEventListener(type, onFrameSecondClick, true);
+}
+
+/// A click on Shell, Files or a tab moves the page under the mouse. The second
+/// click of a double-click would land on what is there now, such as the search
+/// button of the top bar or a column title. It does nothing; the next single
+/// click ends the watch.
+const FRAME_CLICKS = ['mousedown', 'mouseup', 'click', 'dblclick'];
+function onFrameSecondClick(ev) {
+  if (ev.detail > 1) {
+    ev.preventDefault();
+    ev.stopPropagation();
+  } else if (ev.type === 'mousedown') {
+    for (const type of FRAME_CLICKS) window.removeEventListener(type, onFrameSecondClick, true);
+  }
+}
+
+/// In the Files frame the list of servers is a drawer over the files. It opens
+/// from the Servers button, Ctrl+2 and "+", and closes with a choice, Escape, or
+/// a click or the focus outside it.
+let serverDrawerOpener = null; // what had the focus before it opened
+function serverDrawerOpen() { return el('app').classList.contains('servers-open'); }
+function setServerDrawer(open, o) {
+  if (open === serverDrawerOpen()) return;
+  // Not behind a question that came up while the servers were read.
+  if (open && (!el('app').classList.contains('files-mode') || modalStack.length)) return;
+  if (open && el('app').classList.contains('term-max')) toggleTermMax(); // it opens beside the rail
+  closeKeyConnectMenu(); // that of a server's row
+  el('app').classList.toggle('servers-open', open);
+  document.querySelector('.nav-item[data-view="connect"]').setAttribute('aria-expanded', open ? 'true' : 'false');
+  for (const type of ['mousedown', 'focusin']) document[open ? 'addEventListener' : 'removeEventListener'](type, onServerDrawerOutside, true);
+  if (open) {
+    serverDrawerOpener = document.activeElement;
+    el('serverSearch').select(); // the text of the last time, which typing replaces
+    return;
+  }
+  setCatDrawer(false);
+  const back = serverDrawerOpener;
+  serverDrawerOpener = null;
+  if (o && o.restoreFocus && back && document.contains(back)) back.focus();
+}
+
+function onServerDrawerOutside(ev) {
+  const t = ev.target;
+  if (!t.closest || t.closest('#serverCol, #catPanel, .nav-item[data-view="connect"], .ctx-menu, .modal-backdrop, #toast')) return;
+  setServerDrawer(false);
+}
+
+/// The Servers button and Ctrl+2: a drawer in the Files frame, else the Servers
+/// view.
+function toggleServers() {
+  if (el('app').classList.contains('files-mode')) setServerDrawer(!serverDrawerOpen(), { restoreFocus: true });
+  else switchView('connect');
+}
+
 function toggleCatExpanded(id) {
   if (state.expandedCatIds.has(id)) state.expandedCatIds.delete(id);
   else state.expandedCatIds.add(id);
@@ -1339,9 +1409,10 @@ async function addCategoryPrompt(parentId) {
 /// The open menu's bookkeeping: { anchor, opener, onClose, cleanup }, or null.
 let activeMenu = null;
 
-/// items: { label, icon, sub, danger, disabled, key, onSelect } or 'sep'. key:
-/// the key that does the same without the menu ("Ctrl+F", "Alt+Down", "Del"),
-/// drawn at the item's right end (styles.css).
+/// items: { label, icon, sub, title, danger, disabled, key, onSelect } or 'sep'.
+/// title: the tooltip, for a label that is cut. key: the key that does the same
+/// without the menu ("Ctrl+F", "Alt+Down", "Del"), drawn at the item's right end
+/// (styles.css).
 /// at: the anchor element (the menu opens below it; above with opts.above,
 /// right-aligned with opts.alignRight) or a { x, y } point.
 /// opts.label names the menu for assistive tech; opts.onClose runs once when
@@ -1372,6 +1443,7 @@ function openMenu(at, items, opts) {
     b.setAttribute('role', 'menuitem');
     b.tabIndex = -1;
     b.disabled = !!it.disabled;
+    if (it.title) b.title = it.title;
     b.innerHTML = ico(it.icon);
     const text = document.createElement('span');
     text.textContent = it.label;
@@ -2530,11 +2602,6 @@ function clearConnectView() {
   if (typeof window.terminalResetActive === 'function') window.terminalResetActive();
   const list = el('serverList'); if (list) list.innerHTML = '';
   const empty = el('serverEmpty'); if (empty) empty.hidden = true;
-  el('termTitle').textContent = 'No connection';
-  el('termBadge').hidden = true;
-  el('termTestBtn').hidden = true;
-  el('termReconnectBtn').hidden = true;
-  el('termDisconnectBtn').hidden = true;
   el('termStrip').textContent = state.unlocked ? 'Ready.' : 'Unlock the vault to connect.';
   state._pendingConnectServer = null;
   // Close every session tab.
@@ -2562,6 +2629,8 @@ function clearConnectView() {
   }
   const tbody = document.getElementById('terminalBody');
   if (tbody) tbody.style.display = 'flex';
+  window.clearSplit?.();
+  updateTerminalHead();
   renderTermTabs();
 }
 
@@ -3674,6 +3743,7 @@ async function openPalette() {
   const modal = el('paletteModal');
   if (!modal.hidden) return;
   modal.hidden = false;
+  await null; // what had the focus is noted first (modalDidOpen), and gets it back
   el('paletteInput').value = '';
   if (state.unlocked && state.servers.length === 0) {
     try { await loadServers(); } catch (e) { /* palette still works without them */ }
@@ -3729,7 +3799,13 @@ function paletteCandidates() {
       sub: c.scope === 'host' ? 'host category' : 'key category',
       hint: 'Filter',
       terms: [c.name],
-      run: () => { switchView(c.scope === 'host' ? 'connect' : 'keys'); setActiveCategory(c.id); },
+      run: async () => {
+        const shown = switchView(c.scope === 'host' ? 'connect' : 'keys');
+        setActiveCategory(c.id);
+        // The list it filters; after the palette gave the focus back, which would close it.
+        await shown;
+        if (c.scope === 'host') setServerDrawer(true);
+      },
     });
   }
   const n = state.deploySelected.size;
@@ -6224,7 +6300,7 @@ async function reloadAfterRestore() {
 /// do this, here, so the two cannot drift apart.
 function applyStoredSettings(stored) {
   state.settings = stored || {};
-  state.sftpDualPane = state.settings.sftpDualPane === '1';
+  state.sftpDualPane = state.settings.sftpDualPane !== '0'; // both panes unless switched off
   applyUiScale(currentUiScale());
   armAutoLockTimer();
   if (typeof window.terminalApplySettings === 'function') window.terminalApplySettings();
@@ -6506,6 +6582,7 @@ async function switchView(view) {
   remaskSecrets(document); // a password shown in Settings is not left shown (A5-35)
   const cameFrom = state.view;
   state.view = view;
+  applyFilesFrame();
   state.categoryScope = currentCategoryScope();
   // Terminal-maximized is a state of the Connect surface, not of the app:
   // under term-max every .view is overflow:hidden (the terminal must not
@@ -6618,7 +6695,7 @@ function wire() {
 
   // nav
   for (const b of document.querySelectorAll('.nav-item')) {
-    b.addEventListener('click', () => switchView(b.dataset.view));
+    b.addEventListener('click', () => (b.dataset.view === 'connect' ? toggleServers() : switchView(b.dataset.view)));
   }
   el('terminalBody').addEventListener('contextmenu', (ev) => {
     if (!state.activeTabId) return;
@@ -6964,6 +7041,7 @@ function wire() {
     if (ev.key === 'Escape') {
       if (modalStack.length || ev.isComposing) return;
       if (catDrawerOpen()) { setCatDrawer(false, { focusButton: true }); return; }
+      if (serverDrawerOpen()) { setServerDrawer(false, { restoreFocus: true }); return; }
       if (el('app').classList.contains('term-max')) toggleTermMax();
       return;
     }
@@ -7023,7 +7101,7 @@ function wire() {
     if (k === 'q') { ev.preventDefault(); quitApp(); return; }
     if (dialogOpen) return;
     if (k === '1') { switchView('keys'); ev.preventDefault(); }
-    else if (k === '2') { switchView('connect'); ev.preventDefault(); }
+    else if (k === '2') { toggleServers(); ev.preventDefault(); }
     else if (k === '3') { switchView('settings'); ev.preventDefault(); }
     else if (k === ',') { switchView('settings'); ev.preventDefault(); }
     else if (k === 'k') { ev.preventDefault(); openPalette(); }
@@ -7070,6 +7148,11 @@ function wire() {
     if (wasUnlocked && !state.unlocked) toast('Vault auto-locked after inactivity.', 'info');
   });
 
+  // The tab strip has no scroll bar in Files and Split: the wheel moves it
+  // sideways.
+  el('termTabs').addEventListener('wheel', (ev) => { if (!ev.deltaX) el('termTabs').scrollLeft += ev.deltaY; }, { passive: true });
+  new ResizeObserver(showActiveTab).observe(el('termTabs'));
+
   // The "+" tab-strip chip: show the server list so the user can pick (or
   // add) the host for a new session. It previously had no handler at all -
   // hover styles and a title promising an action, doing nothing.
@@ -7080,7 +7163,8 @@ function wire() {
   if (termAddBtn) termAddBtn.addEventListener('click', async () => {
     if (el('app').classList.contains('term-max')) toggleTermMax();
     await switchView('connect');
-    el('serverSearch').focus();
+    setServerDrawer(true);
+    if (!modalStack.length) el('serverSearch').focus();
   });
 
   // ─── Connect view wiring ────────────────────────────────────────────────
@@ -7165,6 +7249,13 @@ function wire() {
     if (ev.target === el('puttyImportModal')) closePuttyImport();
   });
   el('serverSearch').addEventListener('input', renderServerList);
+  el('serverSearch').addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Escape' || !ev.target.value) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    ev.target.value = '';
+    renderServerList();
+  });
   el('termDisconnectBtn').addEventListener('click', disconnectActiveTab);
   const termMaxBtn = el('termMaxBtn');
   if (termMaxBtn) termMaxBtn.addEventListener('click', toggleTermMax);
@@ -7699,13 +7790,13 @@ function renderVaultCountdown() {
   const sub = el('vaultSub');
   if (!sub) return;
   if (!state.unlocked) { sub.hidden = true; sub.textContent = ''; }
-  else if (!autoLockDeadline) { sub.hidden = false; sub.textContent = 'auto-lock off'; }
+  else if (!autoLockDeadline) { sub.hidden = false; sub.innerHTML = '<span class="vault-sub-word">auto-lock </span>off'; }
   else {
     const left = Math.max(0, autoLockDeadline - Date.now());
     const m = Math.floor(left / 60000);
     const s = Math.floor((left % 60000) / 1000);
     sub.hidden = false;
-    sub.textContent = 'locks in ' + m + ':' + String(s).padStart(2, '0');
+    sub.innerHTML = '<span class="vault-sub-word">locks in </span>' + m + ':' + String(s).padStart(2, '0');
   }
   paintVaultChipName();
   paintAutoLockWarning();
@@ -8764,7 +8855,9 @@ async function connectTab(tab, srv, { fresh, beforeConnect, oncePassword, skipPr
       } else if (window.tabSessionLive(tab.tabId)) {
         // A restart given up at the prompt: the session it would have
         // replaced is still there, and still the tab's.
-        setTabStatus(tab.tabId, `Restart cancelled - still connected to ${target}.`);
+        const kept = `Restart cancelled - still connected to ${target}.`;
+        setTabStatus(tab.tabId, kept);
+        if (tab.mode !== 'ssh') toast(kept, 'info'); // Files and Split have no status line
       } else {
         setTabStatus(tab.tabId, 'Reconnect cancelled.');
       }
@@ -8830,17 +8923,23 @@ function liveSessionId(tabId) {
 }
 
 /// Disconnect the active tab's live session (tab stays with [connection closed]).
+/// It asks first in Files and Split, whose toolbar has the button: the shell of
+/// the tab ends too, and Files does not show it. In Shell it asks while transfers
+/// or files open for editing would be cut off.
 async function disconnectActiveTab() {
   const tab = state.sessions.get(state.activeTabId);
   const sessionId = tab ? liveSessionId(tab.tabId) : null;
   if (!sessionId) return;
+  const lost = [tab.mode !== 'ssh' && 'The shell of this tab ends too', window.sftpCutOff && window.sftpCutOff(tab)].filter(Boolean);
+  if (lost.length && !(await confirmModal('Disconnect', `Disconnect from ${serverInText(tab.serverName)}? ${lost.join('. ')}.`, 'Disconnect'))) return;
   try { await call('terminal_disconnect', { sessionId }); } catch (e) {}
   // The close-detection poll fires onSessionClosed, which finalizes tab state.
 }
 
 /// Toggle the terminal between the normal Connect layout and a full-app
 /// "maximized" mode: sidebar/topbar/server-list hidden, terminal fills the
-/// window, and a thin taskbar strip (status + restore button) remains.
+/// window, and a thin taskbar strip (status + restore button) remains. In the
+/// Files frame only the rail is left to hide.
 function toggleTermMax() {
   const app = el('app');
   const btn = el('termMaxBtn');
@@ -8848,7 +8947,9 @@ function toggleTermMax() {
   // What had the focus: the refit-and-focus below runs later and must not
   // take the keyboard from wherever the user has moved by then.
   const origin = document.activeElement;
+  setServerDrawer(false, { restoreFocus: true });
   const max = app.classList.toggle('term-max');
+  focusFilesIfLost(); // the assistant is hidden, or the button that was clicked
   btn.innerHTML = ico(max ? 'minimize-2' : 'maximize-2');
   // The way back that works (A5-44): the hint said Escape, which a focused
   // terminal sends to the shell. Ctrl+Shift+M reaches the app from there.
@@ -8859,11 +8960,12 @@ function toggleTermMax() {
   if (max) setStripText('Terminal maximized - Ctrl+Shift+M or the restore button brings the normal layout back.');
   else showActiveTabStatus();
   // Let the layout settle, then refit + push the new PTY size. Focus after
-  // maximize is wanted (the terminal is the whole view); fitActiveTerminal
-  // alone does not focus, so a window resize never steals keystrokes from a
-  // modal or input.
-  setTimeout(() => { if (typeof window.fitActiveTerminalAndFocus === 'function') window.fitActiveTerminalAndFocus(origin); }, 80);
-  setTimeout(() => { if (typeof window.fitActiveTerminalAndFocus === 'function') window.fitActiveTerminalAndFocus(origin); }, 250);
+  // maximize is wanted (the terminal is the whole view), but not taken from the
+  // files, which Split shows above it: what is typed for them would go to the
+  // shell. fitActiveTerminal alone does not focus, so a window resize never
+  // steals keystrokes from a modal or input.
+  const refit = origin.closest('#sftpBody') ? window.fitActiveTerminal : window.fitActiveTerminalAndFocus;
+  for (const ms of [80, 250]) setTimeout(() => refit?.(origin), ms);
 }
 
 /// Reconnect the active tab: a new session in the SAME tab, opened the way
@@ -8904,6 +9006,8 @@ function activateSessionSurface(tabId) {
   window.__activeSessionSurface = tabId;
   tab.bell = false;
   state.activeTabId = tabId;
+  setServerDrawer(false);
+  applyFilesFrame(); // before a surface is shown: Split measures the room it has
   if (typeof window.assistantOnTabSwitch === 'function') window.assistantOnTabSwitch(tabId);
   if (tab.mode === 'split') {
     if (typeof window.showSplitForTab !== 'function') return;
@@ -8916,10 +9020,19 @@ function activateSessionSurface(tabId) {
     else if (typeof window.showTabTerminal === 'function') window.showTabTerminal(tabId);
     else return;
   }
-  renderTermTabs();
   updateTerminalHead();
+  renderTermTabs(); // after the head, whose width leaves the strip its own
   // The status line follows the tab shown (A3-27).
   setStripText(tab.status || '');
+  focusFilesIfLost();
+}
+
+/// Files shows no terminal to take the keyboard: when what had it is no longer on
+/// screen, the list last used gets it.
+function focusFilesIfLost() {
+  const tab = state.sessions.get(state.activeTabId);
+  const had = document.activeElement;
+  if (tab && tab.mode === 'sftp' && !modalStack.length && (!had || had === document.body || !had.getClientRects().length)) window.sftpFocusList(tab.tabId);
 }
 
 /// Close a tab: disconnect if live, dispose terminal, forget the session.
@@ -8954,6 +9067,7 @@ async function closeSessionTab(tabId, { skipConfirm = false } = {}) {
     if (nextId) activateSessionSurface(nextId);
     else {
       state.activeTabId = null;
+      window.clearSplit?.();
       const sbody = document.getElementById('sftpBody');
       if (sbody) {
         sbody.classList.remove('visible');
@@ -8975,6 +9089,11 @@ function activateSessionTab(tabId) {
   activateSessionSurface(tabId);
 }
 
+/// Scroll the strip of tabs to the active one.
+function showActiveTab() {
+  el('termTabs').querySelector('.term-tab.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+
 /// Tab strip: chips for each session + the persistent "+" button.
 function renderTermTabs() {
   const strip = el('termTabs');
@@ -8983,6 +9102,7 @@ function renderTermTabs() {
   // back on its replacement (A1-26).
   const had = strip.contains(document.activeElement) ? document.activeElement.closest('.term-tab') : null;
   const refocus = had && { id: had.dataset.tabId, close: document.activeElement.classList.contains('term-tab-close') };
+  const at = strip.scrollLeft;
   strip.querySelectorAll('.term-tab').forEach(n => n.remove());
   const addBtn = el('termTabAdd');
   for (const [tabId, tab] of state.sessions) {
@@ -9023,6 +9143,13 @@ function renderTermTabs() {
     });
     strip.insertBefore(chip, addBtn);
   }
+  // The active tab comes into view when it became the active one or the frame
+  // changed, and when the strip gets another width (wire); else the strip stays
+  // where the user scrolled it.
+  strip.scrollLeft = at;
+  const shows = state.activeTabId + ' ' + el('app').classList.contains('files-mode');
+  if (strip._shows !== shows) showActiveTab();
+  strip._shows = shows;
   if (refocus) {
     const chip = [...strip.querySelectorAll('.term-tab')].find((c) => c.dataset.tabId === refocus.id);
     if (chip) (refocus.close ? chip.querySelector('.term-tab-close') : chip).focus();
@@ -9047,6 +9174,7 @@ function updateTerminalHead() {
   if (tab) {
     el('termTitle').textContent = spellOut(tab.serverName);
     el('termBadge').replaceChildren(bdiOf(spellOut(tab.host)), ':' + tab.port);
+    el('termBadge').title = `${serverInText(tab.host)}:${tab.port}`; // whole, where the badge is cut
     el('termBadge').hidden = false;
     const live = window.tabSessionLive(tab.tabId);
     el('termDisconnectBtn').hidden = !live;
@@ -9056,6 +9184,7 @@ function updateTerminalHead() {
   } else if (srv) {
     el('termTitle').textContent = spellOut(srv.name);
     el('termBadge').replaceChildren(bdiOf(spellOut(srv.host)), ':' + srv.port);
+    el('termBadge').title = `${serverInText(srv.host)}:${srv.port}`;
     el('termBadge').hidden = false;
     el('termDisconnectBtn').hidden = true;
     el('termReconnectBtn').hidden = false;
@@ -9068,6 +9197,7 @@ function updateTerminalHead() {
     el('termReconnectBtn').hidden = true;
     setModeSeg(false);
   }
+  applyFilesFrame();
   updateNavCounts();
 }
 

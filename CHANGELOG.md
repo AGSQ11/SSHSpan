@@ -31,6 +31,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the client to Ubuntu 24.04's OpenSSH 9.6p1 on every pull request, through the app's own connect
   code, and fails unless the two agree to `sntrup761x25519-sha512@openssh.com`, run a command,
   rekey and run another.
+- **A new Files screen.** In Files and Split the files get the window: local files on the left,
+  remote files on the right, both at full height. The sidebar is a thin rail of icons with a dot
+  while sessions are live and the lock with its time. The session tabs and Shell, Files and Split
+  share one line. Servers in the rail, Ctrl+2 or + open the server list as a drawer over the files,
+  with the category tree beside it. The buttons are one line of icons in four groups, with labels
+  where there is room, and a pressed button means on. The activity log is above the lists. Rows are
+  lower, so the default window shows 21 of them on each side. Keys, Settings and Shell look as
+  before.
+- **The same path box on both sides.** Type a path, or open the drop-down: it has the folders above
+  the present one, the recent folders of this tab, and Copy path; on the local side also the home
+  folder and "Set as default local folder for this server". Down opens it from the keyboard. Escape
+  puts the path back. Of a long path the end is in view, which tells two release folders apart.
+- **A status line under each list.** It says what is in the folder or selected, such as "48 files,
+  11 folders and 1 link. Total size: 2.76 GB", and how many entries the Hidden button or the filter
+  bar leaves out.
+- **Queue and Filter buttons.** Queue closes the list of transfers and opens it again. Closed, its
+  head line stays and still says how many failed, run and wait. Filter opens the filter bar of the
+  list used last, whose title is blue. There is a Pause button too, which becomes Resume when
+  transfers are only paused.
+- **Disconnect asks first in Files and Split**, because the shell of the tab ends too and Files does
+  not show it. In Shell it asks while transfers run or files are open for editing, and says what
+  would be cut off.
 - **F5 refreshes the file lists.** It lists the remote folder again, and the local one when its pane
   is open. It works in Files, and in Split when the focus is not in the terminal. The selection, the
   filter bar, the scroll position and the focused row stay. A link that was broken is checked again
@@ -62,7 +84,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Split when the focus is not in the terminal.
 - **".." is the first row of a folder**, on both sides. Enter or a double-click on it goes up. It is
   not an entry, so it is never counted, selected, dragged, sent or filtered away. After going up,
-  also with the Up button or a part of the path, the list shows the folder you came from.
+  also from the path box, the list shows the folder you came from.
 - **Both lists sort the same way.** Click a column title, and click again to reverse; another column
   keeps the direction. Names sort with numbers in order (image2 before image10) and without regard
   to case. Folders come first, and last when the order is reversed. The local list could not be
@@ -78,6 +100,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Split shows the files above and the terminal below**, both at full width. They were side by
+  side, which left neither enough room. The bar between them is dragged up and down, and the arrow
+  keys move it.
+- **The local files are open from the start.** The Local button, which was called Dual, closes them,
+  and that is remembered. If you had closed them before, they stay closed.
+- **The path box replaces the clickable path** of the remote side. The folders above are the first
+  items of its drop-down, and Backspace, Alt+Up or a double-click on ".." go up one folder.
+- **Some buttons of the file browser are under More now**: Upload, New folder, New file, Keep file
+  times (it was "Keep times"), and the permission and owner columns. More also leads to the speed
+  limit and to the command palette. The parent folder and Copy current path are in the menu of the
+  remote folder, as in the local one.
+- **Dates in the file lists are short**, such as 2026-12-20 09:14. The tooltip has the seconds.
+  Sizes are right aligned. A link shows no size, because it is only the length of a name.
+- **Permissions and owner show where there is room.** In a narrow list the owner goes first, then
+  the permissions. If you had hidden them, they stay hidden.
+- **The free space is what your account can use**, as `df` shows it. It included the part that a
+  server keeps for root. It is under the remote list, and the total is in its tooltip.
 - **Typing in the remote file list no longer filters it.** As in FileZilla, it now goes to the next
   name that begins with what you type, in both lists. Characters typed within a second are one text,
   and the same letter again steps through its names. All rows stay. To filter, press Ctrl+F. Backspace
@@ -149,7 +188,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   replaced and then deleted the new one. It now runs on the partial file first.
 - **A server that refuses renames no longer costs the old file.** An overwrite, and saving a file
   opened for editing, deleted the old file and then could not put the new one in its place.
-- **"Keep times" gives an upload the time of the version that was sent.** A file that was saved
+- **"Keep file times" gives an upload the time of the version that was sent.** A file that was saved
   again during its upload left the time of that save on the older copy.
 - **Rename works for a folder download.** The folder was merged into the existing one instead.
 - **An unknown action for an existing file is refused.** The backend read it as "Overwrite".
@@ -194,7 +233,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the folder you went to meanwhile. So did a folder with synchronized browsing on. A file it leads to
   goes to the local folder that was open when you chose it.
 - **A reconnected tab shows no old files.** The files of the session before stayed on screen until
-  the folder of the new one was listed, and an action took the file of the same name there.
+  the folder of the new one was listed, and an action took the file of the same name there. The path
+  of the folder before stayed too, for good when the server refused to list the new one, while
+  uploads went to the new one.
+- **Files is not empty when it opened behind another tab.** If you changed to another tab while it
+  was opening, no folder was listed until F5.
+- **The local files do not need the first remote folder.** If the server refused to list that one,
+  the local side stayed empty too.
+- **Synchronized browsing is on only while both sides are in step.** Choosing a folder above in the
+  path moved one side alone; now both go up. When only one side goes to another folder, by a typed
+  path, a recent folder, a bookmark or a search result, it is switched off, with a message.
 - **Tab leaves the remote list with one press.** Each file was a stop.
 - **A click beside the files clears the selection in the remote list**, as in the local one.
 - **Escape closes the filter and nothing else.** It left Maximize as well.
@@ -205,7 +253,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   name of nothing but spaces is not accepted.
 - **A local rename shows at once.** If the folder could not be listed after it, the old name stayed
   on screen and the next action looked for a file that was gone.
-- **A click on a part of the remote path puts the keyboard in the list.** The focus was lost.
 - **Screen readers name the file in the "already exists" dialog.** The answers of each file are now a
   group with its name.
 - **A bookmark leaves no old files in the local pane.** If the pane was closed, the files of the
@@ -215,6 +262,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   was split there.
 - **At the root, Up does nothing.** With synchronized browsing on, it still moved the other side.
 - **A remote folder opens at its top**, not where the folder before it was scrolled to.
+- **Enter on an unchanged path opens nothing.** It could open another folder when a name in the path
+  had a space at its end or a line break in it.
+- **A typed local path with ".." works.** `/home/me/..` stayed as typed, and going up from there
+  went into the wrong folder. A path that is not a full one is now refused; it was looked for in the
+  folder the program was started in.
+- **Split is gone after a lock or after the last tab was closed.** Its bar stayed on the empty page.
+- **The focus returns after Ctrl+K.** Closing the command palette left the keyboard nowhere.
+- **Maximize leaves the keyboard in the file list.** In Split it went to the shell, and so did what
+  you typed next. In Files nothing had it when it was in the assistant, which Maximize hides.
+- **On Linux the file lists select files, not text.** Dragging a file or Shift+click marked names and
+  dates as selected text. A click in the path box selects the whole path there too.
+- **The transfers are below the files in every tab.** From the second tab on they were above the
+  buttons.
+- **A failed transfer is counted while others run.** The head line named failures only when nothing
+  else was listed as active, queued or paused.
 
 ### Security
 

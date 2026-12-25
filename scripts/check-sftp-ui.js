@@ -13,7 +13,7 @@
  *
  * What it pins (flaw audit 2026-10-09, unit JU1 - finding ids in each title):
  *   - navigation is transactional and sequenced: a failed or overtaken listing
- *     never moves the tab; breadcrumbs follow; `.`/`..` are resolved;
+ *     never moves the tab; the path box follows; `.`/`..` are resolved;
  *   - the selection is only ever what is on screen in the current folder;
  *   - the transfer queue patches rows in place (a click survives progress),
  *     never loops on sftp_queue_list, never hides running jobs and has a
@@ -24,8 +24,8 @@
  * and (unit JU6b):
  *   - the layout at 880x560, 1100x720 and 1600x1000: rows on screen with an
  *     empty queue, a queue whose actions stay reachable (on any fonts), Split
- *     inside its column, the toolbar's More menu, working splitters,
- *     single-line rows;
+ *     inside its column, the items of More, working splitters, single-line
+ *     rows;
  *   - pointer-event drag and drop (HTML5 drops never reach the page on
  *     Windows - A3-23), Escape to cancel, and the menu alternatives;
  *   - one sftp_open per tab, the edit-conflict prompt, settings that revert
@@ -33,7 +33,11 @@
  * and both file lists (sftp-list.js), with real keys, clicks and drags: moving
  * and selecting, the '..' row, sorting, sending the selection, links, a folder
  * of 20,000 files, and what assistive tools are told. What both lists do is
- * checked by one scenario that runs on either side (PANES).
+ * checked by one scenario that runs on either side (PANES);
+ * and the screen of Files and Split ("files screen: ..."), mostly with real
+ * sessions: its frame, the servers as a drawer, the rail, the toolbar, the path
+ * boxes with their folders, the status lines, how much of the lists is on screen,
+ * and that every control can be reached, from 440x280 to 1600x1000.
  *
  * Run with `npm run test:sftp`. Needs playwright (see check-renderer-ui.js);
  * without it this skips with exit 0. `--only <text>` runs the scenarios whose
@@ -44,8 +48,9 @@
 'use strict';
 
 const {
-  failures, check, yes, loadChromium, rendererDir, serve, part, PASSWORD, pauseClockAhead,
-  withApp, waitVisible, focusIs, openLiveTab, toasts, hold, letGo, emulateWindowsDragDrop, mouseDrag,
+  failures, check, yes, loadChromium, rendererDir, serve, part, delay, PASSWORD, SERVER, pauseClockAhead,
+  withApp, waitVisible, focusIs, answerConfirm, openLiveTab, afterScheduledTimers, toasts, hold, letGo,
+  emulateWindowsDragDrop, mouseDrag, centreOf, hitAt,
 } = require('./lib/renderer-harness');
 
 const chromium = loadChromium();
@@ -120,7 +125,8 @@ function installFs(spec) {
 
 /// A fresh app with the fake file systems in place.
 async function withFiles(browser, server, spec, title, fn) {
-  await withApp(browser, server, Object.assign({ dragDrop: true }, spec.app || {}), title, async (app) => {
+  const o = spec.app || {};
+  await withApp(browser, server, Object.assign({ dragDrop: true }, o, { settings: Object.assign({ sftpDualPane: '0' }, o.settings) }), title, async (app) => {
     await app.page.evaluate(installFs, spec);
     await fn(app);
   });
@@ -130,7 +136,7 @@ async function withFiles(browser, server, spec, title, fn) {
 /// (setSessionMode: queue events wired, activateSessionSurface -> showSftpForTab,
 /// then the first listing).
 async function openFilesTab(page, o = {}) {
-  return page.evaluate(async (opt) => {
+  const [opened, frame] = await page.evaluate(async (opt) => {
     const tabId = opt.tabId || 't1';
     state.sessions.set(tabId, Object.assign({
       tabId, sessionId: 'sess-' + tabId, serverId: 'srv-' + tabId, serverName: 'host-' + tabId,
@@ -139,23 +145,27 @@ async function openFilesTab(page, o = {}) {
     if (state.view !== 'connect') await switchView('connect');
     wireQueueEvents();
     activateSessionSurface(tabId);
-    if ((opt.tab && opt.tab.mode) !== 'ssh') await refreshSftpPanel(tabId);
-    return tabId;
+    const files = (opt.tab && opt.tab.mode) !== 'ssh';
+    if (files) await refreshSftpPanel(tabId);
+    return [tabId, document.getElementById('app').classList.contains('files-mode') === files];
   }, o);
+  if (!frame) throw new Error('openFilesTab: #app has the class files-mode for the shell, or not for the files');
+  return opened;
 }
 
 const rowNames = (page, tabId) => page.evaluate((t) =>
   [...document.querySelectorAll(`#sftpTbody-${t} tr.sftp-entry`)].map((r) => r.dataset.name), tabId || 't1');
 const localRowNames = (page, tabId) => page.evaluate((t) =>
   [...document.querySelectorAll(`#sftpLocalTbody-${t} tr.sftp-entry`)].map((r) => r.dataset.name), tabId || 't1');
-const crumbsOf = (page, tabId) => page.evaluate((t) => {
-  const bar = document.getElementById('sftpCrumbs-' + t);
-  const cur = bar && bar.querySelector('.sftp-crumb.current');
-  return {
-    parts: bar ? [...bar.querySelectorAll('.sftp-crumb')].map((b) => b.textContent) : null,
-    current: cur ? cur.textContent : null,
-  };
-}, tabId || 't1');
+/// The path as the box of a side shows it.
+const pathOf = (page, side) => page.inputValue(side === 'local' ? '#sftpLocalPath-t1' : '#sftpPath-t1');
+/// Whether a button of the toolbar is pressed. A button that is missing, or has
+/// no such state, is an error.
+const pressed = (page, name, tabId) => page.evaluate((s) => {
+  const is = document.querySelector(s).getAttribute('aria-pressed');
+  if (is !== 'true' && is !== 'false') throw new Error(`${s}: aria-pressed is ${is}`);
+  return is === 'true';
+}, `#sftpPanel-${tabId || 't1'} .sftp-tb-${name}`);
 const tabField = (page, field, tabId) => page.evaluate(({ f, t }) => {
   const v = state.sessions.get(t)[f];
   return v instanceof Set ? [...v].sort() : v;
@@ -170,6 +180,13 @@ const clickMenuItem = (page, label) => page.evaluate((l) => {
   b.click();
   return true;
 }, label);
+/// The items of More, as they read at first.
+const MORE = ['Upload files...', 'New folder on the server...', 'New file on the server...', 'Keep file times when files are transferred',
+  'Hide permissions and owner where the pane is wide enough', 'Speed limit... in Settings', 'Search keys, servers and actions...'];
+const moreItems = async (page) => { await page.click('#sftpPanel-t1 .sftp-tb-more'); return menuItems(page); };
+/// Choose an item of More; false when there is no such item.
+const chooseMore = async (page, label) => { await moreItems(page); return clickMenuItem(page, label); };
+const clearToasts = (page) => page.evaluate(() => { for (const t of document.querySelectorAll('#toast .toast-item')) t.remove(); });
 /// Fire a pointer gesture at a row through the page (it bubbles to the
 /// delegated listeners exactly like a real one).
 const rowEvent = (page, type, name, o) => page.evaluate(({ type: ty, name: n, o: opt }) => {
@@ -208,13 +225,12 @@ const HOME_ONLY = { '/home/me': [] };
 /// Type a path into the remote path field and press Enter, as a user does.
 async function typePath(page, value, tabId) {
   const t = tabId || 't1';
-  await page.evaluate((id) => editRemotePath(id), t);
   await page.fill(`#sftpPath-${t}`, value);
   await page.press(`#sftpPath-${t}`, 'Enter');
 }
 
 /// A3-04 / A3-09 / A3-15 / A3-16: the tab only moves to a folder whose listing
-/// arrived, the newest request wins, and the breadcrumb follows.
+/// arrived, the newest request wins, and the path box follows.
 async function scenarioNavigation(browser, server) {
   const spec = { remote: REMOTE_TREE, local: HOME_ONLY };
 
@@ -226,7 +242,7 @@ async function scenarioNavigation(browser, server) {
     await settle(page, 200);
     check('A3-04 a folder that cannot be listed leaves the tab where it was', await tabField(page, 'sftpPath'), '/home/u');
     check('A3-04 the rows are still that folder\'s', await rowNames(page), ['fast', 'secret', 'slow', 'notes.txt']);
-    check('A3-04 and so is the breadcrumb', (await crumbsOf(page)).current, 'u');
+    check('A3-04 and so is the path', await pathOf(page), '/home/u');
     yes('A3-04 the reason is shown', (await toasts(page)).some((t) => /Permission denied/.test(t)));
     await rowEvent(page, 'dblclick', 'notes.txt');
     await settle(page, 900); // a download opens the local pane first
@@ -245,7 +261,7 @@ async function scenarioNavigation(browser, server) {
     await settle(page, 700);
     check('A3-09 a slower, older listing does not overwrite the newer navigation', await tabField(page, 'sftpPath'), '/home/u/fast');
     check('A3-09 the rows are the newer folder\'s', await rowNames(page), ['file-in-fast.txt']);
-    check('A3-09 so is the breadcrumb', (await crumbsOf(page)).current, 'fast');
+    check('A3-09 so is the path', await pathOf(page), '/home/u/fast');
     check('no page errors', app.errors, []);
   });
 
@@ -321,17 +337,18 @@ async function scenarioNavigation(browser, server) {
     check('no page errors', app.errors, []);
   });
 
-  await withFiles(browser, server, spec, 'A3-15 breadcrumb', async (app) => {
+  await withFiles(browser, server, spec, 'A3-15 the path box', async (app) => {
     const { page } = app;
     await openFilesTab(page, { tab: { sftpPath: '/srv/api/releases' } });
-    check('the breadcrumb starts at the tab\'s folder', await crumbsOf(page), { parts: ['/', 'srv', 'api', 'releases'], current: 'releases' });
-    await page.evaluate(() => [...document.querySelectorAll('#sftpCrumbs-t1 .sftp-crumb')].find((b) => b.textContent === 'srv').click());
+    check('the path box starts at the tab\'s folder', await pathOf(page), '/srv/api/releases');
+    await page.click(REMOTE.before);
+    yes('(set-up) its drop-down has the folders above', await clickMenuItem(page, '/srv'));
     await settle(page);
-    check('A3-15 clicking a breadcrumb segment redraws the breadcrumb', await crumbsOf(page), { parts: ['/', 'srv'], current: 'srv' });
+    check('A3-15 a folder chosen above the present one is in the box', await pathOf(page), '/srv');
     check('A3-15 next to the right rows', await rowNames(page), ['api', 'in-srv.txt']);
     await typePath(page, '/etc/nginx');
     await settle(page);
-    check('A3-15 a typed path redraws it too', await crumbsOf(page), { parts: ['/', 'etc', 'nginx'], current: 'nginx' });
+    check('A3-15 so is one that was typed', [await pathOf(page), await rowNames(page)], ['/etc/nginx', ['in-nginx.txt']]);
     check('no page errors', app.errors, []);
   });
 
@@ -345,8 +362,9 @@ async function scenarioNavigation(browser, server) {
     await settle(page);
     check('A3-16 a typed /var/www/.. lands in /var', await tabField(page, 'sftpPath'), '/var');
     check('A3-16 and lists /var itself', (await app.calls('sftp_list_dir')).pop().args.path, '/var');
-    check('A3-16 with a breadcrumb free of dots', (await crumbsOf(page)).parts, ['/', 'var']);
-    await page.click('#sftpPanel-t1 .sftp-toolbar button[title^="Parent directory"]');
+    check('A3-16 with a path free of dots', await pathOf(page), '/var');
+    await page.focus(REMOTE.list);
+    await page.keyboard.press('Backspace');
     await settle(page);
     check('A3-16 Up from there goes to the real parent', await tabField(page, 'sftpPath'), '/');
     await typePath(page, '/a/b/../c/./d');
@@ -363,7 +381,7 @@ async function scenarioSelection(browser, server) {
     '/a': ['index.html', 'other.html'],
     '/b': ['index.html'],
   };
-  const hiddenBtn = '#sftpPanel-t1 .sftp-toolbar button[title="Show/hide dotfiles"]';
+  const hiddenBtn = '#sftpPanel-t1 .sftp-toolbar .sftp-tb-hidden';
 
   await withFiles(browser, server, { remote, local: HOME_ONLY }, 'A3-05 hidden files and the filter bar', async (app) => {
     const { page } = app;
@@ -377,8 +395,7 @@ async function scenarioSelection(browser, server) {
     await settle(page);
     check('A3-05 hiding dotfiles drops them from the selection', await tabField(page, 'sftpSelected'),
       ['a.txt', 'b.txt', 'c.txt', 'd.txt']);
-    yes('A3-05 the status bar counts what is selected on screen',
-      /4 selected/.test(await page.textContent('#sftpStatusLeft-t1')), await page.textContent('#sftpStatusLeft-t1'));
+    check('A3-05 the status line counts what is selected on screen', await statusOf(page), '4 files selected. Total size: 40 B');
     await rowEvent(page, 'contextmenu', 'a.txt');
     check('A3-05 the menu offers to delete the four visible files', (await menuItems(page) || []).filter((l) => /^Delete/.test(l)), ['Delete 4 items']);
     await clickMenuItem(page, 'Delete 4 items');
@@ -420,7 +437,7 @@ async function scenarioFocus(browser, server) {
     await openFilesTab(page);
     await page.click('#sftpTbody-t1 tr.sftp-entry[data-name="a.txt"]');
     check('a click puts the focus in the list, on that row', await focusedName(page), 'a.txt');
-    await page.evaluate(() => editRemotePath('t1'));
+    await page.focus('#sftpPath-t1');
     await focusIs(page, 'sftpPath-t1');
     await page.evaluate(() => refreshSftpPanel('t1', { forceFresh: true }));
     await settle(page);
@@ -433,7 +450,7 @@ async function scenarioFocus(browser, server) {
     check('A3-07 a refresh leaves the focus in an open dialog', await app.focused(), 'promptInput');
     await page.keyboard.press('Escape');
     // A transfer finishing in the background refreshes the listing.
-    await page.evaluate(() => editRemotePath('t1'));
+    await page.focus('#sftpPath-t1');
     await focusIs(page, 'sftpPath-t1');
     await page.evaluate(() => window.__emit('sftp-queue', { jobs: [{
       id: 900, kind: 'upload', sessionId: 'sess-t1', serverId: 'srv-t1', serverName: 'host-t1',
@@ -458,21 +475,16 @@ const WIN_LOCAL = {
   'C:\\': ['Users/'],
 };
 
-/// The Dual button, or - where the toolbar folds it away (A5-07: secondary
-/// buttons go into More on a narrow panel) - the same action from More.
+/// Open the local pane with the Local button of the toolbar.
 const openDual = async (page, tabId) => {
   const t = tabId || 't1';
-  const btn = page.locator(`#sftpPanel-${t} .sftp-toolbar button[title="Toggle local pane"]`);
-  if (await btn.isVisible()) {
-    await btn.click();
-  } else {
-    await page.click(`#sftpPanel-${t} .sftp-more-btn`);
-    await clickMenuItem(page, 'Show local pane');
-  }
+  await page.click(`#sftpPanel-${t} .sftp-tb-local`);
   await settle(page, 200);
+  if (!(await page.isVisible(`#sftpLocalPane-${t}`))) throw new Error('openDual: the local pane is not open');
 };
 const localUp = async (page) => {
-  await page.click('#sftpLocalPane-t1 .sftp-panehead button[title^="Parent directory"]');
+  await page.focus(LOCAL.list);
+  await page.keyboard.press('Backspace'); // nothing at a root, which has no ".."
   await settle(page, 150);
 };
 
@@ -488,6 +500,12 @@ async function scenarioLocalPane(browser, server) {
         '/home/u', '/home', '/',
       ].map((p) => sftpLocalParent(p)))),
       ['C:\\Users', 'C:\\', 'C:\\', 'C:\\Users\\u', 'C:\\Users', '\\\\nas\\share\\', '/home', '/', '/']);
+    // Typed into the path box, in a folder of Linux and in one of Windows.
+    const typed = ['//home/x', 'C:', 'C:/a/../b', '\\\\nas\\share\\x\\..', '/a/..', '/home/we\\ird', '/a/./b//c/', 'a\\b', 'a/b', '..', '\\\\nas'];
+    const resolved = (here) => page.evaluate(([list, h]) => list.map((p) => sftpNormalizeLocalPath(p, h)), [typed, here]);
+    check('a typed local path is resolved, and one that is not a full path is refused', await resolved('/home/me'),
+      ['/home/x', 'C:\\', 'C:\\b', '\\\\nas\\share\\', '/', '/home/we\\ird', '/a/b/c', null, null, null, null]);
+    check('two slashes begin a share on Windows only', (await resolved('C:\\Users'))[0], '\\\\home\\x\\');
     await openFilesTab(page);
     await openDual(page);
     check('the local pane opens at home', await tabField(page, 'localPath'), 'C:\\Users\\u');
@@ -1773,7 +1791,7 @@ async function scenarioShortcuts(browser, server) {
     const { page } = app;
     await openFilesTab(page);
     const selected = () => tabField(page, 'sftpSelected');
-    await page.evaluate(() => editRemotePath('t1'));
+    await page.focus('#sftpPath-t1');
     await focusIs(page, 'sftpPath-t1');
     await collapseSelection(page, 'sftpPath-t1');
     await page.keyboard.press('Control+A');
@@ -1807,7 +1825,7 @@ async function scenarioShortcuts(browser, server) {
     await openFilesTab(page);
     await openDual(page);
     const cmpWrites = async () => (await app.calls('settings_set')).filter((c) => c.args.key === 'sftpCmpMode').length;
-    const syncOn = () => page.evaluate(() => document.querySelector('#sftpPanel-t1 .sftp-sync-btn').classList.contains('active'));
+    const syncOn = () => pressed(page, 'sync');
     await page.evaluate(() => { window.__answer = confirmModal('Sure?', 'Something else is being asked', 'OK'); });
     await focusIs(page, 'confirmCancelBtn');
     await page.keyboard.press('Control+O');
@@ -2003,12 +2021,11 @@ async function scenarioPanel(browser, server) {
   await withFiles(browser, server, spec, 'A3-01 / A5-40 panel controls', async (app) => {
     const { page } = app;
     await openFilesTab(page);
-    const ts = await page.evaluate(() => { const b = document.getElementById('sftpPreserveTsBtn-t1'); return b ? b.textContent.trim() : null; });
-    yes('A3-01 the preserve-timestamps toggle is on the toolbar of a panel built by the app', ts !== null);
-    yes('A3-01 and says what it is in words', !!ts && /time/i.test(ts), ts);
-    if (ts !== null) await page.click('#sftpPreserveTsBtn-t1');
+    yes('A3-01 More offers to keep the file times', await chooseMore(page, 'Keep file times when files are transferred'));
     check('A3-01 the toggle saves the preference',
       (await app.calls('settings_set')).filter((c) => c.args.key === 'sftpPreserveTs').map((c) => c.args.value), ['1']);
+    check('and says that it is on', (await moreItems(page))[3], 'Do not keep file times when files are transferred');
+    await page.keyboard.press('Escape');
     // Dragged with the mouse (Task 16): the HTML5 drop this test used to fire
     // never reaches the page on Windows (A3-23), so the drop is a pointer one.
     await emulateWindowsDragDrop(page);
@@ -2021,23 +2038,16 @@ async function scenarioPanel(browser, server) {
     await settle(page, 900);
     check('A3-01 a download then keeps the remote timestamps', (await queueAdds(app)).pop().preserveTs, true);
 
-    const uploadBtn = await page.evaluate(() => {
-      const b = [...document.querySelectorAll('#sftpPanel-t1 .sftp-toolbar button')].find((x) => /^upload/i.test(x.textContent.trim()));
-      return b ? b.textContent.trim() : null;
-    });
-    yes('A5-40 the toolbar has an Upload button', uploadBtn !== null, uploadBtn);
     check('Upload for a tab that is gone does nothing (no exception)',
       await page.evaluate(() => { try { sftpUploadSelected('no-such-tab'); return 'ok'; } catch (e) { return String(e); } }), 'ok');
     // Upload opens the native picker for several files and queues the picks
     // into the folder on screen with one call (A5-40, JU5); the per-file
     // report and the refusals are pinned in check-servers-ui.js.
-    const clickUpload = () => page.evaluate(() =>
-      [...document.querySelectorAll('#sftpPanel-t1 .sftp-toolbar button')].find((x) => /^upload/i.test(x.textContent.trim())).click());
     await page.evaluate(() => {
       window.__replies.system_pick_files = { canceled: false, paths: ['/home/me/l1.txt', '/home/me/l2.txt'] };
     });
     const adds = (await queueAdds(app)).length;
-    if (uploadBtn !== null) await clickUpload();
+    yes('A5-40 More has Upload', await chooseMore(page, 'Upload files...'));
     await settle(page, 300);
     check('A5-40 Upload asks for files with the native picker', (await app.calls('system_pick_files')).map((c) => c.args.multiple), [true]);
     check('A5-40 and sends the picked files to the remote folder in one batch',
@@ -2045,14 +2055,13 @@ async function scenarioPanel(browser, server) {
       [[['/home/me/l1.txt', '/home/u/l1.txt'], ['/home/me/l2.txt', '/home/u/l2.txt']]]);
     await page.evaluate(() => { window.__replies.system_pick_files = { canceled: true, paths: [] }; });
     const before = (await queueAdds(app)).length;
-    if (uploadBtn !== null) await clickUpload();
+    await chooseMore(page, 'Upload files...');
     await settle(page);
     check('A5-40 a cancelled pick uploads nothing', (await queueAdds(app)).length, before);
     await page.evaluate(() => document.querySelector('#sftpPanel-t1 .sftp-remote .sftp-tablewrap')
       .dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 600, clientY: 600 })));
     await settle(page, 60);
-    check('A5-40 right-clicking empty space in the remote list opens a folder menu', await menuItems(page),
-      ['Upload...', 'New folder...', 'New file...', 'Filter...', 'Refresh']);
+    check('A5-40 right-clicking empty space in the remote list opens a folder menu', await menuItems(page), REMOTE.folderMenu);
     await clickMenuItem(page, 'New folder...');
     yes('A5-40 whose New folder asks for a name', await waitVisible(page, '#promptModal'));
     check('in the remote folder', await page.textContent('#promptTitle'), 'New folder');
@@ -2104,8 +2113,6 @@ const LAYOUT_JOBS = [
   JOB(2, 'next-in-line.txt', 'queued'),
   JOB(3, 'held.iso', 'paused', { bytesDone: 10000, error: 'Paused by you' }),
 ];
-/// The toolbar buttons More takes over on a narrow panel (A5-07).
-const SECONDARY = ['Show/hide permissions & owner columns', 'Toggle local pane', 'Activity log'];
 
 /// Measured rects of the file surface (CSS px). Rows count as visible when
 /// they sit wholly inside the list, below its sticky header.
@@ -2196,19 +2203,6 @@ const layoutOf = (page, tabId) => page.evaluate((t) => {
   };
 }, tabId || 't1');
 
-/// The toolbar as seen: which buttons show, on how many rows, and More.
-const toolbarOf = (page, tabId) => page.evaluate((t) => {
-  const bar = document.querySelector(`#sftpPanel-${t} .sftp-toolbar`);
-  const shown = [...bar.querySelectorAll('button')].filter((b) => b.getClientRects().length > 0);
-  const more = bar.querySelector('.sftp-more-btn');
-  return {
-    titles: shown.map((b) => b.title),
-    rows: new Set(shown.map((b) => Math.round(b.getBoundingClientRect().top))).size,
-    more: !!more && more.getClientRects().length > 0,
-    moreLast: !!more && shown[shown.length - 1] === more,
-  };
-}, tabId || 't1');
-
 /// Put a Files tab into Split (as setSessionMode does once SFTP is open).
 const toSplit = (page, tabId) => page.evaluate((t) => {
   state.sessions.get(t).mode = 'split';
@@ -2234,7 +2228,7 @@ function jobListKeepsARow(at, how, m) {
 const LARGER_TEXT = '#sftpQueuePanel * { letter-spacing: 1px !important; line-height: calc(1em + 8px) !important; }';
 
 async function scenarioLayout(browser, server) {
-  for (const [w, h, minRows] of [[880, 560, 3], [1100, 720, 5], [1600, 1000, 5]]) {
+  for (const [w, h] of [[880, 560], [1100, 720], [1600, 1000]]) {
     const at = `${w}x${h}`;
     await withFiles(browser, server, LAYOUT_SPEC, `A1-01 / A1-02 / A1-03 layout at ${at}`, async (app) => {
       const { page } = app;
@@ -2242,7 +2236,6 @@ async function scenarioLayout(browser, server) {
       await openFilesTab(page);
       await settle(page, 250);
       let m = await layoutOf(page);
-      yes(`A1-01 ${at}: with an empty queue the file list shows at least ${minRows} whole rows`, m.visibleRows >= minRows, JSON.stringify(m));
       yes(`A1-01 ${at}: the empty transfer panel is collapsed to its header`, m.queueH !== null && m.queueH <= 48, JSON.stringify(m));
       yes(`A1-02 ${at}: the SFTP body does not scroll sideways`, m.bodyOverflowX <= 0, JSON.stringify(m));
 
@@ -2260,12 +2253,7 @@ async function scenarioLayout(browser, server) {
       yes(`A1-02 ${at}: the job list does not scroll sideways`, m.queueOverflowX <= 0, JSON.stringify(m));
       check(`A1-02 ${at}: the summary stays on one line`, m.summaryLines, 1);
       yes(`A1-02 ${at}: still no sideways scroll of the SFTP body`, m.bodyOverflowX <= 0, JSON.stringify(m));
-      // With jobs listed the file list keeps its floor too (review L5): at
-      // 880x560 it was down to one row. Two there - a third would leave the
-      // job list no room for a job (the checks above) - three above it.
-      const jobRows = w === 880 ? 2 : 3;
-      yes(`L5 ${at}: with jobs listed the file list still shows at least ${jobRows} whole rows`, m.visibleRows >= jobRows, JSON.stringify(m));
-      yes(`L5 ${at}: and the file panel needs no scrolling of its own`, m.panelOverflowY <= 1, JSON.stringify(m));
+      yes(`L5 ${at}: with jobs listed the file panel needs no scrolling of its own`, m.panelOverflowY <= 1, JSON.stringify(m));
 
       await openDual(page);
       m = await layoutOf(page);
@@ -2318,51 +2306,40 @@ async function scenarioLayout(browser, server) {
     });
   }
 
-  await withFiles(browser, server, LAYOUT_SPEC, 'A5-07 the toolbar folds into More', async (app) => {
+  await withFiles(browser, server, LAYOUT_SPEC, 'A5-07 what More offers', async (app) => {
     const { page } = app;
     await page.setViewportSize({ width: 1100, height: 720 });
     await openFilesTab(page);
-    await settle(page, 200);
-    let tb = await toolbarOf(page);
-    check('A5-07 at 1100x720 the toolbar is a single row', tb.rows, 1);
-    check('A5-07 the secondary buttons are folded away', tb.titles.filter((x) => SECONDARY.includes(x)), []);
-    check('A5-07 into a More button, last on the row', [tb.more, tb.moreLast], [true, true]);
-    await page.click('#sftpPanel-t1 .sftp-more-btn');
-    await settle(page, 80);
-    const labels = (await menuItems(page)) || [];
-    // Each item says what choosing it does now (review L6: "Compare
-    // directories off" read as the action that turns it off).
-    check('A5-07 More offers what was folded away, each as the action it takes', labels.map((l) => l.replace(/\s+/g, ' ')), [
-      'Hide permissions and owner', 'Show local pane', 'Show activity log', 'Compare directories by size', 'Turn on synchronized browsing']);
-    check('the More button says its menu is open', await page.getAttribute('#sftpPanel-t1 .sftp-more-btn', 'aria-expanded'), 'true');
-    await clickMenuItem(page, 'Show local pane');
-    await settle(page, 250);
-    check('A5-07 an action chosen from More does what its button does', await tabField(page, 'dualPane'), true);
-    await page.click('#sftpPanel-t1 .sftp-more-btn');
-    await settle(page, 80);
-    check('the menu follows the state it toggles', ((await menuItems(page)) || []).filter((l) => /local pane/.test(l)), ['Hide local pane']);
-    await clickMenuItem(page, 'Show activity log');
-    await settle(page, 80);
-    check('Show activity log opens the log', await page.evaluate(() => document.getElementById('sftpLog-t1').hidden), false);
-    await page.click('#sftpPanel-t1 .sftp-more-btn');
-    await settle(page, 80);
-    await clickMenuItem(page, 'Turn on synchronized browsing');
-    await settle(page, 80);
-    await page.click('#sftpPanel-t1 .sftp-more-btn');
-    await settle(page, 80);
-    await clickMenuItem(page, 'Compare directories by size');
-    await settle(page, 80);
-    await page.click('#sftpPanel-t1 .sftp-more-btn');
-    await settle(page, 80);
-    check('L6 once on, the items offer the next step', ((await menuItems(page)) || []).slice(3).map((l) => l.replace(/\s+/g, ' ')),
-      ['Compare directories by modified time', 'Turn off synchronized browsing']);
+    check('A5-07 the rare actions, in this order', await moreItems(page), MORE);
+    check('its button says that the menu is open', await page.getAttribute('#sftpPanel-t1 .sftp-tb-more', 'aria-expanded'), 'true');
     await page.keyboard.press('Escape');
+    check('Escape closes it and leaves the focus on the button', [await menuItems(page), await page.evaluate(() => document.activeElement.matches('.sftp-tb-more'))], [null, true]);
 
-    await page.setViewportSize({ width: 1600, height: 1000 });
+    await chooseMore(page, 'Upload files...');
+    await settle(page);
+    check('Upload files... opens the native picker', await app.count('system_pick_files'), 1);
+    for (const [item, title] of [['New folder on the server...', 'New folder'], ['New file on the server...', 'New file']]) {
+      await chooseMore(page, item);
+      await waitVisible(page, '#promptModal');
+      check(`${item} asks for its name, in the folder shown`, [await page.textContent('#promptTitle'), /in \/home\/u:$/.test(plain(await page.textContent('#promptMessage')))], [title, true]);
+      await page.keyboard.press('Escape');
+      await settle(page);
+    }
+    const saved = async () => (await app.calls('settings_set')).map((c) => [c.args.key, c.args.value]);
+    await chooseMore(page, 'Keep file times when files are transferred');
+    await chooseMore(page, 'Hide permissions and owner where the pane is wide enough');
+    await settle(page);
+    check('the two switches are saved', await saved(), [['sftpPreserveTs', '1'], ['sftpShowOwnerCols', '0']]);
+    check('and say what the next click does', (await moreItems(page)).slice(3, 5),
+      ['Do not keep file times when files are transferred', 'Show permissions and owner where the pane is wide enough']);
+    await page.keyboard.press('Escape');
+    await chooseMore(page, 'Search keys, servers and actions...');
+    yes('Search keys, servers and actions... opens the command palette', await waitVisible(page, '#paletteModal'));
+    await page.keyboard.press('Escape');
+    await settle(page);
+    await chooseMore(page, 'Speed limit... in Settings');
     await settle(page, 200);
-    tb = await toolbarOf(page);
-    check('A5-07 with room for them the secondary buttons are back and More is gone',
-      [SECONDARY.every((x) => tb.titles.includes(x)), tb.more], [true, false]);
+    check('Speed limit... goes to its row in Settings', [await page.evaluate(() => state.view), await app.focused(), await page.isVisible('#settingsBpsUnlimited')], ['settings', 'settingsBpsUnlimited', true]);
     check('no page errors', app.errors, []);
   });
 }
@@ -2426,7 +2403,7 @@ async function scenarioSplitters(browser, server) {
     check('no page errors', app.errors, []);
   });
 
-  for (const [w, h] of [[1100, 720], [1600, 1000]]) {
+  for (const [w, h] of [[880, 560], [1100, 720], [1600, 1000]]) {
     await withFiles(browser, server, LAYOUT_SPEC, `A1-15 the terminal/files splitter at ${w}x${h}`, async (app) => {
       const { page } = app;
       await page.setViewportSize({ width: w, height: h });
@@ -2434,31 +2411,41 @@ async function scenarioSplitters(browser, server) {
       await toSplit(page);
       await settle(page, 200);
       const sp = '#surfaceSplitter';
-      const termW = () => page.evaluate(() => Math.round(document.getElementById('terminalBody').getBoundingClientRect().width));
+      const now = async () => (await separatorOf(page, sp)).now;
+      /// The heights of the files and of the terminal below them.
+      const heights = () => page.evaluate(() => ['sftpBody', 'terminalBody'].map((id) => Math.round(document.getElementById(id).getBoundingClientRect().height)));
       const s0 = await separatorOf(page, sp);
       check('A1-15 the Split splitter is a separator the keyboard can reach',
-        s0 && [s0.role, s0.orientation, s0.tabIndex, s0.label, s0.now !== null], ['separator', 'vertical', 0, true, true]);
-      const t0 = await termW();
+        s0 && [s0.role, s0.orientation, s0.tabIndex, s0.label, s0.now !== null], ['separator', 'horizontal', 0, true, true]);
+      const fits = async (what) => {
+        const m = await layoutOf(page);
+        yes(`A1-03 ${what}, Split fits its column`, m.surfaceOverflowX <= 0 && m.bodyRight <= m.colRight + 1, JSON.stringify(m));
+      };
+      const [, t0] = await heights();
       const box = await page.locator(sp).boundingBox();
-      await mouseDrag(page, sp, { x: box.x + box.width / 2 - 100, y: box.y + box.height / 2 });
+      const at = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+      await mouseDrag(page, sp, { x: at.x, y: at.y + 100 });
       await settle(page, 120);
-      const t1 = await termW();
-      yes('A1-15 dragging it left narrows the terminal', t1 < t0 - 60, JSON.stringify([t0, t1]));
-      const s1 = await separatorOf(page, sp);
-      yes('A1-15 aria-valuenow follows', s1.now < s0.now, JSON.stringify([s0, s1]));
-      let m = await layoutOf(page);
-      yes('A1-03 and Split still fits its column', m.surfaceOverflowX <= 0 && m.bodyRight <= m.colRight + 1, JSON.stringify(m));
-      await mouseDrag(page, sp, { x: box.x + 2000, y: box.y + box.height / 2 });
+      const [, t1] = await heights();
+      yes('A1-15 dragging it down makes the terminal smaller, by as much', Math.abs(t0 - t1 - 100) <= 1, JSON.stringify([t0, t1]));
+      yes('A1-15 aria-valuenow follows', (await now()) < s0.now, JSON.stringify([s0.now, await now()]));
+      await fits('after it');
+      await mouseDrag(page, sp, { x: at.x, y: 2 });
       await settle(page, 120);
-      m = await layoutOf(page);
-      yes('A1-03 a drag far right stops before the file browser is squeezed out', m.surfaceOverflowX <= 0 && m.bodyRight <= m.colRight + 1, JSON.stringify(m));
+      const [files] = await heights();
+      yes('A1-03 a drag far up leaves the files 240 px', Math.abs(files - 240) <= 1, String(files));
+      await fits('there too');
+      await mouseDrag(page, sp, { x: at.x, y: h - 2 });
+      await settle(page, 120);
+      const [, term] = await heights();
+      yes('A1-03 and one far down leaves the terminal 96 px', Math.abs(term - 96) <= 1, String(term));
       await page.focus(sp);
-      const k0 = (await separatorOf(page, sp)).now;
-      await page.keyboard.press('ArrowLeft');
-      await page.keyboard.press('ArrowLeft');
-      await settle(page, 80);
-      const k1 = (await separatorOf(page, sp)).now;
-      yes('A1-15 ArrowLeft moves it from the keyboard', k1 < k0, JSON.stringify([k0, k1]));
+      const k0 = await now();
+      await press(page, 'ArrowUp', 'ArrowUp');
+      const k1 = await now();
+      await press(page, 'ArrowDown');
+      const k2 = await now();
+      yes('A1-15 Up makes the terminal larger, Down smaller', k1 > k0 && k2 < k1, JSON.stringify([k0, k1, k2]));
       check('no page errors', app.errors, []);
     });
   }
@@ -3190,15 +3177,14 @@ async function scenarioSettingsRevert(browser, server) {
         return { ok: true };
       };
     });
-    await openDual(page);
+    await page.click('#sftpPanel-t1 .sftp-tb-local'); // openDual wants the pane to stay open
     await settle(page, 200);
-    const shown = await page.evaluate(() => ({
+    const shown = Object.assign(await page.evaluate(() => ({
       dual: state.sessions.get('t1').dualPane,
       pane: !document.getElementById('sftpLocalPane-t1').hidden,
-      button: document.querySelector('#sftpPanel-t1 .sftp-toolbar button[title="Toggle local pane"]').classList.contains('active'),
       saved: state.sftpDualPane === true,
-    }));
-    check('JU2 a dual-pane toggle that could not be saved is put back', shown, { dual: false, pane: false, button: false, saved: false });
+    })), { button: await pressed(page, 'local') });
+    check('JU2 a local pane that could not be saved as open is closed again', shown, { dual: false, pane: false, saved: false, button: false });
     yes('JU2 and the backend says why', (await toasts(page)).includes('Could not save the setting: the database is read-only.'), JSON.stringify(await toasts(page)));
     check('no page errors', app.errors, []);
   });
@@ -3345,20 +3331,17 @@ async function scenarioNothingReplacedUnasked(browser, server) {
     await page.click('#conflictCancelBtn');
     await settle(page, 200);
     check('Cancel sends nothing', (await sent()).length, 2);
-    const strip = () => page.textContent('#termStrip');
     for (const [name, saved] of [['a.txt', false], ['link.txt', false], ['a.txt', true]]) {
-      await page.evaluate((s) => {
-        terminalSetStatus('before');
-        if (s) state.settings.sftpConflictUpload = 'skip';
-      }, saved);
+      await clearToasts(page);
+      if (saved) await page.evaluate(() => { state.settings.sftpConflictUpload = 'skip'; });
       await send(name);
       if (!saved) {
         await waitVisible(page, '#conflictModal');
         await page.click('#conflictApplyBtn');
       }
       await settle(page, 200);
-      check(`Skip sends nothing and says so (${name}${saved ? ', saved default' : ''})`, [(await sent()).length, await strip()],
-        [2, `Not sent: ${inText(name)} already exists on ${inText('two')}.`]);
+      check(`Skip sends nothing and says so (${name}${saved ? ', saved default' : ''})`, [(await sent()).length, await toasts(page)],
+        [2, [`Not sent: ${inText(name)} already exists on ${inText('two')}.`]]);
     }
 
     const held = (job) => page.evaluate((j) => {
@@ -3625,9 +3608,9 @@ async function scenarioExistsRules(browser, server) {
   }
 }
 
-/// Item 8 (final review): EVERY preference the file browser saves - Columns,
-/// Keep times, Dual, Compare and the conflict dialog's "Always use this
-/// action" - is put back on screen, with the backend's message, when
+/// Item 8 (final review): EVERY preference the file browser saves - the
+/// permissions and owner columns, the file times, the local side and the
+/// comparison - is put back on screen, with the backend's message, when
 /// settings_set refuses it. Before, only the message was shown (or nothing),
 /// and the screen disagreed with what the next launch would restore.
 async function scenarioEverySettingReverts(browser, server) {
@@ -3640,18 +3623,19 @@ async function scenarioEverySettingReverts(browser, server) {
     await page.evaluate(() => {
       window.__replies.settings_set = (a) => { throw `Could not save ${a.key}: the settings store is read-only.`; };
     });
-    const btn = (title) => `#sftpPanel-t1 .sftp-toolbar button[title="${title}"]`;
-    const looks = () => page.evaluate(() => {
-      const t = state.sessions.get('t1');
-      const panel = document.getElementById('sftpPanel-t1');
-      const active = (sel) => { const b = panel.querySelector(sel); return !!b && b.classList.contains('active'); };
+    const looks = async () => {
+      const [columns, keepTimes, local, compare] = await page.evaluate(() => {
+        const t = state.sessions.get('t1');
+        return [[!!t.showOwnerCols, document.getElementById('sftpPanel-t1').classList.contains('show-owner-cols')], !!t.sftpPreserveTs,
+          [!!t.dualPane, !document.getElementById('sftpLocalPane-t1').hidden], sftpCmpModeOf('t1')];
+      });
+      const offers = (await moreItems(page)).slice(3, 5);
+      await page.keyboard.press('Escape');
       return {
-        columns: [!!t.showOwnerCols, panel.classList.contains('show-owner-cols'), active('button[title="Show/hide permissions & owner columns"]')],
-        keepTimes: [!!t.sftpPreserveTs, active('#sftpPreserveTsBtn-t1')],
-        dual: [!!t.dualPane, !document.getElementById('sftpLocalPane-t1').hidden, active('button[title="Toggle local pane"]')],
-        compare: [sftpCmpModeOf('t1'), active('.sftp-cmp-btn')],
+        columns: [...columns, offers[1]], keepTimes: [keepTimes, offers[0]],
+        local: [...local, await pressed(page, 'local')], compare: [compare, await pressed(page, 'compare')],
       };
-    });
+    };
     const saved = () => page.evaluate(() => ['sftpShowOwnerCols', 'sftpPreserveTs', 'sftpDualPane', 'sftpCmpMode', 'sftpConflictUpload']
       .map((k) => state.settings[k] === undefined ? null : state.settings[k]));
     const savedBefore = await saved();
@@ -3661,26 +3645,26 @@ async function scenarioEverySettingReverts(browser, server) {
       if (!(await toasts(page)).includes(`Could not save ${key}: the settings store is read-only.`)) unsaid.push(key);
     };
     const before = await looks();
-    check('(set-up) Columns on, Keep times off, one pane, no comparison', before, {
-      columns: [true, true, true], keepTimes: [false, false], dual: [false, false, false], compare: [null, false] });
+    check('(set-up) the columns on, the file times off, one pane, no comparison', before, {
+      columns: [true, true, MORE[4]], keepTimes: [false, MORE[3]], local: [false, false, false], compare: [null, false] });
 
-    await page.click(btn('Show/hide permissions & owner columns'));
+    await chooseMore(page, MORE[4]);
     await settle(page, 150);
-    check('item 8 Columns that could not be saved is put back', (await looks()).columns, before.columns);
+    check('item 8 columns that could not be saved are put back', (await looks()).columns, before.columns);
     await said('sftpShowOwnerCols');
-    await page.click('#sftpPreserveTsBtn-t1');
+    await chooseMore(page, MORE[3]);
     await settle(page, 150);
-    check('item 8 Keep times that could not be saved is put back', (await looks()).keepTimes, before.keepTimes);
+    check('item 8 so is Keep file times', (await looks()).keepTimes, before.keepTimes);
     await said('sftpPreserveTs');
-    await page.click(btn('Toggle local pane'));
+    await page.click('#sftpPanel-t1 .sftp-tb-local');
     await settle(page, 200);
-    check('item 8 Dual that could not be saved is put back', (await looks()).dual, before.dual);
+    check('item 8 and the local side', (await looks()).local, before.local);
     await said('sftpDualPane');
     // Compare needs both panes: opened the way a download opens them (no
-    // save) - unless a Dual that was not put back left them open.
+    // save) - unless a pane that was not put back is still there.
     await page.evaluate(() => { if (!state.sessions.get('t1').dualPane) toggleDualPane('t1', { persist: false }); });
     await settle(page, 250);
-    await page.click('#sftpPanel-t1 .sftp-cmp-btn');
+    await page.click('#sftpPanel-t1 .sftp-tb-compare');
     await settle(page, 150);
     check('item 8 Compare that could not be saved is put back', (await looks()).compare, before.compare);
     await said('sftpCmpMode');
@@ -3698,7 +3682,8 @@ async function scenarioMutationCache(browser, server) {
     await openFilesTab(page);
     await rowEvent(page, 'dblclick', 'docs');
     await settle(page);
-    await page.click('#sftpPanel-t1 .sftp-toolbar button[title^="Parent directory"]');
+    await page.focus(REMOTE.list);
+    await page.keyboard.press('Backspace');
     await settle(page);
     check('(set-up) back in /home/u', await tabField(page, 'sftpPath'), '/home/u');
     await rowEvent(page, 'contextmenu', 'docs');
@@ -3719,7 +3704,7 @@ async function scenarioMutationCache(browser, server) {
 
     // A navigation that lands while the New folder prompt is open.
     await page.evaluate(() => { window.__fs.delays['/srv'] = 500; window.__nav = refreshSftpPanel('t1', { path: '/srv' }); });
-    await page.click('#sftpPanel-t1 .sftp-toolbar button[title="New folder"]');
+    await chooseMore(page, 'New folder on the server...');
     await waitVisible(page, '#promptModal');
     const asked = await page.textContent('#promptMessage');
     await settle(page, 700);
@@ -3750,7 +3735,8 @@ async function scenarioCacheAfterChanges(browser, server) {
     const visit = async (name) => {
       await rowEvent(page, 'dblclick', name);
       await settle(page);
-      await page.click('#sftpPanel-t1 .sftp-toolbar button[title^="Parent directory"]');
+      await page.focus(REMOTE.list);
+      await page.keyboard.press('Backspace');
       await settle(page);
     };
     const listedOnVisit = async (path) => {
@@ -4020,51 +4006,43 @@ async function scenarioQueueHeight(browser, server) {
       now: n('aria-valuenow'), min: n('aria-valuemin'), max: n('aria-valuemax'),
     };
   }, handle);
-  await withFiles(browser, server, LAYOUT_SPEC, 'N3 the transfer panel at a small height', async (app) => {
+  await withFiles(browser, server, LAYOUT_SPEC, 'N3 the transfer panel with room to grow', async (app) => {
     const { page } = app;
-    await page.setViewportSize({ width: 1600, height: 1000 });
     await openFilesTab(page);
     await emitJobs(page, LAYOUT_JOBS);
-    await settle(page, 200);
-    const roomy = await queueOf(page);
-    await page.setViewportSize({ width: 880, height: 560 });
-    await settle(page, 200);
-    await page.focus(handle);
-    const small = await queueOf(page);
-    check('N3 at 880x560 the handle says the panel cannot grow there: its maximum is its height',
-      [small.now, small.max], [small.h, small.h]);
-    for (let i = 0; i < 3; i++) await page.keyboard.press('ArrowUp');
-    await settle(page, 80);
-    check('N3 ArrowUp there changes nothing', (await queueOf(page)).h, small.h);
-    await page.setViewportSize({ width: 1600, height: 1000 });
-    await settle(page, 200);
-    check('N3 and leaves no height behind: in a larger window the panel is as tall as before', (await queueOf(page)).h, roomy.h);
-
-    await page.setViewportSize({ width: 1100, height: 720 });
-    await settle(page, 200);
-    await page.focus(handle);
-    const mid = await queueOf(page);
-    await page.keyboard.press('ArrowUp');
-    await settle(page, 60);
-    const up = await queueOf(page);
-    yes('N3 with room, ArrowUp raises the panel and the handle follows', up.h > mid.h && up.now === up.h, JSON.stringify([mid, up]));
-    for (let i = 0; i < 25; i++) await page.keyboard.press('ArrowUp');
-    await settle(page, 60);
-    const top = await queueOf(page);
-    check('N3 up to the maximum the handle gives, and no further', [top.h, top.now], [top.max, top.max]);
+    for (const [width, height] of [[1100, 720], [880, 560]]) {
+      await page.setViewportSize({ width, height });
+      await settle(page, 200);
+      await page.focus(handle);
+      for (let i = 0; i < 25; i++) await page.keyboard.press('ArrowDown');
+      await settle(page, 60);
+      const low = await queueOf(page);
+      await page.keyboard.press('ArrowUp');
+      await settle(page, 60);
+      const up = await queueOf(page);
+      yes(`N3 at ${width}x${height} ArrowUp raises the panel and the handle follows`, up.h > low.h && up.now === up.h, JSON.stringify([low, up]));
+      for (let i = 0; i < 25; i++) await page.keyboard.press('ArrowUp');
+      await settle(page, 60);
+      const top = await queueOf(page);
+      check('N3 up to the maximum the handle gives, and no further', [top.h, top.now], [top.max, top.max]);
+    }
     check('no page errors', app.errors, []);
   });
 
-  // A1-02 keeps the panel at its head and one job even above those bounds
-  // (Split in the smallest window). The handle must say so and keep no
-  // height there: one it kept would change nothing on screen, then make the
-  // panel shorter than the default in a larger window.
+  // A1-02 keeps the panel at its head and one job even above those bounds: in
+  // Split in the smallest window, with the terminal as large as it can be. The
+  // handle must say so and keep no height there: one it kept would change
+  // nothing on screen, then make the panel shorter than the default in a larger
+  // window.
   await withFiles(browser, server, LAYOUT_SPEC, 'N3 the transfer panel held at its head and one job', async (app) => {
     const { page } = app;
-    await page.setViewportSize({ width: 1600, height: 1000 });
+    await page.setViewportSize({ width: 880, height: 560 });
     await openFilesTab(page);
     await toSplit(page);
     await emitJobs(page, LAYOUT_JOBS);
+    await page.focus('#surfaceSplitter');
+    await page.keyboard.press('End');
+    await page.setViewportSize({ width: 1600, height: 1000 });
     await settle(page, 250);
     const roomy = await queueOf(page);
     await page.setViewportSize({ width: 880, height: 560 });
@@ -4078,6 +4056,7 @@ async function scenarioQueueHeight(browser, server) {
     check('N3 and the arrows change nothing there', (await queueOf(page)).h, held.h);
     await page.setViewportSize({ width: 1600, height: 1000 });
     await settle(page, 250);
+    yes('(set-up) a larger window has more room for it', roomy.h > held.h, JSON.stringify([held, roomy]));
     check('N3 and keep no height: in a larger window the panel is as tall as before', (await queueOf(page)).h, roomy.h);
     check('no page errors', app.errors, []);
   });
@@ -4159,9 +4138,9 @@ async function scenarioDotNames(browser, server) {
     check('a folder with a plain name takes the drop without a question, as before',
       [await app.open('confirmModal'), (await queueAdds(app)).slice(1).map((a) => a.items.map((i) => i.remote))], [false, [['/home/u/docs/l1.txt']]]);
 
-    await page.evaluate((p) => sftpUiNavigateRemote('t1', p), '/home/u/' + LISU);
+    await typePath(page, '/home/u/' + LISU);
     await settle(page, 250);
-    check('F4 inside such a folder, the path above the list spells it out too', (await crumbsOf(page)).current, '<U+A4F8><U+A4F8>');
+    check('F4 inside such a folder, the path above the list spells it out too', [await tabField(page, 'sftpPath'), await pathOf(page)], ['/home/u/' + LISU, '/home/u/<U+A4F8><U+A4F8>']);
     // A path is spelled out name by name: through that folder it does not
     // read as "/home/u/../app.conf".
     await page.evaluate((r) => window.__emit('sftp-edit-sync', Object.assign({ sessionId: 'sess-t1', editId: 'ez', remote: r },
@@ -4183,6 +4162,7 @@ async function scenarioDotNames(browser, server) {
 
 const UNSYNCED = 'app.conf has changes that are not on the server. Stop editing and lose them?';
 const CLOSE_ARGS = { sessionId: 'sess-t1', remote: '/home/u/app.conf' };
+const CHECKING = (name) => `Checking ${inText(name)} for changes that are not on the server\u{2026}`;
 
 async function scenarioStopEditAsks(browser, server) {
   const spec = { remote: { '/home/u': ['app.conf'] }, local: HOME_ONLY };
@@ -4347,24 +4327,25 @@ async function scenarioStopEditAsks(browser, server) {
     await page.click('#confirmCancelBtn');
     check('no page errors', app.errors, []);
   });
-  // A check that takes longer than a second is said, in the strip under the
-  // panes, until its answer comes.
+  // A check that takes longer than a second is said, in a message, until its
+  // answer comes.
   await withFiles(browser, server, spec, 'stop editing: a slow check is said', async (app) => {
     const { page } = app;
     await openFilesTab(page);
     await openEdit(page);
-    const before = await page.textContent('#termStrip');
+    await clearToasts(page);
     await hold(page, 'sftp_close_edit');
     await stop(page);
-    check('within the first second nothing is said yet', await page.textContent('#termStrip'), before);
+    check('within the first second nothing is said yet', await toasts(page), []);
     await page.waitForTimeout(1100);
-    check('after a second the wait is said, the name kept to itself',
-      await page.textContent('#termStrip'), 'Checking \u{2068}app.conf\u{2069} for changes that are not on the server\u{2026}');
+    check('after a second the wait is said, the name kept to itself', await toasts(page), [CHECKING('app.conf')]);
     await stop(page);
     check('a second Stop editing meanwhile still sends nothing', (await closes(app)).length, 1);
+    await page.waitForTimeout(4500); // longer than a message without an end stays
+    check('it stays as long as the check', await toasts(page), [CHECKING('app.conf')]);
     await letGo(page, 'sftp_close_edit');
-    await settle(page);
-    check('the answer takes it away', await page.textContent('#termStrip'), before);
+    await settle(page, 400);
+    check('the answer takes it away', (await toasts(page)).map(plain), ['Stopped syncing app.conf.']);
     check('no page errors', app.errors, []);
   });
   // J2: the file's edit asked for while its Stop editing still checks is
@@ -4394,10 +4375,8 @@ async function scenarioStopEditAsks(browser, server) {
     yes('J2 the backend\'s own refusal is shown as it is', (await toasts(page)).includes(CLOSING), JSON.stringify(await toasts(page)));
     check('no page errors', app.errors, []);
   });
-  // J3: two slow checks at once. Whichever answers last puts back the text
-  // the strip had before the first one - not "Checking <the other>...".
+  // J3: two slow checks at once. Each answer takes its own message away.
   const TWO = { remote: { '/home/u': ['a.conf', 'b.conf'] }, local: HOME_ONLY };
-  const CHECKING = (n) => `Checking \u{2068}${n}\u{2069} for changes that are not on the server\u{2026}`;
   const editOf = async (page, n) => {
     await page.evaluate((x) => {
       window.__replies.sftp_open_for_edit = { ok: true, localPath: 'C:\\stage\\' + x + '.txt', remote: '/home/u/' + x };
@@ -4414,13 +4393,12 @@ async function scenarioStopEditAsks(browser, server) {
   await withFiles(browser, server, TWO, 'stop editing: two slow checks at once', async (app) => {
     const { page } = app;
     await openFilesTab(page);
-    const strip = () => page.textContent('#termStrip');
+    const checking = async () => (await toasts(page)).filter((t) => t.startsWith('Checking'));
     const answer = (n) => page.evaluate((x) => window.__closing['/home/u/' + x](), n);
     await page.evaluate(() => {
       window.__closing = {};
       window.__replies.sftp_close_edit = (a) => new Promise((res) => { window.__closing[a.remote] = () => res({ ok: true }); });
     });
-    const before = await strip();
     for (const [first, last] of [['a.conf', 'b.conf'], ['b.conf', 'a.conf']]) {
       await editOf(page, 'a.conf');
       await editOf(page, 'b.conf');
@@ -4428,31 +4406,47 @@ async function scenarioStopEditAsks(browser, server) {
       await page.waitForTimeout(1100);
       await stopOf(page, 'b.conf');
       await page.waitForTimeout(1100);
-      check(`(set-up) both checks running, the later said (${first} answers first)`, await strip(), CHECKING('b.conf'));
+      check(`(set-up) both checks running, both said (${first} answers first)`, await checking(), [CHECKING('a.conf'), CHECKING('b.conf')]);
       await answer(first);
-      await settle(page, 100);
-      check(`J3 ${first} answered first: the strip says the check still running`, await strip(), CHECKING(last));
+      await settle(page, 300);
+      check(`J3 ${first} answered first: the check still running is said`, await checking(), [CHECKING(last)]);
       await answer(last);
-      await settle(page, 100);
-      check(`J3 ${last} answered too: the text from before the first check is back`, await strip(), before);
+      await settle(page, 300);
+      check(`J3 ${last} answered too: nothing is left`, await checking(), []);
     }
+    // Two files of one name have one message.
+    await page.evaluate(() => { state.sessions.get('t1')._edits = new Map(['/home/u/a.conf', '/srv/a.conf'].map((p) => [p, {}])); });
+    for (const path of ['/home/u/a.conf', '/srv/a.conf']) await page.evaluate((p) => { sftpStopEdit('t1', p); }, path);
+    await soon('(set-up) two checks of files with one name', async () => (await checking()).map((t) => t.replace(/\u00D7\d/, '')), [CHECKING('a.conf')]);
+    await answer('a.conf');
+    await settle(page, 300);
+    check('one answered: the other is still said', (await checking()).length, 1);
+    await page.evaluate(() => window.__closing['/srv/a.conf']());
+    await soon('both answered: nothing is left', checking, []);
     check('no page errors', app.errors, []);
   });
-  // J3: a lock within the first second - no "Checking..." over the locked page.
-  await withFiles(browser, server, spec, 'stop editing: a lock in the first second', async (app) => {
-    const { page } = app;
-    await openFilesTab(page);
-    await openEdit(page);
-    await hold(page, 'sftp_close_edit');
-    await stop(page);
-    await page.evaluate(() => { window.__backend.unlocked = false; window.__emit('vault-lock-requested', {}); });
-    await page.waitForTimeout(1200);
-    check('J3 a lock within the first second cancels the "Checking..." line',
-      /Checking/.test((await page.evaluate(() => (document.getElementById('termStrip') || {}).textContent || ''))), false);
-    await letGo(page, 'sftp_close_edit');
-    await settle(page);
-    check('no page errors', app.errors, []);
-  });
+  // J3: a lock - no "Checking..." over the locked page, whether the second had
+  // passed before it or not.
+  for (const [when, wait] of [['within the first second', 0], ['after the wait was said', 1200]]) {
+    await withFiles(browser, server, spec, `stop editing: a lock ${when}`, async (app) => {
+      const { page } = app;
+      await openFilesTab(page);
+      await openEdit(page);
+      await clearToasts(page);
+      await hold(page, 'sftp_close_edit');
+      await stop(page);
+      await page.waitForTimeout(wait);
+      check('(set-up) said, or not yet', await toasts(page), wait ? [CHECKING('app.conf')] : []);
+      await page.evaluate(() => { window.__backend.unlocked = false; window.__emit('vault-lock-requested', {}); });
+      await settle(page, 400);
+      check(`J3 a lock ${when}: no file name over the locked page`, (await toasts(page)).filter((t) => /app\.conf/.test(t)), []);
+      await page.waitForTimeout(1200);
+      check('J3 nor later', (await toasts(page)).filter((t) => /app\.conf/.test(t)), []);
+      await letGo(page, 'sftp_close_edit');
+      await settle(page);
+      check('no page errors', app.errors, []);
+    });
+  }
 }
 
 // ─── J7: SFTP edit texts from the backend, spelled out ──────────────────────
@@ -4553,7 +4547,7 @@ async function scenarioMenusKeyboard(browser, server) {
     });
     await settle(page, 80);
     const m2 = await menu(page);
-    check('the folder menu (empty space) is a menu too, focused', m2 && [m2.role, m2.focus], ['menu', 'Upload...']);
+    check('the folder menu (empty space) is a menu too, focused', m2 && [m2.role, m2.focus], ['menu', 'Parent directory']);
     await page.keyboard.press('Escape');
     check('and Escape closes it', await menu(page), null);
     for (const item of ['Rename...', 'File permissions...', 'Delete']) {
@@ -4625,15 +4619,12 @@ async function scenarioSearchCapsSendTo(browser, server) {
     await settle(page);
     // The file's name and the server's kept to themselves (U+2068 ...
     // U+2069), as in every SFTP sentence.
-    check('"Send to" says the file is queued, not sent', await page.textContent('#termStrip'), 'Queued \u2068notes.txt\u2069 for sending to \u2068host-t2\u2069.');
-    yes('and so does its toast', (await toasts(page)).includes('Queued \u2068notes.txt\u2069 for sending to \u2068host-t2\u2069 - see Transfers.'), JSON.stringify(await toasts(page)));
+    yes('"Send to" says the file is queued, not sent', (await toasts(page)).includes('Queued \u2068notes.txt\u2069 for sending to \u2068host-t2\u2069 - see Transfers.'), JSON.stringify(await toasts(page)));
     // A name that is not what it shows: spelled out there too, so the
     // override cannot turn the rest of the sentence around.
     await page.evaluate(() => sftpSendTo('t1', '/home/u/invoice\u202Etxt.exe', state.sessions.get('t2')));
     await settle(page);
-    check('a name with a direction override is spelled out in the status line', await page.textContent('#termStrip'),
-      'Queued \u2068invoice<U+202E>txt.exe\u2069 for sending to \u2068host-t2\u2069.');
-    yes('and in its toast', (await toasts(page)).includes('Queued \u2068invoice<U+202E>txt.exe\u2069 for sending to \u2068host-t2\u2069 - see Transfers.'),
+    yes('a name with a direction override is spelled out in it', (await toasts(page)).includes('Queued \u2068invoice<U+202E>txt.exe\u2069 for sending to \u2068host-t2\u2069 - see Transfers.'),
       JSON.stringify(await toasts(page)));
     // The file menu's "Send to" item names the server the same way
     // (serverInText, app.js), so a name written right to left cannot pull
@@ -4753,9 +4744,9 @@ async function scenarioBlankNames(browser, server) {
     await page.click('#confirmCancelBtn');
     await settle(page, 150);
     check('and Cancel uploads nothing from there either', (await queueAdds(app)).length, 0);
-    await page.evaluate((p) => sftpUiNavigateRemote('t1', p), '/home/u/' + DOTS_BLANK);
+    await typePath(page, '/home/u/' + DOTS_BLANK);
     await settle(page, 250);
-    check('inside it, the path above the list spells it out', (await crumbsOf(page)).current, '..<U+2800>');
+    check('inside it, the path above the list spells it out', [await tabField(page, 'sftpPath'), await pathOf(page)], ['/home/u/' + DOTS_BLANK, '/home/u/..<U+2800>']);
     check('no page errors', app.errors, []);
   });
 }
@@ -4785,7 +4776,7 @@ const rowInView = (page) => page.evaluate(() => {
 
 /// F5 lists both sides again, and nothing the user set up in them is lost.
 async function scenarioRefreshKey(browser, server) {
-  const names = MANY(60);
+  const names = MANY(120);
   const spec = { remote: { '/home/u': names }, local: { '/home/me': names } };
   const add = (page) => page.evaluate(() => {
     window.__fs.remote['/home/u'].push(window.__fs.entry('new-on-server.txt'));
@@ -5008,7 +4999,7 @@ async function scenarioRefreshKey(browser, server) {
     };
     const f5 = () => page.keyboard.press('F5');
     const blur = () => page.evaluate(() => document.activeElement && document.activeElement.blur());
-    await page.evaluate(() => editRemotePath('t1'));
+    await page.focus('#sftpPath-t1');
     await focusIs(page, 'sftpPath-t1');
     await page.fill('#sftpPath-t1', '/half/typed');
     check('F5 in the path field of the file browser lists the folder', await listsOn(f5), 1);
@@ -5267,7 +5258,7 @@ async function scenarioEmptyFolder(browser, server) {
     remote: { '/home/u': ['empty/', 'dots/', 'a.txt', 'b.txt'], '/home/u/empty': [], '/home/u/dots': ['.ssh/', '.bashrc', '.profile'] },
     local: { '/home/me': ['empty/', 'l1.txt'], '/home/me/empty': [], '/home/me/dots': ['.config/'] },
   };
-  const hiddenBtn = '#sftpPanel-t1 .sftp-toolbar button[title="Show/hide dotfiles"]';
+  const hiddenBtn = '#sftpPanel-t1 .sftp-toolbar .sftp-tb-hidden';
 
   await withFiles(browser, server, spec, 'an empty remote folder', async (app) => {
     const { page } = app;
@@ -5279,7 +5270,7 @@ async function scenarioEmptyFolder(browser, server) {
     await page.keyboard.press('Enter');
     await settle(page, 200);
     check('an empty folder says so', await emptyText(page, 'remote'), 'This folder is empty.');
-    check('it is no file: not listed, not counted', [await rowNames(page), await page.textContent('#sftpStatusLeft-t1')], [[], '0 items · local: 2 items']);
+    check('it is no file: not listed, not counted', [await rowNames(page), await statusOf(page), await statusOf(page, LOCAL)], [[], 'Empty folder', '1 file and 1 folder. Total size: 10 B']);
     yes('the list has the focus, so the keyboard still works there', await page.evaluate(() => document.activeElement.classList.contains('sftp-tablewrap')));
     await page.click(emptyRow('remote'));
     await page.keyboard.press('Control+A');
@@ -5295,7 +5286,7 @@ async function scenarioEmptyFolder(browser, server) {
     await settle(page, 100);
     check('a double-click and F2 do nothing', (await app.count()) - calls, 0);
     await page.click(emptyRow('remote'), { button: 'right' });
-    check('a right click opens the menu of the folder', await menuItems(page), ['Upload...', 'New folder...', 'New file...', 'Filter...', 'Refresh']);
+    check('a right click opens the menu of the folder', await menuItems(page), REMOTE.folderMenu);
     await page.keyboard.press('Escape');
 
     const seen = await mouseDrag(page, localRow('l1.txt'), emptyRow('remote'), { during: (at) => dragView(page, at) });
@@ -5328,14 +5319,13 @@ async function scenarioEmptyFolder(browser, server) {
       const wrap = document.querySelector(s + ' .sftp-tablewrap');
       return wrap.scrollWidth - wrap.clientWidth;
     }, paneSel('local')), 0);
-    check('it is no file there either', [await localRowNames(page), await page.textContent('#sftpStatusLeft-t1')],
-      [[], '4 items  ·  Ctrl+click to select · Shift+click for a range · Ctrl+A for all']);
+    check('it is no file there either', [await localRowNames(page), await statusOf(page, LOCAL), await statusOf(page)],
+      [[], 'Empty folder', '2 files and 2 folders. Total size: 20 B']);
     await page.click(emptyRow('local'));
     await page.keyboard.press('Control+A');
     check('a click and Ctrl+A select nothing there', await tabField(page, 'localSelected'), []);
     await page.click(emptyRow('local'), { button: 'right' });
-    check('a right click opens the menu of the local folder', await menuItems(page),
-      ['Parent directory', 'Copy current path', 'Set as default local directory', 'New folder...', 'Filter...', 'Refresh']);
+    check('a right click opens the menu of the local folder', await menuItems(page), LOCAL.folderMenu);
     await page.keyboard.press('Escape');
     await mouseDrag(page, remoteRow('a.txt'), emptyRow('local'));
     await settle(page, 250);
@@ -5358,14 +5348,17 @@ async function scenarioEmptyFolder(browser, server) {
     await page.click(hiddenBtn);
     check('shown again, they take its place', await both(), SHOWN);
     await page.click(hiddenBtn);
-    // The smallest window, with columns wider than the pane.
+    // The smallest window, and the pane as narrow as it gets: its columns are
+    // wider.
     await page.setViewportSize({ width: 880, height: 560 });
+    await narrowPane(page, REMOTE);
     check('the text stays inside a pane narrower than its columns', await page.evaluate((s) => {
       const wrap = document.querySelector('#sftpPanel-t1 .sftp-remote .sftp-tablewrap');
       const [w, r] = [wrap, document.querySelector(s)].map((n) => n.getBoundingClientRect());
       return [wrap.scrollWidth > wrap.clientWidth, r.left >= w.left && r.right <= w.right + 0.5];
     }, emptyRow('remote')), [true, true]);
     await page.setViewportSize({ width: 1400, height: 900 });
+    for (let i = 0; i < 15; i++) await press(page, 'ArrowLeft'); // the splitter, back to the middle
     await page.evaluate(() => { refreshSftpPanel('t1', { path: '/home/u' }); return sftpLocalNavigate('t1', '/home/me'); });
     await settle(page);
     for (const [P, count] of [[REMOTE, '0 of 4'], [LOCAL, '0 of 2']]) {
@@ -5408,10 +5401,10 @@ async function scenarioFailedListing(browser, server) {
     check('the message names the folder and the reason', await toasts(page), [`Could not open ${inText('/home/u/secret')}: ${DENIED}`]);
     check('the activity log has it, worded as a failed transfer is', await listFailures(page), [`listing failed: ${inText('/home/u/secret')} - ${DENIED}`]);
     yes('on screen too', (await page.textContent('#sftpLog-t1')).includes('listing failed: '));
-    check('the old list and path stay', [await rowNames(page), await tabField(page, 'sftpPath'), (await crumbsOf(page)).current], [['fast', 'secret', 'a.txt'], '/home/u', 'u']);
+    check('the old list and path stay', [await rowNames(page), await tabField(page, 'sftpPath'), await pathOf(page)], [['fast', 'secret', 'a.txt'], '/home/u', '/home/u']);
     await typePath(page, '/home/u/secret');
     await settle(page, 200);
-    await page.evaluate(() => editRemotePath('t1'));
+    await page.focus('#sftpPath-t1');
     check('after a typed path that fails, the path box has the folder on screen', await page.inputValue('#sftpPath-t1'), '/home/u');
     await page.keyboard.press('Escape');
 
@@ -5461,7 +5454,8 @@ async function scenarioFailedListing(browser, server) {
     check('a refresh that fails is said the same way', [(await toasts(page)).pop(), (await listFailures(page)).pop()],
       [`Could not open ${inText('/home/me/sub')}: ${gone}`, `listing failed: ${inText('/home/me/sub')} - ${gone}`]);
     await page.evaluate((m) => { window.__fs.errors['/home/me'] = m; }, LOCAL_DENIED);
-    await page.click('#sftpLocalPane-t1 .sftp-panehead button[title="Home"]');
+    await page.click(LOCAL.before);
+    yes('(set-up) the drop-down of the local path box has the home folder', await clickMenuItem(page, 'Home folder'));
     await settle(page, 200);
     check('Home that fails is named in words', (await toasts(page)).pop(), `Could not open your home folder: ${LOCAL_DENIED}`);
 
@@ -5632,9 +5626,8 @@ const PANES = ['local', 'remote'].map((side) => {
     row: local ? localRow : remoteRow,
     otherRow: local ? remoteRow : localRow,
     head: (key) => `${paneSel(side)} th[data-sort="${key}"]`,
-    /// The control before the list, the Up button and the path box of the side.
-    before: local ? '#sftpLocalPane-t1 .sftp-panehead button[title^="Set as default"]' : '#sftpPanel-t1 .sftp-remote .sftp-pathcopy',
-    upButton: (local ? '#sftpLocalPane-t1 .sftp-panehead' : '#sftpPanel-t1 .sftp-toolbar') + ' button[title^="Parent directory"]',
+    /// The control before the list: the drop-down of the path box.
+    before: `${paneSel(side)} .sftp-pathmenu`,
     names: (page) => (local ? localRowNames : rowNames)(page),
     folder: (page) => tabField(page, local ? 'localPath' : 'sftpPath'),
     selected: (page) => tabField(page, local ? 'localSelected' : 'sftpSelected'),
@@ -5653,10 +5646,6 @@ const PANES = ['local', 'remote'].map((side) => {
     /// Each batch sent to the other side: [from, to] of its files, or from only.
     pairs: async (app) => (await queueAdds(app)).map((a) => a.items.map((i) => (local ? [i.local, i.remote] : [i.remote, `${a.destDir}/${i.localName || i.remote.split('/').pop()}`]))),
     sent: async (app) => (await queueAdds(app)).map((a) => a.items.map((i) => (local ? i.local : i.remote))),
-    /// What the status line says of `total` entries, `selected` of them selected.
-    counts: (total, selected) => new RegExp(local
-      ? `local: ${total} items?${selected ? `, ${selected} selected` : ''}$`
-      : `^${total} items?${selected ? ` · ${selected} selected` : '(?! · \\d+ selected)'}`),
     /// The question before a delete.
     asks: (names, isDir) => {
       const list = names.map((n) => `"${n}"`).join(', ');
@@ -5668,7 +5657,8 @@ const PANES = ['local', 'remote'].map((side) => {
     },
     send: local ? 'Upload' : 'Download',
     menuOf: (name) => (local ? 'Local file ' : 'File ') + name,
-    folderMenu: local ? ['Parent directory', 'Copy current path', 'Set as default local directory', 'New folder...', 'Filter...', 'Refresh'] : ['Upload...', 'New folder...', 'New file...', 'Filter...', 'Refresh'],
+    folderMenu: local ? ['Parent directory', 'Copy current path', 'Set as default local directory', 'New folder...', 'Filter...', 'Refresh']
+      : ['Parent directory', 'Copy current path', 'Upload...', 'New folder...', 'New file...', 'Filter...', 'Refresh'],
     label: local ? 'Local files' : 'Remote files',
     columns: local ? 3 : 5,
   };
@@ -5723,6 +5713,9 @@ const filterBy = async (page, P, text) => {
   await settle(page, 60);
 };
 const press = async (page, ...keys) => { for (const k of keys) await page.keyboard.press(k); };
+/// Make the pane of `P` as narrow as the splitter allows: at the usual window
+/// sizes its list then scrolls sideways.
+const narrowPane = async (page, P) => { await page.focus('#sftpSplitter-t1'); await press(page, P === LOCAL ? 'Home' : 'End'); };
 const fileNo = (from, to) => MANY(to + 1).slice(from);
 /// Both panes open, the remote one at `path`, and the focus in the list of `P`.
 const openList = async (page, P, path) => {
@@ -5748,7 +5741,7 @@ const relist = (page, P, path, { without = [], add = [] }) => page.evaluate(({ s
   const list = window.__fs[side][p].filter((e) => !out.includes(e.name));
   window.__fs[side][p] = [...list, ...more.map(window.__fs.entry)];
 }, { side: P.side, p: path, out: without, more: add });
-const statusOf = (page) => page.textContent('#sftpStatusLeft-t1');
+const statusOf = (page, P = REMOTE) => page.textContent(`${paneSel(P.side)} .sftp-status-text`);
 
 const KEYS_TREE = { '/home/me': ['docs/', ...MANY(60)], '/home/me/docs': ['in-docs.txt'], '/home': ['alex/', 'me/', 'zoe/'], '/': ['etc/', 'home/', 'usr/'] };
 
@@ -5850,7 +5843,7 @@ async function scenarioListKeys(browser, server, P) {
     await press(page, 'Control+A');
     const all = await listAt(page, P);
     check('Ctrl+A selects every entry, not the way up, and moves nothing', [all.selected.length, all.on, all.seen], [61, '..', true]);
-    yes('the status line counts them', P.counts(61, 61).test(await statusOf(page)), await statusOf(page));
+    check('the status line counts them', await statusOf(page, P), '60 files and 1 folder selected. Total size: 600 B');
     check('they are drawn as selected, and ".." is not', await page.evaluate((t) => [
       document.querySelectorAll(t + ' tr.selected').length, document.querySelectorAll(t + ' tr.sftp-up.selected').length], P.tbody), [61, 0]);
     check('the other side is left alone', await PANES.find((o) => o !== P).selected(page), []);
@@ -5908,9 +5901,8 @@ async function scenarioListActKeys(browser, server, P) {
     check('up to the root, which has no ".."', [await P.folder(page), await listRows(page, P), (await listAt(page, P)).on], ['/', ['etc', 'home', 'usr'], 'home']);
     const lists = await P.lists(app);
     await press(page, 'Backspace', 'Alt+ArrowUp');
-    await page.click(P.upButton);
     await settle(page);
-    check('where Backspace, Alt+Up and the Up button have nowhere to go', [await P.folder(page), (await P.lists(app)) - lists], ['/', 0]);
+    check('where Backspace and Alt+Up have nowhere to go', [await P.folder(page), (await P.lists(app)) - lists], ['/', 0]);
 
     // A key held down repeats: open the folder, not the folder and then "..".
     await P.go(page, '/home/me');
@@ -6099,12 +6091,16 @@ async function scenarioListActKeys(browser, server, P) {
     await press(page, 'Escape');
     // A pane so narrow that the list is scrolled sideways.
     await page.setViewportSize({ width: 880, height: 560 });
+    await narrowPane(page, P);
+    await page.focus(P.list);
     await page.evaluate((s) => { document.querySelector(s).scrollLeft = 200; }, P.list);
     await press(page, 'Shift+F10');
     await settle(page, 80);
     yes('scrolled sideways, the menu still opens over the list', await page.evaluate((s) => {
-      const [wrap, menu] = [document.querySelector(s), document.getElementById('keyConnectMenu')];
-      return wrap.scrollLeft > 20 && menu.getBoundingClientRect().left >= wrap.getBoundingClientRect().left;
+      const wrap = document.querySelector(s);
+      const menu = document.getElementById('keyConnectMenu').getBoundingClientRect();
+      // Or as near as the window lets it: at the right edge the menu is wider than the pane.
+      return wrap.scrollLeft > 20 && menu.left >= Math.min(wrap.getBoundingClientRect().left, innerWidth - menu.width - 7);
     }, P.list));
     await press(page, 'Escape');
     await page.setViewportSize({ width: 1400, height: 900 });
@@ -6166,7 +6162,7 @@ async function scenarioListUpRow(browser, server, P) {
       };
     }, P.up);
     check('it is the first row, no entry, and as high as the others', up, { first: true, text: '..', name: false, title: 'Parent folder', entry: false, height: 0 });
-    yes('it is not counted', P.counts(5).test(await statusOf(page)), await statusOf(page));
+    check('it is not counted', await statusOf(page, P), '3 files and 2 folders. Total size: 25 B');
     const same = await page.evaluate(({ up: s, t, names }) => names.map((n) => {
       const row = [...document.querySelectorAll(t + ' tr.sftp-entry')].find((r) => r.dataset.name === n);
       return [row.querySelector('.sftp-name').textContent === document.querySelector(s).textContent.trim(), !!row.querySelector('.sftp-name-flag')];
@@ -6221,10 +6217,9 @@ async function scenarioListUpRow(browser, server, P) {
       ['Backspace', async () => { await page.focus(P.list); await press(page, 'Backspace'); }],
       ['Alt+Up', async () => { await page.focus(P.list); await press(page, 'Alt+ArrowUp'); }],
       ['a double-click on ".."', () => page.dblclick(P.up)],
-      ['the Up button', () => page.click(P.upButton)],
+      ['the drop-down of the path box', async () => { await page.click(P.before); await clickMenuItem(page, '/data/w'); }],
       ['a typed path', () => P.typePath(page, '/data/w')],
-      P === LOCAL ? ['the folder menu', async () => { await page.click(emptyRow('local'), { button: 'right' }); await clickMenuItem(page, 'Parent directory'); }]
-        : ['a path crumb', () => page.click('#sftpCrumbs-t1 .sftp-crumb:nth-last-of-type(2)')],
+      ['the folder menu', async () => { await page.click(emptyRow(P.side), { button: 'right' }); await clickMenuItem(page, 'Parent directory'); }],
     ];
     for (const [title, up] of ways) {
       await P.go(page, '/data/w/d-250');
@@ -6232,10 +6227,6 @@ async function scenarioListUpRow(browser, server, P) {
       await settle(page, 200);
       check(`${title}: in view among 500 folders, not selected`, [await P.folder(page), await listNow(page, P)], ['/data/w', ['d-250', []]]);
     }
-    await P.go(page, '/data/w/d-250');
-    await page.click(P.upButton);
-    await settle(page, 200);
-    check('the Up button keeps the focus', await page.evaluate((s) => document.activeElement === document.querySelector(s), P.upButton), true);
     const O = PANES.find((o) => o !== P);
     await O.go(page, '/srv/w/d-250');
     await P.go(page, '/data/w/d-250');
@@ -6298,7 +6289,6 @@ async function scenarioListRootSync(browser, server, P) {
     await openList(page, P, P === LOCAL ? '/home/u' : '/');
     await page.evaluate(() => sftpSyncToggle('t1'));
     await press(page, 'Backspace', 'Alt+ArrowUp');
-    await page.click(P.upButton);
     await settle(page, 200);
     check('neither side goes anywhere', [await P.folder(page), await O.folder(page)], ['/', P.otherHome]);
     check('no page errors', app.errors, []);
@@ -6646,7 +6636,7 @@ async function scenarioListEdges(browser, server, P) {
     yes('(set-up) there is some under the rows', under.empty, JSON.stringify(under));
     await page.mouse.click(under.x, under.y);
     check('clears the selection', [(await listAt(page, P)).selected, await page.locator(P.tbody + ' tr.selected').count()], [[], 0]);
-    yes('and the count of it', P.counts(3).test(await statusOf(page)), await statusOf(page));
+    check('and the count of it', await statusOf(page, P), '2 files and 1 folder. Total size: 20 B');
     check('on this side only, and the list has the focus', [await O.selected(page), (await listAt(page, P)).focus], [['o.txt'], true]);
     await page.mouse.dblclick(under.x, under.y);
     await settle(page, 200);
@@ -6749,7 +6739,7 @@ async function scenarioRemoteStays(browser, server) {
     await menuOn(page, 'dir');
     await pick('Calculate size');
     check('Calculate size sizes its folder', (await last(app, 'sftp_dir_size')).path, '/home/u/dir');
-    check('and writes nothing next to the other one of that name', await page.textContent(remoteRow('dir') + ' td:nth-child(2)'), '-');
+    check('and writes nothing next to the other one of that name', await page.textContent(remoteRow('dir') + ' td:nth-child(2)'), '');
     await menuOn(page, 'same.txt');
     await pick('Select all');
     check('Select all selects nothing in the other folder', await tabField(page, 'sftpSelected'), []);
@@ -6827,13 +6817,13 @@ async function scenarioRemoteStays(browser, server) {
       await page.fill('#promptInput', 'zz.txt');
       await press(page, 'Enter');
       await settle(page, 200);
-      const list = async () => [await rowNames(page), await listNow(page, REMOTE), REMOTE.counts(4, 1).test(await statusOf(page)) && /10 B/.test(await statusOf(page))];
-      check('the list has the new name in its place, still selected and counted', await list(), [['dir', 'docs', 'z.txt', 'zz.txt'], ['zz.txt', ['zz.txt']], true]);
+      const list = async () => [await rowNames(page), await listNow(page, REMOTE), await statusOf(page)];
+      check('the list has the new name in its place, still selected and counted', await list(), [['dir', 'docs', 'z.txt', 'zz.txt'], ['zz.txt', ['zz.txt']], '1 file selected. Total size: 10 B']);
       await page.click(remoteRow('zz.txt'), { button: 'right' });
       check('and its menu', [(await menuItems(page) || [])[0], await page.getAttribute('#keyConnectMenu', 'aria-label')], ['Download', 'File zz.txt']);
       await press(page, 'Escape');
       await page.click(REMOTE.head('name'));
-      check('also when the rows are drawn again', await list(), [['zz.txt', 'z.txt', 'docs', 'dir'], ['zz.txt', ['zz.txt']], true]);
+      check('also when the rows are drawn again', await list(), [['zz.txt', 'z.txt', 'docs', 'dir'], ['zz.txt', ['zz.txt']], '1 file selected. Total size: 10 B']);
       check('no page errors', app.errors, []);
     });
   }
@@ -7068,12 +7058,6 @@ async function scenarioFilterBar(browser, server, P) {
     check('on the row it was on, in view', await now(page), ['file-53.txt', ['file-53.txt']]);
     await press(page, 'Control+f');
     check('opened again it is empty', await bar(page), ['', false, '64 of 64']);
-    await page.setViewportSize({ width: 880, height: 560 });
-    await settle(page);
-    yes('its count can be read in the smallest window', await page.evaluate((s) => {
-      const n = document.querySelector(s + ' [role="status"]');
-      return n.clientWidth > 0 && n.scrollWidth <= n.clientWidth;
-    }, P.bar));
     check('no page errors', app.errors, []);
   });
 
@@ -7187,7 +7171,7 @@ async function scenarioFilterBar(browser, server, P) {
     await letPath(page, '/home/me');
     await settle(page);
     // The smallest window, also with an interface size of 125 and 150 percent.
-    for (const [width, height, room] of [[880, 560, 60], [704, 448, 50], [587, 373, 0]]) {
+    for (const [width, height, room] of [[880, 560, 70], [704, 448, 50], [587, 373, 0]]) {
       await page.setViewportSize({ width, height });
       await settle(page);
       const [box, close, line] = await page.evaluate((b) => {
@@ -7229,8 +7213,16 @@ async function scenarioFilterWhich(browser, server) {
     await page.click(LOCAL.box);
     await onButton();
     check('work in a filter bar counts too', await open(), 'local');
-    await page.focus('#sftpCrumbs-t1 .sftp-crumb');
+    await page.focus(REMOTE.before);
     check('a pane with the focus in its header comes first', await open(), 'remote');
+    for (const P of PANES) { await page.click(P.row(P === LOCAL ? 'l.txt' : 'a.txt')); await press(page, 'Control+f'); }
+    const filterButton = async () => {
+      await page.click('#sftpPanel-t1 .sftp-tb-filter');
+      return [await filterOf(page, LOCAL) !== null, await filterOf(page, REMOTE) !== null, await pressed(page, 'filter')];
+    };
+    check('the Filter button closes both bars', [await filterButton(), (await listAt(page, REMOTE)).focus], [[false, false, false], true]);
+    check('and opens the one of the list last used', await filterButton(), [false, true, true]);
+    await filterButton();
     await page.click(localRow('l.txt'));
     await page.evaluate(() => { toggleDualPane('t1'); });
     await onButton();
@@ -7280,12 +7272,12 @@ async function scenarioRefreshKeeps(browser, server, P) {
 
 /// Hidden files: one switch for both lists of every tab, and one setting.
 async function scenarioHiddenSwitch(browser, server) {
-  const hiddenBtn = (t) => `#sftpPanel-${t || 't1'} .sftp-toolbar button[title="Show/hide dotfiles"]`;
+  const hiddenBtn = (t) => `#sftpPanel-${t || 't1'} .sftp-toolbar .sftp-tb-hidden`;
   const spec = (app) => ({ remote: { '/home/u': ['.ssh/', '.bashrc', 'a.txt'], '/srv': ['.env', 'index.html'] }, local: { '/home/me': ['.config/', 'l.txt'] }, app });
   const ALL = [['.ssh', '.bashrc', 'a.txt'], ['.config', 'l.txt']];
   const DOTLESS = [['a.txt'], ['l.txt']];
   const lists = async (page, t) => [await rowNames(page, t), await localRowNames(page, t)];
-  const lit = (page, t) => page.evaluate((s) => document.querySelector(s).classList.contains('active'), hiddenBtn(t));
+  const lit = (page, t) => pressed(page, 'hidden', t);
   const writes = async (app) => (await app.calls('settings_set')).filter((c) => c.args.key === 'sftpShowHidden').map((c) => c.args.value);
   /// The lists of a tab that is not in front: they follow when it is.
   const listsBehind = async (page, t) => {
@@ -7329,8 +7321,8 @@ async function scenarioHiddenSwitch(browser, server) {
     await settle(page);
     check('hides them in both lists of both tabs', [await lists(page), await listsBehind(page, 't2')], [DOTLESS, [['index.html'], ['l.txt']]]);
     check('is lit in neither, saves the setting and lists nothing', [await lit(page), await lit(page, 't2'), await writes(app), await listCounts(app, listed)], [false, false, ['0'], { remote: 0, local: 0 }]);
-    check('what is hidden is not selected, nor counted', [await tabField(page, 'sftpSelected'), await page.textContent('#sftpStatusLeft-t1')],
-      [[], '1 item  \u00b7  Ctrl+click to select \u00b7 Shift+click for a range \u00b7 Ctrl+A for all \u00b7 local: 1 item']);
+    check('what is hidden is not selected, nor counted', [await tabField(page, 'sftpSelected'), await statusOf(page)],
+      [[], '1 file. Total size: 10 B. Not shown: 2']);
     await openFilesTab(page, { tabId: 't3' });
     check('a new tab follows', await rowNames(page, 't3'), ['a.txt']);
     const row = await inSettings(page);
@@ -7427,7 +7419,7 @@ async function scenarioCompareShown(browser, server) {
     check('a refresh writes no more lines', (await counted(page)).length, 1);
     check('and keeps the marks', (await marks(page)).remote, { '.env': 'diff', '.only': 'only', 'app.css': 'diff', 'app.js': 'same', 'new.js': 'only' });
 
-    await page.click('#sftpPanel-t1 .sftp-toolbar button[title="Show/hide dotfiles"]');
+    await page.click('#sftpPanel-t1 .sftp-toolbar .sftp-tb-hidden');
     await filterBy(page, REMOTE, '.js');
     await filterBy(page, LOCAL, '.js');
     check('hidden files and filters change the marks at once, with the bars open', await marks(page), { local: { 'app.js': 'same', 'old.js': 'only' }, remote: { 'app.js': 'same', 'new.js': 'only' } });
@@ -7534,7 +7526,7 @@ async function scenarioSwitchKeys(browser, server) {
       check(title, await now(app), want);
       check('and the webview does not search, print or open a file', (await page.evaluate(() => window.__left)).filter((k) => !['Control', 'y'].includes(k)), []);
     };
-    await page.evaluate(() => editRemotePath('t1'));
+    await page.focus('#sftpPath-t1');
     await focusIs(page, 'sftpPath-t1');
     await nothing('a path box');
     await page.click(remoteRow('a.txt'));
@@ -7642,7 +7634,7 @@ async function scenarioKeysShown(browser, server) {
     const SEND = ['Alt+Down', 'Alt+ArrowDown'], F2 = ['F2', 'F2'], DEL = ['Del', 'Delete'], F5 = ['F5', 'F5'], FIND = ['Ctrl+F', 'Control+F'];
     check('a remote file', await menuKeys(remoteRow('a.txt')), { Download: SEND, 'Rename...': F2, Delete: DEL, 'Select all': ['Ctrl+A', 'Control+A'] });
     check('a local folder', await menuKeys(localRow('ldir')), { Open: ['Enter', 'Enter'], 'Upload folder': SEND, 'Rename...': F2, Delete: DEL, Refresh: F5 });
-    check('the remote folder shown', await menuKeys(REMOTE.up), { 'Filter...': FIND, Refresh: F5 });
+    check('the remote folder shown', await menuKeys(REMOTE.up), { 'Parent directory': ['Backspace', 'Backspace'], 'Filter...': FIND, Refresh: F5 });
     check('the local folder shown', await menuKeys(LOCAL.up), { 'Parent directory': ['Backspace', 'Backspace'], 'Filter...': FIND, Refresh: F5 });
     await page.click(remoteRow('a.txt'));
     await page.click(remoteRow('b.txt'), { modifiers: ['Control'] });
@@ -7659,11 +7651,9 @@ async function scenarioKeysShown(browser, server) {
       check('chosen with a held Enter too', await opened(), [true, true]);
       await press(page, 'Escape');
     }
-    await page.setViewportSize({ width: 880, height: 560 });
-    await page.click('#sftpPanel-t1 .sftp-more-btn');
-    check('More', await keys(page), { 'Compare directories by size': ['Ctrl+O', 'Control+O'], 'Turn on synchronized browsing': ['Ctrl+Y', 'Control+Y'] });
+    await page.click('#sftpPanel-t1 .sftp-tb-more');
+    check('More', await keys(page), { 'Search keys, servers and actions...': ['Ctrl+K', 'Control+K'] });
     await press(page, 'Escape');
-    await page.setViewportSize({ width: 1400, height: 900 });
     await page.evaluate(() => openMenu({ x: 300, y: 300 }, [{ label: 'Plain', icon: 'x', onSelect: () => {} }], { label: 'Another menu' }));
     check('a menu that names no key is as before', await keys(page), {});
     await press(page, 'Escape');
@@ -7679,16 +7669,19 @@ async function scenarioKeysShown(browser, server) {
     await openDual(page);
     await emitJobs(page, [JOB(1, 'x.bin', 'active')]);
     const titles = () => page.evaluate(() => Object.fromEntries([
-      ...document.querySelectorAll('#sftpPanel-t1 .sftp-toolbar button, #sftpLocalPane-t1 .sftp-panehead button, .sftp-queueactions-head button'),
+      ...document.querySelectorAll('#sftpPanel-t1 .sftp-toolbar button, #sftpPanel-t1 .sftp-panehead button, .sftp-queueactions-head button'),
     ].map((b) => [b.textContent.trim(), (/\(((?:Ctrl\+|Alt\+)?\w+)\)/.exec(b.title) || [])[1]]).filter(([, k]) => k)));
-    check('the buttons name them', await titles(), { Up: 'Backspace', Refresh: 'F5', Search: 'F3', Compare: 'Ctrl+O', 'Sync browse': 'Ctrl+Y', 'Pause all': 'Ctrl+P' });
+    const NAMED = { Refresh: 'F5', Pause: 'Ctrl+P', Filter: 'Ctrl+F', Compare: 'Ctrl+O', Sync: 'Ctrl+Y', Search: 'F3', 'Pause all': 'Ctrl+P' };
+    check('the buttons name them', await titles(), NAMED);
     const resume = page.locator('.sftp-queueactions-head button', { hasText: 'Resume all' });
     check('Resume all says when the key is for it', [/\(Ctrl\+P when none runs or waits\)$/.test(await resume.getAttribute('title')), await resume.getAttribute('aria-keyshortcuts')], [true, null]);
     await page.focus(REMOTE.list);
     await press(page, 'Control+o', 'Control+y');
     await settle(page);
-    const on = await titles();
-    check('also while they are on', [on['Cmp\u00b7size'], on['Sync browse']], ['Ctrl+O', 'Ctrl+Y']);
+    check('(set-up) Compare and Sync are on', [await pressed(page, 'compare'), await pressed(page, 'sync')], [true, true]);
+    check('also while they are on', await titles(), NAMED);
+    await emitJobs(page, [JOB(1, 'x.bin', 'paused')]);
+    check('and on Resume, which Pause has become', (await titles()).Resume, 'Ctrl+P');
     check('no page errors', app.errors, []);
   });
 }
@@ -7765,21 +7758,20 @@ async function scenarioLocalRenameShown(browser, server) {
   }
 }
 
-/// After a click on a part of the remote path the keyboard is in the list.
-async function scenarioCrumbFocus(browser, server) {
-  await withFiles(browser, server, { remote: { '/home/u': ['a.txt'], '/home': ['u/'], '/': ['home/'] }, local: HOME_ONLY }, 'the focus after a click on the path', async (app) => {
+/// After a folder chosen in the drop-down of the path box the keyboard is in the
+/// list.
+async function scenarioPathFocus(browser, server) {
+  await withFiles(browser, server, { remote: { '/home/u': ['a.txt'], '/home': ['u/'], '/': ['home/'] }, local: HOME_ONLY }, 'the focus after a choice in the drop-down', async (app) => {
     const { page } = app;
     await openFilesTab(page);
-    const crumb = (name) => page.locator('#sftpCrumbs-t1 .sftp-crumb', { hasText: name });
-    await crumb('home').click();
+    const above = async (path) => { await page.click(REMOTE.before); await clickMenuItem(page, path); };
+    await above('/home');
     await settle(page);
     check('it is in the list, on the folder the user came from', [await tabField(page, 'sftpPath'), (await listAt(page, REMOTE)).focus, (await listAt(page, REMOTE)).on], ['/home', true, 'u']);
-    await crumb('/').focus();
-    await press(page, 'Enter');
+    await page.focus('#sftpPath-t1');
+    await press(page, 'Alt+ArrowDown', 'Enter');
     await settle(page);
     check('by key as well', [await tabField(page, 'sftpPath'), (await listAt(page, REMOTE)).focus], ['/', true]);
-    await crumb('/').click();
-    check('and on the part for the folder shown', (await listAt(page, REMOTE)).focus, true);
     await typePath(page, '/nowhere');
     await settle(page);
     check('a typed path leaves it there too, opened or not', [await tabField(page, 'sftpPath'), (await listAt(page, REMOTE)).focus], ['/', true]);
@@ -8041,12 +8033,12 @@ async function scenarioRemoteSort(browser, server) {
   await withFiles(browser, server, deep, 'up more than one folder at once', async (app) => {
     const { page } = app;
     await openList(page, REMOTE, '/srv/b/c');
-    const crumb = (name) => page.locator('#sftpCrumbs-t1 .sftp-crumb').getByText(name, { exact: true }).click();
-    await crumb('srv');
+    const above = async (path) => { await page.click(REMOTE.before); await clickMenuItem(page, path); };
+    await above('/srv');
     await settle(page);
-    check('by a crumb: on the folder on the way back', [await tabField(page, 'sftpPath'), await listNow(page, REMOTE)], ['/srv', ['b', []]]);
+    check('from the drop-down: on the folder on the way back', [await tabField(page, 'sftpPath'), await listNow(page, REMOTE)], ['/srv', ['b', []]]);
     await REMOTE.go(page, '/srv/b/c');
-    await crumb('/');
+    await above('/');
     await settle(page);
     check('at the root as well, which has no ".."', [await listRows(page, REMOTE), await listNow(page, REMOTE)], [['srv', 'usr'], ['srv', []]]);
     await REMOTE.go(page, '/srv/b');
@@ -8077,7 +8069,6 @@ async function scenarioPanelKeys(browser, server) {
     await page.focus('#sftpPanel-t1 .sftp-toolbar button');
     check('from a button above them F7 goes to the remote one', await after(page, 'F7'), ['remote list']);
     check('F6 goes to the path boxes in turn', await after(page, 'F6', 'F6', 'F6', 'F6'), ['remote path', 'local path', 'remote path', 'local path']);
-    check('the remote path is shown as crumbs again meanwhile', [await page.isVisible('#sftpCrumbs-t1'), await page.isVisible('#sftpPath-t1')], [true, false]);
     await press(page, 'F6');
     check('and to be edited when it is its turn, all of it selected', [await page.inputValue('#sftpPath-t1'), await allSelected(page, 'sftpPath-t1')], ['/home/u', true]);
     check('F7 in a path box goes to the list of the other side', [await after(page, 'F7'), await after(page, 'F6', 'F6', 'F7')], [['local list'], ['remote path', 'local path', 'remote list']]);
@@ -8375,7 +8366,7 @@ async function scenarioListLongFolder(browser, server, P) {
     await press(page, 'ArrowDown', 'Enter');
     await page.waitForFunction((f) => state.sessions.get('t1')[f] === '/home/me/big', P === LOCAL ? 'localPath' : 'sftpPath');
     yes('only a window of rows is drawn', (await drawn()) < 100, String(await drawn()));
-    yes('the status line counts them all', P.counts(N).test(await statusOf(page)), await statusOf(page));
+    check('the status line counts them all', await statusOf(page, P), '20000 files. Total size: 195.3 KB');
     check('the current row is told as one of all of them', await page.evaluate((s) => {
       const wrap = document.querySelector(s);
       return [wrap.getAttribute('aria-rowcount'), document.getElementById(wrap.getAttribute('aria-activedescendant')).getAttribute('aria-rowindex')];
@@ -8401,13 +8392,14 @@ async function scenarioListLongFolder(browser, server, P) {
     await page.evaluate((s) => { document.querySelector(s).scrollTop = 300000; }, P.list);
     await page.mouse.wheel(0, 400);
     await settle(page, 200);
-    const mid = await page.evaluate((s) => {
+    const { mid, there } = await page.evaluate((s) => {
       const wrap = document.querySelector(s);
       const top = wrap.getBoundingClientRect().top;
-      return [...wrap.querySelectorAll('tr.sftp-entry')].filter((r) => r.getBoundingClientRect().top > top + 60).slice(0, 2).map((r) => r.dataset.name);
+      const rows = [...wrap.querySelectorAll('tr.sftp-entry')].filter((r) => r.getBoundingClientRect().top > top + 60).slice(0, 2);
+      return { mid: rows.map((r) => r.dataset.name), there: wrap.scrollTop / rows[0].getBoundingClientRect().height };
     }, P.list);
     const at = Number(mid[0].slice(2, 7));
-    yes('the wheel reaches the middle', at > 5000 && at < 12000, mid[0]);
+    yes('the wheel reaches the middle, and the files of that place', at > 5000 && at < N - 5000 && Math.abs(at - there) < 5, `${mid[0]}, ${there} rows down`);
     check('where rows are drawn as selected', await page.evaluate((t) => [...document.querySelectorAll(t + ' tr.sftp-entry')].every((r) => r.classList.contains('selected')), P.tbody), true);
     const row = await page.evaluate((s) => document.querySelector(s).getAttribute('aria-activedescendant'), P.list);
     check('a current row that is not drawn is not named', row, null);
@@ -8466,14 +8458,16 @@ async function scenarioKeepsPlace(browser, server) {
       const wrap = document.querySelector(s + ' .sftp-tablewrap');
       return [Math.round(wrap.scrollTop), Math.round(wrap.scrollLeft)];
     }, paneSel(side));
-    const scrolled = async (side) => {
-      await page.evaluate((s) => { document.querySelector(s + ' .sftp-tablewrap').scrollTo(20, 9000); }, paneSel(side));
+    const scrolled = async (P) => {
+      await narrowPane(page, P);
+      await page.evaluate((s) => { document.querySelector(s).scrollTo(20, 9000); }, P.list);
       await settle(page);
-      return place(side);
+      return place(P.side);
     };
-    check('a long local list stays where it is scrolled to, sideways too', await scrolled('local'), [9000, 20]);
-    check('so does a long remote one', await scrolled('remote'), [9000, 20]);
-    yes('with the files of that place', (await rowNames(page)).includes('f-1270.txt'), (await rowNames(page)).slice(0, 2).join());
+    check('a long local list stays where it is scrolled to, sideways too', await scrolled(LOCAL), [9000, 20]);
+    check('so does a long remote one', await scrolled(REMOTE), [9000, 20]);
+    const there = await page.evaluate((s) => `f-${1000 + Math.round(9000 / document.querySelector(s + ' .sftp-entry').getBoundingClientRect().height)}.txt`, REMOTE.list);
+    yes('with the files of that place', (await rowNames(page)).includes(there), `${there} in ${(await rowNames(page)).slice(0, 2).join()}...`);
     await press(page, 'F5');
     await settle(page, 250);
     check('a refresh keeps it there', await place('remote'), [9000, 20]);
@@ -8491,13 +8485,14 @@ async function scenarioKeepsPlace(browser, server) {
   await withFiles(browser, server, spec, 'a remote folder that arrives while another tab is in front', async (app) => {
     const { page } = app;
     await openFilesTab(page);
-    for (const [title, to, first] of [['a long folder', '/home/u/more', 'f-1000.txt'], ['a short folder', '/home/u/few', 'file-00.txt']]) {
+    // A tab of its own each time: the app gives a tab its record once.
+    for (const [title, to, first, other] of [['a long folder', '/home/u/more', 'f-1000.txt', 't2'], ['a short folder', '/home/u/few', 'file-00.txt', 't3']]) {
       await page.evaluate(() => refreshSftpPanel('t1', { path: '/home/u' }));
       await scrollList(page, 'remote', 6000);
       await settle(page);
       await holdPath(page, to);
       await page.evaluate((p) => { refreshSftpPanel('t1', { path: p }); }, to);
-      await openFilesTab(page, { tabId: 't2' });
+      await openFilesTab(page, { tabId: other });
       await letPath(page, to);
       await settle(page);
       await page.evaluate(() => activateSessionSurface('t1'));
@@ -8542,19 +8537,17 @@ async function scenarioListFocus(browser, server, P) {
     check('a refresh does not scroll back to a row the user scrolled away from', [await scrollOf(page, P.side), (await listAt(page, P)).on === 'file-59.txt'], [300, true]);
 
     // Elsewhere: nothing the list does takes the focus.
-    await page.evaluate(() => editRemotePath('t1'));
+    await page.focus('#sftpPath-t1');
     for (const [title, sel] of [['the remote path box', '#sftpPath-t1'], ['the local path box', '#sftpLocalPath-t1'],
-      ['the other list', PANES.find((o) => o !== P).list], ['a path crumb', '#sftpCrumbs-t1 .sftp-crumb.current']]) {
+      ['the other list', PANES.find((o) => o !== P).list], ['the drop-down button of a path box', REMOTE.before]]) {
       const kept = () => page.evaluate((s) => document.activeElement === document.querySelector(s), sel);
       await page.focus(sel);
       await P.refresh(page);
       const seen = [await kept()];
       await page.evaluate((s) => document.querySelector(s).click(), P.head('size'));
       seen.push(await kept());
-      if (!/crumb/.test(sel)) { // another remote folder has other crumbs
-        await P.go(page, '/home/me/docs');
-        await P.go(page, '/home/me');
-      }
+      await P.go(page, '/home/me/docs');
+      await P.go(page, '/home/me');
       seen.push(await kept());
       check(`a refresh, a sort and another folder leave the focus in ${title}`, seen, [true, true, true]);
     }
@@ -8574,14 +8567,15 @@ async function scenarioListFocus(browser, server, P) {
   await withFiles(browser, server, long, 'a folder that arrives while another tab is in front', async (app) => {
     const { page } = app;
     await openList(page, P);
-    for (const [title, from, to, on] of [['a subfolder', '/home/me', '/home/me/sub', '..'], ['the folder above', '/home/me/sub', '/home/me', 'sub']]) {
+    // A tab of its own each time: the app gives a tab its record once.
+    for (const [title, from, to, on, other] of [['a subfolder', '/home/me', '/home/me/sub', '..', 't2'], ['the folder above', '/home/me/sub', '/home/me', 'sub', 't3']]) {
       await P.go(page, from);
       await scrollList(page, P.side, 6000);
       await settle(page);
       await holdPath(page, to);
       await page.evaluate(() => { const t = state.sessions.get('t1'); if (t._dirCache) t._dirCache.clear(); });
       const arrives = P.go(page, to);
-      await openFilesTab(page, { tabId: 't2' });
+      await openFilesTab(page, { tabId: other });
       await letPath(page, to);
       await arrives;
       await settle(page);
@@ -8624,7 +8618,7 @@ async function scenarioListFocus(browser, server, P) {
       const c = getComputedStyle(document.querySelector(s + ' .sftp-cur'));
       return [c.outlineStyle, parseFloat(c.outlineWidth)];
     }, P.list);
-    check('the current row has a frame while the list has the focus', await frame(), ['solid', 2]);
+    check('the current row has a frame while the list has the focus', await frame(), ['solid', 1]);
     check('no page errors', app.errors, []);
   });
 }
@@ -8750,10 +8744,1769 @@ async function scenarioListFile() {
   })());
 }
 
+// ─── the screen of Files and Split ──────────────────────────────────────────
+
+const WINDOWS = [[880, 560], [1100, 720], [1600, 1000]];
+const SCREEN_SPEC = {
+  remote: { '/home/u': ['docs/', 'src/', LONG_NAME, ...MANY(45)], '/home/u/docs': ['in-docs.txt'], '/home': ['u/'], '/': ['home/'] },
+  local: { '/home/me': ['Documents/', ...MANY(45)], '/home/me/Documents': ['in-documents.txt'], '/home': ['me/'], '/': ['home/'] },
+};
+const WEB = Object.assign(SERVER('s1', 'web-1'), { categoryId: 'h1' });
+const DB = SERVER('s2', 'db-1');
+const PRODUCTION = { id: 'h1', name: 'Production', parent_id: null, scope: 'host', sort_index: 0, color: null };
+
+/// An app for real sessions (connect), with no setting that says which sides are
+/// open, as after an installation. `o`: settings, servers, and a spec instead of
+/// SCREEN_SPEC.
+const withSessions = (browser, server, title, fn, o = {}) => withFiles(browser, server, Object.assign({}, o.spec || SCREEN_SPEC, {
+  app: { servers: o.servers || [WEB, DB], categories: [PRODUCTION], settings: Object.assign({ sftpDualPane: undefined }, o.settings) },
+}), title, async (app) => {
+  await app.page.evaluate(() => {
+    let n = 0;
+    window.__replies.sftp_open = { ok: true, cwd: '/home/u' };
+    window.__replies.terminal_connect = () => { // each session has an id of its own, one after another too
+      window.__backend.sessions.push('conn-' + ++n);
+      return { ok: true, sessionId: 'conn-' + n };
+    };
+  });
+  await fn(app);
+  check('no page errors', app.errors, []);
+});
+/// Open a session of `srv` and show it in Shell ('ssh'), Files ('sftp') or Split,
+/// as its buttons do; the id of its tab.
+const connect = (page, srv = WEB, mode = 'sftp') => page.evaluate(async ([s, m]) => {
+  await openSessionTab(s);
+  if (m !== 'ssh') await setSessionMode(m);
+  const tab = state.sessions.get(state.activeTabId);
+  if (!window.tabSessionLive(tab.tabId) || tab.mode !== m) throw new Error(`the session is not shown as ${m}`);
+  return tab.tabId;
+}, [srv, mode]);
+const modeBtn = (mode) => `#termModeSeg [data-mode="${mode}"]`;
+const navBtn = (view) => `.nav-item[data-view="${view}"]`;
+const chip = (tabId) => `.term-tab[data-tab-id="${tabId}"]`;
+/// Wait until `read()` gives `want`, and check it: with what it gave last when it
+/// never does.
+async function soon(name, read, want, ms = 2500) {
+  let got = await read();
+  for (const end = Date.now() + ms; JSON.stringify(got) !== JSON.stringify(want) && Date.now() < end;) {
+    await delay(25);
+    got = await read();
+  }
+  check(name, got, want);
+}
+/// The page as it is drawn after what was asked of it before.
+const drawn = (page) => page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+const resize = async (page, width, height) => { await page.setViewportSize({ width, height }); await drawn(page); };
+/// Run a scenario in a browser that draws its scroll bars, which take room of a
+/// list, as the app's webviews do.
+const withScrollBars = (fn) => async (_browser, server) => {
+  const browser = await chromium.launch({ ignoreDefaultArgs: ['--hide-scrollbars'] });
+  try { await fn(browser, server); } finally { await browser.close(); }
+};
+/// What has the focus: 'local list', 'remote list', or an id or class.
+const focusOf = (page) => page.evaluate(() => {
+  const a = document.activeElement;
+  if (a.matches('.sftp-tablewrap')) return a.closest('.sftp-local') ? 'local list' : 'remote list';
+  return a.id || a.dataset.view || a.className || a.tagName;
+});
+/// The text of the question on screen, or null.
+const question = (page) => page.evaluate(() => (document.getElementById('confirmModal').hidden ? null : document.getElementById('confirmMessage').textContent));
+
+/// The frame of the window: 'files' (no top bar, a narrow rail), 'app' (both as
+/// ever) or what does not agree; and whether anything of Split is left.
+const frameOf = (page) => page.evaluate(() => {
+  const at = (s) => document.querySelector(s).getBoundingClientRect();
+  const files = [document.getElementById('app').classList.contains('files-mode'), at('.topbar').height === 0, at('.sidebar').width === 48];
+  return [files.every(Boolean) ? 'files' : files.some(Boolean) ? 'mixed: ' + files : 'app',
+    document.getElementById('sessionSurface').classList.contains('split') || !document.getElementById('surfaceSplitter').hidden];
+});
+const IN_FILES = ['files', false];
+const IN_SPLIT = ['files', true];
+const IN_APP = ['app', false];
+
+/// Files and Split have a frame of their own, which goes with them.
+async function scenarioFrame(browser, server) {
+  await withSessions(browser, server, 'the frame of Files and Split', async (app) => {
+    const { page } = app;
+    const is = (name, want, ms) => soon(name, () => frameOf(page), want, ms);
+    const web = await connect(page, WEB, 'ssh');
+    await is('a session in Shell has the top bar and the sidebar', IN_APP);
+    await page.click(modeBtn('sftp'));
+    await is('Files has neither, but a rail', IN_FILES);
+    await page.click(modeBtn('split'));
+    await is('Split too', IN_SPLIT);
+    await page.click(modeBtn('ssh'));
+    await is('Shell brings them back', IN_APP);
+    await page.click(modeBtn('split'));
+    for (const view of ['keys', 'settings']) {
+      await page.click(navBtn(view));
+      await soon(`${view} has them`, async () => (await frameOf(page))[0], 'app');
+      await page.click(navBtn('connect'));
+      await is(`and Split is as it was after ${view}`, IN_SPLIT);
+    }
+    await connect(page, DB, 'ssh');
+    await is('another tab, in Shell, has them', IN_APP);
+    await page.click(chip(web) + ' .term-tab-name');
+    await is('and the tab in Split has its frame again', IN_SPLIT);
+
+    await page.evaluate(() => { window.__backend.sessions = []; });
+    await is('a session that ends goes back to Shell and the frame of the app', IN_APP, 6000);
+    await soon('(set-up) both have ended', () => page.evaluate(() => [...state.sessions.values()].map((t) => t.ended)), [true, true], 6000);
+    for (const left of [1, 0]) {
+      await page.click('.term-tab-close');
+      await soon(`(set-up) ${left} tabs left`, () => page.evaluate(() => state.sessions.size), left);
+    }
+    const last = await connect(page, WEB, 'split');
+    await is('(set-up) one session, in Split', IN_SPLIT);
+    await page.click(chip(last) + ' .term-tab-close');
+    yes('(set-up) closing it asks', await answerConfirm(page, 'ok'));
+    await is('the last tab closed leaves nothing of the frame, nor of Split', IN_APP);
+    check('(set-up) no tab is left', await page.evaluate(() => state.sessions.size), 0);
+
+    for (const [how, lock] of LOCK_PATHS) {
+      await connect(page, WEB, 'split');
+      await is(`(set-up) in Split before ${how}`, IN_SPLIT);
+      await page.focus('.sftp-remote .sftp-tablewrap:visible'); // in the terminal Ctrl+L is the shell's
+      await lock(page);
+      if (how === 'Ctrl+L') yes('(set-up) Ctrl+L asks', await answerConfirm(page, 'ok'));
+      await soon(`${how} leaves nothing of the frame, nor of Split`, async () => [await page.evaluate(() => state.unlocked), await frameOf(page)], [false, IN_APP]);
+      await unlockVault(page);
+      await is('nor does unlocking', IN_APP);
+    }
+  });
+}
+
+/// In Files and Split the list of servers is a drawer over the files.
+async function scenarioDrawer(browser, server) {
+  /// Whether the drawer is on screen, over the files; what its button says; what
+  /// has the focus.
+  const drawerOf = async (page) => [...await page.evaluate(() => {
+    const r = document.getElementById('serverCol').getBoundingClientRect();
+    const at = r.width ? document.elementFromPoint(r.left + r.width / 2, r.bottom - 20) : null;
+    return [!!at && !!at.closest('#serverCol'), document.querySelector('.nav-item[data-view="connect"]').getAttribute('aria-expanded')];
+  }), await focusOf(page)];
+  const OPEN = [true, 'true', 'serverSearch'];
+  const shut = (focus) => [false, 'false', focus];
+  const rows = (page) => page.evaluate(() => [...document.querySelectorAll('#serverList .server-row')].map((r) => r.dataset.id));
+  const RAIL = navBtn('connect');
+  const localFile = '.sftp-local tr[data-name="file-03.txt"]:visible';
+  const remoteFile = '.sftp-remote tr[data-name="file-03.txt"]:visible';
+
+  await withSessions(browser, server, 'the server list as a drawer', async (app) => {
+    const { page } = app;
+    const is = (name, want) => soon(name, () => drawerOf(page), want);
+    const web = await connect(page);
+    await page.click(localFile);
+    await is('(set-up) it is closed at first', shut('local list'));
+    const ways = [
+      ['the Servers button', () => page.click(RAIL), 'connect'],
+      ['Ctrl+2', () => press(page, 'Control+2'), 'local list'],
+      ['+', () => page.click('#termTabAdd'), 'termTabAdd'],
+      ['a category in the command palette', async () => {
+        await press(page, 'Control+k');
+        await waitVisible(page, '#paletteModal');
+        await page.keyboard.type('production');
+        await press(page, 'Enter');
+      }, 'local list'],
+    ];
+    for (const [how, open, back] of ways) {
+      await page.focus('.sftp-local .sftp-tablewrap');
+      await open();
+      await is(`${how} opens it, with the focus in its search`, OPEN);
+      if (how.startsWith('a category')) {
+        check('the servers are filtered by it, and the drawer says so', [await rows(page), await page.evaluate(() => {
+          const line = document.querySelector('#serverCol .server-list-head #breadcrumb');
+          return !!line && line.getClientRects().length > 0 && /Production/.test(line.textContent);
+        })], [['s1'], true]);
+        await page.click('#serverCol .crumb-clear');
+        await soon('Clear filter in the drawer shows them all', () => rows(page), ['s1', 's2']);
+      }
+      await press(page, 'Escape');
+      await is('Escape closes it, and what had the focus has it again', shut(back));
+    }
+    await page.focus('.sftp-local .sftp-tablewrap');
+    await press(page, 'Control+2', 'Control+2');
+    await is('Ctrl+2 again closes it too', shut('local list'));
+
+    await press(page, 'Control+2');
+    await page.keyboard.type('db');
+    await soon('its search finds a server', () => rows(page), ['s2']);
+    await press(page, 'Escape');
+    check('the first Escape empties the search', [await page.inputValue('#serverSearch'), await rows(page), ...await drawerOf(page)], ['', ['s1', 's2'], ...OPEN]);
+    for (const [how, open, text, want] of [['the Servers button', RAIL, 'web', 's1'], ['"+"', '#termTabAdd', 'db', 's2']]) {
+      await page.keyboard.type('zz');
+      await press(page, 'Control+2');
+      await page.click(open);
+      await is(`(set-up) open again by ${how}`, OPEN);
+      await page.keyboard.type(text);
+      await soon('what is typed replaces the search of the time before', async () => [await page.inputValue('#serverSearch'), await rows(page)], [text, [want]]);
+      await press(page, 'Escape');
+    }
+    await press(page, 'Control+2');
+    await page.focus('.sftp-local .sftp-tablewrap');
+    await press(page, 'Control+2');
+    await is('(set-up) open again', OPEN);
+
+    // What is behind it does nothing. The Servers button is not outside it.
+    const listed = await listCounts(app);
+    const picked = () => page.evaluate(() => [...state.sessions.get(state.activeTabId).localSelected]);
+    await page.focus(RAIL);
+    await press(page, 'F5', 'Delete', 'f', 'Control+a', 'Control+f', 'Control+o', 'F2');
+    await page.evaluate(() => window.__dragDrop({ payload: { type: 'drop', paths: ['/home/me/x.txt'], position: { x: 900, y: 400 } } }));
+    await afterScheduledTimers(page, 200);
+    check('F5, Delete, a letter, Ctrl+A, Ctrl+F, Ctrl+O, F2 and a file dropped there do nothing to the files behind it',
+      [await listCounts(app, listed), await picked(), await app.openIds(), await queueAdds(app), await page.evaluate(() => document.querySelectorAll('.sftp-filterbar:not([hidden])').length), await drawerOf(page)],
+      [{ remote: 0, local: 0 }, ['file-03.txt'], [], [], 0, [true, 'true', 'connect']]);
+    await page.click(RAIL);
+    await is('the Servers button closes it, and what had the focus before has it again', shut('local list'));
+    await page.focus(RAIL);
+    await press(page, 'F5');
+    await soon('(set-up) and then F5 lists both sides from there', () => listCounts(app, listed), { remote: 1, local: 1 });
+
+    await page.click(RAIL);
+    await is('(set-up) open again', OPEN);
+    await page.click(remoteFile);
+    await is('a click outside closes it, and the focus stays where it went', shut('remote list'));
+    check('the click does what it hits', await page.evaluate(() => [...state.sessions.get(state.activeTabId).sftpSelected]), ['file-03.txt']);
+    for (const [how, from, key] of [['Shift+Tab out of its search', '#serverSearch', 'Shift+Tab'], ['Tab out of its last row', '#serverList .server-row:last-child .server-row-more', 'Tab']]) {
+      await page.click(RAIL);
+      await is('(set-up) open again', OPEN);
+      await page.focus(from);
+      await press(page, key);
+      await soon(`${how} closes it, and the focus is outside`, async () => [(await drawerOf(page))[0], await page.evaluate(() => !document.activeElement.closest('#serverCol') && document.activeElement !== document.body)], [false, true]);
+    }
+
+    await page.click(RAIL);
+    await page.click('.server-row[data-id="s1"] .server-row-more');
+    check('the menu of a row leaves it open', [(await menuItems(page)).includes('Test connection'), (await drawerOf(page))[0]], [true, true]);
+    await press(page, 'Escape');
+    check('Escape closes the menu alone', [await menuItems(page), (await drawerOf(page))[0]], [null, true]);
+
+    // The categories, beside it.
+    const tree = () => page.evaluate(() => {
+      const r = document.getElementById('catPanel').getBoundingClientRect();
+      const at = r.width ? document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) : null;
+      return [!!at && !!at.closest('#catPanel'), Math.round(r.left), Math.round(document.getElementById('serverCol').getBoundingClientRect().right)];
+    });
+    await page.click('#serverCatDrawerBtn');
+    check('its folder button opens the categories beside it', [await tree(), (await drawerOf(page))[0]], [[true, 328, 328], true]);
+    await press(page, 'Escape');
+    check('Escape closes them first', [(await tree())[0], await drawerOf(page)], [false, [true, 'true', 'serverCatDrawerBtn']]);
+    await page.click('#serverCatDrawerBtn');
+    await page.click('#catTree .cat-node[data-id="h1"]');
+    await soon('a category chosen there filters the servers', () => rows(page), ['s1']);
+    await page.click('#serverCol .crumb-clear');
+    await soon('(set-up) all of them again', () => rows(page), ['s1', 's2']);
+    await press(page, 'Escape', 'Escape');
+    await soon('(set-up) both are closed', async () => [(await tree())[0], (await drawerOf(page))[0]], [false, false]);
+
+    // A choice closes it.
+    await page.click(localFile);
+    for (const [how, choose] of [['Open on the row of a server with a session', () => page.click('.server-row[data-id="s1"] .server-go')],
+      ['Enter on it', async () => { await page.focus('.server-row[data-id="s1"]'); await press(page, 'Enter'); }]]) {
+      await page.click(RAIL);
+      await is('(set-up) open again', OPEN);
+      await choose();
+      await is(`${how} closes it, with the focus in the list used last`, shut('local list'));
+      check('and shows that session', await page.evaluate(() => state.activeTabId), web);
+    }
+    for (const [how, close, frame] of [['Ctrl+1, to Keys,', () => press(page, 'Control+1'), 'app'], ['Shell', () => press(page, 'Control+Shift+Digit1'), 'app'],
+      ['Maximize', () => press(page, 'Control+Shift+M'), 'max']]) {
+      await page.evaluate(async () => { await switchView('connect'); await setSessionMode('sftp'); });
+      await page.click(RAIL);
+      await is(`(set-up) open before ${how}`, OPEN);
+      await close();
+      await soon(`${how} closes it`, () => page.evaluate(() => {
+        const app = document.getElementById('app').classList;
+        return [app.contains('servers-open'), app.contains('term-max') ? 'max' : app.contains('files-mode') ? 'files' : 'app'];
+      }), [false, frame]);
+    }
+    await press(page, 'Control+2');
+    const inMax = async () => [await page.evaluate(() => document.getElementById('app').classList.contains('term-max')), (await drawerOf(page))[0]];
+    await soon('Ctrl+2 leaves Maximize for it', inMax, [false, true]);
+    await press(page, 'Control+Shift+M');
+    await soon('(set-up) maximized again', inMax, [true, false]);
+    await ways[3][1]();
+    await soon('so does a category in the command palette', inMax, [false, true]);
+    await page.click('#serverCol .crumb-clear');
+    await page.dblclick('.server-row[data-id="s2"] .server-name');
+    await soon('a double-click on a server closes it and opens a session, in Shell', async () => [await page.evaluate(() => [state.sessions.size, state.sessions.get(state.activeTabId).serverId]), await frameOf(page), await focusOf(page)],
+      [[2, 's2'], IN_APP, 'xterm-helper-textarea']);
+
+    await page.evaluate(() => setSessionMode('split'));
+    await page.click(RAIL);
+    await is('(set-up) open in Split', OPEN);
+    await press(page, 'Control+Shift+Digit2');
+    await soon('Files, by its key, closes it, with the focus in a list', async () => [await frameOf(page), await drawerOf(page)], [IN_FILES, shut('remote list')]);
+    await page.click(RAIL);
+    await is('(set-up) open before a lock', OPEN);
+    await LOCK_PATHS[1][1](page);
+    await soon('a lock closes it', () => page.evaluate(() => [state.unlocked, document.getElementById('app').classList.contains('servers-open'), serverDrawerOpen()]), [false, false, false]);
+    await unlockVault(page);
+    await connect(page);
+    check('and it is closed in the next session', (await drawerOf(page))[0], false);
+  });
+
+  await withSessions(browser, server, 'the categories opened in Shell', async (app) => {
+    const { page } = app;
+    await resize(page, 880, 560);
+    await connect(page, WEB, 'ssh');
+    const open = () => page.evaluate(() => [catDrawerOpen(), document.getElementById('catPanel').getClientRects().length > 0]);
+    await page.click('#serverCatDrawerBtn');
+    check('(set-up) they are open there', await open(), [true, true]);
+    await press(page, 'Control+Shift+Digit2');
+    await soon('they are closed with Ctrl+Shift+2', async () => [await frameOf(page), await open()], [IN_FILES, [false, false]]);
+  });
+}
+
+/// What is left of the sidebar in Files and Split.
+async function scenarioRail(browser, server) {
+  await withSessions(browser, server, 'the rail', async (app) => {
+    const { page } = app;
+    /// The time to the lock, as it is read, and whether all of it is on the rail,
+    /// on one line and on top.
+    const clock = () => page.evaluate(() => {
+      const sub = document.getElementById('vaultSub');
+      const text = document.createRange();
+      text.selectNodeContents(sub);
+      const parts = [...text.getClientRects()].filter((r) => r.width > 0);
+      const inside = parts.length > 0 && parts.every((r) => r.left >= 0 && r.right <= 48 && document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2) === sub);
+      return [sub.innerText.trim().replace(/\d\d$/, 'ss'), new Set(parts.map((r) => Math.round(r.top))).size, inside];
+    });
+    await connect(page);
+    for (const [w, h] of WINDOWS) {
+      await resize(page, w, h);
+      for (const [minutes, want] of [['15', '14:ss'], ['240', '239:ss'], ['1440', '1439:ss'], ['0', 'off']]) {
+        await page.evaluate((m) => { state.settings.autoLockMinutes = m; noteUserActivity(); armAutoLockTimer(); }, minutes);
+        await soon(`${w}x${h}: ${want} is on the rail, whole and on one line`, clock, [want, 1, true]);
+      }
+      await page.click('#vaultStatus');
+      check(`${w}x${h}: a click opens the vault menu, in the window`, [(await menuItems(page)).slice(0, 2), await menuInWindow(page)], [['Lock now  (Ctrl+L)', 'Change master password...'], true]);
+      await press(page, 'Escape');
+    }
+    /// The dot of live sessions on the Servers button: its colour and size.
+    const dot = () => page.evaluate(() => {
+      const s = getComputedStyle(document.querySelector('.nav-item[data-view="connect"]'), '::after');
+      return s.content === 'none' ? null : [s.backgroundColor, s.width, s.height, s.display];
+    });
+    check('a live session has a green dot on the Servers button', await dot(), ['rgb(52, 211, 153)', '7px', '7px', 'block']);
+  });
+  await withFiles(browser, server, SCREEN_SPEC, 'no live session', async (app) => {
+    const { page } = app;
+    await openFilesTab(page); // a tab without a session
+    check('no dot without one', await page.evaluate(() => [document.getElementById('navSessionCount').hidden, getComputedStyle(document.querySelector('.nav-item[data-view="connect"]'), '::after').content]), [true, 'none']);
+    check('no page errors', app.errors, []);
+  });
+}
+/// Whether the open menu is whole in the window. No menu is an error.
+const menuInWindow = (page) => page.evaluate(() => {
+  const r = document.getElementById('keyConnectMenu').getBoundingClientRect();
+  return r.width > 0 && r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight;
+});
+
+const TOOLS = ['Log', 'Local', 'Queue', 'Refresh', 'Pause', 'Disconnect', 'Filter', 'Hidden', 'Compare', 'Sync', 'Search', 'Bookmarks', 'More'];
+const tool = (name) => `.sftp-tb-${name}:visible`;
+/// Whether a button of the toolbar on screen is pressed (pressed, of its tab).
+const isOn = async (page, name) => pressed(page, name, await page.evaluate(() => state.activeTabId));
+
+/// The controls on screen, outside the rows of the transfers: the names of all,
+/// and what is wrong with one that is not whole in the window, on top at its
+/// middle, 24 x 24 px or more, or has no name. The splitters and the head of the
+/// transfers may be smaller.
+const controlsOf = (page) => page.evaluate(() => {
+  const seen = [];
+  const bad = [];
+  for (const n of document.querySelectorAll('#app :is(button, input, select, textarea, [tabindex="0"])')) {
+    if (!n.getClientRects().length || n.closest('#sftpQueueList, .xterm')) continue;
+    const r = n.getBoundingClientRect();
+    const name = (n.getAttribute('aria-label') || n.textContent || n.title).trim();
+    const at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    const why = [
+      (r.left < -0.5 || r.top < -0.5 || r.right > innerWidth + 0.5 || r.bottom > innerHeight + 0.5) && 'out of the window',
+      !n.contains(at) && 'under ' + (at ? at.id || at.className || at.tagName : 'nothing'),
+      (r.width < 24 || r.height < 24) && !n.closest('[role="separator"], .sftp-queuehead') && `${r.width} x ${r.height} px`,
+      !name && 'no name',
+    ].filter(Boolean);
+    seen.push(name);
+    if (why.length) bad.push([name || n.id || n.className, ...why]);
+  }
+  return { seen, bad };
+});
+
+/// Every control can be reached, down to the smallest window at an interface
+/// scale of 200%.
+async function scenarioInReach(browser, server) {
+  const always = [...TOOLS, 'Keys', 'Servers', 'Settings', 'Shell', 'Files', 'Split', 'Assistant', 'New session - pick a server from the list',
+    'Local site path', 'Local folders', 'Local files', 'Remote site path', 'Remote folders', 'Remote files', 'Resize the local and the remote pane'];
+  await withSessions(browser, server, 'every control is in reach', async (app) => {
+    const { page } = app;
+    await connect(page);
+    const fine = async (what, also) => {
+      await soon(`${what}: every control is in the window, on top, large enough and named`, async () => {
+        const { seen, bad } = await controlsOf(page);
+        return { missing: [...always, ...also].filter((name) => !seen.includes(name)), bad };
+      }, { missing: [], bad: [] });
+    };
+    for (const [w, h] of [[440, 280], [704, 448], ...WINDOWS]) {
+      await resize(page, w, h);
+      await fine(`Files at ${w}x${h}`, ['Activity log']);
+    }
+    for (const [w, h] of [[440, 280], [560, 360], [704, 448], ...WINDOWS]) {
+      await resize(page, w, h);
+      await page.click(navBtn('connect'));
+      await page.click('#serverCatDrawerBtn');
+      const tree = await page.evaluate(() => [...document.querySelectorAll('#catPanel button, #catPanel .cat-node')].filter((n) => n.getClientRects().length).map((n) => {
+        const r = n.getBoundingClientRect();
+        return r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight && n.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+      }));
+      yes(`the servers' categories at ${w}x${h}: every control and row is in the window, on top`, tree.length >= 4 && tree.every(Boolean), JSON.stringify(tree));
+      await press(page, 'Escape', 'Escape');
+    }
+    await emitJobs(page, LAYOUT_JOBS);
+    for (const mode of ['sftp', 'split']) {
+      await page.evaluate((m) => setSessionMode(m), mode);
+      for (const [w, h] of WINDOWS) {
+        await resize(page, w, h);
+        await fine(`${mode === 'sftp' ? 'Files' : 'Split'} with transfers at ${w}x${h}`,
+          ['Queued', 'Failed', 'Done', 'Clear finished', 'Resize the transfer panel', mode === 'sftp' ? 'Activity log' : 'Resize the terminal and the file browser']);
+      }
+    }
+  });
+
+  const host = `node-01.${'x'.repeat(40)}.example.com`; // 60 characters
+  const servers = [1, 2, 3, 4, 5, 6].map((n) => Object.assign(SERVER('s' + n, `customer-${n}-staging`), { host }));
+  await withSessions(browser, server, 'six tabs and a long host name', async (app) => {
+    const { page } = app;
+    for (const s of servers) await connect(page, s, 'ssh');
+    await page.evaluate(() => setSessionMode('sftp'));
+    for (const [w, h] of [[440, 280], ...WINDOWS]) {
+      await resize(page, w, h);
+      for (const n of [5, 0, 3]) {
+        await page.evaluate((i) => activateSessionTab([...state.sessions.keys()][i]), n);
+        await page.evaluate(() => setSessionMode('sftp'));
+        const id = await page.evaluate(() => state.activeTabId);
+        await soon(`${w}x${h}: tab ${n + 1} of six is whole, and "+" and the three modes are on top`, async () => [await tabWhole(page), ...await Promise.all(
+          [chip(id), '#termTabAdd', modeBtn('ssh'), modeBtn('sftp'), modeBtn('split')].map(async (sel) => (await hitAt(page, sel, await centreOf(page, sel))).ok))], [true, true, true, true, true, true]);
+      }
+    }
+  }, { servers });
+}
+/// Whether the tab in front is whole in the strip of tabs, and not under its "+".
+const tabWhole = (page) => page.evaluate(() => {
+  const at = (s) => document.querySelector(s).getBoundingClientRect();
+  const [strip, tab, add] = ['#termTabs', '.term-tab.active', '#termTabAdd'].map(at);
+  return tab.left >= strip.left - 1 && tab.right <= Math.min(strip.right, add.left) + 1;
+});
+
+/// Both sides are open unless the user closed the local one.
+async function scenarioBothSides(browser, server) {
+  const sides = (page) => page.evaluate(() => ['local', 'remote'].filter((s) => document.querySelector(`#sftpPanel-${state.activeTabId} .sftp-${s}`).getClientRects().length > 0));
+  const saved = async (app) => (await app.calls('settings_set')).map((c) => [c.args.key, c.args.value]);
+  for (const [stored, title, want] of [[undefined, 'no setting', ['local', 'remote']], ['1', 'the setting 1', ['local', 'remote']], ['0', 'the setting 0', ['remote']]]) {
+    await withSessions(browser, server, `the sides with ${title}`, async (app) => {
+      const { page } = app;
+      await connect(page);
+      await afterScheduledTimers(page, 200);
+      check(`${title}: ${want.join(' and ')}, the local folder is listed ${want.length - 1 ? 'once' : 'not at all'}, and nothing is saved`,
+        [await sides(page), await isOn(page, 'local'), await app.count('sftp_local_list'), await saved(app)], [want, want.length === 2, want.length - 1, []]);
+      if (stored !== undefined) return;
+      await page.click(tool('local'));
+      await soon('Local closes the local side, and that is saved', async () => [await sides(page), await isOn(page, 'local'), await saved(app)], [['remote'], false, [['sftpDualPane', '0']]]);
+      await connect(page, DB);
+      check('the next session opens so', [await sides(page), await isOn(page, 'local')], [['remote'], false]);
+      await page.click(tool('local'));
+      await soon('Local opens it again, and that is saved', async () => [await sides(page), await isOn(page, 'local'), (await saved(app)).slice(1)], [['local', 'remote'], true, [['sftpDualPane', '1']]]);
+      await page.evaluate(() => { window.__replies.settings_set = { $reject: 'the disk is full' }; });
+      await hold(page, 'settings_set');
+      await page.click(tool('local'));
+      check('(set-up) it closes at once', await sides(page), ['remote']);
+      await letGo(page, 'settings_set');
+      await soon('a choice that cannot be saved is taken back, with the reason', async () => [await sides(page), await isOn(page, 'local'), await toasts(page)], [['local', 'remote'], true, ['the disk is full']]);
+    }, { settings: { sftpDualPane: stored } });
+  }
+}
+
+/// The toolbar as it is drawn: the names of its buttons, how many lines they take,
+/// those that are cut or not whole in it, and whether their labels show.
+const toolbarOf = (page) => page.evaluate(() => {
+  const bar = document.querySelector(`#sftpPanel-${state.activeTabId} .sftp-toolbar`);
+  const box = bar.getBoundingClientRect();
+  const buttons = [...bar.querySelectorAll('button')].filter((b) => b.getClientRects().length);
+  const rects = buttons.map((b) => b.getBoundingClientRect());
+  return {
+    names: buttons.map((b) => b.textContent.trim()),
+    lines: new Set(rects.map((r) => Math.round(r.top))).size,
+    cut: buttons.filter((b, i) => b.scrollWidth > b.clientWidth + 1 || rects[i].left < box.left || rects[i].right > box.right || rects[i].bottom > box.bottom).map((b) => b.textContent),
+    labels: [...new Set(buttons.map((b) => b.querySelector('.btn-label').getBoundingClientRect().width > 1))],
+  };
+});
+
+/// The toolbar: one line, and what it says is so.
+async function scenarioToolbar(browser, server) {
+  await withSessions(browser, server, 'one line of buttons', async (app) => {
+    const { page } = app;
+    await connect(page);
+    const line = (what, labels) => soon(`${what}: one line, nothing cut, ${labels ? 'with' : 'without'} labels`, () => toolbarOf(page), { names: TOOLS, lines: 1, cut: [], labels: [labels] });
+    for (const [w, labels] of [[440, false], [880, false], [1100, false], [1247, false], [1248, true], [1600, true]]) {
+      await resize(page, w, 720);
+      await line(`${w} px`, labels);
+    }
+    await page.click('#assistantToggleBtn');
+    yes('(set-up) the assistant is open', await waitVisible(page, '#assistantPanel'));
+    await line('1600 px with the assistant beside the files', false);
+    await page.click('#assistantCloseBtn');
+    await page.addStyleTag({ content: '.sftp-toolbar * { letter-spacing: 1px !important; line-height: calc(1em + 8px) !important; }' });
+    for (const [w, labels] of [[880, false], [1248, true]]) {
+      await resize(page, w, 720);
+      await line(`${w} px with larger text`, labels);
+    }
+  });
+
+  await withSessions(browser, server, 'what the buttons say', async (app) => {
+    const { page } = app;
+    const web = await connect(page);
+    const db = await connect(page, DB);
+    const front = async (id) => { await page.click(chip(id) + ' .term-tab-name'); await page.focus('.sftp-remote .sftp-tablewrap:visible'); };
+    await front(web);
+    const all = async () => Object.fromEntries(await Promise.all(['log', 'local', 'queue', 'filter', 'hidden', 'compare', 'sync', 'search'].map(async (n) => [n, await isOn(page, n)])));
+    const start = { log: true, local: true, queue: false, filter: false, hidden: true, compare: false, sync: false, search: false };
+    check('what is on at first is pressed', await all(), start);
+    // Each by its button and, where it has one, its key: on, then off.
+    const box = '.sftp-remote .sftp-tablewrap:visible';
+    for (const [name, key, off] of [['log'], ['filter', 'Control+f'], ['hidden'], ['sync', 'Control+y'], ['search', 'F3', () => press(page, 'Escape')]]) {
+      await page.click(tool(name));
+      await soon(`${name} changes with its button, and nothing else does`, all, { ...start, [name]: !start[name] });
+      await page.click(tool(name));
+      await soon(`and back`, all, start);
+      if (!key) continue;
+      await page.focus(box);
+      await press(page, key);
+      await soon(`${name} changes with ${key}`, all, { ...start, [name]: true });
+      if (off) await off();
+      else await page.click(tool(name));
+      await soon(`(set-up) and back`, all, start);
+    }
+    const title = () => page.evaluate(() => document.querySelector(`#sftpPanel-${state.activeTabId} .sftp-tb-compare`).title);
+    for (const [how, on, says] of [['click', true, 'Comparing by size - click to compare by time (Ctrl+O)'], ['Control+o', true, 'Comparing by time - click to stop (Ctrl+O)'],
+      ['click', false, 'Compare the two lists by size, then by time (Ctrl+O)']]) {
+      await page.focus(box);
+      if (how === 'click') await page.click(tool('compare'));
+      else await press(page, how);
+      await soon(`compare, ${how}: ${says}`, async () => [await all(), await title()], [{ ...start, compare: on }, says]);
+    }
+
+    await page.evaluate(() => { window.__replies.settings_set = { $reject: 'the disk is full' }; });
+    for (const name of ['hidden', 'compare']) {
+      await clearToasts(page);
+      await page.click(tool(name));
+      await soon(`${name}: a choice that cannot be saved is not pressed`, async () => [await toasts(page), await all()], [['the disk is full'], start]);
+    }
+    await page.evaluate(() => { delete window.__replies.settings_set; });
+
+    // What is common to the tabs is right in the other one when it comes to the
+    // front; the comparison and the search bar are of one tab.
+    for (const name of ['compare', 'search', 'hidden', 'log']) await page.click(tool(name));
+    await soon('(set-up) four changes', all, { ...start, compare: true, search: true, log: false, hidden: false });
+    await front(db);
+    await soon('another tab shows its own state, and that of all', all, { ...start, log: false, hidden: false });
+    for (const name of ['hidden', 'log']) await page.click(tool(name));
+    await soon('(set-up) two of them back', all, start);
+    await front(web);
+    await soon('and so does the first one again', all, { ...start, compare: true, search: true });
+  });
+
+  await withSessions(browser, server, 'Queue and Pause', async (app) => {
+    const { page } = app;
+    await connect(page);
+    const now = async () => [await page.evaluate(() => {
+      const [q, p] = ['queue', 'pause'].map((n) => document.querySelector(`#sftpPanel-${state.activeTabId} .sftp-tb-${n}`));
+      return [q.disabled, p.disabled, p.textContent, p.title];
+    }), await isOn(page, 'queue')];
+    const PAUSE = ['Pause', 'Pause all transfers (Ctrl+P)'];
+    const RESUME = ['Resume', 'Resume the paused transfers (Ctrl+P)'];
+    await soon('without a transfer neither can be used', now, [[true, true, ...PAUSE], false]);
+    for (const [what, states, want] of [['one that runs', ['active', 'paused'], [false, false, ...PAUSE]], ['one that waits', ['queued', 'done'], [false, false, ...PAUSE]],
+      ['one that is paused', ['paused', 'done'], [false, false, ...RESUME]], ['one that is done', ['done', 'done'], [false, true, ...PAUSE]], ['one that failed', ['failed', 'done'], [false, true, ...PAUSE]]]) {
+      await emitJobs(page, states.map((s, i) => JOB(i + 1, `x${i}.bin`, s)));
+      await soon(`with ${what}`, now, [want, true]);
+      if (want[1]) continue;
+      const cmd = want[2] === 'Pause' ? 'sftp_queue_pause_all' : 'sftp_queue_resume_all';
+      const was = await app.count(cmd);
+      await page.click(tool('pause'));
+      await soon(`a click on ${want[2]} does so`, () => app.count(cmd), was + 1);
+    }
+  });
+}
+
+/// Disconnect asks before it ends what the screen does not show.
+async function scenarioDisconnect(browser, server) {
+  await withSessions(browser, server, 'Disconnect', async (app) => {
+    const { page } = app;
+    const cut = async () => (await app.calls('terminal_disconnect')).map((c) => c.args.sessionId);
+    const FROM = `Disconnect from ${inText('web-1')}?`;
+    for (const [mode, where, button] of [['sftp', 'Files', tool('disconnect')], ['split', 'Split', tool('disconnect')], ['ssh', 'Shell', '#termDisconnectBtn']]) {
+      for (const [busy, moving] of [['', ''], [' with 2 transfers', ' 2 transfers of this connection will stop.']]) {
+        const id = await connect(page, WEB, mode);
+        const session = await page.evaluate((t) => state.sessions.get(t).sessionId, id);
+        await emitJobs(page, moving ? [JOB(1, 'a.bin', 'active', { sessionId: session }), JOB(2, 'b.bin', 'queued', { sessionId: session }), JOB(3, 'c.bin', 'active', { sessionId: 'another' }), JOB(4, 'd.bin', 'done', { sessionId: session })] : []);
+        const before = await cut();
+        const text = mode === 'ssh' ? moving && FROM + moving : `${FROM} The shell of this tab ends too.${moving}`;
+        if (text) {
+          await page.click(button);
+          await soon(`${where}${busy}: it asks`, () => question(page), text);
+          await page.click('#confirmCancelBtn');
+          await afterScheduledTimers(page, 100);
+          check('Cancel leaves the session', [await question(page), await cut(), await page.evaluate((t) => window.tabSessionLive(t), id)], [null, before, true]);
+        }
+        await page.click(button);
+        if (text) await page.click('#confirmOkBtn');
+        await soon(text ? 'Disconnect ends it' : `${where}${busy}: it ends the session without a question`, async () => [await question(page), await cut()], [null, [...before, session]]);
+        await soon('and the tab is back in Shell', async () => [await page.evaluate((t) => state.sessions.get(t).ended, id), await frameOf(page)], [true, IN_APP], 6000);
+      }
+    }
+    // Files open for editing.
+    await page.evaluate(() => { window.__replies.sftp_open_for_edit = { ok: true, localPath: '/tmp/edit/a.txt' }; });
+    const id = await connect(page, WEB, 'split');
+    await page.evaluate(async (t) => { await sftpOpenForEdit(t, '/home/u/file-01.txt', 'file-01.txt'); }, id);
+    const session = await page.evaluate((t) => state.sessions.get(t).sessionId, id);
+    await emitJobs(page, [JOB(1, 'a.bin', 'active', { sessionId: session })]);
+    for (const [mode, button, text] of [['split', tool('disconnect'), `${FROM} The shell of this tab ends too. 1 transfer of this connection will stop, and 1 file open for editing will no longer be saved to the server.`],
+      ['ssh', '#termDisconnectBtn', `${FROM} 1 transfer of this connection will stop, and 1 file open for editing will no longer be saved to the server.`]]) {
+      await page.evaluate((m) => setSessionMode(m), mode);
+      await page.click(button);
+      await soon(`${mode === 'ssh' ? 'Shell' : 'Split'}: it names a file open for editing`, () => question(page), text);
+      await page.click('#confirmCancelBtn');
+    }
+  });
+}
+
+/// Both lists as they are drawn. Rows count when they are whole between the
+/// column titles and the end of the list, on screen.
+const listsOf = (page) => page.evaluate(() => {
+  const panel = document.getElementById('sftpPanel-' + state.activeTabId);
+  const end = panel.getBoundingClientRect().top + panel.clientHeight;
+  return ['local', 'remote'].map((side) => {
+    const wrap = panel.querySelector(`.sftp-${side} .sftp-tablewrap`);
+    const rows = [...wrap.querySelectorAll('tr.sftp-up, tr.sftp-entry')].map((r) => r.getBoundingClientRect());
+    const top = wrap.querySelector('th').getBoundingClientRect().bottom;
+    const bottom = Math.min(wrap.getBoundingClientRect().top + wrap.clientHeight, end, innerHeight);
+    return {
+      whole: rows.filter((r) => r.height > 0 && r.top >= top - 0.5 && r.bottom <= bottom + 0.5).length,
+      heights: [...new Set(rows.map((r) => Math.round(r.height * 100) / 100))],
+      first: rows[0].top,
+      name: Math.round(wrap.querySelector('th[data-sort="name"]').getBoundingClientRect().width),
+      sideways: wrap.scrollWidth - wrap.clientWidth,
+      bar: wrap.offsetWidth - wrap.clientWidth,
+    };
+  });
+});
+
+/// How much of the folders is on screen.
+async function scenarioWholeRows(browser, server) {
+  await withSessions(browser, server, 'whole rows', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page);
+    // Permissions and Owner off: what is hidden takes no room.
+    await page.evaluate(() => sftpToggleOwnerCols(state.activeTabId));
+    const single = {};
+    for (const jobs of [false, true]) {
+      if (jobs) await emitJobs(page, LAYOUT_JOBS);
+      for (const [w, h, files, split, name] of [[704, 448, [10, 4], [4, 2], 85], [880, 560, [14, 8], [6, 2], 175], [1100, 720, [20, 14], [10, 4], 185], [1600, 1000, [32, 26], [16, 9], 400]]) {
+        await resize(page, w, h);
+        for (const [mode, least] of [['sftp', files[+jobs]], ['split', split[+jobs]]]) {
+          await page.evaluate((m) => setSessionMode(m), mode);
+          await drawn(page);
+          const [l, r] = await listsOf(page);
+          const at = `${mode === 'sftp' ? 'Files' : 'Split'} at ${w}x${h}${jobs ? ' with transfers' : ''}`;
+          yes(`${at}: ${least} whole rows or more, as many on both sides`, l.whole >= least && r.whole === l.whole, JSON.stringify([l.whole, r.whole]));
+          check('each 23 px high', [l.heights, r.heights], [[23], [23]]);
+          yes(`Name is ${name} px wide or more, beside a scroll bar, and nothing scrolls sideways`, l.bar > 5 && r.bar > 5 && l.name >= name && r.name >= name && l.sideways === 0 && r.sideways === 0, JSON.stringify([l, r]));
+          single[w + mode + jobs] = l.first;
+        }
+      }
+    }
+    const first = await page.evaluate(() => [...document.querySelectorAll(`#sftpPanel-${state.activeTabId} .sftp-tablewrap tbody tr:first-child`)].map((r) => r.matches('.sftp-up')));
+    check('the first row is the one that leads up, on both sides', first, [true, true]);
+
+    await connect(page, DB);
+    await soon('in a second tab the lists start as high as in the first, below its toolbar', async () => {
+      const [l, r] = await listsOf(page);
+      return [l.first, r.first, await page.evaluate(() => [...document.getElementById('sftpBody').children].filter((n) => n.getClientRects().length).map((n) => n.className.split(' ')[0]))];
+    }, [single['1600sftptrue'], single['1600sftptrue'], ['sftp-panel', 'sftp-queuepanel']]);
+  });
+}
+
+/// The two lists start at one height, whatever is in the heads of the panes.
+async function scenarioSameHeight(browser, server) {
+  const long = '/home/u/' + 'a-long-name-'.repeat(25).slice(0, 292); // 300 characters
+  const spec = { remote: { ...SCREEN_SPEC.remote, [long]: MANY(45) }, local: SCREEN_SPEC.local };
+  await withSessions(browser, server, 'the lists start at one height', async (app) => {
+    const { page } = app;
+    const id = await connect(page);
+    const starts = async (what) => {
+      const [l, r] = await listsOf(page);
+      yes(`${what}: the first rows are at one height`, l.whole > 0 && r.whole > 0 && Math.abs(l.first - r.first) <= 0.5, JSON.stringify([l.first, r.first, l.whole, r.whole]));
+      return l.first;
+    };
+    const plain = {};
+    for (const [w, h] of WINDOWS) {
+      await resize(page, w, h);
+      plain[w] = await starts(`${w}x${h}`);
+    }
+    await page.evaluate(([t, p]) => refreshSftpPanel(t, { path: p }), [id, long]);
+    check('(set-up) a path of 300 characters', [await page.evaluate((t) => state.sessions.get(t).sftpPath, id), long.length], [long, 300]);
+    for (const [w, h] of WINDOWS) {
+      await resize(page, w, h);
+      check(`${w}x${h}: a path of 300 characters moves nothing`, await starts(`${w}x${h} with it`), plain[w]);
+    }
+    const all = async (what) => {
+      for (const mode of ['split', 'sftp']) {
+        await page.evaluate((m) => setSessionMode(m), mode);
+        for (const [w, h] of WINDOWS) { await resize(page, w, h); await starts(`${mode === 'sftp' ? 'Files' : 'Split'} at ${w}x${h}${what}`); }
+      }
+    };
+    await all(', a long path');
+    await page.focus('.sftp-local .sftp-tablewrap');
+    await press(page, 'Control+f');
+    await soon('(set-up) the filter bar of one side is open', () => page.evaluate(() => [...document.querySelectorAll('.sftp-filterbar')].map((b) => b.getClientRects().length > 0)), [true, false]);
+    await all(' and a filter bar on one side');
+    await page.addStyleTag({ content: '.sftp-panel * { letter-spacing: 1px !important; line-height: calc(1em + 8px) !important; }' });
+    await all(' and larger text');
+  }, { spec });
+}
+
+/// The folders that were asked for on a side, in order.
+const askedFor = async (app, P) => (await app.calls(P === LOCAL ? 'sftp_local_list' : 'sftp_list_dir')).map((c) => c.args.path);
+const boxOf = (P) => (P === LOCAL ? '#sftpLocalPath-t1' : '#sftpPath-t1');
+/// Names a server or a disk may have, and a text field does not show as they are.
+const ODD_NAMES = ['a\u202Eb', 'line\nbreak', 'end ', '\uA4F8\uA4F8', '<img src=x onerror="window.__drew=1">'];
+
+/// The path box of a side, key by key.
+async function scenarioPathBox(browser, server, P) {
+  const box = boxOf(P);
+  const HOME = '/home/me';
+  const tree = {
+    [HOME]: ['docs/', ...MANY(5)], '/home': ['me/'], '/': ['home/', 'srv/'], '/srv': ['api/'], '/srv/api': ['in-api.txt'], '/srv/web': [],
+    ...Object.fromEntries(ODD_NAMES.flatMap((n) => [[`/odd/${n}`, ['sub/']], [`/odd/${n}/sub`, ['in-sub.txt']]])),
+  };
+  await withFiles(browser, server, specFor(P, tree), 'the path box', async (app) => {
+    const { page } = app;
+    await openList(page, P);
+    const toBox = async () => { await page.focus(P.list); await press(page, ...(P === LOCAL ? ['F6', 'F6'] : ['F6'])); };
+    /// What the box shows, what has the focus, and the listings since `from`.
+    let from = await askedFor(app, P);
+    const now = async () => [await page.inputValue(box), await page.evaluate(([b, l, m]) => {
+      const a = document.activeElement;
+      return a.matches(b) ? 'box' : a.matches(l) ? 'list' : a.matches(m) ? 'button' : a.matches('#keyConnectMenu .ctx-item') ? 'menu' : a.id || a.className;
+    }, [box, P.list, P.before]), (await askedFor(app, P)).slice(from.length)];
+
+    await toBox();
+    check('F6 goes to it and selects all of it', [await now(), await allSelected(page, box.slice(1))], [[HOME, 'box', []], true]);
+    await press(page, 'Enter');
+    check('Enter on the path as it is lists nothing and goes to the list', await now(), [HOME, 'list', []]);
+    await toBox();
+    await press(page, 'Delete', 'Enter');
+    check('so does Enter in the empty box', await now(), [HOME, 'list', []]);
+
+    await holdPath(page, '/srv/api');
+    await toBox();
+    await page.keyboard.type('/srv/../srv/./api/');
+    await press(page, 'Enter');
+    await soon('Enter on another path asks for it, resolved, and goes to the list at once', now, [HOME, 'list', ['/srv/api']]);
+    await letPath(page, '/srv/api');
+    await soon('the box has it once it is there', async () => [...await now(), await P.names(page)], ['/srv/api', 'list', ['/srv/api'], ['in-api.txt']]);
+
+    // Escape is the box's alone: it leaves Maximize only from elsewhere.
+    from = await askedFor(app, P);
+    const max = () => page.evaluate(() => document.getElementById('app').classList.contains('term-max'));
+    await page.evaluate(() => toggleTermMax());
+    await toBox();
+    await page.keyboard.type('/etc');
+    await press(page, 'Escape');
+    check('Escape puts the path back and goes to the list, and does nothing else', [await now(), await max()], [['/srv/api', 'list', []], true]);
+    await press(page, 'Escape');
+    check('(set-up) a second one leaves Maximize', await max(), false);
+
+    for (const [key, start] of [['ArrowDown', box], ['Alt+ArrowDown', box], ['ArrowDown', P.before], ['Alt+ArrowDown', P.before]]) {
+      await toBox();
+      if (start === box) await page.keyboard.type('/etc');
+      else await page.focus(start);
+      await press(page, key);
+      check(`${key} ${start === box ? 'in it' : 'on its button'} opens the folders${start === box ? ', and what was typed goes' : ''}`, [await now(), await page.getAttribute(P.before, 'aria-expanded')], [['/srv/api', 'menu', []], 'true']);
+      await press(page, 'Escape');
+      check('Escape there goes to the button', [await now(), await menuItems(page), await page.getAttribute(P.before, 'aria-expanded')], [['/srv/api', 'button', []], null, 'false']);
+    }
+
+    await toBox();
+    await page.keyboard.type('/etc');
+    await page.evaluate((b) => document.querySelector(b).dispatchEvent(new FocusEvent('blur')), box);
+    check('a window that loses the focus keeps what was typed', await now(), ['/etc', 'box', []]);
+    await press(page, 'F5');
+    await soon('so does F5, which lists the folder again', now, ['/etc', 'box', ['/srv/api']]);
+    await afterScheduledTimers(page, 100);
+    check('also when the listing has come', await now(), ['/etc', 'box', ['/srv/api']]);
+    await press(page, 'Tab');
+    check('leaving the box puts the path back', await now(), ['/srv/api', 'button', ['/srv/api']]);
+
+    from = await askedFor(app, P);
+    await page.click(P.row('in-api.txt'));
+    await toBox();
+    await page.keyboard.type('/no/such');
+    await press(page, 'Enter');
+    const failed = /^Could not open \u2068\/no\/such\u2069: /;
+    await soon('a folder that is not there changes nothing: the path, the rows, the selection', async () => [(await toasts(page)).filter((t) => failed.test(t)).length, (await logOf(page)).filter((l) => /^listing failed: \u2068\/no\/such\u2069 - /.test(l)).length, await now(), await P.folder(page), await P.names(page), await P.selected(page)],
+      [1, 1, ['/srv/api', 'list', ['/no/such']], '/srv/api', ['in-api.txt'], ['in-api.txt']]);
+
+    from = await askedFor(app, P);
+    await clearToasts(page);
+    await toBox();
+    await page.keyboard.type('docs');
+    await press(page, 'Enter');
+    check('a path that is not a full one is not asked for: the box has the old one again, selected, with a message', [await now(), await allSelected(page, box.slice(1)), await toasts(page)],
+      [['/srv/api', 'box', []], true, [P === LOCAL ? 'Type the full path of a folder on this computer, such as /home/you or C:\\Users\\you.' : 'Remote paths must start with /']]);
+
+    // The text of the box is not the path: names are spelled out in it.
+    for (const name of ODD_NAMES) {
+      const path = `/odd/${name}`;
+      const what = JSON.stringify(name).replace(/[^\x20-\x7e]/g, (c) => '\\u' + c.charCodeAt(0).toString(16));
+      await P.go(page, path);
+      const shown = await page.inputValue(box);
+      yes(`${what} is shown in the box, one that cannot be typed spelled out`, name.startsWith('<') ? shown === path : shown !== path && shown.startsWith('/odd/'), JSON.stringify(shown));
+      from = await askedFor(app, P);
+      await toBox();
+      await press(page, 'Enter');
+      check('Enter on it opens no other folder', [await now(), await P.folder(page)], [[shown, 'list', []], path]);
+      await toBox();
+      await press(page, 'End');
+      await page.keyboard.type('/sub');
+      await press(page, 'Enter');
+      await soon('and /sub added to it goes below that folder', async () => [(await now())[2], await P.folder(page), await P.names(page)], [[path + '/sub'], path + '/sub', ['in-sub.txt']]);
+    }
+    check('a name of HTML draws nothing', await page.evaluate(() => window.__drew), undefined);
+    check('no page errors', app.errors, []);
+  });
+}
+
+/// The first folder of a session, when it cannot be listed at once: the box names
+/// the folder that an upload goes to, and the local side does not wait for it.
+async function scenarioFirstFolder(browser, server) {
+  /// Of each side: what its path box shows, the folder of the tab, and how many
+  /// rows there are.
+  const sides = (page) => page.evaluate(() => {
+    const tab = state.sessions.get(state.activeTabId);
+    return ['local', 'remote'].map((side) => {
+      const pane = document.querySelector(`#sftpPanel-${tab.tabId} .sftp-${side}`);
+      return [pane.querySelector('.sftp-path').value, side === 'local' ? tab.localPath : tab.sftpPath, pane.querySelectorAll('tr.sftp-entry').length];
+    });
+  });
+  const LOCAL_SIDE = ['/home/me', '/home/me', 46];
+  const refuse = (page, path) => page.evaluate((p) => { window.__fs.errors[p] = 'List failed: Permission denied'; }, path);
+  const refusals = async (page) => (await toasts(page)).filter((t) => /^Could not open .*Permission denied/.test(t)).length;
+
+  await withSessions(browser, server, 'the first folder is refused', async (app) => {
+    const { page } = app;
+    await refuse(page, '/home/u');
+    await holdPath(page, '/home/u');
+    await connect(page, WEB, 'ssh');
+    await page.click(modeBtn('sftp'));
+    await soon('the path box has it while it is listed', async () => (await sides(page))[1], ['/home/u', '/home/u', 0]);
+    await letPath(page, '/home/u');
+    await soon('and when that failed; the local side is listed all the same', async () => [await sides(page), await refusals(page), await app.count('sftp_local_list')], [[LOCAL_SIDE, ['/home/u', '/home/u', 0]], 1, 1]);
+    await press(page, 'F5');
+    await soon('F5 asks for both again', async () => [await app.count('sftp_list_dir'), await app.count('sftp_local_list')], [2, 2]);
+  });
+
+  await withSessions(browser, server, 'the first folder of the next session in a tab', async (app) => {
+    const { page } = app;
+    const id = await connect(page);
+    await page.evaluate((t) => refreshSftpPanel(t, { path: '/home/u/docs' }), id);
+    check('(set-up) in a folder below that of the login', (await sides(page))[1], ['/home/u/docs', '/home/u/docs', 1]);
+    await page.evaluate(() => { window.__backend.sessions = []; window.__replies.sftp_open = { ok: true, cwd: '/home' }; });
+    await soon('(set-up) the session ended', () => page.evaluate((t) => state.sessions.get(t).ended, id), true, 6000);
+    await page.click('#termReconnectBtn');
+    await soon('(set-up) and there is another one', () => page.evaluate((t) => window.tabSessionLive(t), id), true);
+    await refuse(page, '/home');
+    await holdPath(page, '/home');
+    await page.click(modeBtn('sftp'));
+    await soon('the path box has its folder, not that of the session before, while it is listed', () => sides(page), [LOCAL_SIDE, ['/home', '/home', 0]]);
+    await letPath(page, '/home');
+    await soon('and when that failed', async () => [await refusals(page), await sides(page)], [1, [LOCAL_SIDE, ['/home', '/home', 0]]]);
+    await page.evaluate(() => window.__dragDrop({ payload: { type: 'drop', paths: ['/tmp/x.txt'], position: { x: 900 * devicePixelRatio, y: 400 * devicePixelRatio } } }));
+    await soon('a file dropped there goes to the folder in the box', async () => (await queueAdds(app)).map((a) => a.items.map((i) => i.remote)), [['/home/x.txt']]);
+  });
+
+  for (const mode of ['sftp', 'split']) {
+    await withSessions(browser, server, `${mode} that opened behind another tab`, async (app) => {
+      const { page } = app;
+      const web = await connect(page, WEB, 'ssh');
+      const db = await connect(page, DB, 'ssh');
+      await hold(page, 'sftp_open');
+      await page.click(modeBtn(mode));
+      await page.click(chip(web) + ' .term-tab-name');
+      await letGo(page, 'sftp_open');
+      await soon('(set-up) it is open, and the other tab is still in front', () => page.evaluate((t) => [state.sessions.get(t).mode, state.activeTabId], db), [mode, web]);
+      await page.click(chip(db) + ' .term-tab-name');
+      await soon('shown, it has both folders', () => sides(page), [LOCAL_SIDE, ['/home/u', '/home/u', 48]]);
+      await afterScheduledTimers(page, 200);
+      check('each asked for once', [await app.count('sftp_list_dir'), await app.count('sftp_local_list')], [1, 1]);
+    });
+  }
+}
+
+/// Synchronized browsing, when one side goes elsewhere by its path box.
+async function scenarioSyncByPath(browser, server, P) {
+  const O = PANES.find((o) => o !== P);
+  const tree = (root) => ({ [`${root}/a/b/c`]: ['x.txt'], [`${root}/a/b`]: ['c/'], [`${root}/a`]: ['b/'], [root]: ['a/'], '/': ['x/'] });
+  await withFiles(browser, server, specFor(P, { ...tree('/one'), '/home/me': [], '/else': [] }, { ...tree('/two'), [P.otherHome]: [] }), 'synchronized browsing by the path box', async (app) => {
+    const { page } = app;
+    await openList(page, P);
+    const now = async () => [await P.folder(page), await O.folder(page), await pressed(page, 'sync')];
+    const start = async () => {
+      await P.go(page, '/one/a/b/c');
+      await O.go(page, '/two/a/b/c');
+      if (!await pressed(page, 'sync')) await page.click(tool('sync'));
+      check('(set-up) both sides in step', await now(), ['/one/a/b/c', '/two/a/b/c', true]);
+      await clearToasts(page);
+    };
+    const choose = (label) => async () => { await page.click(P.before); await clickMenuItem(page, label); };
+    for (const [how, go, want] of [
+      ['the folder above, from the drop-down,', choose('/one/a/b'), ['/one/a/b', '/two/a/b', true]],
+      ['the third folder above', choose('/one'), ['/one', '/two', true]],
+      ['the folder above, typed,', () => P.typePath(page, '/one/a/b'), ['/one/a/b', '/two/a/b', true]],
+    ]) {
+      await start();
+      await go();
+      await soon(`${how} moves both sides`, now, want);
+      check('without a message', await toasts(page), []);
+    }
+    await start();
+    await P.typePath(page, '/no/such');
+    await soon('(set-up) a folder that is not there', async () => (await toasts(page)).some((t) => /^Could not open/.test(t)), true);
+    check('leaves both where they are, in step', await now(), ['/one/a/b/c', '/two/a/b/c', true]);
+    await start();
+    await P.typePath(page, '/else');
+    await soon('any other folder opens on this side alone, and synchronized browsing ends, with a message', async () => [await now(), await toasts(page)],
+      [['/else', '/two/a/b/c', false], [`Synchronized browsing is off: only the ${P.side} side went to another folder.`]]);
+    if (P === REMOTE) {
+      await page.evaluate(() => { window.__replies.sftp_bookmarks_list = { ok: true, bookmarks: [{ name: 'else', remotePath: '/else', localPath: null }, { name: 'two', remotePath: '/one', localPath: '/two' }] }; });
+      const mark = (name) => async () => { await page.click(tool('bookmarks')); await waitVisible(page, '#keyConnectMenu'); await clickMenuItem(page, name); };
+      const found = async () => {
+        await page.evaluate(async (p) => {
+          await runSearch('t1', 'x');
+          window.__emit('sftp-search', { sessionId: 'sess-t1', searchId: window.__calls.filter((c) => c.cmd === 'sftp_search').pop().args.searchId, path: p, isDir: false });
+        }, '/else/x.txt');
+        await page.evaluate(() => document.querySelector('#sftpSearchResults-t1 .sftp-searchitem').click());
+      };
+      for (const [how, go, want] of [['a bookmark of a remote folder alone', mark('else'), ['/else', '/two/a/b/c', false]], ['a bookmark of both sides', mark('two'), ['/one', '/two', true]],
+        ['a search result', found, ['/else', '/two/a/b/c', false]]]) {
+        await start();
+        await go();
+        await soon(`${how}: ${want[2] ? 'it stays on' : 'it ends too'}`, async () => [await now(), (await toasts(page)).length], [want, want[2] ? 0 : 1]);
+      }
+    }
+    check('no page errors', app.errors, []);
+  });
+}
+
+/// The drop-down of a path box: the folders above and the recent ones.
+async function scenarioPathFolders(browser, server, P) {
+  const HTML = ODD_NAMES[4];
+  const LONG = '/deep/' + Array.from({ length: 9 }, (_, i) => `a-folder-${i}`).join('/'); // 104 characters
+  const folders = ['/srv/api/releases', '/srv/api', '/srv', '/', '/etc/nginx', '/var/www', '/home/me', LONG, '/x/' + HTML, ...Array.from({ length: 25 }, (_, i) => '/many/d' + String(i).padStart(2, '0'))];
+  const tree = Object.fromEntries(folders.map((p) => [p, ['a.txt']]));
+  const tail = P === LOCAL ? ['Home folder', 'Copy path', 'Set as default local folder for this server'] : ['Copy path'];
+  /// The items of the menu that is open, '-' between its groups.
+  const groups = (page) => page.evaluate(() => [...document.getElementById('keyConnectMenu').children].map((n) => (n.matches('.ctx-sep') ? '-' : n.textContent)));
+  const menuOf = async (page, Q = P, tabId = 't1') => {
+    await page.click(Q.before.replace('t1', tabId));
+    const items = await groups(page);
+    await press(page, 'Escape');
+    return items;
+  };
+  await withFiles(browser, server, specFor(P, tree, { [P.otherHome]: ['x.txt'], '/other': ['y.txt'] }), 'the folders of a path box', async (app) => {
+    const { page } = app;
+    await resize(page, 880, 560);
+    await openList(page, P);
+    const go = async (path) => { await P.typePath(page, path); await soon(`(set-up) at ${path.slice(0, 20)}`, () => P.folder(page), path); };
+    check('at first: the folders above, and what there is to do', await menuOf(page), ['/home', '/', '-', ...tail]);
+    for (const path of ['/etc/nginx', '/srv/api/releases', '/var/www', '/etc/nginx', '/srv/api']) await go(path);
+    await P.typePath(page, '/no/such');
+    await soon('(set-up) a folder that cannot be listed', async () => (await toasts(page)).some((t) => /^Could not open/.test(t)), true);
+    await go('/srv/api/releases');
+    check('then the folders above, nearest first, and the recent ones, newest first, each once, without the present one and the one that failed',
+      await menuOf(page), ['/srv/api', '/srv', '/', '-', '/etc/nginx', '/var/www', '/home/me', '-', ...tail]);
+    const Q = P === LOCAL ? REMOTE : LOCAL;
+    const others = await menuOf(page, Q);
+    check('the other side has its own', others.slice(0, others.indexOf('-')).concat(others.filter((x) => ['/etc/nginx', '/var/www', '/srv'].includes(x))), ['/home', '/']);
+
+    await page.click(P.before);
+    await page.click('#keyConnectMenu .ctx-item:has-text("/var/www")');
+    await soon('a click on one opens it, with the focus in the list', async () => [await P.folder(page), (await listAt(page, P)).focus, await menuItems(page)], ['/var/www', true, null]);
+
+    await go(LONG);
+    await go('/x/' + HTML);
+    const [html, long] = await page.evaluate(async ([sel, name]) => {
+      document.querySelector(sel).click();
+      const at = (t) => [...document.querySelectorAll('#keyConnectMenu .ctx-item')].find((b) => b.textContent.includes(t));
+      return [[at('/x').textContent, at('/x').querySelectorAll('img').length], [at('a-folder-8').textContent, at('a-folder-8').title]];
+    }, [P.before, HTML]);
+    check('a long path is cut at its start, and whole in its tooltip', long, ['...' + LONG.slice(-77), LONG]);
+    await press(page, 'Escape');
+    await go('/srv/api');
+    await page.click(P.before);
+    check('a name of HTML is text', [html, await page.evaluate(() => [[...document.querySelectorAll('#keyConnectMenu .ctx-item')].filter((b) => b.textContent.startsWith('/x/<img')).length, document.querySelectorAll('#keyConnectMenu img').length, window.__drew])], [['/x', 0], [1, 0, undefined]]);
+    await press(page, 'Escape');
+
+    for (let i = 0; i < 25; i++) await P.go(page, '/many/d' + String(i).padStart(2, '0'));
+    const many = await menuOf(page);
+    check('the last twenty, no more', many, ['/many', '/', '-', ...Array.from({ length: 20 }, (_, i) => '/many/d' + String(23 - i).padStart(2, '0')), '-', ...tail]);
+    await page.click(P.before);
+    check('the menu is whole in the window at 880x560', await menuInWindow(page), true);
+    await press(page, 'End');
+    check('and its last item can be reached', await page.evaluate(() => {
+      const a = document.activeElement;
+      const r = a.getBoundingClientRect();
+      return [a.textContent, a.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2))];
+    }), [tail[tail.length - 1], true]);
+    await press(page, 'Escape');
+    check('Escape gives the focus back to the button', [await menuItems(page), await page.evaluate((s) => document.activeElement.matches(s), P.before)], [null, true]);
+    check('none of it is saved: only that both sides are open', (await app.calls('settings_set')).map((c) => c.args.key), ['sftpDualPane']);
+
+    await openFilesTab(page, { tabId: 't2', tab: { sftpPath: P.otherHome === '/home/u' ? '/home/u' : '/home/me' } });
+    const second = await menuOf(page, P, 't2');
+    check('another tab has its own', second.filter((x) => x.startsWith('/many') || x.startsWith('/srv')), []);
+    yes('(set-up) and one that opened', second.includes('/home'), JSON.stringify(second));
+    await LOCK_PATHS[1][1](page);
+    await unlockVault(page);
+    await openFilesTab(page, { tab: { sftpPath: P === REMOTE ? '/home/me' : '/home/u' } });
+    await soon('and nothing is left of them after a lock', () => menuOf(page), ['/home', '/', '-', ...tail]);
+    check('no page errors', app.errors, []);
+  });
+}
+
+/// The status line under a list says what is in the folder, or selected.
+async function scenarioStatusLines(browser, server, P) {
+  const F = (name, size, more) => Object.assign({ name, isDir: false, isLink: false, size, modifiedMs: 1700000000000, permissions: 0o100644, uid: 0, gid: 0 }, more);
+  const folder = (name) => F(name, 4096, { isDir: true });
+  const link = (name) => F(name, 24, { isLink: true });
+  const hidden = (n) => Array.from({ length: n }, (_, i) => F(`.h${i}`, 100));
+  const tree = {
+    '/home/me': ['a.txt'], '/empty': [], '/one': [F('a', 811)], '/folders': [folder('a'), folder('b')], '/link': [link('a')],
+    '/mixed': [...MANY(38).map((n) => F(n, 3206346)), ...MANY(10).map((n) => folder('d-' + n)), link('zz')],
+    '/some': [F('a', 6.5 * 2 ** 20 - 200), F('b', 100), F('c', 100), ...hidden(46)], '/hidden': hidden(49),
+    '/pick': [folder('d'), F('f', 4.5 * 2 ** 20), link('l')], '/big': MANY(20000).map((n) => F(n, 1024)),
+  };
+  const spec = specFor(P, tree, null, { app: { settings: { sftpDualPane: '1' } } });
+  await withFiles(browser, server, spec, 'the status line', async (app) => {
+    const { page } = app;
+    const says = () => statusOf(page, P);
+    // Before the first listing, and when it fails: nothing, for nothing is known.
+    await holdPath(page, '/home/me');
+    const opening = openFilesTab(page, { tab: { sftpPath: P === REMOTE ? '/home/me' : '/home/u' } });
+    opening.catch(() => {}); // awaited below: until then a failure must not end the run
+    await soon('(set-up) the folder is asked for', async () => (await askedFor(app, P)).length, 1);
+    check('it says nothing before the folder was listed', [await says(), await P.names(page)], ['', []]);
+    await filterBy(page, P, 'a');
+    check('nor with a filter', [await says(), (await filterOf(page, P))[0]], ['', 'a']);
+    await press(page, 'Escape');
+    await page.evaluate(() => { window.__fs.errors['/home/me'] = 'Permission denied'; });
+    await letPath(page, '/home/me');
+    await opening;
+    await soon('nor when that failed', async () => [(await toasts(page)).some((t) => /Permission denied/.test(t)), await says()], [true, '']);
+
+    for (const [path, text] of [['/empty', 'Empty folder'], ['/one', '1 file. Total size: 811 B'], ['/folders', '2 folders'], ['/link', '1 link'], ['/mixed', '38 files, 10 folders and 1 link. Total size: 116.2 MB'],
+      ['/some', '49 files. Total size: 6.5 MB'], ['/big', '20000 files. Total size: 19.5 MB']]) {
+      await P.go(page, path);
+      check(`${path}: ${text}`, [await P.folder(page), await says()], [path, text]);
+    }
+    // The count of a whole folder is made once, not for every key.
+    await page.focus(P.list);
+    const counts = await page.evaluate(() => {
+      const count = sftpCountText;
+      window.__counted = [];
+      window.sftpCountText = (entries, what) => { window.__counted.push(entries.length); return count(entries, what); };
+      return typeof count;
+    });
+    await press(page, 'ArrowDown', 'ArrowDown');
+    check('in a folder of 20,000 files an arrow key says what is selected', await says(), '1 file selected. Total size: 1.0 KB');
+    await press(page, 'Control+Space');
+    check('and the folder is not counted again when nothing is', [counts, await says(), await page.evaluate(() => window.__counted.filter((n) => n > 1))], ['function', '20000 files. Total size: 19.5 MB', []]);
+
+    await page.click(tool('hidden'));
+    await soon('(set-up) hidden files are not shown', () => isOn(page, 'hidden'), false);
+    for (const [path, text] of [['/some', '3 files. Total size: 6.5 MB. Not shown: 46'], ['/hidden', 'Not shown: 49'], ['/empty', 'Empty folder']]) {
+      await P.go(page, path);
+      check(`without hidden files ${path}: ${text}`, [await P.folder(page), await says()], [path, text]);
+    }
+    await P.go(page, '/mixed');
+    await page.focus(P.list);
+    await press(page, 'Control+a');
+    check('all selected: ".." is not counted', await says(), '38 files, 10 folders and 1 link selected. Total size: 116.2 MB');
+    await filterBy(page, P, 'file-0');
+    check('the filter bar leaves some selected', await says(), '10 files and 10 folders selected. Total size: 30.6 MB');
+    await P.go(page, '/one');
+    await P.go(page, '/mixed');
+    check('and says how many it does not show', [await filterOf(page, P).then((f) => f[0]), await says()], ['file-0', '10 files and 10 folders. Total size: 30.6 MB. Not shown: 29']);
+    await page.focus(P.box);
+    await press(page, 'Escape');
+    await P.go(page, '/pick');
+    for (const [name, text] of [['f', '1 file selected. Total size: 4.5 MB'], ['d', '1 folder selected'], ['l', '1 link selected']]) {
+      await page.click(P.row(name));
+      check(`one selected: ${text}`, await says(), text);
+    }
+    check('no page errors', app.errors, []);
+  });
+}
+
+/// The free space on the server, at the end of the remote status line.
+async function scenarioFreeSpace(browser, server) {
+  await withFiles(browser, server, SCREEN_SPEC, 'free space', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    const free = () => page.evaluate(() => { const n = document.getElementById('sftpFsInfo-t1'); return [n.textContent, n.title]; });
+    /// Answer for a folder with the free space `gb`, or as `o` says.
+    const answer = (path, gb, o) => page.evaluate(([p, avail, more]) => {
+      const was = window.__replies.sftp_fs_info;
+      window.__replies.sftp_fs_info = (a) => (a.path === p ? Object.assign({ ok: true, supported: true, freeBytes: 45e9, availBytes: avail * 2 ** 30, totalBytes: 100e9, readOnly: false }, more)
+        : typeof was === 'function' ? was(a) : was);
+    }, [path, gb, o]);
+    const go = (path) => page.evaluate((p) => refreshSftpPanel('t1', { path: p }), path);
+    check('a server that does not tell it: nothing', await free(), ['', '']);
+    await answer('/home/u/docs', 38.4);
+    await answer('/home', 38.4, { readOnly: true });
+    await answer('/', 12);
+    await go('/home/u/docs');
+    await soon('what the account can use, of all there is', free, ['38.40 GB free', 'On the server, of 93.13 GB']);
+    check('it is at the right end of the line', await page.evaluate(() => {
+      const [n, line] = ['.sftp-fsinfo', '.sftp-status'].map((s) => document.querySelector('#sftpPanel-t1 .sftp-remote ' + s).getBoundingClientRect());
+      return n.width > 0 && line.right - n.right <= 10;
+    }), true);
+    await go('/home');
+    await soon('a read-only one says so', free, ['38.40 GB free (read-only)', 'On the server, of 93.13 GB']);
+    // An answer that comes when another folder is shown.
+    await page.evaluate(() => {
+      const was = window.__replies.sftp_fs_info;
+      window.__replies.sftp_fs_info = (a) => (a.path === '/home/u/docs' ? new Promise((r) => { window.__lateSpace = () => r(was(a)); }) : was(a));
+    });
+    await go('/home/u/docs');
+    await page.waitForFunction(() => window.__lateSpace);
+    await go('/');
+    await soon('(set-up) another folder, another disk', free, ['12.00 GB free', 'On the server, of 93.13 GB']);
+    await page.evaluate(() => window.__lateSpace());
+    await afterScheduledTimers(page, 50);
+    check('an answer for the folder before is dropped', await free(), ['12.00 GB free', 'On the server, of 93.13 GB']);
+    check('no page errors', app.errors, []);
+  });
+}
+
+/// Split: the files above, the terminal below.
+async function scenarioSplit(browser, server) {
+  await withSessions(browser, server, 'Split', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page, WEB, 'ssh');
+    /// The terminal's size, and whether the session was told the same last.
+    const size = async () => {
+      const { cols, rows } = await page.evaluate(() => { const { term } = window.tabRecord(state.activeTabId); return { cols: term.cols, rows: term.rows }; });
+      const told = (await app.calls('terminal_resize')).pop().args;
+      return { cols, rows, told: told.cols === cols && told.rows === rows };
+    };
+    const shell = await size();
+    await page.click(modeBtn('split'));
+    await soon('the files are above the terminal, both as wide as the window beside the rail', () => page.evaluate(() => {
+      const [files, splitter, term] = ['sftpBody', 'surfaceSplitter', 'terminalBody'].map((id) => document.getElementById(id).getBoundingClientRect());
+      return [files.height > 200 && files.bottom === splitter.top, splitter.bottom === term.top && term.height > 90, [files, term].map((r) => [r.left, r.right])];
+    }), [true, true, [[48, 1100], [48, 1100]]]);
+    const wider = async (was) => { const is = await size(); return [is.told, is.cols > was.cols, is.rows < was.rows]; };
+    await soon('the terminal has more columns and fewer rows than in Shell, and the session knows', () => wider(shell), [true, true, true]);
+    const split = await size();
+    const at = await centreOf(page, '#surfaceSplitter');
+    await mouseDrag(page, '#surfaceSplitter', { x: at.x, y: at.y - 100 });
+    await soon('and after a drag of the splitter', async () => { const is = await size(); return [is.told, is.rows > split.rows]; }, [true, true]);
+
+    const line = () => page.evaluate(() => {
+      const q = document.getElementById('sftpQueuePanel');
+      return [q.getClientRects().length > 0, document.getElementById('sftpQueueList').getClientRects().length > 0];
+    });
+    check('without a transfer Split has no line for them', await line(), [false, false]);
+    await page.click(modeBtn('sftp'));
+    await soon('Files has', line, [true, false]);
+    await page.click(modeBtn('split'));
+    await soon('(set-up) back in Split', line, [false, false]);
+    await emitJobs(page, [LAYOUT_JOBS[0]]);
+    await soon('the first transfer shows them there', line, [true, true]);
+
+    // Maximize, with the files.
+    const room = () => page.evaluate(() => {
+      const r = document.getElementById('sftpBody').getBoundingClientRect();
+      const b = document.getElementById('termMaxBtn');
+      return [document.querySelector('.sidebar').getClientRects().length > 0, r.left, r.right, b.getClientRects().length > 0];
+    });
+    const NORMAL = [true, 48, 1100, false];
+    for (const mode of ['sftp', 'split']) {
+      await page.evaluate((m) => setSessionMode(m), mode);
+      await afterScheduledTimers(page, 300); // Split gives the keyboard to the terminal first
+      for (const [how, back] of [['its button', () => page.click('#termMaxBtn')], ['the key', () => press(page, 'Control+Shift+M')], ['Escape', () => press(page, 'Escape')]]) {
+        await soon(`(set-up) ${mode}, not maximized`, room, NORMAL);
+        await page.focus('.sftp-remote .sftp-tablewrap:visible');
+        await press(page, 'Control+Shift+M');
+        await soon(`${mode}: Maximize gives the files the rail's room too, and shows the way back`, room, [false, 0, 1100, true]);
+        yes('on top', (await hitAt(page, '#termMaxBtn', await centreOf(page, '#termMaxBtn'))).ok);
+        await afterScheduledTimers(page, 300);
+        check('the keyboard stays in the list', await focusOf(page), 'remote list');
+        await back();
+        await soon(`${how} is one`, room, NORMAL);
+      }
+      await page.click('#assistantToggleBtn');
+      await soon('(set-up) the keyboard is in the assistant', () => page.evaluate(() => !!document.activeElement.closest('#assistantPanel')), true);
+      await press(page, 'Control+Shift+M');
+      const files = mode === 'sftp' ? 'remote list' : 'xterm-helper-textarea';
+      await soon(`${mode}: Maximize, which hides the assistant, gives the keyboard to ${mode === 'sftp' ? 'the list used last' : 'the terminal'}`, () => focusOf(page), files);
+      await press(page, 'Control+Shift+M');
+      await afterScheduledTimers(page, 300);
+      check('where it stays', await focusOf(page), files);
+      await page.click('#assistantCloseBtn');
+    }
+  });
+
+  await withSessions(browser, server, 'Split in a low window', async (app) => {
+    const { page } = app;
+    const share = () => page.evaluate(() => {
+      const [term, all] = ['terminalBody', 'sessionSurface'].map((id) => document.getElementById(id).getBoundingClientRect().height);
+      return [Math.round((term / all) * 100), document.getElementById('surfaceSplitter').getAttribute('aria-valuenow')];
+    });
+    await resize(page, 704, 448);
+    await connect(page, WEB, 'split');
+    const [low] = await share();
+    yes('(set-up) there the files need more than half of it', low < 45, String(low));
+    await resize(page, 1100, 720);
+    await soon('in a larger window the terminal has its share again', share, [46, '46']);
+    await resize(page, 704, 448);
+    await soon('and in the low one less', async () => (await share())[0], low);
+    await page.focus('#surfaceSplitter');
+    await press(page, 'ArrowDown');
+    await soon('there a key moves the splitter from where it is', async () => (await share())[0], low - 2);
+    await resize(page, 1100, 720);
+    await soon('and what was chosen with it is kept', async () => (await share())[0], low - 2);
+  });
+}
+
+/// The activity log and the transfers: what is open, and what stays so.
+async function scenarioLogAndTransfers(browser, server) {
+  await withSessions(browser, server, 'the activity log', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page);
+    /// The log on screen: its height, or null; its first line, without the time;
+    /// and whether its last line is in view.
+    const log = () => page.evaluate(() => {
+      const n = document.getElementById('sftpLog-' + state.activeTabId);
+      if (!n.getClientRects().length) return null;
+      return [n.getBoundingClientRect().height, n.textContent.split('\n')[0].replace(/^\[[^\]]*\] /, ''), Math.abs(n.scrollTop + n.clientHeight - n.scrollHeight) <= 1];
+    });
+    const FIRST = `SFTP opened at ${inText('/home/u')}`;
+    const say = (n) => page.evaluate((k) => { for (let i = 1; i <= k; i++) sftpLog(state.activeTabId, 'example ' + i); }, n);
+    await soon('in Files it is open, three lines high, with what was written before the panel was there', log, [58, FIRST, true]);
+    await say(9);
+    check('its newest line is in view', [await log(), await page.evaluate(() => { const n = document.getElementById('sftpLog-' + state.activeTabId); return n.scrollHeight > n.clientHeight + 50; })], [[58, FIRST, true], true]);
+    await page.click(modeBtn('split'));
+    await soon('in Split it is closed', async () => [await log(), await isOn(page, 'log')], [null, false]);
+    await say(3);
+    await page.click(tool('log'));
+    await soon('the button opens it there, at the newest line', async () => [await log(), await isOn(page, 'log')], [[24, FIRST, true], true]);
+    await page.click(modeBtn('sftp'));
+    await soon('(set-up) open in Files', log, [58, FIRST, true]);
+    await page.click(tool('log'));
+    await soon('closed in Files...', async () => [await log(), await isOn(page, 'log')], [null, false]);
+    await page.click(modeBtn('split'));
+    await soon('...it stays open in Split', async () => [await log(), await isOn(page, 'log')], [[24, FIRST, true], true]);
+    await connect(page, DB);
+    check('another tab has it as this one has', [await log(), await isOn(page, 'log')], [null, false]);
+    await resize(page, 880, 560);
+    await page.click(tool('log'));
+    await soon('one line where there is little room', async () => (await log())[0], 24);
+  });
+
+  await withSessions(browser, server, 'the transfers', async (app) => {
+    const { page } = app;
+    const web = await connect(page);
+    const now = async () => [await page.evaluate(() => [
+      document.getElementById('sftpQueueList').getClientRects().length > 0,
+      document.querySelector('.sftp-queuehead').getClientRects().length > 0,
+      document.getElementById('sftpQueueSummary').textContent.split(' · ')[0],
+      document.querySelector('.sftp-queuetab.active').dataset.tab,
+    ]), await isOn(page, 'queue')];
+    await emitJobs(page, [JOB(1, 'a.bin', 'active')]);
+    await soon('the first transfer opens the list', now, [[true, true, '1 active', 'queued'], true]);
+    await page.click(tool('queue'));
+    await soon('Queue closes it, and its head stays', now, [[false, true, '1 active', 'queued'], false]);
+    await emitJobs(page, [JOB(2, 'b.bin', 'active')]);
+    await soon('a new transfer leaves it closed', now, [[false, true, '2 active', 'queued'], false]);
+    const db = await connect(page, DB);
+    check('also in another tab', await now(), [[false, true, '2 active', 'queued'], false]);
+    for (const mode of ['split', 'ssh', 'sftp']) await page.evaluate((m) => setSessionMode(m), mode);
+    check('and after Split and Shell', await now(), [[false, true, '2 active', 'queued'], false]);
+    for (const [name, title] of [['failed', 'Failed'], ['done', 'Done'], ['queued', 'Queued']]) {
+      await page.click(`.sftp-queuetab[data-tab="${name}"]`);
+      await soon(`a click on ${title} opens it`, now, [[true, true, '2 active', name], true]);
+      await page.click(tool('queue'));
+      await soon('(set-up) closed again', now, [[false, true, '2 active', name], false]);
+    }
+    await page.click(tool('queue'));
+    await soon('so does Queue', now, [[true, true, '2 active', 'queued'], true]);
+    await page.click(chip(web) + ' .term-tab-name');
+    await soon('and it is open in the other tab', async () => [await page.evaluate(() => state.activeTabId), await now()], [web, [[true, true, '2 active', 'queued'], true]]);
+    yes('(set-up) which is another one', web !== db);
+  });
+}
+
+/// The cells of a row.
+async function scenarioCells(browser, server) {
+  const F = (name, size, more) => Object.assign({ name, isDir: false, isLink: false, size, modifiedMs: Date.parse('2026-02-03T04:05:06Z') + size, permissions: 0o100644, uid: 100000, gid: 100000 }, more);
+  const sizes = { 'a.txt': 1000.5 * 2 ** 10, 'b.zst': 1023.9 * 2 ** 20, 'c.raw': 511.99 * 2 ** 30, 'd.raw': 1238.4 * 2 ** 30, 'e.txt': 811 };
+  const entries = [F('docs', 4096, { isDir: true, permissions: 0o40755 }), F('current', 24, { isLink: true, permissions: 0o120777 }), F('unknown', 5, { modifiedMs: 0 }), ...Object.entries(sizes).map(([n, s]) => F(n, Math.round(s))), ...MANY(40).map((n) => F(n, 10))];
+  const spec = { remote: { ...SCREEN_SPEC.remote, '/home/u': entries }, local: { ...SCREEN_SPEC.local, '/home/me': entries } };
+  await withSessions(browser, server, 'the cells of a row', async (app) => {
+    const { page } = app;
+    const id = await connect(page);
+    /// The cells drawn of a side, its titles first: the text of each, and whether
+    /// it is cut.
+    const cells = (side) => page.evaluate((s) => {
+      const wrap = document.querySelector(`#sftpPanel-${state.activeTabId} .sftp-${s} .sftp-tablewrap`);
+      return [...wrap.querySelectorAll('tr')].map((tr) => [...tr.cells].filter((c) => c.getClientRects().length).map((c) => [c.textContent, c.scrollWidth > c.clientWidth]));
+    }, side);
+    for (const [w, h, columns] of [[1100, 720, ['Name', 'Size', 'Modified', 'Permissions']], [1600, 1000, ['Name', 'Size', 'Modified', 'Permissions', 'Owner']]]) {
+      await resize(page, w, h);
+      const [local, remote] = [await cells('local'), await cells('remote')];
+      check(`${w}x${h}: the columns there is room for`, [local[0].map((c) => c[0]), remote[0].map((c) => c[0])], [['Name', 'Size', 'Modified'], columns]);
+      for (const [side, all] of [['local', local], ['remote', remote]]) {
+        const row = (name) => all.find((r) => r[0][0] === name);
+        check(`the ${side} sizes are whole; a folder has none before it is counted, a link has none`, [...Object.keys(sizes), 'docs', 'current'].map((n) => row(n)[1]),
+          [...['1000.5 KB', '1023.9 MB', '511.99 GB', '1238.40 GB', '811 B', '', ''].map((t) => [t, false])]);
+        check('so is every other cell but Name and Owner', all.flatMap((r) => r.slice(1, 4)).filter((c) => c[1]), []);
+      }
+    }
+    // The date is that of this computer, in the order that sorts.
+    const date = await page.evaluate((ms) => {
+      const d = new Date(ms);
+      return [d.getFullYear(), d.getMonth() + 1, d.getDate(), d.getHours(), d.getMinutes()].map((n) => String(n).padStart(2, '0'));
+    }, entries.find((e) => e.name === 'e.txt').modifiedMs);
+    for (const side of ['local', 'remote']) {
+      const all = await cells(side);
+      check(`the ${side} date is short, and - when it is not known`, ['e.txt', 'unknown'].map((n) => all.find((r) => r[0][0] === n)[2][0]), [`${date[0]}-${date[1]}-${date[2]} ${date[3]}:${date[4]}`, '-']);
+    }
+    check('its tooltip has the seconds', await page.evaluate((s) => /:06\b/.test(document.querySelector(`#sftpPanel-${s} .sftp-remote tr[data-name="e.txt"]`).cells[2].title), id), true);
+    const drawnAt = await page.evaluate((t) => ['local', 'remote'].map((side) => {
+      const wrap = document.querySelector(`#sftpPanel-${t} .sftp-${side} .sftp-tablewrap`);
+      const r1 = (x) => Math.round(x * 10) / 10;
+      const rows = [...wrap.querySelectorAll('tr.sftp-up, tr.sftp-entry')].slice(0, 9);
+      // The base line of each text of a row, by a probe of no height before it.
+      const bases = rows.map((row) => new Set([...row.cells].filter((c) => c.getClientRects().length).map((c) => {
+        const at = c.querySelector('.sftp-name') || c;
+        const probe = document.createElement('span');
+        probe.style.cssText = 'display:inline-block;width:0;height:0';
+        at.insertBefore(probe, at.firstChild);
+        const y = r1(probe.getBoundingClientRect().bottom - row.getBoundingClientRect().top);
+        probe.remove();
+        return y;
+      })));
+      const ends = rows.filter((r) => r.matches('.sftp-file') && r.cells[1].textContent).map((r) => {
+        const text = document.createRange();
+        text.selectNodeContents(r.cells[1]);
+        return r1(text.getBoundingClientRect().right);
+      });
+      return { rows: rows.length, bases: [...new Set(bases.flatMap((s) => [...s]))].length, icons: new Set(rows.map((r) => r1(r.querySelector('.sftp-eicon').getBoundingClientRect().top - r.getBoundingClientRect().top))).size, sizes: ends.length, ends: new Set(ends).size };
+    }), id);
+    const one = { rows: 9, bases: 1, icons: 1, sizes: 6, ends: 1 };
+    check('the texts of a row stand on one line, in every row the same, so do the icons, and the sizes end at one place', drawnAt, [one, one]);
+    check('the owner has a tooltip, for it can be cut', await page.evaluate((t) => { const c = document.querySelector(`#sftpPanel-${t} .sftp-remote tr[data-name="e.txt"] .sftp-ownercell`); return [c.getClientRects().length > 0, c.textContent, c.title]; }, id), [true, '100000:100000', '100000:100000']);
+    for (const side of ['local', 'remote']) {
+      for (const key of side === 'local' ? ['name', 'size', 'modified'] : ['name', 'size', 'modified', 'permissions', 'owner']) {
+        const title = `#sftpPanel-${id} .sftp-${side} th[data-sort="${key}"]`;
+        const arrows = [];
+        for (let i = 0; i < 2; i++) {
+          await page.click(title);
+          arrows.push(await page.evaluate((s) => { const n = document.querySelector(s); return getComputedStyle(n, '::after').content.replace(/[" ]/g, '') + (n.scrollWidth <= n.clientWidth ? '' : ' cut'); }, title));
+        }
+        check(`the ${side} title ${key} is whole with either arrow`, arrows.sort(), ['\u2191', '\u2193']);
+      }
+    }
+  }, { spec });
+  await withSessions(browser, server, 'Permissions and Owner turned off', async (app) => {
+    const { page } = app;
+    await resize(page, 1600, 1000);
+    await connect(page);
+    const titles = () => page.evaluate(() => [...document.querySelectorAll(`#sftpPanel-${state.activeTabId} .sftp-remote th`)].filter((t) => t.getClientRects().length).map((t) => t.textContent));
+    check('they stay off in the widest window', await titles(), ['Name', 'Size', 'Modified']);
+    yes('More offers to show them', await (async () => { await page.click(tool('more')); return clickMenuItem(page, 'Show permissions and owner where the pane is wide enough'); })());
+    await soon('and shows them', titles, ['Name', 'Size', 'Modified', 'Permissions', 'Owner']);
+  }, { settings: { sftpShowOwnerCols: '0' } });
+}
+
+/// The second click of a double-click lands on what the first one brought under
+/// the mouse: it does nothing there.
+async function scenarioDoubleClick(browser, server) {
+  await withSessions(browser, server, 'a double-click on a mode or a tab', async (app) => {
+    const { page } = app;
+    const web = await connect(page, WEB, 'ssh');
+    const db = await connect(page, DB, 'ssh');
+    /// What a stray click could have changed: a dialog, the assistant, a menu, the
+    /// order of a list, what is selected, what is on (the log is, or not, with the
+    /// mode).
+    const rest = () => page.evaluate(() => [
+      [...document.querySelectorAll('.modal-backdrop')].filter((n) => !n.hidden).map((n) => n.id), document.getElementById('assistantPanel').getClientRects().length, !!document.getElementById('keyConnectMenu'),
+      [...document.querySelectorAll('.sftp-panel th.sorted')].map((t) => t.textContent + ' ' + t.className), document.querySelectorAll('.sftp-entry.selected').length, state.sessions.size,
+      [...document.querySelectorAll('.sftp-tb[aria-pressed="true"]:not(.sftp-tb-log)')].map((b) => b.textContent),
+    ]);
+    const mode = () => page.evaluate(() => state.sessions.get(state.activeTabId).mode);
+    const isMax = () => page.evaluate(() => document.getElementById('app').classList.contains('term-max'));
+    for (const id of [web, db]) {
+      await page.evaluate(async (t) => { activateSessionTab(t); await setSessionMode('sftp'); }, id);
+      await page.waitForFunction((t) => document.querySelectorAll(`#sftpLocalTbody-${t} tr.sftp-entry`).length > 0, id);
+    }
+    const SORTED = Array(4).fill('Name sorted');
+    for (const [w, h] of WINDOWS) {
+      await resize(page, w, h);
+      for (const max of [false, true]) {
+        if (max !== await isMax()) await page.evaluate(() => toggleTermMax());
+        for (const [from, to] of [['sftp', 'ssh'], ['ssh', 'sftp'], ['sftp', 'split'], ['split', 'ssh'], ['ssh', 'split'], ['split', 'sftp']]) {
+          await page.evaluate((m) => setSessionMode(m), from);
+          await drawn(page);
+          const was = await rest();
+          const at = await centreOf(page, modeBtn(to));
+          await page.mouse.dblclick(at.x, at.y);
+          await afterScheduledTimers(page, 50);
+          check(`${w}x${h}${max ? ' maximized' : ''}, ${from} to ${to}: the mode changes and nothing else`, [await mode(), await rest(), was[3]], [to, was, SORTED]);
+        }
+      }
+      await page.evaluate(() => toggleTermMax());
+      // The tab of a session in Files, from one in Shell.
+      await page.evaluate(async ([a, b]) => { activateSessionTab(a); await setSessionMode('sftp'); activateSessionTab(b); await setSessionMode('ssh'); }, [web, db]);
+      await drawn(page);
+      const was = await rest();
+      const at = await centreOf(page, chip(web) + ' .term-tab-name');
+      await page.mouse.dblclick(at.x, at.y);
+      await afterScheduledTimers(page, 50);
+      check(`${w}x${h}: so does one on the tab of a session in Files`, [await page.evaluate(() => state.activeTabId), await mode(), await rest()], [web, 'sftp', was]);
+      const folder = `#sftpLocalTbody-${web} tr[data-name="Documents"]`;
+      await page.click(folder);
+      check('after it a click selects a row', await page.evaluate((t) => [...state.sessions.get(t).localSelected], web), ['Documents']);
+      await page.dblclick(folder);
+      await soon('and a double-click opens a folder', () => page.evaluate((t) => state.sessions.get(t).localPath, web), '/home/me/Documents');
+      await page.evaluate((t) => sftpLocalNavigate(t, '/home/me'), web);
+    }
+  });
+}
+
+/// A long path shows its end: there two folders of one kind differ.
+async function scenarioPathEnd(browser, server) {
+  const DEEP = '/var/www/clients/client12/shop.example.com/releases/2026-12-24-1130/public_html';
+  const TWIN = DEEP.replace('24-1130', '17-0915');
+  const more = { [DEEP]: ['index.html'], [TWIN]: ['index.html'] };
+  await withSessions(browser, server, 'the end of a long path', async (app) => {
+    const { page } = app;
+    await resize(page, 880, 560);
+    const other = await connect(page, DB);
+    const id = await connect(page);
+    /// Of the box of each side: how far its text is from its end, whether there is
+    /// something to scroll, and the path in it.
+    const ends = () => page.evaluate(() => ['local', 'remote'].map((side) => {
+      const i = document.querySelector(`#sftpPanel-${state.activeTabId} .sftp-${side} .sftp-path`);
+      return [Math.abs(i.scrollWidth - i.clientWidth - i.scrollLeft) <= 1, i.scrollWidth > i.clientWidth + 20, i.value];
+    }));
+    const at = (l, r = l) => [[true, true, l], [true, true, r]];
+    for (const [w, h] of [[1100, 720], [880, 560]]) {
+      await resize(page, w, h);
+      for (const path of [DEEP, TWIN]) {
+        for (const side of ['local', 'remote']) {
+          const box = `#sftpPanel-${id} .sftp-${side} .sftp-path`;
+          await page.click(box);
+          check(`${w}x${h}: a click in the ${side} box selects all of it`, await page.evaluate((s) => { const i = document.querySelector(s); return [document.activeElement === i, i.selectionStart, i.selectionEnd === i.value.length && i.value.length > 0]; }, box), [true, 0, true]);
+          await page.keyboard.type(path);
+          await press(page, 'Enter');
+        }
+        await soon(`${w}x${h}: after Enter the end is in view on both sides`, ends, at(path));
+      }
+      for (const side of ['local', 'remote']) {
+        const box = `#sftpPanel-${id} .sftp-${side} .sftp-path`;
+        await page.click(box);
+        await press(page, 'Home');
+        await page.keyboard.type('x');
+        yes('(set-up) at the start of the text', await page.evaluate((s) => { const i = document.querySelector(s); return i.scrollLeft < 5 && i.scrollWidth > i.clientWidth + 20; }, box));
+        await press(page, 'Escape');
+        await soon(`${w}x${h}: and after Escape, ${side}`, ends, at(TWIN));
+      }
+      await resize(page, w - 60, h);
+      await soon(`${w - 60}x${h}: and in a smaller window`, ends, at(TWIN));
+      await resize(page, w, h);
+    }
+    await page.click(chip(other) + ' .term-tab-name');
+    await page.evaluate(async ([t, p]) => { await refreshSftpPanel(t, { path: p }); await sftpLocalNavigate(t, p); }, [id, DEEP]);
+    await page.click(chip(id) + ' .term-tab-name');
+    await soon('and when the folder changed while another tab was in front', ends, at(DEEP));
+    await page.evaluate(() => setSessionMode('split'));
+    await soon('and in Split', async () => [await frameOf(page), await ends()], [IN_SPLIT, at(DEEP)]);
+  }, { spec: { remote: { ...SCREEN_SPEC.remote, ...more }, local: { ...SCREEN_SPEC.local, ...more } } });
+}
+
+/// More tabs than there is room for.
+async function scenarioManyTabs(browser, server) {
+  const servers = Array.from({ length: 8 }, (_, i) => SERVER('s' + (i + 1), `customer-${i + 1}`));
+  await withSessions(browser, server, 'eight tabs', async (app) => {
+    const { page } = app;
+    await resize(page, 880, 560);
+    const ids = [];
+    for (const s of servers) ids.push(await connect(page, s, 'ssh'));
+    const strip = () => page.evaluate(() => { const n = document.getElementById('termTabs'); return [n.scrollLeft, n.scrollWidth - n.clientWidth]; });
+    await page.evaluate(async (t) => { activateSessionTab(t); await setSessionMode('sftp'); }, ids[0]);
+    await soon('(set-up) the first is in front', () => tabWhole(page), true);
+    const [from, end] = await strip();
+    yes('(set-up) there is more than fits', from < 20 && end > 100, JSON.stringify([from, end]));
+    const at = await centreOf(page, '#termTabs');
+    await page.mouse.move(at.x, at.y);
+    await page.mouse.wheel(0, 2000);
+    await soon('the wheel goes to the end of the strip, where the last tab is whole', async () => {
+      const [left, max] = await strip();
+      return [Math.abs(left - max) <= 1, await page.evaluate((s) => {
+        const [tab, add] = [s, '#termTabAdd'].map((x) => document.querySelector(x).getBoundingClientRect());
+        return tab.right <= add.left + 1 && add.right <= document.getElementById('termTabs').getBoundingClientRect().right + 1;
+      }, chip(ids[7]))];
+    }, [true, true]);
+    const [left] = await strip();
+    await page.evaluate(() => renderTermTabs());
+    check('drawn again, it stays there', (await strip())[0], left);
+    for (const n of [4, 7, 0, 5]) {
+      await page.evaluate((t) => activateSessionTab(t), ids[n]);
+      await soon(`tab ${n + 1} in front, in Shell, is whole`, async () => [await page.evaluate(() => state.activeTabId), await tabWhole(page)], [ids[n], true]);
+      await page.evaluate(() => setSessionMode('sftp'));
+      await soon('and in Files, and not under "+"', async () => [await frameOf(page), await tabWhole(page)], [IN_FILES, true]);
+    }
+    await resize(page, 1100, 720);
+    await page.evaluate((t) => activateSessionTab(t), ids[7]);
+    await soon('(set-up) the last in front', () => tabWhole(page), true);
+    await resize(page, 880, 560);
+    await soon('it stays whole when the window gets smaller', () => tabWhole(page), true);
+  }, { servers });
+
+  const long = ['customer-shop-example-production', 'customer-shop-example-staging-01'].map((name, i) => Object.assign(SERVER('s' + (i + 1), name), { host: `web-0${i + 1}.customer-shop.example.com` }));
+  await withSessions(browser, server, 'two long names', async (app) => {
+    const { page } = app;
+    await resize(page, 1600, 1000);
+    for (const s of long) await connect(page, s);
+    await soon('names of 32 characters are whole in their tabs at 1600 px, and the host has a tooltip', () => page.evaluate(() => {
+      const badge = document.getElementById('termBadge');
+      return [[...document.querySelectorAll('.term-tab-name')].map((n) => [n.textContent.length, n.scrollWidth <= n.clientWidth]), badge.getClientRects().length > 0 && badge.scrollWidth <= badge.clientWidth, badge.title];
+    }), [[[32, true], [32, true]], true, `${inText(long[1].host)}:22`]);
+  }, { servers: long });
+}
+
+/// A question that comes up while the servers are read keeps the keyboard.
+async function scenarioLateQuestion(browser, server) {
+  await withSessions(browser, server, 'a question while the servers are read', async (app) => {
+    const { page } = app;
+    for (const mode of ['sftp', 'ssh']) {
+      const where = mode === 'ssh' ? 'Shell' : 'Files';
+      await connect(page, WEB, mode);
+      await hold(page, 'server_list');
+      const read = await app.count('server_list');
+      await page.click('#termTabAdd');
+      await soon(`(set-up) in ${where} "+" reads them`, () => app.count('server_list'), read + 1);
+      await page.evaluate(() => { window.__took = []; confirmModal('File exists', 'Overwrite it?', 'Overwrite'); });
+      yes('(set-up) a question has the focus', await focusIs(page, 'confirmCancelBtn'));
+      await page.evaluate(() => document.getElementById('serverSearch').addEventListener('focus', () => window.__took.push('serverSearch')));
+      await letGo(page, 'server_list');
+      await afterScheduledTimers(page, 200);
+      check('the focus stays on its Cancel, and no drawer opens behind it', [await question(page), await focusOf(page), await page.evaluate(() => [window.__took, serverDrawerOpen()])], ['Overwrite it?', 'confirmCancelBtn', [[], false]]);
+      await press(page, 'Escape');
+      await page.click('#termTabAdd');
+      await soon('(set-up) without a question the search gets it', async () => [await page.evaluate(() => serverDrawerOpen()), await focusOf(page)], [mode === 'sftp', 'serverSearch']);
+    }
+  });
+}
+
+/// A file dragged in from the desktop while the servers are over the files.
+async function scenarioDropWithDrawer(browser, server) {
+  await withSessions(browser, server, 'a file dragged in over the servers', async (app) => {
+    const { page } = app;
+    await connect(page);
+    const send = (type) => page.evaluate((t) => window.__dragDrop({ payload: { type: t, paths: ['/tmp/x.txt'], position: { x: 1000 * devicePixelRatio, y: 400 * devicePixelRatio } } }), type);
+    const now = async () => [await page.evaluate(() => [serverDrawerOpen(), document.querySelectorAll('.sftp-drop-hint.dragover').length]), (await queueAdds(app)).map((a) => a.items.map((i) => [i.local, i.remote]))];
+    await page.click(navBtn('connect'));
+    await page.evaluate(() => { window.__answer = confirmModal('T', 'x', 'Yes'); });
+    yes('(set-up) a question over them', await focusIs(page, 'confirmCancelBtn'));
+    for (const type of ['enter', 'over', 'drop']) await send(type);
+    await afterScheduledTimers(page, 200);
+    check('under a question nothing happens', await now(), [[true, 0], []]);
+    await press(page, 'Escape');
+    await soon('(set-up) the servers are still there', async () => [await question(page), await now()], [null, [[true, 0], []]]);
+    await page.click('.server-row[data-id="s1"] .server-row-more');
+    yes('(set-up) with the menu of a row', (await menuItems(page)).includes('Test connection'));
+    await send('enter');
+    check('they close as the file comes, the menu too, and the files say that it can be dropped', [await now(), await menuItems(page), await page.isVisible('.sftp-drop-hint')], [[[false, 1], []], null, true]);
+    await send('drop');
+    await soon('dropped, it is uploaded', now, [[false, 0], [[['/tmp/x.txt', '/home/u/x.txt']]]]);
+  });
+}
+
+/// The side used last is lit, and it is the one that Filter acts on.
+async function scenarioLitSide(browser, server) {
+  await withSessions(browser, server, 'the side used last', async (app) => {
+    const { page } = app;
+    await connect(page);
+    /// The titles in the accent colour, and the open filter bars.
+    const lit = () => page.evaluate(() => {
+      const panel = document.getElementById('sftpPanel-' + state.activeTabId);
+      const accent = document.createElement('span');
+      accent.style.color = 'var(--accent)';
+      panel.append(accent);
+      const blue = getComputedStyle(accent).color;
+      accent.remove();
+      const on = (s) => [...panel.querySelectorAll(s)].filter((n) => n.getClientRects().length);
+      return [on('.sftp-panetitle').filter((n) => getComputedStyle(n).color === blue).map((n) => n.textContent), on('.sftp-filterbar').map((n) => n.closest('.sftp-pane').querySelector('.sftp-panetitle').textContent)];
+    });
+    const [L, R] = ['Local site', 'Remote site'];
+    check('at first it is the remote one', await lit(), [[R], []]);
+    for (const [how, use, side] of [['a file on the local side', () => page.click('.sftp-local tr[data-name="file-01.txt"]:visible'), L], ['the remote path box', () => page.focus('.sftp-remote .sftp-path:visible'), R],
+      ['the local path box', () => page.focus('.sftp-local .sftp-path:visible'), L], ['a file on the remote side', () => page.click('.sftp-remote tr[data-name="file-01.txt"]:visible'), R]]) {
+      await use();
+      await page.click(tool('refresh'));
+      check(`${how}, then Refresh: ${side} is lit`, await lit(), [[side], []]);
+      await page.click(tool('filter'));
+      check('and Filter opens there', await lit(), [[side], [side]]);
+      await page.click(tool('filter'));
+      check('and closes there', [await lit(), await focusOf(page)], [[[side], []], side === L ? 'local list' : 'remote list']);
+    }
+    for (const [sides, side] of [[['local', 'remote'], R], [['remote', 'local'], L]]) {
+      for (const s of sides) { await page.focus(`.sftp-${s} .sftp-tablewrap:visible`); await press(page, 'Control+f'); }
+      check(`(set-up) both bars are open, ${side} used last`, await lit(), [[side], [L, R]]);
+      await page.click(tool('filter'));
+      check('Filter closes both, and the side stays', [await lit(), await focusOf(page)], [[[side], []], `${sides[1]} list`]);
+    }
+    await page.click(tool('local'));
+    check('without the local side, used last, the remote one is lit', await lit(), [[R], []]);
+    await page.click(tool('filter'));
+    check('and Filter opens there', await lit(), [[R], [R]]);
+    await page.click(tool('filter'));
+    await page.click(tool('local'));
+    await page.click('.sftp-local tr[data-name="file-01.txt"]:visible');
+    await page.evaluate(() => setSessionMode('split'));
+    await soon('in Split, where the terminal has the keyboard, one side is lit too', async () => [await lit(), await focusOf(page)], [[[L], []], 'xterm-helper-textarea']);
+  });
+}
+
+/// A transfer that fails is said although the list is closed and others run.
+async function scenarioFailureShown(browser, server) {
+  await withSessions(browser, server, 'a failure with the list of transfers closed', async (app) => {
+    const { page } = app;
+    await connect(page);
+    await emitJobs(page, [1, 2, 3, 4].map((n) => JOB(n, `run-${n}.bin`, 'active', { speed: 7 * 2 ** 20, size: 2 ** 30 })));
+    await page.click(tool('queue'));
+    const head = () => page.evaluate(() => {
+      const n = document.getElementById('sftpQueueSummary');
+      const start = document.createRange();
+      start.setStart(n.firstChild, 0);
+      start.setEnd(n.firstChild, 8); // "1 failed"
+      const r = start.getBoundingClientRect();
+      return [n.textContent, n.title, r.right <= n.getBoundingClientRect().right && n.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)), document.getElementById('sftpQueueList').getClientRects().length > 0];
+    });
+    const RUN = '4 active \u00B7 28.0 MB/s';
+    await soon('(set-up) four run, and the list is closed', head, [RUN, RUN, true, false]);
+    await emitJobs(page, [JOB(5, 'refused.conf', 'failed', { error: 'Permission denied' })]);
+    const text = '1 failed \u00B7 ' + RUN;
+    for (const mode of ['sftp', 'split']) {
+      await page.evaluate((m) => setSessionMode(m), mode);
+      for (const w of [880, 1100]) {
+        await resize(page, w, w === 880 ? 560 : 720);
+        check(`${mode === 'sftp' ? 'Files' : 'Split'} at ${w} px: the line begins with the failure, in view`, await head(), [text, text, true, false]);
+      }
+    }
+  });
+}
+
+/// Messages do not cover the lines at the bottom, whose buttons are needed.
+async function scenarioMessages(browser, server) {
+  await withSessions(browser, server, 'messages in Files', async (app) => {
+    const { page } = app;
+    await connect(page);
+    for (const side of ['remote', 'local']) { await page.focus(`.sftp-${side} .sftp-tablewrap:visible`); await press(page, 'Control+f'); }
+    /// How far the messages are from the bottom of the window, and what they lie on.
+    const over = () => page.evaluate(() => {
+      const items = [...document.querySelectorAll('.toast-item')].map((n) => n.getBoundingClientRect());
+      const lines = [...document.querySelectorAll('.sftp-queuehead, .sftp-status, .sftp-filterbar')].filter((n) => n.getClientRects().length);
+      return {
+        items: items.length, bottom: Math.round(innerHeight - Math.max(...items.map((r) => r.bottom))), lines: lines.length,
+        covered: lines.filter((n) => { const q = n.getBoundingClientRect(); return items.some((r) => r.bottom > q.top && r.top < q.bottom && r.right > q.left && r.left < q.right); }).map((n) => n.className),
+      };
+    });
+    const say = () => page.evaluate(() => { for (const n of document.querySelectorAll('.toast-item')) n.remove(); toast('Path copied.', 'ok'); toast('Remote paths must start with /, and this is a message of the usual length.', 'err'); });
+    for (const [w, h] of WINDOWS) {
+      await resize(page, w, h);
+      await say();
+      await soon(`${w}x${h}: two messages lie on none of the lines at the bottom, both filter bars open`, over, { items: 2, bottom: 88, lines: 5, covered: [] });
+    }
+    await page.evaluate(() => setSessionMode('ssh'));
+    await say();
+    await soon('in Shell they are where they were', async () => (({ items, bottom }) => [items, bottom])(await over()), [2, 22]);
+  });
+}
+
+/// The tooltip of a status line has all of it: a narrow pane cuts off its end.
+async function scenarioStatusTooltip(browser, server) {
+  const names = [...Array.from({ length: 118 }, (_, i) => `dir${i}/`), ...Array.from({ length: 1244 }, (_, i) => `file${i}`), ...Array.from({ length: 46 }, (_, i) => `.h${i}`),
+    ...Array.from({ length: 12 }, (_, i) => ({ name: 'ln' + i, isDir: false, isLink: true, size: 9, modifiedMs: 1, permissions: 0o120777, uid: 0, gid: 0 }))];
+  await withSessions(browser, server, 'the tooltip of a status line', async (app) => {
+    const { page } = app;
+    await resize(page, 880, 560);
+    await connect(page);
+    const text = '1244 files, 118 folders and 12 links. Total size: 12.1 KB. Not shown: 46';
+    const line = (side) => page.evaluate((s) => {
+      const n = document.querySelector(`#sftpPanel-${state.activeTabId} .sftp-${s} .sftp-status-text`);
+      return [n.textContent, n.scrollWidth > n.clientWidth, n.title.split('\n')[0], n.title.split('\n').length];
+    }, side);
+    for (const [side, key] of [['local', 'Home'], ['remote', 'End']]) {
+      const [says, , title, lines] = await line(side);
+      check(`${side}: the tooltip begins with the whole line`, [says, title, lines], [text, text, 2]);
+      await page.focus('.sftp-splitter:visible');
+      await press(page, key);
+      await soon('also in a narrow pane, which cuts off its end', () => line(side), [text, true, text, 2]);
+    }
+  }, { settings: { sftpShowHidden: '0' }, spec: { remote: { ...SCREEN_SPEC.remote, '/home/u': names }, local: { ...SCREEN_SPEC.local, '/home/me': names } } });
+}
+
+/// What is on, or selected, looks so whatever the mouse is on.
+async function scenarioStateLooks(browser, server) {
+  await withSessions(browser, server, 'looks that follow a state', async (app) => {
+    const { page } = app;
+    await connect(page);
+    const ground = (sel) => page.evaluate((s) => getComputedStyle([...document.querySelectorAll(s)].find((n) => n.getClientRects().length)).backgroundColor, sel);
+    await page.click('.sftp-local tr[data-name="file-05.txt"]:visible');
+    const [on, off] = [await ground('.sftp-tb-hidden'), await ground('.sftp-tb-refresh')];
+    check('(set-up) Hidden is on', await isOn(page, 'hidden'), true);
+    yes('a button that is on does not look like one that is not', on !== off, JSON.stringify([on, off]));
+    await page.hover(tool('hidden'));
+    check('it looks on under the mouse too', await ground('.sftp-tb-hidden'), on);
+    await page.click(tool('hidden'));
+    await soon('and switched off it does not, with the mouse still on it', async () => [await isOn(page, 'hidden'), (await ground('.sftp-tb-hidden')) === on], [false, false]);
+    await page.click(tool('hidden'));
+
+    const row = '.sftp-remote tr[data-name="file-05.txt"]';
+    await page.click(row + ':visible');
+    await page.mouse.move(700, 5);
+    const plain = await ground(row);
+    check('(set-up) a selected row', [await page.evaluate((s) => document.querySelector(s).className.includes('selected'), row), plain], [true, 'rgba(110, 168, 255, 0.24)']);
+    await page.click(tool('compare'));
+    await soon('compared, it still has the colour of the selection, and the others that of the comparison', () => page.evaluate((s) => {
+      const [is, other] = [s, s.replace('05', '06')].map((x) => document.querySelector(x));
+      return [/sftp-cmp-/.test(is.className), getComputedStyle(is).backgroundColor, /sftp-cmp-/.test(other.className), getComputedStyle(other).backgroundColor === getComputedStyle(is).backgroundColor];
+    }, row), [true, plain, true, false]);
+  });
+}
+
 // ─── runner ─────────────────────────────────────────────────────────────────
 
 const SCENARIOS = [
-  ['navigation: transactional, sequenced, breadcrumb, dot segments (A3-04 A3-09 A3-15 A3-16)', scenarioNavigation],
+  ['navigation: transactional, sequenced, path box, dot segments (A3-04 A3-09 A3-15 A3-16)', scenarioNavigation],
   ['selection: only what is on screen in this folder (A3-05)', scenarioSelection],
   ['focus: refreshes do not steal it (A3-07)', scenarioFocus],
   ['local pane: Windows paths, listing errors, delete prompts (A3-17 A3-18 A3-29)', scenarioLocalPane],
@@ -8819,7 +10572,7 @@ const SCENARIOS = [
   ['keys: the menus and tooltips name them', scenarioKeysShown],
   ['rename: the name as typed, or nothing', onBoth(scenarioRenameAsTyped)],
   ['local list: a rename whose listing fails', scenarioLocalRenameShown],
-  ['remote path: the focus after a click on it', scenarioCrumbFocus],
+  ['remote path: the focus after a choice in its drop-down', scenarioPathFocus],
   ['file-exists dialog: the answers of a file are a named group', scenarioExistsGroups],
   ['local list: ways up from odd places', scenarioLocalUpOdd],
   ['local list: where a Windows path has a way up', scenarioLocalUpWindows],
@@ -8829,8 +10582,36 @@ const SCENARIOS = [
   ['local list: a download that opens the pane', scenarioDownloadWaits],
   ['remote list: what is begun in a folder stays with it', scenarioRemoteStays],
   ['remote list: links', scenarioRemoteLinks],
-  ['remote list: its columns, and up by a crumb', scenarioRemoteSort],
+  ['remote list: its columns, and up by the path box', scenarioRemoteSort],
   ['sftp-list.js knows no backend and no tab', scenarioListFile],
+  ['files screen: its frame comes and goes', scenarioFrame],
+  ['files screen: the servers as a drawer', scenarioDrawer],
+  ['files screen: the rail', scenarioRail],
+  ['files screen: nothing is out of reach', scenarioInReach],
+  ['files screen: both sides from the start', scenarioBothSides],
+  ['files screen: the toolbar', scenarioToolbar],
+  ['files screen: Disconnect', scenarioDisconnect],
+  ['files screen: whole rows', withScrollBars(scenarioWholeRows)],
+  ['files screen: the lists start at one height', withScrollBars(scenarioSameHeight)],
+  ['files screen: the path boxes', onBoth(scenarioPathBox)],
+  ['files screen: the folders of a path box', onBoth(scenarioPathFolders)],
+  ['files screen: the first folder of a session', scenarioFirstFolder],
+  ['files screen: synchronized browsing by a path box', onBoth(scenarioSyncByPath)],
+  ['files screen: the status lines', onBoth(scenarioStatusLines)],
+  ['files screen: free space', scenarioFreeSpace],
+  ['files screen: Split', scenarioSplit],
+  ['files screen: the log and the transfers', scenarioLogAndTransfers],
+  ['files screen: the cells of a row', withScrollBars(scenarioCells)],
+  ['files screen: a double-click', scenarioDoubleClick],
+  ['files screen: the end of a long path', scenarioPathEnd],
+  ['files screen: many tabs', scenarioManyTabs],
+  ['files screen: a question while the servers are read', scenarioLateQuestion],
+  ['files screen: a file dropped with the servers open', scenarioDropWithDrawer],
+  ['files screen: the side used last', scenarioLitSide],
+  ['files screen: a failure with the transfers closed', scenarioFailureShown],
+  ['files screen: messages cover no line of controls', scenarioMessages],
+  ['files screen: the tooltip of a status line', scenarioStatusTooltip],
+  ['files screen: looks that follow a state', scenarioStateLooks],
 ];
 
 (async () => {
