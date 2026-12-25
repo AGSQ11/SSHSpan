@@ -1863,6 +1863,10 @@ async function refreshSftpPanel(tabId, opts = {}) {
   }
 }
 
+/// In this time a tab sees that its session has ended, and the workers of its transfers
+/// have stopped.
+const SFTP_END_SEEN_MS = 2000;
+
 /// One listing request of refreshSftpPanel (request number `seq`): list, then
 /// show it only if it is still the tab's newest request.
 async function sftpShowListing(tabId, tab, opts, seq) {
@@ -1884,6 +1888,9 @@ async function sftpShowListing(tabId, tab, opts, seq) {
       if (seq === tab._listSeq) sftpCacheSet(tab, path, entries, canonicalPath);
     }
   } catch (e) {
+    // Did the connection end with it? The tab sees that a moment later (terminal.js), and
+    // then the line above the files says it.
+    if (/session closed|channel closed/i.test(errText(e))) await new Promise((seen) => setTimeout(seen, SFTP_END_SEEN_MS));
     // An overtaken request has nothing left to say about what is on screen,
     // nor has one whose tab closed.
     if (seq !== tab._listSeq || sftpTab(tabId) !== tab) return false;
@@ -4576,27 +4583,25 @@ function sftpQueueServerLive(serverId) {
     t.serverId === serverId && t.sessionId && window.tabSessionLive(t.tabId));
 }
 
-/// A paused job can resume when every server it touches is connected - for a
-/// serverCopy that is the source AND the target. A job with no server id
-/// (from before ids were recorded) falls back to its session id. The
-/// renderer checks first so it never offers a Resume that cannot work.
-function sftpQueueJobResumable(j) {
-  const live = (serverId, sessionId) => (serverId ? sftpQueueServerLive(serverId) : sftpQueueLiveSession(sessionId));
-  if (!live(j.serverId, j.sessionId)) return false;
-  if (j.kind === 'serverCopy' && (j.targetServerId || j.targetSessionId) && !live(j.targetServerId, j.targetSessionId)) return false;
-  return true;
-}
+/// The servers of a job, each as [id, session, name]: a serverCopy needs the source AND
+/// the target.
+const sftpQueueEnds = (j) => [[j.serverId, j.sessionId, j.serverName],
+  ...(j.kind === 'serverCopy' && (j.targetServerId || j.targetSessionId) ? [[j.targetServerId, j.targetSessionId, j.targetServerName]] : [])];
 
-/// The server to connect to before a job can go on, as the user reads it. Of a "Send to"
-/// it can be either one.
-function sftpQueueMissingServer(j) {
-  const name = sftpQueueServerLive(j.serverId) ? j.targetServerName : j.serverName;
-  return name ? serverInText(name) : 'the server';
-}
+/// Those that are not connected. A job with no server id (from before ids were
+/// recorded) falls back to its session id.
+const sftpQueueAway = (j) => sftpQueueEnds(j).filter(([id, session]) => !(id ? sftpQueueServerLive(id) : sftpQueueLiveSession(session)));
+
+/// Their names, as a sentence has them.
+const sftpEndNames = (ends) => [...new Set(ends.map(([, , name]) => (name ? `"${serverInText(name)}"` : 'the server')))];
+
+/// A paused job can resume when every server it touches is connected. The renderer
+/// checks first so it never offers a Resume that cannot work.
+const sftpQueueJobResumable = (j) => !sftpQueueAway(j).length;
 
 /// How long the last run of a job took. Only that run counts, so a file that went on
-/// after a pause says so.
-const sftpJobTime = (j) => sftpClock((j.endedAt - j.startedAt) / 1000) + (j.resume === 'resume' ? ' after a pause' : '');
+/// after a pause, a lost connection or a failure says so.
+const sftpJobTime = (j) => sftpClock((j.endedAt - j.startedAt) / 1000) + (j.resume === 'resume' ? ' after a break' : '');
 
 /// The line in the activity log when a transfer starts, and when it ends or an
 /// automatic retry is due. `was`: the job as it was known before. Its times tell what
@@ -4614,7 +4619,7 @@ function sftpLogJob(j, was = {}) {
   const target = j.remotePath ? sftpInText(j.remotePath) : file;
   const note = spellOut(j.error);
   const say = (text, kind) => sftpLog(tab.tabId, `${what} ${text}`, kind);
-  if (began) say(`${j.resume === 'resume' ? 'resumed' : j.attempts ? 'started again' : 'started'}: ${file}`);
+  if (began) say(`${j.attempts ? 'started again' : j.resume === 'resume' ? 'resumed' : 'started'}: ${file}`);
   else if (again) say(`interrupted: ${target} - ${note}`); // not failed: it goes on by itself
   else if (j.state === 'failed') say(`failed: ${target} - ${note || 'no reason was given'}`, 'error');
   else if (j.state === 'cancelled') {
@@ -4636,6 +4641,8 @@ function wireQueueEvents() {
       // Only an event of its own progress has the speed of a job.
       const was = queueJobs.get(j.id);
       if (j.state === 'active' && j.speed == null && was && was.state === 'active') j.speed = was.speed;
+      // It ran when its connection was lost, and has not run since.
+      j.ran = !!was && ((j.waits && was.state === 'active') || (was.ran && (j.waits || j.state === 'queued')));
       queueJobs.set(j.id, j);
       sftpQueueRunSaw(j);
       sftpLogJob(j, was);
@@ -4669,7 +4676,8 @@ function sftpQueueDrawSoon() {
 /// The run of the queue: the jobs that still run or wait, and what became of those
 /// that ended since the last message. A paused job leaves the run without being
 /// counted, or one of them would keep every later message back; it joins again when
-/// it is resumed. `paused`: the last job that left was paused.
+/// it is resumed, or when its lost connection is back. `paused`: the last job that left
+/// was paused.
 const sftpQueueRun = { open: new Set(), ended: new Map(), paused: false };
 
 /// Left out, for its destination exists. A file that was sent can have a note too: its
@@ -4858,7 +4866,7 @@ function buildQueuePanel() {
     all.appendChild(b);
     return b;
   };
-  const pauseAll = allBtn('pause', 'Pause all', 'Pause every active and queued transfer', 'Ctrl+P', sftpQueuePauseAll);
+  const pauseAll = allBtn('pause', 'Pause all', 'Pause every transfer that runs or waits', 'Ctrl+P', sftpQueuePauseAll);
   const resumeAll = allBtn('play', 'Resume all', 'Resume every paused transfer whose server is connected (Ctrl+P when none runs or waits)', '', () => sftpQueueResumeAllResumable());
   const cancelAll = allBtn('trash-2', 'Cancel all', 'Stop and remove every transfer in the queue', '', sftpQueueCancelAll);
   const retryAll = allBtn('refresh-cw', 'Retry all', 'Retry every failed transfer whose server is connected, but not the cancelled ones', '', sftpQueueRetryAll);
@@ -5028,9 +5036,9 @@ function openQueueMenu(x, y, picked) {
   const of = (verb, jobs) => (picked.length > 1 ? `${verb} ${plural(jobs.length, 'transfer')}` : verb);
   const send = (go) => (jobs) => go(sftpQueueIds(jobs)).catch((e) => toast(errSpelled(e), 'err'));
   const is = (...states) => picked.filter((j) => states.includes(j.state));
-  const going = is('active', 'queued').filter((j) => !j.stopping);
+  const going = picked.filter((j) => sftpQueueIsGoing(j) && !j.stopping);
   mk(of('Pause', going), 'pause', going, send((jobIds) => call('sftp_queue_pause', { jobIds })));
-  const paused = is('paused');
+  const paused = is('paused').filter((j) => !j.waits);
   const ready = paused.filter(sftpQueueJobResumable);
   if (ready.length) mk(of('Resume', ready), 'play', ready, send((jobIds) => call('sftp_queue_resume', { jobIds })));
   else mk(of('Resume', paused), 'play', paused, null, { disabled: true, title: 'Reconnect to the server first' });
@@ -5107,7 +5115,7 @@ async function sftpQueueRetry(jobs, replace) {
     if (ready.length) await call('sftp_queue_retry', { jobIds: sftpQueueIds(ready), onExists: replace ? 'overwrite' : null });
   } catch (e) { toast(errSpelled(e), 'err'); return; }
   if (jobs.length === 1 && !ready.length) {
-    toast(`Reconnect to "${sftpQueueMissingServer(jobs[0])}" to retry.`, 'info');
+    toast(`Reconnect to ${sftpEndNames(sftpQueueAway(jobs[0])).join(' and ')} to retry.`, 'info');
   } else sftpQueueSayApart('failed', 'Retried', ready.length, jobs.length - ready.length);
 }
 const sftpQueueReplace = (jobs) => sftpQueueRetry(jobs, true);
@@ -5125,8 +5133,10 @@ async function sftpQueuePauseAll() {
   try { await call('sftp_queue_pause_all'); } catch (e) { toast(errSpelled(e), 'err'); }
 }
 
-/// Whether a transfer runs or waits its turn.
-const sftpQueueGoing = () => [...queueJobs.values()].some((j) => j.state === 'active' || j.state === 'queued');
+/// Whether a job runs, or goes on by itself: at its turn, or when its lost connection is
+/// back. Pause is for these, and Resume for the other paused ones.
+const sftpQueueIsGoing = (j) => j.state === 'active' || j.state === 'queued' || !!j.waits;
+const sftpQueueGoing = () => [...queueJobs.values()].some(sftpQueueIsGoing);
 
 /// Pause in the toolbar, and Ctrl+P: "Pause all" while a transfer runs or waits,
 /// else "Resume all".
@@ -5141,7 +5151,7 @@ function sftpQueuePauseOrResume() {
 /// the per-job loop that worked around it is gone. Which jobs will stay
 /// paused is still worked out here, to say so.
 async function sftpQueueResumeAllResumable() {
-  const paused = [...queueJobs.values()].filter(j => j.state === 'paused');
+  const paused = [...queueJobs.values()].filter(j => j.state === 'paused' && !j.waits);
   if (!paused.length) { toast('Nothing paused to resume.', 'info'); return; }
   const skipped = paused.filter(j => !sftpQueueJobResumable(j)).length;
   try {
@@ -5168,11 +5178,31 @@ const sftpQueueRows = new Map();
 /// 2 waiting its turn, 3 paused before it began, 4 paused with its server not connected.
 /// Within one the order is the queue's. A file that the user pauses while it runs stays
 /// near its place, and its Resume button in view.
-function sftpQueuePlace(j) {
-  if (j.state === 'active') return 0;
-  if (j.state !== 'paused') return 2;
-  if (!sftpQueueJobResumable(j)) return 4;
+///
+/// No row moves when a connection is lost: a file that waits for it has the place that it
+/// had when it ran or waited its turn, and the paused files of the servers in `lost` keep
+/// theirs too. When the connection is back a file moves only if it runs then and did not
+/// run before: one that stands before the others in the queue can start before them.
+function sftpQueuePlace(j, lost = new Set()) {
+  if (j.state === 'active' || j.ran) return 0;
+  if (j.state !== 'paused' || j.waits) return 2;
+  if (!sftpQueueAway(j).every(([id]) => lost.has(id))) return 4;
   return j.bytesDone > 0 ? 1 : 3;
+}
+
+/// The servers with a tab whose connection was lost, until it is closed or connected again.
+const sftpDroppedServers = () => new Set([...state.sessions.values()].filter((t) => t.dropped).map((t) => t.serverId));
+
+/// A lost connection stops its transfers until the user connects again, and the list
+/// that shows it can be out of his sight, or closed since an earlier start. Then a message
+/// says it, once for a drop, when all of them wait.
+function sftpSayDropped(tab) {
+  const session = tab.lastSessionId;
+  setTimeout(() => {
+    const n = [...queueJobs.values()].filter((j) => j.waits && sftpQueueEnds(j).some((end) => end[1] === session)).length;
+    if (!n || (!document.hidden && !sftpQueueIsClosed() && sftpPanelOnScreen(sftpTab(state.activeTabId)))) return;
+    toast(`The connection to ${serverInText(tab.serverName)} was lost. ${plural(n, 'transfer')} ${n === 1 ? 'waits' : 'wait'} for it: reconnect to continue.`, 'err', { sticky: document.hidden });
+  }, SFTP_END_SEEN_MS);
 }
 
 /// Set a text only when it is another one: the same text again would lay out the
@@ -5278,8 +5308,8 @@ function sftpQueueReason(j, note) {
 /// What a row says of its job: the text, its kind ('' | 'warn' | 'bad'), the tooltip,
 /// and the last word, which goes in a narrow panel. The backend's note is spelled out
 /// in both: it can quote the saved server's name ('Reconnect to "..." to resume.') or
-/// a remote path.
-function sftpQueueStatus(j, place) {
+/// a remote path. `away`: the names of its servers that are not connected.
+function sftpQueueStatus(j, away) {
   const note = spellOut(j.error);
   if (j.state === 'active') {
     if (j.stopping) return ['Stopping', '', note];
@@ -5297,7 +5327,11 @@ function sftpQueueStatus(j, place) {
     const [, now, most] = /\((\d+)\/(\d+)\)\s*$/.exec(note) || [];
     return [`Retry in ${secs} s${most ? ` (${now} of ${most})` : ''}`, 'warn', note];
   }
-  if (j.state === 'paused') return [place === 4 ? 'Paused, not connected' : 'Paused', '', note];
+  if (j.waits) {
+    const servers = away.length ? away : sftpEndNames(sftpQueueEnds(j)); // none: the page has yet to see it
+    return ['Waits for connection', 'warn', `The connection was lost. This file goes on by itself when ${servers.join(' and ')} ${servers.length > 1 ? 'are' : 'is'} connected again.`];
+  }
+  if (j.state === 'paused') return [away.length ? 'Paused, not connected' : 'Paused', '', note];
   if (j.state === 'failed') return [sftpQueueReason(j, note) || 'Failed', 'bad', note];
   if (j.state === 'cancelled') return [note || 'Cancelled', '', note];
   if (note) return [note, sftpQueueSkipped(j) ? '' : 'warn', note]; // or what an overwrite could not keep
@@ -5308,13 +5342,14 @@ function sftpQueueStatus(j, place) {
 /// Put a job's current state into its row, touching only what changed.
 function sftpQueueFillRow(row, j, place) {
   const q = row._q;
+  const names = sftpEndNames(sftpQueueAway(j));
+  const away = names.join(' and ');
   if (q.place !== place) { q.place = place; q.moved = true; }
-  // Of a "Send to" that waits, the other server can be the one that is missing now.
-  else if (q.job === j && !j.retryAt && !(place === 4 && j.kind === 'serverCopy')) return;
-  q.job = j;
+  else if (q.job === j && q.away === away && !j.retryAt) return;
+  Object.assign(q, { job: j, away });
   // The size of a "Send to" is not known before it starts.
   sftpSay(q.size, j.size || j.state === 'done' ? formatSftpSize(j.size || 0) : '-');
-  const [text, kind, title, word = ''] = sftpQueueStatus(j, place);
+  const [text, kind, title, word = ''] = sftpQueueStatus(j, names);
   sftpSay(q.status.firstChild, text);
   sftpSay(q.status.lastChild, word);
   q.status.className = 'q-status ' + kind;
@@ -5334,13 +5369,13 @@ function sftpQueueFillRow(row, j, place) {
   // The buttons are rebuilt only when what they OFFER changes - not on every
   // state change: queued -> active offers the same Pause/Cancel, and
   // replacing them under a pressed pointer ate the click.
-  const actionsKey = j.stopping ? 'none' : j.state === 'active' || j.state === 'queued' ? 'pause'
-    : j.state === 'paused' ? (place === 4 ? 'reconnect:' + sftpQueueMissingServer(j) : 'resume')
+  const actionsKey = j.stopping ? 'none' : sftpQueueIsGoing(j) ? 'pause'
+    : j.state === 'paused' ? (away ? `reconnect:${away}` : 'resume')
       : j.state === 'failed' || j.state === 'cancelled' ? (j.exists ? 'replace' : 'retry') : 'none';
   if (q.actionsKey !== actionsKey) {
     q.swapped = q.actionsKey !== null;
     q.actionsKey = actionsKey;
-    q.actions.replaceChildren(...sftpQueueActionButtons(j, place !== 4));
+    q.actions.replaceChildren(...sftpQueueActionButtons(j));
   }
 }
 
@@ -5354,7 +5389,7 @@ function sftpQueueTargetText(j) {
 /// A job row's buttons. Each one's call names its command, so
 /// scripts/check-ipc-args.js checks its arguments (a command passed in a
 /// variable could not be checked at all).
-function sftpQueueActionButtons(j, resumable) {
+function sftpQueueActionButtons(j) {
   const btn = (title, iconHtml, send) => {
     const b = document.createElement('button');
     b.className = 'icon-btn';
@@ -5365,17 +5400,18 @@ function sftpQueueActionButtons(j, resumable) {
   };
   if (j.stopping) return [];
   const cancel = () => btn('Cancel', ico('x'), () => call('sftp_queue_cancel', { jobIds: [j.id], remove: false }));
-  if (j.state === 'active' || j.state === 'queued') {
+  if (sftpQueueIsGoing(j)) {
     return [btn('Pause', ico('pause'), () => call('sftp_queue_pause', { jobIds: [j.id] })), cancel()];
   }
   if (j.state === 'paused') {
     let resume;
-    if (resumable) {
+    const away = sftpEndNames(sftpQueueAway(j));
+    if (!away.length) {
       resume = btn('Resume', ico('play'), () => call('sftp_queue_resume', { jobIds: [j.id] }));
     } else {
       // No connected tab on the job's server - resume_jobs would leave it
       // paused anyway. Disabled, not wired.
-      resume = btn(`Reconnect to "${sftpQueueMissingServer(j)}" to resume`, ico('play'), null);
+      resume = btn(`Reconnect to ${away.join(' and ')} to resume`, ico('play'), null);
       resume.className = 'icon-btn disabled';
       resume.disabled = true;
     }
@@ -5473,20 +5509,22 @@ function sftpQueueView(q) {
 
 /// The line beside the tabs: the failures first, and always, because with the list
 /// closed nothing else on screen may say them, and the files that wait for the user to
-/// connect. Then what runs and what is left of all that runs or waits, but not of a file
-/// that was cancelled and has yet to stop.
-function sftpQueueSummary([running, begun, waiting, paused, apart], failures, cancelled) {
+/// connect: `lost` go on by themselves then, `apart` do not. Then what runs and what is
+/// left of all that runs or waits its turn, but not of a file that was cancelled and has
+/// yet to stop.
+function sftpQueueSummary({ running, waiting, lost, paused, apart }, failures, cancelled) {
   const going = [...running, ...waiting].filter((j) => !j.stopping);
   const speed = going.reduce((sum, j) => sum + (sftpQueueCopied(j) ? 0 : j.speed || 0), 0);
   const left = going.reduce((sum, j) => sum + sftpQueueLeft(j), 0);
   return [
     failures && `${failures} failed`,
-    apart.length && `${apart.length} not connected`,
+    lost.length && `${lost.length} ${lost.length === 1 ? 'waits' : 'wait'} for connection`,
+    apart.length && `${apart.length} paused, not connected`,
     running.length ? `${running.length} active` : waiting.length && `${waiting.length} queued`,
     speed && sftpFormatRate(speed),
     left && `${formatSftpSize(left)} left`,
     left && speed && sftpAboutTime(left / speed),
-    begun.length + paused.length && `${begun.length + paused.length} paused`,
+    paused.length && `${paused.length} paused`,
     cancelled && !running.length && !waiting.length && `${cancelled} cancelled`,
   ].filter(Boolean).join(' · ');
 }
@@ -5533,15 +5571,18 @@ function renderQueuePanel() {
   panel.classList.toggle('closed', sftpQueueIsClosed());
   // Read before a text is written: after that it would lay out the page once more.
   const view = sftpQueueView(q);
-  const places = [[], [], [], [], []]; // see sftpQueuePlace
+  const lost = sftpDroppedServers();
+  const place = (j) => sftpQueuePlace(j, lost);
+  const places = [[], [], [], [], []];
+  const are = { running: [], waiting: [], lost: [], paused: [], apart: [] };
   const lists = { failed: [], done: [] };
   for (const j of queueJobs.values()) {
     const tab = sftpQueueTabOf(j);
-    if (tab === 'queued') places[sftpQueuePlace(j)].push(j);
-    else lists[tab].push(j);
+    if (tab !== 'queued') { lists[tab].push(j); continue; }
+    places[place(j)].push(j);
+    are[j.state === 'active' ? 'running' : j.state !== 'paused' ? 'waiting' : j.waits ? 'lost' : sftpQueueJobResumable(j) ? 'paused' : 'apart'].push(j);
   }
   lists.queued = places.flat();
-  const [running, begun, waiting, paused, apart] = places;
   const failures = lists.failed.filter((j) => j.state === 'failed').length;
 
   sftpPaintToolbar(state.activeTabId);
@@ -5562,8 +5603,8 @@ function renderQueuePanel() {
     b.classList.toggle('bad', b.dataset.tab === 'failed' && failures > 0);
   }
   const all = lists[queueTab];
-  q.pauseAll.disabled = !(running.length + waiting.length);
-  q.resumeAll.disabled = !(begun.length + paused.length + apart.length);
+  q.pauseAll.disabled = !(are.running.length + are.waiting.length + are.lost.length);
+  q.resumeAll.disabled = !(are.paused.length + are.apart.length);
   q.cancelAll.hidden = queueTab !== 'queued';
   q.cancelAll.disabled = !all.length;
   q.retryAll.hidden = queueTab !== 'failed';
@@ -5573,7 +5614,7 @@ function renderQueuePanel() {
   sftpSay(q.clear.lastChild, queueTab === 'failed' ? 'Clear failed' : 'Clear finished');
   q.clear.title = queueTab === 'failed' ? 'Remove the failed and cancelled transfers from the list' : 'Remove the finished transfers from the list';
   const summary = empty ? 'None yet - uploads and downloads show here'
-    : sftpQueueSummary(places, failures, lists.failed.length - failures);
+    : sftpQueueSummary(are, failures, lists.failed.length - failures);
   sftpSay(q.summary, summary);
   q.summary.title = summary; // one line, cut short in a narrow panel
 
@@ -5583,13 +5624,14 @@ function renderQueuePanel() {
   if (queueTab !== 'queued') all.sort((a, b) => endedPlace(b) - endedPlace(a));
   // Of a long queue the last ones that wait are left out first: a paused file needs its
   // row to go on by itself. But half of the rows are for those that run or wait.
+  const [running, begun, waiting, paused, apart] = places;
   const room = SFTP_QUEUE_ROW_CAP - running.length;
   const most = Math.max(SFTP_QUEUE_ROW_CAP / 2, room - waiting.length); // rows for paused files
   const cut = Math.max(0, room - Math.min(begun.length + paused.length, most));
   const shown = (queueTab === 'queued' ? [...running, ...begun.slice(0, most), ...waiting.slice(0, cut), ...paused, ...apart] : all).slice(0, SFTP_QUEUE_ROW_CAP);
   // A scrolled list that is not on screen has no place to go by. Its rows wait until it
   // is shown, which draws the queue.
-  if (!view || view.row) sftpQueueShowRows(panel, all, shown, queueTab === 'queued' ? sftpQueuePlace : endedPlace, view);
+  if (!view || view.row) sftpQueueShowRows(panel, all, shown, queueTab === 'queued' ? place : endedPlace, view);
 
   // A row that moved or whose buttons changed, and a button that cannot be used any
   // more, lose the focus. It stays at its place in that row, which a keyboard user must
@@ -6143,13 +6185,13 @@ function sftpSyncLocalNav(tabId, name) {
   return true;
 }
 
-/// What the end of the tab's session cuts off besides its shell, in words for the
-/// question before Disconnect, Restart or the close of the tab, or ''.
+/// What the end of the tab's session stops besides its shell, in words for the question
+/// before Disconnect, Restart or the close of the tab, or ''.
 function sftpCutOff(tab) {
-  const ours = (j) => j.sessionId === tab.sessionId || j.targetSessionId === tab.sessionId;
-  const moving = [...queueJobs.values()].filter((j) => (j.state === 'active' || j.state === 'queued') && ours(j)).length;
+  const ours = (j) => sftpQueueEnds(j).some((end) => end[1] === tab.sessionId);
+  const moving = [...queueJobs.values()].filter((j) => sftpQueueIsGoing(j) && ours(j)).length;
   const open = tab._edits ? tab._edits.size : 0;
-  return [moving && `${plural(moving, 'transfer')} of this connection will stop`,
+  return [moving && `${plural(moving, 'transfer')} of this connection will pause until you resume ${moving === 1 ? 'it' : 'them'}`,
     open && `${plural(open, 'file')} open for editing will no longer be saved to the server`].filter(Boolean).join(', and ');
 }
 
@@ -6163,6 +6205,7 @@ window.showSplitForTab = showSplitForTab;
 window.setSessionMode = setSessionMode;
 window.clearSplit = clearSplit;
 window.sftpCutOff = sftpCutOff;
+window.sftpSayDropped = sftpSayDropped;
 window.sftpFocusList = sftpFocusList;
 window.sftpPaintConnection = sftpPaintConnection;
 window.sftpQueueDownloads = queueDownloads;

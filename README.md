@@ -202,17 +202,32 @@ which lists every accepted risk; the status of every audit finding is in the
   copy.
 - **Replacing a file by a transfer.** It needs write permission in the file's folder and puts a new
   file in its place, so ACLs and hard links are not kept. A transfer needs room for a name 13
-  characters longer than the file's. If the connection breaks right after a transfer finished, a
-  retry can say that the file already exists although it is complete. Links to folders on the server
-  are followed, so files can be replaced or added where such a link leads.
+  characters longer than the file's. If the connection breaks just as an upload or a "Send to" is
+  complete, and SSHSpan is restarted before the transfer goes on, the next attempt can say that the
+  file already exists. The old file is removed just before the new one gets its name. A connection
+  that breaks between the two leaves the new content in `<name>.sshspan-part` until the transfer goes
+  on. And if the server's own process hangs in that step and wakes up only after the file was sent
+  over a new connection, it removes the new one. Links to folders on the server are followed, so
+  files can be replaced or added where such a link leads.
 - **"If newer" trusts the clocks of both computers**, so a wrong clock can make it keep an old file
   or replace a new one. Without "Keep file times" (in More), and always after "Send to", a copy has
   the time of its transfer and counts as newer than its source. So a file that you save again while
   it is being sent can be left out by the "If" choices; send it again with Overwrite.
-- **A file that changes while its transfer is paused.** Before a transfer goes on, the last 64 KiB
-  of its partial file are compared with the source, and it starts over when they differ. A change
-  only before that block goes unnoticed: the finished copy then mixes both versions, and the "If"
-  choices can leave it alone. SHA-256 checking, which is off by default, finds this.
+- **A file that changes while its transfer is paused**, waits for its connection or is tried again.
+  The transfer starts over when the size or the time of the file is another one, or when it differs
+  from the partial file in 64 KiB before the place where it goes on. After a restart of SSHSpan the
+  size and time from before are not known. A change that keeps both, or that is older than the
+  restart, and that is only before that block goes unnoticed: the finished copy then mixes both
+  versions, and the "If" choices can leave it alone. SHA-256 checking, which is off by default,
+  finds this.
+- **Two transfers to one file** run one after the other. Only the one that began its partial file
+  last goes on from it, and the other one starts over. SSHSpan knows by the server and the path that
+  they have one destination. It does not see that when they reach the file in two ways: through a
+  link to it or to its folder, by another path because a folder was renamed in between, as two saved
+  servers that are one computer, or from another computer. Then one transfer can go on from the
+  partial file of the other one. When both files are equal in the 64 KiB before that place, as two
+  versions of one file can be, the finished copy mixes them. SHA-256 checking, which is off by
+  default, finds this.
 - **Edit in your editor.** Saving needs write permission in the file's folder and replaces the
   file, so ownership, ACLs and hard links are not kept. A conflict is detected by size and
   modification time (in whole seconds), so a same-size change in the same second is not noticed.
@@ -246,7 +261,8 @@ which lists every accepted risk; the status of every audit finding is in the
   (the default button); the GTK dialog sets no default button, so only a deliberate click on
   "Allow" can come early.
 - **Locking.** Locking ends live sessions, so a long unattended job is still cut at the idle
-  timeout.
+  timeout. Transfers are paused by it, also those that waited for a lost connection. After the
+  unlock, reconnect and press Resume all, which also resumes the files that you had paused.
 - **PMXSpan links: registration and discovery.** On Linux the registration writes a desktop entry
   under `~/.local/share/applications` and asks `xdg-mime` to make it the `sshspan` handler; on
   Windows it writes `HKCU\Software\Classes\sshspan`. An AppImage or a moved binary registers the
@@ -443,13 +459,13 @@ those two shots no longer match a view you can navigate to.
   asks first while sessions or transfers are live).
 - Test button per server (open -> authenticate -> close, with latency); it asks for a password
   when none is saved.
-- **Connect lifecycle** - connecting times out after 20 seconds and authentication after 30
-  (time spent in a host-key dialog does not count); a changed host key refused as a possible
+- **Connect lifecycle** - connecting times out after 20 seconds and authentication after 30 (time
+  spent in a host-key dialog does not count); a changed host key refused as a possible
   man-in-the-middle and a declined host-key dialog or warning have different messages; closing or
-  cancelling a tab mid-connect disconnects the session that arrives late; Reconnect and Restart
-  keep the tab's key and scrollback, and Files or Split with its two folders. Once connected, the
-  terminal names the key exchange agreed at connect and whether it is post-quantum
-  ([docs/SECURITY.md](docs/SECURITY.md#ssh-key-exchange)).
+  cancelling a tab mid-connect disconnects the session that arrives late; Reconnect and Restart keep
+  the tab's key and scrollback, and Files or Split with its two folders. SSHSpan does not reconnect
+  by itself. Once connected, the terminal names the key exchange agreed at connect and whether it is
+  post-quantum ([docs/SECURITY.md](docs/SECURITY.md#ssh-key-exchange)).
 - **Links and paste** - every link in the terminal asks first and shows the real site; links
   that hide their address behind a user name or password are refused; only http and https open.
   Pasted text is stripped of control characters (a tab, carriage return and line feed stay) and
@@ -609,9 +625,9 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
 - **One line of buttons** - icons in groups, with labels where there is room. A pressed button means
   on: Log, Local, Queue, Filter, Hidden, Compare, Sync, Search. Pause becomes Resume when transfers
   are only paused. Disconnect ends the session of the tab, its shell included, and asks first. The
-  question counts the transfers and open edits that end with it, also when you close the tab or
-  restart its session. What is needed less often is under More: upload, new folder and file, the
-  file times, the columns, the speed limit and the command palette.
+  question counts the transfers that pause and the open edits that end with it, also when you close
+  the tab or restart its session. What is needed less often is under More: upload, new folder and
+  file, the file times, the columns, the speed limit and the command palette.
 - **Path boxes** - each side shows its folder in a box: type a path, or open the drop-down with the
   folders above and up to 20 recent folders of this tab. Of a long path the end is in view.
 - **Status lines** - under each list: how many files, folders and links it shows or you selected, the
@@ -683,11 +699,19 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   file that is left alone is listed as done with the reason. Newer means later by at least one whole
   second. A file is held back when a time or size that the choice needs is unknown. The "If" choices
   never replace a link.
-- **Pause and resume** - a paused transfer continues from its partial file
-  (`<name>.sshspan-part`), also after a restart and a reconnect. A failed transfer that was never
-  paused starts over on Retry. A file gets its final name only when it is complete, a short copy is
-  reported as an error, and with SHA-256 checking on, a bad copy never costs the old file. SSHSpan
-  does not continue a cut-off file that another program left under its final name.
+- **Pause and resume** - a paused transfer continues from its partial file (`<name>.sshspan-part`),
+  also after a restart and a reconnect, and so do Retry and the automatic retries. An upload sends
+  the last 2 MB of that file again, because the server may not have stored all of them. A file gets
+  its final name only when it is complete, a short copy is reported as an error, and with SHA-256
+  checking on, a bad copy never costs the old file. SSHSpan does not continue a cut-off file that
+  another program left under its final name.
+- **A lost connection fails no transfer** - its files wait in their places, and go on by themselves
+  from where they were when the server is connected again, in the same tab or in another one. A
+  message says so when the list of transfers is not in view. What you had paused stays paused. After
+  Disconnect, Restart, a closed tab, a lock or the end of the shell (`exit`) nothing goes on by
+  itself: the files are paused until you press Resume. A connection that gives no sign of life for
+  two minutes counts as lost; for an upload on Windows and macOS the system decides how long that
+  takes.
 - **Folders** - folder uploads create the remote directories first; folder downloads skip symlinks
   and cap depth and entry counts.
 - **Compare & synchronized browsing** - diff the local and remote panes and keep them in step. The

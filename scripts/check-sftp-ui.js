@@ -46,6 +46,10 @@
  * ("connection: ..."): "Open files", the line with Reconnect, that nothing goes to the
  * server without a session, the local side, the focus, and the last folders of a
  * server, which are stored, and can be gone;
+ * and the transfers of a connection that is lost ("a lost connection: ..."): they wait in
+ * their places and go on with the next session, what the user can do with them meanwhile,
+ * what the backend is told of the sessions, and why a connection has ended, in every place
+ * that says it;
  * and the message log ("message log: ..."): what is said of a connection, a folder, a
  * transfer and an action that fails, and reading, selecting and copying it while lines
  * come;
@@ -1076,7 +1080,7 @@ async function scenarioQueue(browser, server) {
       await page.evaluate(() => [...document.querySelectorAll('#sftpQueueList .sftp-queueitem')]
         .filter((r) => r.textContent.includes('elsewhere.iso'))
         .map((r) => { const b = r.querySelector('button[title^="Reconnect"]'); return !!b && b.disabled; })), [true]);
-    check('and its row and the summary say so', await says(), [[restored, ['Paused, not connected', 'Reconnect to "gone-1" to resume.']], '1 not connected \u00B7 1 paused']);
+    check('and its row and the summary say so', await says(), [[restored, ['Paused, not connected', 'Reconnect to "gone-1" to resume.']], '1 paused, not connected \u00B7 1 paused']);
     check('no page errors', app.errors, []);
   });
 
@@ -9282,7 +9286,7 @@ async function scenarioDisconnect(browser, server) {
     const cut = async () => (await app.calls('terminal_disconnect')).map((c) => c.args.sessionId);
     const FROM = `Disconnect from ${inText('web-1')}?`;
     for (const [mode, where, button] of [['sftp', 'Files', tool('disconnect')], ['split', 'Split', tool('disconnect')], ['ssh', 'Shell', '#termDisconnectBtn']]) {
-      for (const [busy, moving] of [['', ''], [' with 2 transfers', ' 2 transfers of this connection will stop.']]) {
+      for (const [busy, moving] of [['', ''], [' with 2 transfers', ' 2 transfers of this connection will pause until you resume them.']]) {
         const id = await connect(page, WEB, mode);
         const session = await page.evaluate((t) => state.sessions.get(t).sessionId, id);
         await emitJobs(page, moving ? [JOB(1, 'a.bin', 'active', { sessionId: session }), JOB(2, 'b.bin', 'queued', { sessionId: session }), JOB(3, 'c.bin', 'active', { sessionId: 'another' }), JOB(4, 'd.bin', 'done', { sessionId: session })] : []);
@@ -9301,26 +9305,40 @@ async function scenarioDisconnect(browser, server) {
         await soon(`and the tab stays in ${where}`, async () => [await page.evaluate((t) => state.sessions.get(t).ended, id), await frameOf(page)], [true, { sftp: IN_FILES, split: IN_SPLIT, ssh: IN_APP }[mode]], 6000);
       }
     }
+    // Restart, and closing the tab, pause the transfers just the same.
+    const RESTART = `Restart the session to ${inText('web-1')}? Its shell ends - anything running in it stops - and a new one starts in this tab.`;
+    const CLOSE = `Close the session to ${inText('web-1')}?`;
+    for (const [what, act, asks] of [['Restart', () => page.evaluate(() => { reconnectActiveTab(); }), RESTART], ['closing the tab', () => page.evaluate(() => { closeSessionTab(state.activeTabId); }), CLOSE]]) {
+      for (const moving of ['', ' 1 transfer of this connection will pause until you resume it.']) {
+        const id = await connect(page, WEB, 'ssh');
+        const session = await page.evaluate((t) => state.sessions.get(t).sessionId, id);
+        await emitJobs(page, moving ? [JOB(1, 'a.bin', 'active', { sessionId: session }), JOB(2, 'b.bin', 'paused', { sessionId: session })] : []);
+        const before = await cut();
+        await act();
+        await soon(`${what}${moving ? ' with a transfer that runs' : ''}: it asks`, () => question(page), asks + moving);
+        await page.click('#confirmCancelBtn');
+        await afterScheduledTimers(page, 100);
+        check('Cancel leaves the session', [await question(page), await cut(), await page.evaluate((t) => window.tabSessionLive(t), id)], [null, before, true]);
+      }
+    }
     // Files open for editing.
     await page.evaluate(() => { window.__replies.sftp_open_for_edit = { ok: true, localPath: '/tmp/edit/a.txt' }; });
     const id = await connect(page, WEB, 'split');
     await page.evaluate(async (t) => { await sftpOpenForEdit(t, '/home/u/file-01.txt', 'file-01.txt'); }, id);
     const session = await page.evaluate((t) => state.sessions.get(t).sessionId, id);
     await emitJobs(page, [JOB(1, 'a.bin', 'active', { sessionId: session })]);
-    for (const [mode, button, text] of [['split', tool('disconnect'), `${FROM} The shell of this tab ends too. 1 transfer of this connection will stop, and 1 file open for editing will no longer be saved to the server.`],
-      ['ssh', '#termDisconnectBtn', `${FROM} 1 transfer of this connection will stop, and 1 file open for editing will no longer be saved to the server.`]]) {
+    for (const [mode, button, text] of [['split', tool('disconnect'), `${FROM} The shell of this tab ends too. 1 transfer of this connection will pause until you resume it, and 1 file open for editing will no longer be saved to the server.`],
+      ['ssh', '#termDisconnectBtn', `${FROM} 1 transfer of this connection will pause until you resume it, and 1 file open for editing will no longer be saved to the server.`]]) {
       await page.evaluate((m) => setSessionMode(m), mode);
       await page.click(button);
       await soon(`${mode === 'ssh' ? 'Shell' : 'Split'}: it names a file open for editing`, () => question(page), text);
       await page.click('#confirmCancelBtn');
     }
     // Two more ways to end the connection of a tab. They ask always.
-    const CLOSE = `Close the session to ${inText('web-1')}?`;
-    const RESTART = `Restart the session to ${inText('web-1')}? Its shell ends - anything running in it stops - and a new one starts in this tab.`;
     for (const [what, act, text] of [['the X of the tab', () => page.click(chip(id) + ' .term-tab-close'), CLOSE], ['Restart session', () => page.evaluate(() => { reconnectActiveTab(); }), RESTART]]) {
       const before = await cut();
       await act();
-      await soon(`${what} says it too`, () => question(page), `${text} 1 transfer of this connection will stop, and 1 file open for editing will no longer be saved to the server.`);
+      await soon(`${what} says it too`, () => question(page), `${text} 1 transfer of this connection will pause until you resume it, and 1 file open for editing will no longer be saved to the server.`);
       await page.click('#confirmCancelBtn');
       await afterScheduledTimers(page, 100);
       check('Cancel leaves the session', [await cut(), await page.evaluate((t) => window.tabSessionLive(t), id)], [before, true]);
@@ -10449,9 +10467,9 @@ async function scenarioLogConnection(browser, server) {
   const RUST = require('fs').readFileSync(require('path').join(__dirname, '..', 'src-tauri', 'src', 'ssh_client', 'mod.rs'), 'utf8');
   const words = (part) => JSON.parse(`"${RUST.match(new RegExp(`"([^"\\n]*\\[${part}[^"\\n]*)"`))[1].replace(/\\x1b/g, '\\u001b')}"`);
   const STATUS = (n) => words('process exited').replace('{exit_status}', n);
-  const CLOSED = words('connection closed');
+  const [CLOSED, BROKEN] = [words('connection closed'), words('connection lost')];
   const end = (page, ...said) => page.evaluate((s) => window.__end(...s), said);
-  const LOST = [`Disconnected from ${LOG_HOST}: ${LOG_LOST}`, 'error'];
+  const [LOST, ENDED, BROKE] = [LOG_LOST, 'the session ended', 'the connection was lost'].map((why) => [`Disconnected from ${LOG_HOST}: ${why}`, 'error']);
 
   await withShells('the log of a connection, in Files', async (app) => {
     const { page } = app;
@@ -10467,13 +10485,16 @@ async function scenarioLogConnection(browser, server) {
     await logs(page, 'the shell ends', () => end(page, STATUS(0), CLOSED), [[`Disconnected from ${LOG_HOST}: the shell ended with status 0`, '']]);
     check('the line says it too: the log can be closed', await line(), 'Disconnected: the shell ended with status 0');
     await again();
-    await logs(page, 'a program printed the same words, and ran on', () => end(page, STATUS(0), '$ ls\r\n', CLOSED), [LOST]);
+    await logs(page, 'a program printed the same words, and ran on', () => end(page, STATUS(0), '$ ls\r\n', CLOSED), [ENDED]);
     await again();
     await logs(page, 'so too with another status', () => end(page, STATUS(130), CLOSED), [[`Disconnected from ${LOG_HOST}: the shell ended with status 130`, '']]);
     await again();
-    await logs(page, 'the server closes it and gives no status: that can be a lost connection', () => end(page, CLOSED), [LOST]);
+    await logs(page, 'the server closes it and gives no status', () => end(page, CLOSED), [ENDED]);
     await again();
-    await logs(page, 'the session is gone', () => end(page), [LOST]);
+    await logs(page, 'the connection breaks', () => end(page, BROKEN), [BROKE]);
+    check('the line has the same words', await line(), 'Disconnected: the connection was lost');
+    await again();
+    await logs(page, 'the session is gone, and the backend has not said why', () => end(page), [LOST]);
     await again();
     await page.evaluate(() => { window.__replies.terminal_disconnect = { $reject: 'The vault is locked.' }; });
     await logs(page, 'a Disconnect that is refused...', disconnect, []);
@@ -10624,7 +10645,7 @@ async function scenarioLogTransfers(browser, server) {
       c('active'), c('queued', { attempts: 1, retryAt: T + 5000, error: 'connection reset - retrying (1/3)' }), c('active', { startedAt: T + 5000, retryAt: T + 5000, attempts: 1 }),
       c('paused', { startedAt: T + 5000, retryAt: T + 5000 }), c('active', { startedAt: T + 9000, resume: 'resume' }), c('done', { startedAt: T + 9000, endedAt: T + 48000, resume: 'resume' })), [
       ['Download started: /home/u/c.iso', ''], ['Download interrupted: /home/u/c.iso - connection reset - retrying (1/3)', ''], ['Download started again: /home/u/c.iso', ''],
-      ['Download resumed: /home/u/c.iso', ''], ['Download finished: /home/u/c.iso, 41.2 KB in 0:39 after a pause', 'ok']]);
+      ['Download resumed: /home/u/c.iso', ''], ['Download finished: /home/u/c.iso, 41.2 KB in 0:39 after a break', 'ok']]);
     const end = { startedAt: T, endedAt: T + 1000 };
     const copy = { kind: 'serverCopy', targetServerName: 'n\u202Eas', targetServerId: 's4', targetRemotePath: '/srv/d.bin' };
     await logs(page, '"Send to", a cancel, and a file that is there already', tell(
@@ -12065,6 +12086,7 @@ async function scenarioTransferFit(browser, server) {
     ];
     const two = [...one, FILE(11, 'queued', ON_DB), FILE(12, 'failed', { ...ON_DB, endedAt: now, error: 'Permission denied' }), FILE(13, 'done', { ...ON_DB, endedAt: now, startedAt: now - 1000 }),
       COPY(14, 'copy.iso', 'web-1', '', { size: 450 * MB })]; // its servers can be hidden or have no name
+    const lost = two.map((j) => (['active', 'queued'].includes(j.state) ? { ...j, state: 'paused', waits: true } : j));
     /// What is wrong with the open tab.
     const wrong = (larger) => page.evaluate((big) => {
       const list = document.getElementById('sftpQueueList');
@@ -12117,7 +12139,7 @@ async function scenarioTransferFit(browser, server) {
       for (const [w, h] of [[440, 280], [688, 448], [689, 448], [704, 448], [748, 560], [749, 560], [880, 560], [1048, 700], [1049, 700], [1100, 720], [1247, 800], [1248, 800], [1600, 1000]]) {
         await resize(page, w, h);
         const bad = [];
-        for (const [servers, jobs] of [['one server', one], ['two servers', two]]) {
+        for (const [servers, jobs] of [['one server', one], ['two servers', two], ['no connection', lost]]) {
           await tellAll(page, ...jobs);
           for (const mode of ['sftp', 'split']) {
             await page.evaluate((m) => setSessionMode(m), mode);
@@ -12127,7 +12149,7 @@ async function scenarioTransferFit(browser, server) {
             }
           }
         }
-        check(`${w}x${h}${larger ? ' with larger text' : ''}: every cell is under its title and has room, in Files and Split, all three tabs, one and two servers`, bad, []);
+        check(`${w}x${h}${larger ? ' with larger text' : ''}: every cell is under its title and has room, in Files and Split, all three tabs, one and two servers, and with a lost connection`, bad, []);
       }
     }
   });
@@ -12179,7 +12201,7 @@ async function scenarioTransferTexts(browser, server) {
         ['/home/me/f1.sshspan-part and /data/f1 differ', '/home/me/f1.sshspan-part and /data/f1 differ', '1000 B', null, 'bad']],
       ['it was cancelled', 'cancelled', { endedAt: now }, ['Cancelled', 'Cancelled', '1000 B', null]],
       ['it is done', 'done', { bytesDone: 1000, startedAt: now - 96000, endedAt: now }, ['Took 1:36', 'Took 1:36', '1000 B', null]],
-      ['it is done after a pause, whose time is not known', 'done', { startedAt: now - 39000, endedAt: now, resume: 'resume' }, ['0:39 after a pause', '0:39 after a pause', '1000 B', null]],
+      ['it is done after a pause, whose time is not known', 'done', { startedAt: now - 39000, endedAt: now, resume: 'resume' }, ['0:39 after a break', '0:39 after a break', '1000 B', null]],
       ['it was replaced, but not everything was kept', 'done', { startedAt: now - 9000, endedAt: now, error: lost }, [lost, lost, '1000 B', null, 'warn']],
       ['it was skipped', 'done', { startedAt: now, endedAt: now, error: skipped }, [skipped, skipped, '1000 B', null]],
       ['an empty file', 'done', { size: 0, startedAt: now - 200, endedAt: now }, ['Took 0:01', 'Took 0:01', '0 B', null]],
@@ -12207,7 +12229,7 @@ async function scenarioTransferTexts(browser, server) {
     const summary = async (...jobs) => { await tellAll(page, ...jobs); return page.textContent('#sftpQueueSummary'); };
     const [KB, MB] = [1024, 1048576];
     check('the summary: a file that is checked has no speed any more', await summary(FILE(1, 'active', { bytesDone: 1e6, speed: 5e6, verify: true }), FILE(2, 'active', { size: 1000 * KB, bytesDone: 500 * KB, speed: KB })), '2 active \u00B7 1.0 KB/s \u00B7 500.0 KB left \u00B7 about 8 min');
-    check('what waits counts, what is paused does not', await summary(FILE(1, 'active', { size: MB, speed: MB }), FILE(2, 'queued', { size: 2 * MB }), FILE(3, 'paused', { size: 700 * MB })), '1 not connected \u00B7 1 active \u00B7 1.0 MB/s \u00B7 3.0 MB left \u00B7 under 1 min');
+    check('what waits counts, what is paused does not', await summary(FILE(1, 'active', { size: MB, speed: MB }), FILE(2, 'queued', { size: 2 * MB }), FILE(3, 'paused', { size: 700 * MB })), '1 paused, not connected \u00B7 1 active \u00B7 1.0 MB/s \u00B7 3.0 MB left \u00B7 under 1 min');
     check('a "Send to" moves its bytes twice', await summary(COPY(9, 'a.iso', 'web-1', 'db-1', { size: 4 * MB, bytesDone: MB, speed: KB })), '1 active \u00B7 1.0 KB/s \u00B7 7.0 MB left \u00B7 about 1 h 59 min');
     check('a file that has yet to stop counts as one that runs, but its rest is not sent', await summary(FILE(1, 'active', { size: 9 * MB, speed: 5 * MB, stopping: true }), FILE(2, 'active', { size: MB, speed: MB })), '2 active \u00B7 1.0 MB/s \u00B7 1.0 MB left \u00B7 under 1 min');
     check('without a size there is no time left', await summary(FILE(1, 'active', { size: 0, bytesDone: 5000, speed: 2048 })), '1 active \u00B7 2.0 KB/s');
@@ -12228,7 +12250,7 @@ async function scenarioTransferReconnect(browser, server) {
     check('the other one too, in a tab of its own', await rows(), [on('f1'), on('f2')]);
     await page.click(chip(web) + ' .term-tab-name');
     await page.evaluate((t) => window.onSessionClosed(t), db);
-    check('that connection closes in the background', [await page.evaluate(() => state.activeTabId), await rows(), await page.textContent('#sftpQueueSummary')], [web, [on('f2'), off('f1')], '1 not connected \u00B7 1 paused']);
+    check('that connection closes in the background', [await page.evaluate(() => state.activeTabId), await rows(), await page.textContent('#sftpQueueSummary')], [web, [on('f2'), off('f1')], '1 paused, not connected \u00B7 1 paused']);
     await page.evaluate(([t, s]) => connectTab(state.sessions.get(t), s, {}), [db, DB]);
     await soon('and is made again there', rows, [on('f1'), on('f2')]);
     await page.evaluate((t) => window.onSessionClosed(t), web);
@@ -12236,16 +12258,16 @@ async function scenarioTransferReconnect(browser, server) {
     await page.evaluate(([t, s]) => connectTab(state.sessions.get(t), s, {}), [web, WEB]);
     await soon('(set-up) both are connected', rows, [on('f1'), on('f2')]);
     await page.evaluate((t) => closeSessionTab(t, { skipConfirm: true }), db);
-    check('the tab in the background is closed', [await rows(), await page.textContent('#sftpQueueSummary')], [[on('f2'), off('f1')], '1 not connected \u00B7 1 paused']);
+    check('the tab in the background is closed', [await rows(), await page.textContent('#sftpQueueSummary')], [[on('f2'), off('f1')], '1 paused, not connected \u00B7 1 paused']);
 
     // A "Send to" needs both of its servers.
     const says = () => page.evaluate(() => [...document.querySelectorAll('#sftpQueueList .sftp-queueitem button')].map((b) => b.title));
     const sendTo = (from, to) => COPY(3, 'f3', 'x', 'y', { state: 'paused', serverId: from.id, serverName: from.name, targetServerId: to.id, targetServerName: to.name });
-    const needs = (missing) => [`Reconnect to "${inText(missing)}" to resume`, 'Cancel'];
+    const needs = (...missing) => [`Reconnect to ${missing.map((name) => `"${inText(name)}"`).join(' and ')} to resume`, 'Cancel'];
     await tellAll(page, sendTo(WEB, DB));
     check('a "Send to" whose target is not connected names the target', await says(), needs('db-1'));
     await page.evaluate((t) => window.onSessionClosed(t), web);
-    check('when both are not, it names the source first', await says(), needs('web-1'));
+    check('when both are not, it names both', await says(), needs('web-1', 'db-1'));
     await page.evaluate(([t, s]) => connectTab(state.sessions.get(t), s, {}), [web, WEB]);
     await soon('and when that is connected again, the target', says, needs('db-1'));
     await tellAll(page, sendTo(DB, WEB));
@@ -12380,7 +12402,8 @@ const serveTransfers = async (page, ...jobs) => {
       if (changed) tell(true, queue.jobs);
       return { ok: true };
     };
-    const to = (j, state) => { Object.assign(j, { state, error: null, endedAt: state === 'cancelled' ? 9 : null }); return true; };
+    const to = (j, state) => { Object.assign(j, { state, waits: false, error: null, endedAt: state === 'cancelled' ? 9 : null }); return true; };
+    queue.tell = tell;
     queue.add = (list) => { queue.jobs.push(...list); tell(true, queue.jobs); };
     queue.set = (id, now) => {
       const j = Object.assign(queue.jobs.find((x) => x.id === id), { stopping: false }, now);
@@ -12397,7 +12420,7 @@ const serveTransfers = async (page, ...jobs) => {
     R.sftp_queue_cancel_all = () => R.sftp_queue_cancel({ jobIds: null, remove: true });
     R.sftp_queue_remove = ({ jobIds }) => change(jobIds, (j) => over(j) && 'gone');
     R.sftp_queue_clear_finished = ({ list }) => change(null, (j) => over(j) && (j.state === 'done') === (list === 'done') && 'gone');
-    R.sftp_queue_pause = ({ jobIds }) => change(jobIds, (j) => j.state === 'queued' && to(j, 'paused'));
+    R.sftp_queue_pause = ({ jobIds }) => change(jobIds, (j) => (j.state === 'queued' || j.waits) && to(j, 'paused'));
     R.sftp_queue_resume = ({ jobIds }) => change(jobIds, (j) => j.state === 'paused' && to(j, 'queued'));
     R.sftp_queue_pause_all = () => R.sftp_queue_pause({ jobIds: null });
     R.sftp_queue_resume_all = () => change(null, (j) => j.state === 'paused' && sftpQueueJobResumable(j) && to(j, 'queued'));
@@ -13092,11 +13115,11 @@ async function scenarioTransferSeveral(browser, server) {
     const { page } = app;
     await connect(page);
     const failed = (extra) => ({ state: 'failed', error: 'quota exceeded', endedAt: 5, ...extra });
-    await serveTransfers(page, FILE(1, 'failed', failed(ON_OLD)), FILE(2, 'failed', failed({ ...ON_OLD, serverName: 'nas\u202Eovh' })), COPY(3, 'f3', 'x', 'y', failed({ ...ON_WEB, targetServerId: 's9', targetServerName: 'old-1' })));
+    await serveTransfers(page, FILE(1, 'failed', failed(ON_OLD)), FILE(2, 'failed', failed({ ...ON_OLD, serverName: 'nas\u202Eovh' })), COPY(3, 'f3', 'x', 'y', failed({ ...ON_WEB, targetServerId: 's9', targetServerName: 'old-1' })), COPY(4, 'f4', 'x', 'y', failed({ ...ON_OLD, targetServerId: 's8', targetServerName: 'old-2' })));
     await showQueueTab(page, 'failed');
-    for (const [name, missing] of [['f1', 'old-1'], ['f2', 'nas<U+202E>ovh'], ['f3', 'old-1']]) {
+    for (const [name, ...missing] of [['f1', 'old-1'], ['f2', 'nas<U+202E>ovh'], ['f3', 'old-1'], ['f4', 'old-1', 'old-2']]) {
       await chooseTransferItem(page, name, 'Retry');
-      check(`${name}: the message names the server, and the reason stays`, [await toasts(page), await statusCell(page, name).textContent(), await argsOf(app, 'sftp_queue_retry')], [[`Reconnect to "${inText(missing)}" to retry.`], 'quota exceeded', []]);
+      check(`${name}: the message names what is missing, and the reason stays`, [await toasts(page), await statusCell(page, name).textContent(), await argsOf(app, 'sftp_queue_retry')], [[`Reconnect to ${missing.map((n) => `"${inText(n)}"`).join(' and ')} to retry.`], 'quota exceeded', []]);
       await clearToasts(page);
     }
   });
@@ -13835,36 +13858,32 @@ async function scenarioLine(browser, server) {
 /// the keyboard is when the last one is gone.
 async function scenarioOfflineTransfers(browser, server) {
   for (const mode of ['sftp', 'split']) {
-    await withCuts(browser, server, `transfers without a connection in ${mode}`, async (app) => {
+    await withDrops(browser, server, `transfers without a connection in ${mode}`, SOME(), async (app) => {
       const { page } = app;
-      await connect(page, WEB, mode);
-      await serveTransfers(page, ...SOME());
       await manyRowsInView(page);
       await page.focus(listOf('remote'));
       await transferClick(page, 'f1');
       for (const name of ['f3', 'f6']) await transferClick(page, name, { modifiers: ['Control'] });
       const now = async () => [(await selectedTransfers(page)).sort(), await framedTransfer(page), await focusOf(page)];
-      await cut(page);
-      await drawn(page);
-      check('the connection ends: the same files are selected, and the keyboard stays with them', await now(), [['f1', 'f3', 'f6'], 'f6', 'sftpQueueList']);
-      for (const id of [1, 2]) await transferIs(page, id, { state: 'failed', endedAt: 20 + id, error: 'Session closed.' });
-      check('those that ran fail, and leave the selection', [await now(), await queueRowNames(page)], [[['f3', 'f6'], 'f6', 'sftpQueueList'], ['f3', 'f4', 'f5', 'f6', 'f7']]);
+      await lose(page);
+      check('the connection is lost: the same files are selected, and the keyboard stays with them', [await now(), await queueRowNames(page)],
+        [[['f1', 'f3', 'f6'], 'f6', 'sftpQueueList'], ['f1', 'f2', 'f6', 'f3', 'f4', 'f5', 'f7']]);
       await transferClick(page, 'f6', { button: 'right' });
-      check('the menu offers no Resume', await transferMenu(page), ['Pause 1 transfer', 'Resume 1 transfer (off)', 'Remove 2 transfers', '-', 'Cancel all']);
+      check('the menu offers no Resume', await transferMenu(page), ['Pause 2 transfers', 'Resume 1 transfer (off)', 'Remove 3 transfers', '-', 'Cancel all']);
 
       await showQueueTab(page, 'failed');
       await transferButtonAll(page, 'Retry all');
-      await chooseTransferItem(page, 'f1', 'Retry');
+      await chooseTransferItem(page, 'f11', 'Retry');
       check('Retry all, and Retry of one, say what they need and send nothing', [await toasts(page), await app.count('sftp_queue_retry')],
         [['Those failed transfers need a reconnect first.', `Reconnect to "${inText('web-1')}" to retry.`], 0]);
       await keys(page, 'Delete');
-      check('Delete takes a failed one off the list', [await queueRowNames(page), (await now())[2]], [['f2', 'f11', 'f12', 'f13', 'f15', 'f14'], 'sftpQueueList']);
+      check('Delete takes a failed one off the list', [await queueRowNames(page), (await now())[2]], [['f12', 'f13', 'f15', 'f14'], 'sftpQueueList']);
       await showQueueTab(page, 'queued');
       await transferClick(page, 'f3');
       await transferClick(page, 'f5', { modifiers: ['Shift'] });
       await keys(page, 'Delete');
       await answer(page);
-      check('and three that wait, after its question', [await queueRowNames(page), await now()], [['f6', 'f7'], [[], 'f6', 'sftpQueueList']]);
+      check('and three that wait, after its question', [await queueRowNames(page), await now()], [['f1', 'f2', 'f6', 'f7'], [[], 'f7', 'sftpQueueList']]);
       await transferButtonAll(page, 'Cancel all');
       await answer(page);
       check('Cancel all empties the queue, and the keyboard stays in the transfers', [await queueRowNames(page), await focusOf(page)], [[], 'sftpQueueList']);
@@ -13886,7 +13905,7 @@ async function scenarioOfflineTransfers(browser, server) {
       await letGo(page, 'terminal_connect');
       await showsPlace(page, '(set-up) connected again', [mode, null, HOME_L, HOME_R]);
       if (mode === 'sftp') await soon('then it is in the list used last', () => focusOf(page), 'remote list');
-    });
+    }, { mode });
   }
 }
 
@@ -15685,6 +15704,793 @@ async function scenarioColumnsKept(browser, server) {
   }
 }
 
+// ─── the transfers of a connection that is lost ─────────────────────────────
+
+/// The last line that the backend writes to a terminal, as its source has it: 'lost' when
+/// the connection broke, 'closed' when the session ended in another way.
+const lastLine = (how) => {
+  const source = require('fs').readFileSync(require('path').join(__dirname, '..', 'src-tauri', 'src', 'ssh_client', 'mod.rs'), 'utf8');
+  return JSON.parse(`"${source.match(new RegExp(`"([^"\\n]*\\[connection ${how}\\][^"\\n]*)"`))[1].replace(/\\x1b/g, '\\u001b')}"`);
+};
+
+/// withCuts, and a queue behind the page (serveTransfers) that hears of the sessions, with
+/// the rules of queue.rs (session_ended, go_on, dispatch). A session counts for it when
+/// the page has told its size. `jobs` are those of the first session, which is open in
+/// `o.mode`, or in Files.
+const withDrops = (browser, server, title, jobs, fn, o = {}) => withCuts(browser, server, title, async (app) => {
+  const { page } = app;
+  await page.evaluate(() => {
+    window.__transfers = { jobs: [] };
+    const [R, sessions, stops] = [window.__replies, {}, new Map()]; // stops: files that run and have to stop
+    const connects = R.terminal_connect;
+    let [taken, clock] = [0, 1000];
+    const session = (serverId) => Object.keys(sessions).filter((id) => sessions[id].taken && sessions[id].serverId === serverId && window.__backend.sessions.includes(id))
+      .sort((a, b) => sessions[b].taken - sessions[a].taken)[0];
+    const dispatch = () => {
+      const { jobs: all, tell } = window.__transfers;
+      const live = (id) => !!id && window.__backend.sessions.includes(id) && !!sessions[id]?.taken;
+      let moved = false;
+      for (const j of all.filter((x) => x.waits)) {
+        for (const [server, own] of [['serverId', 'sessionId'], ['targetServerId', 'targetSessionId']]) {
+          const now = !live(j[own]) && session(j[server]);
+          if (now) { j[own] = now; moved = true; }
+        }
+      }
+      const on = all.filter((j) => j.waits && live(j.sessionId) && (!j.targetServerId || live(j.targetSessionId)));
+      for (const j of on) Object.assign(j, { state: 'queued', waits: false, error: null, retryAt: null, attempts: 0, resume: j.resume && 'resume' });
+      const free = 4 - all.filter((j) => j.state === 'active').length;
+      const begin = all.filter((j) => j.state === 'queued' && !j.retryAt).slice(0, Math.max(0, free));
+      for (const j of begin) Object.assign(j, { state: 'active', startedAt: clock += 1000 });
+      if (moved || on.length) tell(true, all);
+      if (begin.length) tell(false, begin);
+    };
+    const ended = (id, lost) => {
+      const { jobs: all, tell } = window.__transfers;
+      window.__backend.sessions = window.__backend.sessions.filter((s) => s !== id);
+      let changed = false;
+      for (const j of all.filter((x) => x.sessionId === id || x.targetSessionId === id)) {
+        const runs = j.state === 'active';
+        const stopped = j.state === 'queued' || (runs && !stops.has(j.id));
+        if (!stopped && j.state !== 'paused') continue;
+        const waits = lost && (stopped || !!j.waits);
+        changed = changed || stopped || waits !== !!j.waits;
+        if (runs) stops.set(j.id, waits);
+        else Object.assign(j, stopped ? { state: 'paused', retryAt: null, error: null } : {}, { waits });
+      }
+      if (changed) tell(true, all);
+      dispatch();
+    };
+    /// The workers of the files that ran have stopped.
+    window.__rest = () => {
+      for (const [id, waits] of [...stops]) {
+        const j = window.__transfers.jobs.find((x) => x.id === id);
+        stops.delete(id);
+        Object.assign(j, j.stopping ? { state: 'cancelled', waits: false, endedAt: 9 } : { state: 'paused', waits }, { stopping: false, error: null });
+        window.__transfers.tell(false, [j]);
+        dispatch();
+      }
+    };
+    R.terminal_connect = (a) => {
+      const r = connects(a);
+      sessions[r.sessionId] = { serverId: a.serverId, terminal: a.onData };
+      return r;
+    };
+    R.terminal_resize = ({ sessionId }) => {
+      if (!sessions[sessionId].taken) { sessions[sessionId].taken = ++taken; setTimeout(dispatch); }
+      return { ok: true };
+    };
+    R.terminal_disconnect = ({ sessionId }) => { ended(sessionId, false); setTimeout(window.__rest); return { ok: true }; };
+    /// The session of a tab ends, with these last words.
+    window.__ends = (tabId, line, lost) => {
+      const id = window.tabRecord(tabId).sessionId;
+      sessions[id].terminal.onmessage(line);
+      ended(id, lost);
+    };
+  });
+  await resize(page, 1100, 720);
+  const tab = await connect(page, WEB, o.mode);
+  await serveTransfers(page, ...jobs.map((j) => ({ ...j, sessionId: 'conn-1' })));
+  await fn(app, tab);
+}, o);
+/// The connection of a tab breaks, of the one in front if none is given. `how`: 'closed'
+/// when its session ends in another way. `stop: false`: the files that run have yet to stop.
+const drop = async (page, { tab, how = 'lost', stop = true } = {}) => {
+  const id = tab || await page.evaluate(() => state.activeTabId);
+  await page.evaluate(([t, line, lost, rest]) => { window.__ends(t, line, lost); if (rest) window.__rest(); }, [id, lastLine(how), how === 'lost', stop]);
+  await drawn(page);
+  return id;
+};
+/// The page has seen that the session of a tab is over.
+const seesDrop = async (page, tab) => {
+  await page.waitForFunction((t) => !window.tabSessionLive(t || state.activeTabId), tab, { polling: 20 });
+  await drawn(page);
+};
+const lose = async (page, o) => { await seesDrop(page, await drop(page, o)); };
+/// Reconnect in the line above the files, until the queue has let its files go on, if any
+/// wait for that.
+const comeBack = async (page) => {
+  const from = await page.evaluate(() => window.__queueSeq - !window.__transfers.jobs.some((j) => j.waits));
+  await page.click(RECONNECT);
+  await page.waitForFunction((n) => window.tabSessionLive(state.activeTabId) && window.__queueSeq > n, from, { polling: 20 });
+  await drawn(page);
+};
+/// What each row says: its file, its status, the colour of that if it is the one of a
+/// warning, how much is done, and its buttons.
+const waitRows = (page) => page.evaluate(() => {
+  const probe = document.body.appendChild(document.createElement('i'));
+  probe.style.color = 'var(--warn)';
+  const amber = getComputedStyle(probe).color;
+  probe.remove();
+  return [...document.querySelectorAll('#sftpQueueList .sftp-queueitem')].map((row) => {
+    const [status, share] = ['.q-status', '.q-pct'].map((s) => row.querySelector(s));
+    return [row.querySelector('.q-to .q-file').textContent, status.innerText.trim() + (getComputedStyle(status).color === amber ? ' (amber)' : ''), share.getClientRects().length ? share.textContent : '',
+      [...row.querySelectorAll('button')].map((b) => b.title.split(' ')[0] + (b.disabled ? ' (off)' : '')).join(', ')].join(' | ');
+  });
+});
+/// The messages on screen, of the queue only.
+const saidOfFiles = async (page) => (await toasts(page)).filter((t) => /[Tt]ransfer|[Ff]ile/.test(t));
+/// What the page has sent about the transfers.
+const sentOfFiles = async (app) => (await app.calls()).filter((c) => /^sftp_queue_/.test(c.cmd) && c.cmd !== 'sftp_queue_list').map((c) => [c.cmd.replace('sftp_queue_', ''), c.args?.jobIds || null]);
+const summaryOf = (page) => page.textContent('#sftpQueueSummary');
+const pauseInToolbar = (page) => page.evaluate(() => { const b = document.querySelector(`#sftpPanel-${state.activeTabId} .sftp-tb-pause`); return b.textContent + (b.disabled ? ' (off)' : ''); });
+
+/// f1, f2, f4 and f5 run. f6 and f9 wait, f8 for its next try. The user has paused f3,
+/// which had begun, and f7. f10 is of a server that is not connected. As listed: DROPPED.
+const BEGUN = { resume: 'overwrite', startedAt: 500 };
+const DROP = () => [
+  FILE(1, 'active', { ...BEGUN, bytesDone: 42e4, kind: 'upload' }), FILE(2, 'active', { ...BEGUN, bytesDone: 9e4 }), FILE(3, 'paused', { ...BEGUN, bytesDone: 5e5 }),
+  FILE(4, 'active', { ...BEGUN, bytesDone: 77e4 }), FILE(5, 'active', { ...BEGUN, kind: 'upload' }), FILE(6, 'queued'), FILE(7, 'paused'),
+  FILE(8, 'queued', { ...BEGUN, bytesDone: 3e5, attempts: 1, retryAt: Date.now() + 9e5, error: 'Timeout - retrying (1/3)' }), FILE(9, 'queued', { kind: 'upload' }), FILE(10, 'paused', ON_OLD),
+];
+const DROPPED = ['f1', 'f2', 'f4', 'f5', 'f3', 'f6', 'f8', 'f9', 'f7', 'f10'];
+const [WAITS, APART] = ['Waits for connection (amber)', 'Paused, not connected'];
+/// The rows of DROP while the connection is lost.
+const LOST_ROWS = [
+  `f1 | ${WAITS} | 42% | Pause, Cancel`, `f2 | ${WAITS} | 9% | Pause, Cancel`, `f4 | ${WAITS} | 77% | Pause, Cancel`, `f5 | ${WAITS} |  | Pause, Cancel`,
+  `f3 | ${APART} | 50% | Reconnect (off), Cancel`, `f6 | ${WAITS} |  | Pause, Cancel`, `f8 | ${WAITS} | 30% | Pause, Cancel`, `f9 | ${WAITS} |  | Pause, Cancel`,
+  `f7 | ${APART} |  | Reconnect (off), Cancel`, `f10 | ${APART} |  | Reconnect (off), Cancel`,
+];
+const LOST_LINE = 'Disconnected: the connection was lost [Reconnect]';
+
+/// The connection breaks: its files wait, and go on with the next one. No row moves.
+async function scenarioDrop(browser, server) {
+  for (const mode of ['sftp', 'split']) {
+    await withDrops(browser, server, `a drop and a reconnect in ${mode === 'sftp' ? 'Files' : 'Split'}`, DROP(), async (app) => {
+      const { page } = app;
+      check('(set-up) the order', await queueRowNames(page), DROPPED);
+      const took = await watchTransfers(page);
+      const moves = [];
+      /// Where the rows are, and which ones have been moved until now.
+      const order = async () => { moves.push(...(await took()).moved); return [await queueRowNames(page), [...moves]]; };
+      const paused = (text, button) => [`f3 | ${text} | 50% | ${button}, Cancel`, `f7 | ${text} |  | ${button}, Cancel`];
+      const users = async () => (await waitRows(page)).filter((r) => /^f[37] /.test(r));
+      await clearToasts(page);
+      await hold(page, 'terminal_list'); // the page does not see yet that the session is over
+      await drop(page, { stop: false });
+      check('those that wait say so at once, those that run have yet to stop', [(await waitRows(page)).map((r) => r.split(' | ')[1]), await order()],
+        [['Starting', 'Starting', 'Starting', 'Starting', 'Paused', WAITS, WAITS, WAITS, 'Paused', APART], [DROPPED, []]]);
+      await page.evaluate(() => window.__rest());
+      await drawn(page);
+      check('then these too, and no row has moved', [(await waitRows(page)).slice(0, 4), await order(), await summaryOf(page)], [LOST_ROWS.slice(0, 4), [DROPPED, []], '7 wait for connection \u00B7 1 paused, not connected \u00B7 2 paused']);
+      await letGo(page, 'terminal_list');
+      await seesDrop(page);
+      check('the page sees the end: all rows', await waitRows(page), LOST_ROWS);
+      check('none of them has moved', await order(), [DROPPED, []]);
+      check('the tabs, the line beside them, and its buttons', [await transferTabs(page), await summaryOf(page), await transferButtonsOn(page), await pauseInToolbar(page)],
+        [['Queued files (10)', 'Failed transfers', 'Successful transfers'], '7 wait for connection \u00B7 3 paused, not connected', ['Pause all', 'Resume all', 'Cancel all'], 'Pause']);
+      check('the tooltip says what comes next', await statusCell(page, 'f1').getAttribute('title'), `The connection was lost. This file goes on by itself when "${inText('web-1')}" is connected again.`);
+      await showsPlace(page, 'the files of this computer stay, with the line and Reconnect', [mode, LOST_LINE, HOME_L, cutOff(HOME_R)]);
+      check('no message, for nothing has ended', await toasts(page), []);
+
+      await hold(page, 'terminal_resize'); // the queue does not know the session yet
+      await page.click(RECONNECT);
+      await showsPlace(page, '(set-up) connected again', [mode, null, HOME_L, HOME_R]);
+      await soon('what the user had paused can be resumed again, and no row has moved', async () => [await users(), await order()], [paused('Paused', 'Resume'), [DROPPED, []]]);
+      await letGo(page, 'terminal_resize');
+      await soon('the others go on, each from where it was', () => waitRows(page), [
+        'f1 | Starting | 42% | Pause, Cancel', 'f2 | Starting | 9% | Pause, Cancel', 'f4 | Starting | 77% | Pause, Cancel', 'f5 | Starting | 0% | Pause, Cancel', paused('Paused', 'Resume')[0],
+        'f6 | Queued |  | Pause, Cancel', 'f8 | Queued | 30% | Pause, Cancel', 'f9 | Queued |  | Pause, Cancel', paused('Paused', 'Resume')[1], LOST_ROWS[9]]);
+      check('and no row has moved', await order(), [DROPPED, []]);
+      check('the page has sent nothing for that, and says nothing', [await sentOfFiles(app), await toasts(page)], [[], []]);
+      await settle(page, 600); // a button that is new takes no click
+      await transferButton(page, 'f3', 'Resume').click();
+      check('Resume is for those that the user had paused', await sentOfFiles(app), [['resume', [3]]]);
+    }, { mode });
+  }
+
+  for (const mode of ['sftp', 'split']) {
+    await withDrops(browser, server, `where the rows are on the screen, in ${mode === 'sftp' ? 'Files' : 'Split'}`, DROP(), async (app) => {
+      const { page } = app;
+      const at = () => page.evaluate(() => [...document.querySelectorAll('#sftpQueueList .sftp-queueitem')].map((row) => Math.round(row.getBoundingClientRect().top)));
+      for (const [w, h] of [[704, 448], ...WINDOWS]) {
+        await resize(page, w, h);
+        await afterScheduledTimers(page, 200); // the terminal follows the window a moment later
+        const before = await at();
+        await lose(page);
+        const lost = await at();
+        await comeBack(page);
+        check(`${w}x${h}: at the same height after the drop, with its line above the files, and after the reconnect`, [lost, await at()], [before, before]);
+      }
+    }, { mode });
+  }
+
+  // The line above the files takes its room from the lists and the log, whatever the
+  // borders were set to in a large window.
+  const LARGE = { sftpLayout: JSON.stringify({ size: { log: 12, splitLog: 6, queue: 420, queueMost: 60, terminal: 30 }, closed: { splitLog: false } }) };
+  for (const mode of ['sftp', 'split']) {
+    await withDrops(browser, server, `a drop in ${mode === 'sftp' ? 'Files' : 'Split'} with the borders of a large window`, DROP(), async (app) => {
+      const { page } = app;
+      const rows = () => page.evaluate(() => [...document.querySelectorAll('#sftpQueueList .sftp-queueitem')].map((row) => Math.round(row.getBoundingClientRect().top)));
+      const newest = async () => { const [atEnd, lines] = await logView(page); return [atEnd, (lines.at(-1) || '').replace(/[\u2068\u2069]/g, '')]; };
+      await logSay(page, 20, 'line ');
+      for (const [w, h] of [[440, 280], [704, 448], ...WINDOWS]) {
+        await resize(page, w, h);
+        await afterScheduledTimers(page, 200); // the terminal follows the window a moment later
+        const [before, borders] = [await rows(), await bordersOf(page)];
+        await lose(page);
+        check(`${w}x${h}: no row moves, and the log shows the reason`, [await rows(), await newest()], [before, [true, `Disconnected from ${LOG_HOST}: the connection was lost`]]);
+        await comeBack(page);
+        check('nor at the reconnect', await rows(), before);
+        await bordersAre(page, 'and every border is where it was', borders);
+      }
+      await afterScheduledTimers(page, LAYOUT_WAIT_MS);
+      check('nothing of that is saved as the layout', await layoutWrites(app), 0);
+    }, { mode, settings: LARGE });
+  }
+
+  await withDrops(browser, server, 'a file that waits for its next try, and is the first of the queue', DROP().map((j) => (j.id === 1 ? { ...j, state: 'queued', attempts: 1, retryAt: Date.now() + 9e5 } : j)), async (app) => {
+    const { page } = app;
+    const BEFORE = ['f2', 'f4', 'f5', 'f3', 'f1', 'f6', 'f8', 'f9', 'f7', 'f10'];
+    check('(set-up) the order', await queueRowNames(page), BEFORE);
+    await lose(page);
+    check('it stays at the drop', await queueRowNames(page), BEFORE);
+    await comeBack(page);
+    check('and is one of the four that run then: f5, which ran before, stays below them', [await queueRowNames(page), (await waitRows(page))[4]], [DROPPED.map((n, i) => ['f1', 'f2', 'f4', 'f5'][i] || n), 'f3 | Paused | 50% | Resume, Cancel']);
+  });
+
+  await withDrops(browser, server, 'the files of another server run meanwhile', [...FILES(1, 4, 'active', BEGUN), FILE(5, 'queued')], async (app, web) => {
+    const { page } = app;
+    await connect(page, DB);
+    await page.evaluate((list) => window.__transfers.add(list), FILES(6, 10, 'queued', { ...ON_DB, sessionId: 'conn-2' }));
+    await lose(page, { tab: web });
+    const texts = async () => (await waitRows(page)).map((r) => r.split(' | ').slice(0, 2).join(': '));
+    const all = (list, text) => list.map((n) => `f${n}: ${text}`);
+    const [RAN, OTHER] = [[1, 2, 3, 4], [6, 7, 8, 9]];
+    check('(set-up) they have begun', await texts(), [...all(RAN, WAITS), ...all(OTHER, 'Starting'), ...all([5], WAITS), ...all([10], 'Queued')]);
+    await page.click(chip(web) + ' .term-tab-name');
+    await comeBack(page);
+    check('there is no room for those that ran before: they keep their rows until there is', await texts(), [...all(RAN, 'Queued'), ...all(OTHER, 'Starting'), ...all([5, 10], 'Queued')]);
+    await transferIs(page, 1, { state: 'active', startedAt: 9e6 });
+    await transferIs(page, 1, { state: 'queued', attempts: 1, retryAt: Date.now() + 9e5 });
+    check('but not when they stop again after that', await queueRowNames(page), [2, 3, 4, 6, 7, 8, 9, 1, 5, 10].map((n) => 'f' + n));
+  });
+
+  await withDrops(browser, server, 'only files that the user has paused', [FILE(1, 'paused'), FILE(2, 'paused', { ...BEGUN, bytesDone: 5e5 }), FILE(3, 'paused', ON_OLD), FILE(4, 'paused')], async (app, web) => {
+    const { page } = app;
+    const ORDER = ['f2', 'f1', 'f4', 'f3'];
+    check('(set-up) the order', await queueRowNames(page), ORDER);
+    await lose(page);
+    check('none waits for the connection, and no row moves', [await queueRowNames(page), await summaryOf(page)], [ORDER, '4 paused, not connected']);
+    await comeBack(page);
+    check('nor when it is back', [await queueRowNames(page), await summaryOf(page)], [ORDER, '1 paused, not connected \u00B7 3 paused']);
+    await lose(page);
+    await connect(page, DB);
+    await page.click(chip(web) + ' .term-tab-close');
+    await drawn(page);
+    check('without its tab the server is like any other that is not connected', await queueRowNames(page), ['f1', 'f2', 'f3', 'f4']);
+  });
+
+  await withDrops(browser, server, 'the server is connected in another tab too', DROP(), async (app, first) => {
+    const { page } = app;
+    const second = await connect(page);
+    await page.click(chip(first) + ' .term-tab-name');
+    await lose(page);
+    check('the files go on there at once', [(await waitRows(page)).slice(0, 6).map((r) => r.split(' | ').slice(0, 2).join()), await page.evaluate(() => [...new Set([1, 2, 6, 9].map((id) => queueJobs.get(id).sessionId))])],
+      [['f1,Starting', 'f2,Starting', 'f4,Starting', 'f5,Starting', 'f3,Paused', 'f6,Queued'], ['conn-2']]);
+    check('what the user had paused has its Resume there too', (await waitRows(page))[4], 'f3 | Paused | 50% | Resume, Cancel');
+    await showsPlace(page, 'though this tab has lost its server', ['sftp', LOST_LINE, HOME_L, cutOff(HOME_R)]);
+    await lose(page, { tab: second });
+    check('that one is lost as well: they wait', (await waitRows(page)).map((r) => r.split(' | ')[1]).filter((t) => t === WAITS).length, 7);
+  });
+
+  await withDrops(browser, server, 'the session ends in another way', DROP(), async (app) => {
+    const { page } = app;
+    await lose(page, { how: 'closed' });
+    check('no file waits for a connection', [(await waitRows(page)).map((r) => r.split(' | ')[1]).filter((t) => t !== APART), await summaryOf(page), await transferButtonsOn(page), await pauseInToolbar(page)], [[], '10 paused, not connected', ['Resume all', 'Cancel all'], 'Resume']);
+    await page.click(RECONNECT);
+    await soon('and after a reconnect all are for the user to resume', async () => [(await waitRows(page)).filter((r) => / \| Paused \| .*Resume, Cancel$/.test(r)).length, await summaryOf(page)], [9, '1 paused, not connected \u00B7 9 paused']);
+  });
+}
+
+/// A button, the focus and the selection are about the file, whatever its connection does.
+async function scenarioDropHeld(browser, server) {
+  await withDrops(browser, server, 'a button that is held over a drop and a reconnect', DROP(), async (app) => {
+    const { page } = app;
+    await manyRowsInView(page);
+    const under = await aimAt(page, 'f2', 'Cancel');
+    await page.mouse.down();
+    await lose(page);
+    await page.evaluate(() => { reconnectActiveTab(); });
+    await soon('(set-up) f2 runs again', async () => (await waitRows(page))[1], 'f2 | Starting | 9% | Pause, Cancel');
+    check('it is still the button of that file', await under(), 'f2');
+    await page.mouse.up();
+    check('and counts once', await sentOfFiles(app), [['cancel', [2]]]);
+    await transferIs(page, 2, { state: 'cancelled', endedAt: 9 });
+    await settle(page, 600); // rows that have just moved take no click
+    await aimAt(page, 'f6', 'Pause');
+    await page.mouse.down();
+    await lose(page);
+    await page.mouse.up();
+    await drawn(page);
+    check('Pause of a file that waited its turn: so too', [(await sentOfFiles(app)).slice(1), (await waitRows(page)).find((r) => r.startsWith('f6 '))], [[['pause', [6]]], `f6 | ${APART} |  | Reconnect (off), Cancel`]);
+  });
+
+  await withDrops(browser, server, 'the keyboard on a button', DROP(), async (app) => {
+    const { page } = app;
+    const focused = () => page.evaluate(() => { const row = document.activeElement.closest('.sftp-queueitem'); return row ? `${row.querySelector('.q-to .q-file').textContent} ${document.activeElement.title}` : null; });
+    await transferButton(page, 'f4', 'Pause').focus();
+    await lose(page);
+    check('the focus stays there at the drop', await focused(), 'f4 Pause');
+    await page.evaluate(() => { reconnectActiveTab(); });
+    await soon('(set-up) f4 runs again', async () => (await waitRows(page))[2], 'f4 | Starting | 77% | Pause, Cancel');
+    check('and at the reconnect', await focused(), 'f4 Pause');
+    await hold(page, 'terminal_list');
+    await drop(page);
+    await keys(page, 'Enter');
+    check('Pause of a file that waits: the focus goes along to its Resume', [await sentOfFiles(app), await focused()], [[['pause', [4]]], 'f4 Resume']);
+    await page.focus('#sftpQueuePanel .sftp-queueall button:has-text("Pause all")');
+    await letGo(page, 'terminal_list');
+    await seesDrop(page);
+    await page.evaluate(() => { reconnectActiveTab(); });
+    await soon('(set-up) f1 runs again', async () => (await waitRows(page))[0], 'f1 | Starting | 42% | Pause, Cancel');
+    check('Pause all keeps it too', await page.evaluate(() => document.activeElement.textContent), 'Pause all');
+  });
+
+  await withDrops(browser, server, 'the selection', DROP(), async (app) => {
+    const { page } = app;
+    await manyRowsInView(page);
+    await transferClick(page, 'f2');
+    await transferClick(page, 'f3', { modifiers: ['Control'] });
+    await transferClick(page, 'f6', { modifiers: ['Control'] });
+    const now = async () => [await selectedTransfers(page), await framedTransfer(page), await toldTransfer(page), await focusOf(page)];
+    const WANT = [['f2', 'f3', 'f6'], 'f6', 'f6', 'sftpQueueList'];
+    check('(set-up) three files', await now(), WANT);
+    await lose(page);
+    check('it is the same after the drop, with the frame and the focus', await now(), WANT);
+    await page.evaluate(() => { reconnectActiveTab(); });
+    await soon('(set-up) f2 runs again', async () => (await waitRows(page))[1], 'f2 | Starting | 9% | Pause, Cancel');
+    check('and after the reconnect', await now(), WANT);
+    await keys(page, 'Shift+ArrowDown');
+    check('a range goes on from there', (await now()).slice(0, 2), [['f6', 'f8'], 'f8']);
+  });
+
+  await withDrops(browser, server, 'a list that is scrolled', [...FILES(1, 4, 'active', BEGUN), ...FILES(5, 90, 'queued'), FILE(91, 'paused')], async (app) => {
+    const { page } = app;
+    await scrollTransfers(page, 690);
+    const at = async () => [await transfersInView(page), await page.evaluate(() => document.getElementById('sftpQueueList').scrollTop)];
+    const before = await at();
+    check('(set-up) scrolled', [before[0].length > 2, before[1]], [true, 690]);
+    await lose(page);
+    check('the same rows are in view after the drop', await at(), before);
+    await comeBack(page);
+    check('and after the reconnect', await at(), before);
+  });
+}
+
+/// Pause is for files that wait for their connection, Resume and Retry are not.
+async function scenarioDropPause(browser, server) {
+  const RUNS = () => DROP().filter((j) => ![3, 7, 10].includes(j.id));
+  for (const mode of ['sftp', 'split']) await withDrops(browser, server, `Pause of files that wait for their connection, in ${mode === 'sftp' ? 'Files' : 'Split'}`, RUNS(), async (app) => {
+    const { page } = app;
+    await lose(page);
+    check('with only such files there is Pause, in both places, and no Resume all', [await summaryOf(page), await transferButtonsOn(page), await pauseInToolbar(page)], ['7 wait for connection', ['Pause all', 'Cancel all'], 'Pause']);
+    await transferButton(page, 'f2', 'Pause').click();
+    await drawn(page);
+    check('Pause in a row: one call', await sentOfFiles(app), [['pause', [2]]]);
+    check('that file is behind those that ran, and is the user\'s now', [await queueRowNames(page), (await waitRows(page))[3]], [['f1', 'f4', 'f5', 'f2', 'f6', 'f8', 'f9'], `f2 | ${APART} | 9% | Reconnect (off), Cancel`]);
+    check('the others wait on', [await summaryOf(page), await transferButtonsOn(page)], ['6 wait for connection \u00B7 1 paused, not connected', ['Pause all', 'Resume all', 'Cancel all']]);
+    await comeBack(page);
+    check('and it does not go on with them', (await waitRows(page)).map((r) => r.replace(/ \| .* \| /, ' | ')), [...['f1', 'f4', 'f5', 'f6'].map((n) => n + ' | Pause, Cancel'), 'f2 | Resume, Cancel', 'f8 | Pause, Cancel', 'f9 | Pause, Cancel']);
+  }, { mode });
+
+  for (const [what, act] of [['Pause all', (page) => transferButtonAll(page, 'Pause all')], ['Pause in the toolbar', (page) => page.click(tool('pause'))], ['Ctrl+P', (page) => keys(page, 'Control+p')]]) {
+    await withDrops(browser, server, `${what} while files wait for their connection`, RUNS(), async (app) => {
+      const { page } = app;
+      await lose(page);
+      await act(page);
+      await drawn(page);
+      check('it pauses all, in one call', await sentOfFiles(app), [['pause_all', null]]);
+      check('now they are for the user to resume', [await queueRowNames(page), await summaryOf(page), await transferButtonsOn(page), await pauseInToolbar(page)], [['f1', 'f2', 'f4', 'f8', 'f5', 'f6', 'f9'], '7 paused, not connected', ['Resume all', 'Cancel all'], 'Resume']);
+      await page.click(RECONNECT);
+      await soon('so nothing goes on after the reconnect, and no row moves', async () => [await summaryOf(page), await queueRowNames(page)], ['7 paused', ['f1', 'f2', 'f4', 'f8', 'f5', 'f6', 'f9']]);
+      check('and nothing more was sent', (await sentOfFiles(app)).length, 1);
+    });
+  }
+
+  await withDrops(browser, server, 'Pause of the last file that waits', [FILE(1, 'paused'), FILE(2, 'active', { ...BEGUN, bytesDone: 9e4 }), FILE(3, 'paused', { ...BEGUN, bytesDone: 5e5 }), FILE(4, 'paused', ON_OLD)], async (app) => {
+    const { page } = app;
+    await lose(page);
+    await transferButton(page, 'f2', 'Pause').click();
+    await drawn(page);
+    check('no other row moves for it', [await queueRowNames(page), await summaryOf(page)], [['f2', 'f3', 'f1', 'f4'], '4 paused, not connected']);
+  });
+
+  await withDrops(browser, server, 'Resume all and Retry all beside files that wait for their connection', [
+    FILE(1, 'active', BEGUN), FILE(2, 'queued'), FILE(3, 'paused'), FILE(4, 'paused', ON_DB), FILE(11, 'failed', { error: 'Permission denied', endedAt: 5 }), FILE(12, 'failed', { ...ON_DB, error: 'Permission denied', endedAt: 4 }),
+  ], async (app, web) => {
+    const { page } = app;
+    const states = () => page.evaluate(() => [1, 2, 3, 4, 11, 12].map((id) => { const j = queueJobs.get(id); return j.waits ? 'waits' : j.state; }));
+    await lose(page);
+    await clearToasts(page);
+    await transferButtonAll(page, 'Resume all');
+    check('no server is connected: the message is for what the user had paused', [await toasts(page), await states()], [['Those paused transfers need a reconnect first.'], ['waits', 'waits', 'paused', 'paused', 'failed', 'failed']]);
+    check('and those that wait still say so', (await waitRows(page)).slice(0, 2).map((r) => r.split(' | ')[1]), [WAITS, WAITS]);
+    await connect(page, DB);
+    await clearToasts(page);
+    await transferButtonAll(page, 'Resume all');
+    check('the other server is connected: one goes on, and one more needs a reconnect, not three', [await toasts(page), await states()], [['Resumed 1 - 1 more need a reconnect first.'], ['waits', 'waits', 'paused', 'queued', 'failed', 'failed']]);
+    await clearToasts(page);
+    await showQueueTab(page, 'failed');
+    const from = (await sentOfFiles(app)).length;
+    await transferButtonAll(page, 'Retry all');
+    check('Retry all: only what has failed, on the server that is connected', [(await sentOfFiles(app)).slice(from), await toasts(page), await states()],
+      [[['retry', [12]]], ['Retried 1 - 1 more need a reconnect first.'], ['waits', 'waits', 'paused', 'queued', 'failed', 'queued']]);
+    await showQueueTab(page, 'queued');
+    await page.click(chip(web) + ' .term-tab-name');
+    await comeBack(page);
+    check('the first server is back: those that waited run, what the user had paused does not', (await states()).slice(0, 3), ['active', 'active', 'paused']);
+  });
+}
+
+/// The menu, Delete, the X and Cancel all, for files that wait for their connection.
+async function scenarioDropMenu(browser, server) {
+  const menuOf = async (page, name) => { await transferClick(page, name, { button: 'right' }); return transferMenu(page); };
+  const all = async (page) => { await page.focus('#sftpQueueList'); await keys(page, 'Control+a'); };
+  await withDrops(browser, server, 'the menu of files that wait for their connection', DROP(), async (app) => {
+    const { page } = app;
+    await manyRowsInView(page);
+    await transferClick(page, 'f5', { button: 'right' });
+    await lose(page);
+    await chooseTransferItem(page, null, 'Pause');
+    check('a menu that was opened before the drop: its Pause is for the file that waits now', [await sentOfFiles(app), (await waitRows(page)).find((r) => r.startsWith('f5 '))], [[['pause', [5]]], `f5 | ${APART} |  | Reconnect (off), Cancel`]);
+    check('one that waits: Pause and Remove, no Resume', await menuOf(page, 'f6'), ['Pause', 'Remove', '-', 'Cancel all']);
+    check('one that the user had paused', await menuOf(page, 'f3'), ['Resume (off)', 'Remove', '-', 'Cancel all']);
+    await all(page);
+    check('all of them: each item counts those that it fits', await menuOf(page, 'f1'), ['Pause 6 transfers', 'Resume 4 transfers (off)', 'Remove 10 transfers', '-', 'Cancel all']);
+    await chooseTransferItem(page, 'f1', 'Pause 6 transfers');
+    check('Pause sends those that wait, in one call', (await sentOfFiles(app)).slice(1), [['pause', [1, 2, 4, 6, 8, 9]]]);
+    check('then there is only Resume', await menuOf(page, 'f1'), ['Resume 10 transfers (off)', 'Remove 10 transfers', '-', 'Cancel all']);
+  });
+
+  await withDrops(browser, server, 'the menu while the connection comes back', DROP(), async (app) => {
+    const { page } = app;
+    await manyRowsInView(page);
+    await lose(page);
+    await all(page);
+    await transferClick(page, 'f1', { button: 'right' });
+    await page.evaluate(() => { reconnectActiveTab(); });
+    await soon('(set-up) f1 runs again', async () => (await waitRows(page))[0], 'f1 | Starting | 42% | Pause, Cancel');
+    await chooseTransferItem(page, null, 'Pause 7 transfers');
+    check('its Pause is for the same files, which run or wait their turn now', await sentOfFiles(app), [['pause', [1, 2, 4, 5, 6, 8, 9]]]);
+  });
+
+  await withDrops(browser, server, 'Delete of files that wait for their connection', DROP(), async (app) => {
+    const { page } = app;
+    await manyRowsInView(page);
+    await lose(page);
+    await transferClick(page, 'f6');
+    await keys(page, 'Delete');
+    check('one that had not begun goes at once', [await asks(page), await argsOf(app, 'sftp_queue_cancel'), (await queueRowNames(page)).includes('f6')], [null, [{ jobIds: [6], remove: true }], false]);
+    await transferClick(page, 'f1');
+    await keys(page, 'Delete');
+    check('one that had begun: a question', (await asks(page))?.slice(0, 2), ['Remove transfer', 'Remove the transfer to /home/u/f1 on web-1? It has begun, and its progress is lost.']);
+    await page.evaluate(() => { reconnectActiveTab(); });
+    await soon('(set-up) f1 runs again behind the question', async () => (await waitRows(page))[0], 'f1 | Starting | 42% | Pause, Cancel');
+    await answer(page);
+    check('answered when the file goes on already, it is still about that file', [(await argsOf(app, 'sftp_queue_cancel')).slice(1), (await waitRows(page))[0]], [[{ jobIds: [1], remove: true }], 'f1 | Stopping | 42% | ']);
+  });
+
+  await withDrops(browser, server, 'the X and Cancel all', DROP(), async (app) => {
+    const { page } = app;
+    await lose(page);
+    await transferButton(page, 'f2', 'Cancel').click();
+    await drawn(page);
+    check('the X of a file that waits: it is cancelled', [await argsOf(app, 'sftp_queue_cancel'), await transferTabs(page)], [[{ jobIds: [2], remove: false }], ['Queued files (9)', 'Failed transfers (1)', 'Successful transfers']]);
+    await showQueueTab(page, 'failed');
+    check('and can be tried again, but does not wait any more', await waitRows(page), ['f2 | Cancelled |  | Retry']);
+    await showQueueTab(page, 'queued');
+    await clearToasts(page);
+    await transferButtonAll(page, 'Cancel all');
+    check('Cancel all asks, and counts those that had begun', (await asks(page))?.[1], 'Remove all 9 transfers from the queue? 4 have begun, and their progress is lost.');
+    await answer(page);
+    check('all are gone at once, without a message', [await app.count('sftp_queue_cancel_all'), await queueRowNames(page), await toasts(page), await transferTabs(page)], [1, [], [], ['Queued files', 'Failed transfers (1)', 'Successful transfers']]);
+    await page.click(RECONNECT);
+    await showsPlace(page, '(set-up) connected again', ['sftp', null, HOME_L, HOME_R]);
+    await afterScheduledTimers(page, 100);
+    check('and nothing comes back with the connection', [await queueRowNames(page), await transferTabs(page)], [[], ['Queued files', 'Failed transfers (1)', 'Successful transfers']]);
+  });
+}
+
+/// Which sessions the backend may use, and when a file does not wait any more: it hears
+/// that from terminal_resize and terminal_disconnect.
+async function scenarioDropTold(browser, server) {
+  /// The sessions that the backend has heard of, in order.
+  const told = async (app, from = 0) => (await app.calls()).slice(from).filter((c) => ['terminal_connect', 'terminal_resize', 'terminal_disconnect'].includes(c.cmd))
+    .map((c) => [c.cmd.replace('terminal_', ''), c.args.sessionId].filter(Boolean).join(' ')).filter((t, i, list) => t !== list[i - 1]);
+  const texts = async (page) => (await waitRows(page)).map((r) => r.split(' | ').slice(0, 2).join(': '));
+
+  for (const mode of ['ssh', 'sftp', 'split']) {
+    await withDrops(browser, server, `a tab in ${mode} has its session`, DROP(), async (app) => {
+      const { page } = app;
+      check('the first one is told', await told(app), ['connect', 'resize conn-1']);
+      await lose(page);
+      await page.click(mode === 'ssh' ? '#termReconnectBtn' : RECONNECT);
+      await soon('so is the one after a reconnect: the files go on', async () => [await told(app), await page.evaluate(() => [1, 6].map((id) => window.__transfers.jobs.find((j) => j.id === id).state))], [['connect', 'resize conn-1', 'connect', 'resize conn-2'], ['active', 'queued']]);
+    }, { mode });
+  }
+
+  const LOST_FILES = ['f1: ' + WAITS, 'f2: ' + WAITS];
+  await withDrops(browser, server, 'a reconnect that is cancelled', DROP().slice(0, 2), async (app) => {
+    const { page } = app;
+    await lose(page);
+    const from = (await app.calls()).length;
+    await hold(page, 'terminal_connect');
+    await page.click(RECONNECT);
+    await page.click('#termCancelBtn');
+    await letGo(page, 'terminal_connect');
+    await soon('its session comes, and is ended without being used', () => told(app, from), ['connect', 'disconnect conn-2']);
+    await afterScheduledTimers(page, 100);
+    check('the files still wait', [await texts(page), await told(app, from)], [LOST_FILES, ['connect', 'disconnect conn-2']]);
+    await comeBack(page);
+    check('and go on with the next session', await texts(page), ['f1: Starting', 'f2: Starting']);
+  });
+
+  await withDrops(browser, server, 'a tab without a connection is closed', DROP(), async (app, web) => {
+    const { page } = app;
+    await connect(page, DB);
+    await lose(page, { tab: web });
+    const from = (await app.calls()).length;
+    await page.click(chip(web) + ' .term-tab-close');
+    await soon('the backend is told of its last session, and there is no question', async () => [await told(app, from), await page.evaluate(() => modalStack.length), await page.evaluate(() => state.sessions.size)], [['disconnect conn-1'], 0, 1]);
+    await drawn(page);
+    check('its files do not wait any more', [await summaryOf(page), (await waitRows(page)).filter((r) => r.includes(APART)).length, await transferButtonsOn(page)], ['10 paused, not connected', 10, ['Resume all', 'Cancel all']]);
+    await connect(page);
+    await afterScheduledTimers(page, 100);
+    check('and none goes on by itself in a new tab', await summaryOf(page), '1 paused, not connected \u00B7 9 paused');
+  });
+
+  await withDrops(browser, server, 'its files go on in a new tab, and then it is closed', DROP(), async (app, web) => {
+    const { page } = app;
+    await lose(page);
+    await connect(page);
+    const RUN = ['f1: Starting', 'f2: Starting', 'f4: Starting', 'f5: Starting', 'f3: Paused', 'f6: Queued', 'f8: Queued', 'f9: Queued', 'f7: Paused', 'f10: ' + APART];
+    await soon('any new session of the server will do', () => texts(page), RUN);
+    const from = (await app.calls()).length;
+    await page.click(chip(web) + ' .term-tab-close');
+    await soon('the backend is told of the session that is over, not of the new one', () => told(app, from), ['disconnect conn-1']);
+    await drawn(page);
+    check('so the files run on', await texts(page), RUN);
+  });
+
+  await withDrops(browser, server, 'it is closed while it connects again', DROP(), async (app, web) => {
+    const { page } = app;
+    await connect(page, DB);
+    await page.click(chip(web) + ' .term-tab-name');
+    await lose(page);
+    const from = (await app.calls()).length;
+    await hold(page, 'terminal_connect');
+    await page.click(RECONNECT);
+    await page.click(chip(web) + ' .term-tab-close');
+    await letGo(page, 'terminal_connect');
+    await soon('both sessions are ended, and the new one is never used', () => told(app, from), ['connect', 'disconnect conn-1', 'disconnect conn-3']);
+    await afterScheduledTimers(page, 100);
+    check('nothing waits, and nothing goes on', [await summaryOf(page), (await told(app, from)).length], ['10 paused, not connected', 3]);
+  });
+
+  await withDrops(browser, server, 'a lock and a quit while files wait for their connection', DROP(), async (app) => {
+    const { page } = app;
+    await lose(page);
+    for (const [key, cmd, text] of [['Control+l', 'vault_lock', 'Locking pauses 7 transfers.\n\nPress Ctrl+L again to lock.'], ['Control+q', 'app_quit', 'Quitting pauses 7 transfers.\n\nPress Ctrl+Q again to quit.']]) {
+      await keys(page, key);
+      check(`${key} asks: they would not go on by themselves after it`, [await question(page), await app.count(cmd)], [text, 0]);
+      await page.click('#confirmCancelBtn');
+      await afterScheduledTimers(page, 100);
+    }
+    await transferButtonAll(page, 'Pause all');
+    await drawn(page);
+    await keys(page, 'Control+q');
+    await soon('when all are for the user to resume, there is nothing to ask', async () => [await question(page), await app.count('app_quit')], [null, 1]);
+  });
+
+  await withDrops(browser, server, 'a tab that never had a session', [], async (app) => {
+    const { page } = app;
+    await refuses(page, 'terminal_connect', 'Connection refused (os error 111)');
+    const id = await page.evaluate(async (s) => { await openSessionTab(s).catch(() => {}); return state.activeTabId; }, DB);
+    await soon('(set-up) it could not connect', () => page.evaluate((t) => [state.sessions.size, window.tabSessionLive(t)], id), [2, false]);
+    const from = (await app.calls()).length;
+    await page.click(chip(id) + ' .term-tab-close');
+    await soon('(set-up) it is closed', () => page.evaluate(() => state.sessions.size), 1);
+    check('there is no session to end', await told(app, from), []);
+  });
+}
+
+/// The message at the end, "Send to", names, and a long queue.
+async function scenarioDropMore(browser, server) {
+  await withDrops(browser, server, 'the message at the end of a run with a drop', [...FILES(1, 4, 'active', BEGUN), ...FILES(5, 10, 'queued')], async (app) => {
+    const { page } = app;
+    await clearToasts(page);
+    for (let n = 1; n <= 4; n++) await transferIs(page, n, DONE);
+    await lose(page);
+    check('four of ten have ended, and the connection is lost: no message', await saidOfFiles(page), []);
+    await comeBack(page);
+    for (let n = 5; n <= 9; n++) await transferIs(page, n, DONE);
+    check('nor while one of them runs', await saidOfFiles(page), []);
+    await transferIs(page, 10, DONE);
+    check('one message for all ten', await saidOfFiles(page), ['Transfers finished: 10 files.']);
+  });
+
+  await withDrops(browser, server, 'the message while files of a lost connection wait', [FILE(1, 'active', BEGUN), FILE(2, 'queued')], async (app, web) => {
+    const { page } = app;
+    await connect(page, DB);
+    await page.evaluate((list) => window.__transfers.add(list), FILES(3, 4, 'active', { ...ON_DB, sessionId: 'conn-2' }));
+    await lose(page, { tab: web });
+    await clearToasts(page);
+    for (const n of [3, 4]) await transferIs(page, n, DONE);
+    check('the files of another server end: their message does not wait', await saidOfFiles(page), ['Transfers finished: 2 files.']);
+    await clearToasts(page);
+    await page.click(chip(web) + ' .term-tab-name');
+    await comeBack(page);
+    for (const n of [1, 2]) await transferIs(page, n, DONE);
+    check('and the others have one of their own', await saidOfFiles(page), ['Transfers finished: 2 files.']);
+  });
+
+  await withDrops(browser, server, 'a "Send to", and the name of a server', [
+    COPY(1, 'a.iso', 's1', 's2', { bytesDone: 1500, resume: 'overwrite', targetSessionId: 'conn-2', serverName: 'web-1', targetServerName: 'db-1' }),
+    FILE(2, 'queued', { serverName: '<img src=x>\u202Egnp' }),
+  ], async (app, web) => {
+    const { page } = app;
+    const db = await connect(page, DB);
+    const tip = (name) => statusCell(page, name).getAttribute('title');
+    const row = async (name) => (await waitRows(page)).find((r) => r.startsWith(name)).split(' | ')[1];
+    await lose(page);
+    const goesOn = (who) => `The connection was lost. This file goes on by itself when ${who} connected again.`;
+    const [W, D] = ['web-1', 'db-1'].map((n) => `"${inText(n)}"`);
+    check('its target is lost: it waits for that one, and the other file goes on', [await row('a.iso'), await tip('a.iso'), await row('f2')], [WAITS, goesOn(D + ' is'), 'Starting']);
+    const cutsOff = () => page.evaluate((id) => window.sftpCutOff(state.sessions.get(id)), web);
+    check('the question before the other server is disconnected counts both', await cutsOff(), '2 transfers of this connection will pause until you resume them');
+    await lose(page, { tab: web });
+    check('so is its source', [await row('a.iso'), await tip('a.iso'), await row('f2')], [WAITS, goesOn(`${W} and ${D} are`), WAITS]);
+    check('the name of a server is text: markup, and a direction override spelled out', await tip('f2'), `The connection was lost. This file goes on by itself when "${inText('<img src=x><U+202E>gnp')}" is connected again.`);
+    await page.click(chip(web) + ' .term-tab-name');
+    await comeBack(page);
+    check('one of them is back: only the other file goes on', [await row('a.iso'), await tip('a.iso'), await row('f2'), await summaryOf(page)], [WAITS, goesOn(D + ' is'), 'Starting', '1 waits for connection \u00B7 1 active \u00B7 976.6 KB left']);
+    check('it is counted there too', await cutsOff(), '2 transfers of this connection will pause until you resume them');
+    await transferButton(page, 'a.iso', 'Pause').click();
+    await drawn(page);
+    const resume = () => page.locator('#sftpQueueList .sftp-queueitem', { hasText: 'a.iso' }).locator('button').first().getAttribute('title');
+    check('paused by the user: Resume says which server is missing', [await row('a.iso'), await resume()], [APART, `Reconnect to ${D} to resume`]);
+    await lose(page, { tab: web });
+    check('and names both when both are', await resume(), `Reconnect to ${W} and ${D} to resume`);
+    await page.click(chip(web) + ' .term-tab-name');
+    await comeBack(page);
+    await page.click(chip(db) + ' .term-tab-name');
+    await comeBack(page);
+    check('both are back', [await row('a.iso'), await resume()], ['Paused', 'Resume']);
+  });
+
+  /// A drop where the list of transfers is, or is not, in view.
+  for (const [where, away, said] of [
+    ['Files of that tab', null, false], ['Files of another tab', (page) => connect(page, DB, 'sftp'), false], ['Shell of another tab', (page) => connect(page, DB, 'ssh'), true],
+    ['Settings', (page) => page.click(navBtn('settings')), true], ['a window that is hidden', (page) => page.evaluate(() => { Object.defineProperty(document, 'hidden', { value: true }); }), true],
+    ['Files of that tab with the list closed', (page) => page.click(tool('queue')), true], ['Files of another tab with the list closed', async (page) => { await connect(page, DB, 'sftp'); await page.click(tool('queue')); }, true],
+  ]) {
+    await withDrops(browser, server, `the drop, seen from ${where}`, DROP(), async (app, web) => {
+      const { page } = app;
+      if (away) await away(page);
+      await clearToasts(page);
+      await lose(page, { tab: web });
+      await settle(page, 2200);
+      check(said ? 'one message says that its files stand still' : 'the rows say it, and no message', await toasts(page), said ? [`The connection to ${inText('web-1')} was lost. 7 transfers wait for it: reconnect to continue.`] : []);
+      if (!said) return;
+      check('it goes after a while, but not when nobody could see it', await page.evaluate(() => !!document.querySelector('#toast .toast-item')._timer), where !== 'a window that is hidden');
+    });
+  }
+  for (const [what, jobs, how] of [['no file waits', [FILE(1, 'paused')], 'lost'], ['its shell has ended', DROP(), 'closed']]) {
+    await withDrops(browser, server, `a session that ends out of sight: ${what}`, jobs, async (app, web) => {
+      const { page } = app;
+      await connect(page, DB, 'ssh');
+      await clearToasts(page);
+      await lose(page, { tab: web, how });
+      await settle(page, 2200);
+      check('there is nothing to say', await toasts(page), []);
+    });
+  }
+
+  await withDrops(browser, server, 'a folder that is being opened when the connection is lost', [], async (app) => {
+    const { page } = app;
+    for (const lost of [true, false]) {
+      const from = (await logLines(page)).length;
+      await page.evaluate(() => { window.__fs.errors['/home/u/docs'] = 'List failed: session closed'; });
+      await page.dblclick(inRow('remote', 'docs'));
+      if (lost) await lose(page);
+      await settle(page, 2300);
+      const said = lost ? [] : [`Could not open ${inText('/home/u/docs')}: List failed: session closed`];
+      check(lost ? 'the end of the connection says it all' : 'when only the files have lost their channel, it is said', [await toasts(page), (await logLines(page)).slice(from).map(([l]) => l)], [said, lost ? [`Disconnected from ${LOG_HOST}: the connection was lost`] : ['Could not open /home/u/docs: List failed: session closed']]);
+      if (lost) { await page.click(RECONNECT); await showsPlace(page, '(set-up) connected', ['sftp', null, HOME_L, HOME_R]); }
+    }
+  });
+
+  await withDrops(browser, server, '5,000 files', [...FILES(1, 4, 'active', { ...BEGUN, bytesDone: 5e5 }), ...FILES(5, 4998, 'queued'), FILE(4999, 'paused', { bytesDone: 5e5 }), FILE(5000, 'paused')], async (app) => {
+    const { page } = app;
+    const names = await queueRowNames(page);
+    check('(set-up) 100 rows', [names.length, names.slice(0, 6), names.slice(-1)], [100, ['f1', 'f2', 'f3', 'f4', 'f4999', 'f5'], ['f5000']]);
+    const took = await watchTransfers(page);
+    const seen = async () => [await queueRowNames(page), (await took()).moved, await page.textContent('#sftpQueueList .sftp-queuenote')];
+    const SAME = [names, [], '+ 4900 more paused or queued transfers not shown.'];
+    await lose(page);
+    check('the drop: the same 100 rows, and none has moved', await seen(), SAME);
+    check('all of them wait, but for those of the user', [await summaryOf(page), (await waitRows(page)).filter((r) => r.includes(WAITS)).length], ['4998 wait for connection \u00B7 2 paused, not connected', 98]);
+    await comeBack(page);
+    check('the reconnect: the same', await seen(), SAME);
+    check('and all go on', [(await summaryOf(page)).split(' \u00B7 ')[0], (await waitRows(page)).filter((r) => r.includes(WAITS)).length], ['4 active', 0]);
+  });
+}
+
+/// Why a connection has ended is said with the same words above the files, in the log, in
+/// the status line and in the terminal. A file has a line in the log when it goes on.
+async function scenarioDropSaid(browser, server) {
+  const terminal = (page) => page.evaluate(async () => {
+    const { term } = window.tabRecord(state.activeTabId);
+    await new Promise((done) => term.write('', done)); // what was written before is there then
+    const buffer = term.buffer.active;
+    return Array.from({ length: buffer.length }, (_, i) => buffer.getLine(i).translateToString(true)).filter((l) => /^\[connection /.test(l));
+  });
+  const strip = (page) => page.textContent('#termStrip');
+  for (const [how, why] of [['lost', 'the connection was lost'], ['closed', 'the session ended']]) {
+    await withDrops(browser, server, `the reason, in Shell and in Files: ${how}`, [], async (app) => {
+      const { page } = app;
+      await soon('(set-up) connected', async () => (await logLines(page)).length, 2);
+      await logs(page, 'one line in the log', () => lose(page, { how }), [[`Disconnected from ${LOG_HOST}: ${why}`, 'error']]);
+      check('the status line has the same words, and the terminal its own line, once', [await strip(page), await terminal(page)], [`Disconnected: ${why}`, [`[connection ${how}]`]]);
+      await page.click('#termReconnectBtn');
+      await soon('(set-up) connected again', async () => (await logLines(page)).length, 5);
+      await page.click(modeBtn('split'));
+      await showsPlace(page, '(set-up) the files', ['split', null, HOME_L, HOME_R]);
+      await lose(page, { how });
+      await showsPlace(page, 'the line above the files has them too', ['split', `Disconnected: ${why} [Reconnect]`, HOME_L, cutOff(HOME_R)]);
+      check('and the terminal beside them, which keeps what it had', await terminal(page), [`[connection ${how}]`, `[connection ${how}]`]);
+    }, { mode: 'ssh' });
+  }
+
+  await withDrops(browser, server, 'the log of a drop with files', DROP(), async (app, first) => {
+    const { page } = app;
+    await soon('(set-up) the first folder', async () => (await logLines(page)).some(([t]) => t.startsWith('Opened ')), true);
+    await logs(page, 'the drop is one line, not one for each file', () => lose(page), [[`Disconnected from ${LOG_HOST}: the connection was lost`, 'error']]);
+    const OPENED = ['Opened /home/u: 1 file and 1 folder. Total size: 10 B', ''];
+    const from = (await logLines(page)).length;
+    await comeBack(page);
+    const files = async () => (await logLines(page)).slice(from).filter(([t]) => /^(Up|Down)load /.test(t));
+    await soon('after the reconnect each file that runs again has one', files, [['Upload resumed: /home/me/f1', ''], ['Download resumed: /home/u/f2', ''], ['Download resumed: /home/u/f4', ''], ['Upload resumed: /home/me/f5', '']]);
+    await soon('(set-up) and the folder is opened', async () => (await logLines(page)).slice(from).filter(([t]) => t.startsWith('Opened ')), [OPENED]);
+    const T = 60000;
+    await logs(page, 'one that had not begun starts', () => transferIs(page, 6, { state: 'active', resume: 'overwrite', startedAt: T }), [['Download started: /home/u/f6', '']]);
+    await logs(page, 'one that had waited for its next try is resumed: its tries begin anew', () => transferIs(page, 8, { state: 'active', startedAt: T }), [['Download resumed: /home/u/f8', '']]);
+    await logs(page, 'a try after that is one more start, though it goes on from its partial file', async () => {
+      await transferIs(page, 8, { state: 'queued', attempts: 1, retryAt: T, error: 'Timeout - retrying (1/3)' });
+      await transferIs(page, 8, { state: 'active', attempts: 1, startedAt: 2 * T, error: null });
+    }, [['Download interrupted: /home/u/f8 - Timeout - retrying (1/3)', ''], ['Download started again: /home/u/f8', '']]);
+    await logs(page, 'and the end says that the time is not all of it', () => transferIs(page, 1, { state: 'done', startedAt: T, endedAt: T + 2400 }), [['Upload finished: /home/me/f1, 976.6 KB in 0:03 after a break', 'ok']]);
+
+    const second = await connect(page);
+    const quiet = await logLines(page, first);
+    await drop(page, { tab: first });
+    await seesDrop(page, first);
+    const news = (await logLines(page, first)).slice(quiet.length);
+    check('with another tab on the server the files go on there, and the log of that tab says so', [news, (await logLines(page, second)).map(([t]) => t).filter((t) => /load /.test(t))],
+      [[[`Disconnected from ${LOG_HOST}: the connection was lost`, 'error']], ['Download resumed: /home/u/f2', 'Download resumed: /home/u/f4', 'Upload resumed: /home/me/f5', 'Download resumed: /home/u/f6']]);
+  });
+}
+
 // ─── runner ─────────────────────────────────────────────────────────────────
 
 const SCENARIOS = [
@@ -15855,6 +16661,13 @@ const SCENARIOS = [
   ['columns: the titles from the keyboard', scenarioColumnKeys],
   ['columns: Type, and the icons of files', scenarioColumnType],
   ['columns: the same after a restart', scenarioColumnsKept],
+  ['a lost connection: its files wait, and go on', scenarioDrop],
+  ['a lost connection: a held button, the focus and the selection', scenarioDropHeld],
+  ['a lost connection: Pause, Resume all and Retry all', scenarioDropPause],
+  ['a lost connection: the menu, Delete and Cancel all', scenarioDropMenu],
+  ['a lost connection: what the backend hears of the sessions', scenarioDropTold],
+  ['a lost connection: the end of a run, "Send to", and 5,000 files', scenarioDropMore],
+  ['a lost connection: the reason, and the log', scenarioDropSaid],
 ];
 
 (async () => {

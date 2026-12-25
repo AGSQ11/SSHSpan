@@ -212,7 +212,8 @@ watchdog and every exit:
    commit point;
 2. kill interactive SSH sessions;
 3. stop SFTP edit watches and best-effort delete their staged local copies;
-4. stop SFTP keepalives, clear SFTP handles, and pause queued/active transfers;
+4. stop SFTP keepalives, clear SFTP handles, and pause all transfers: also those that wait for a
+   lost connection, so none goes on by itself after the unlock;
 5. clear backend AI access levels, the registry of unsaved Quick connect servers (the passwords
    typed for them go with it) and the proposals that links handed to dialogs;
 6. drain MCP session/status state and end every MCP session at the endpoint it was set up with, one
@@ -504,8 +505,9 @@ program running as the user can write, so the listing treats every one as untrus
   exclusively. It is named `<name>.sshspan-part`, so a file of the user's own, such as
   `<name>.part`, is never read, renamed or deleted;
 - downloads are written to a partial file, synced to disk and renamed only after success. A partial
-  file, local or remote, is continued only when it is shorter than the source and its last 64 KiB
-  are the source's at the same place. It is read through the handle that is written to;
+  file, local or remote, is continued only when it is not longer than the source and 64 KiB before
+  the place where the transfer goes on are the source's. They are read through the handle that is
+  written to;
 - no upload, download or "Send to" replaces a file without the user's choice (see
   [Replacing files](#replacing-files));
 - expected-size short copies fail;
@@ -528,8 +530,12 @@ choice nothing is replaced, so a missed check can make a transfer fail but canno
   choice, a file that exists stays. So does one that turns up after the transfer found the name
   free, during the transfer or while it is paused. The transfer is listed as failed with the reason,
   also after a restart. "Retry" does not replace the file, unless a rule (below) says so by then;
-  "Replace the existing file" asks once and does. A transfer that was paused while it still waited
-  in the queue has not looked yet: a folder's "Overwrite" covers what it finds when it starts.
+  "Replace the existing file" asks once and does. An upload can lose its connection before it hears
+  that its file is in place. The next attempt then takes the file at that name for its own only when
+  the one before got as far as the rename, its partial file is gone, and the size and the last 64
+  KiB (with SHA-256 checking on, all of it) are those of the source; it writes nothing. A transfer
+  that was paused while it still waited in the queue has not looked yet: a folder's "Overwrite"
+  covers what it finds when it starts.
 - **Rules.** "If newer", "If size differs" and "If newer or size differs" replace a regular file
   only when its source is later by at least one whole second (UTC), has another size, or one of the
   two. The queue reads both files for this at the first check, at every attempt, and never uses an
@@ -1132,8 +1138,9 @@ Each is a known, deliberate state, with the reason it was left.
   same-size change in the same second is not noticed. It needs write permission on the folder and
   replaces the file, so ownership, ACLs and hard links are not kept.
 - **A resumed partial file keeps a deterministic name** (resuming across restarts needs it). On a
-  shared, writable remote folder a file planted there whose size and tail match what was already
-  sent passes the resume check, and a hard link cannot be told from a file over SFTP v3. Replacing
+  shared, writable remote folder a file planted there passes the resume check when it is not longer
+  than the source and matches it in the 64 KiB before the place where the upload goes on. What is
+  before those is not compared. A hard link cannot be told from a file over SFTP v3. Replacing
   an existing remote file needs a remove and a rename (OpenSSH refuses a rename onto an existing
   file), so a swap in that one round trip is not prevented, and a connection that breaks in it
   leaves the new content in the partial file only. A retry then creates the file with the server's

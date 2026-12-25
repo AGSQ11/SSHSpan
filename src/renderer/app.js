@@ -7415,12 +7415,12 @@ function queueJobGone(id) {
 /// Transfer states as the queue reports them, by job id (sftp-queue events
 /// carry every job or some), for the lock and quit questions. sftp.js
 /// keeps its own copy for its panel, which exists only once a file browser
-/// was opened.
+/// was opened. 'waits': paused until its lost connection is back.
 const transferStates = new Map();
 
 function onQueueEvent(ev) {
   for (const j of queueEventJobs(ev)) {
-    if (j.id !== undefined) transferStates.set(j.id, j.state);
+    if (j.id !== undefined) transferStates.set(j.id, j.waits ? 'waits' : j.state);
   }
   for (const id of transferStates.keys()) if (queueJobGone(id)) transferStates.delete(id);
 }
@@ -7433,7 +7433,7 @@ function liveWorkText() {
     if (window.tabSessionLive && window.tabSessionLive(tabId)) sessions += 1;
   }
   let transfers = 0;
-  for (const s of transferStates.values()) if (s === 'active' || s === 'queued') transfers += 1;
+  for (const s of transferStates.values()) if (['active', 'queued', 'waits'].includes(s)) transfers += 1;
   const parts = [];
   if (sessions) parts.push('closes ' + plural(sessions, 'live SSH session'));
   if (transfers) parts.push('pauses ' + plural(transfers, 'transfer'));
@@ -9099,7 +9099,8 @@ async function closeSessionTab(tabId, { skipConfirm = false } = {}) {
     if (state.sessions.get(tabId) !== tab) return;
     live = window.tabSessionLive(tabId);
   }
-  const sessionId = live ? liveSessionId(tabId) : null;
+  // Of a dead tab too: its files that wait for the connection are paused then.
+  const sessionId = live ? liveSessionId(tabId) : tab.lastSessionId;
   if (sessionId) call('terminal_disconnect', { sessionId }).catch(() => {});
   if (tab.sftpReady) call('sftp_close', { sessionId: tab.sessionId || '' }).catch(() => {});
   window.destroyTabTerminal(tabId);
@@ -9295,16 +9296,20 @@ function onSessionClosed(tabId) {
   }
   // The tab keeps its surface: in Files and Split the local side goes on working,
   // and a line with Reconnect takes the place of the server (sftpPaintConnection).
-  tab.lastSessionId = tab.sessionId; // its transfers can still fail (sftpTabThatHad)
+  tab.lastSessionId = tab.sessionId; // its transfers can still fail (sftpTabThatHad), or wait (closeSessionTab)
   tab.endedSeq = tab.connectSeq; // until the next attempt (sftpFocusList)
   tab.sessionId = null;
-  // Why: the user ended it (tab.leaving), or the shell did. A shell that a signal
-  // ended has no status, so it looks the same as a lost connection.
-  const exit = window.tabRecord?.(tabId)?.exitStatus;
-  tab.offReason = tab.leaving ? '' : exit != null ? `the shell ended with status ${exit}` : 'the session ended, or the connection was lost';
+  // Why: the user ended it (tab.leaving), the shell did, or the connection broke. A
+  // shell that a signal ended has no status. The backend's last line tells it from a
+  // lost connection, unless that never came.
+  const { exitStatus: exit, endedBy } = window.tabRecord?.(tabId) || {};
+  tab.dropped = !tab.leaving && endedBy === 'lost';
+  tab.offReason = tab.leaving ? '' : exit != null ? `the shell ended with status ${exit}`
+    : { lost: 'the connection was lost', closed: 'the session ended' }[endedBy] || 'the session ended, or the connection was lost';
   const why = tab.offReason && ': ' + tab.offReason;
   setTabStatus(tabId, `Disconnected${why}`);
   window.sftpLog?.(tabId, `Disconnected from ${serverInText(tab.host)}:${tab.port}${why}`, why && exit == null ? 'error' : '');
+  if (tab.dropped) window.sftpSayDropped?.(tab);
   renderTermTabs();
   updateTerminalHead();
   focusFilesIfLost();

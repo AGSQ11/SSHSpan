@@ -396,28 +396,35 @@ pub fn terminal_resize(
 ) -> CmdResult<serde_json::Value> {
     let registry = app.state::<Arc<SessionRegistry>>().inner().clone();
     ssh_client::session_resize(&registry, &session_id, cols, rows).map_err(anyhow_cmd)?;
+    // The page sends the size as soon as it has a new session, and only then. This runs on
+    // the main thread, in the order of the sizes, and a start of transfers can wait there
+    // for a save.
+    if registry.take(&session_id) {
+        tauri::async_runtime::spawn(async move { crate::sftp::queue::dispatch(&app) });
+    }
     Ok(serde_json::json!({ "ok": true }))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn terminal_disconnect(app: AppHandle, session_id: String) -> CmdResult<serde_json::Value> {
     let registry = app.state::<Arc<SessionRegistry>>().inner().clone();
     let server_name = registry
         .list()
         .into_iter()
         .find(|(id, _, _, _, _)| id == &session_id)
-        .map(|(_, name, _, _, _)| name)
-        .unwrap_or_default();
-    ssh_client::session_disconnect(&registry, &session_id);
+        .map(|(_, name, _, _, _)| name);
+    // A tab whose connection was lost comes here too when it is closed: its files do not
+    // go on by themselves any more.
+    crate::sftp::queue::session_ended(&app, &session_id, false);
     app.state::<crate::sftp::EditRegistry>()
         .stop_all_for_session(&session_id);
     app.state::<crate::sftp::KeepaliveRegistry>()
         .stop(&session_id);
     app.state::<crate::sftp::SftpRegistry>().remove(&session_id);
-    let _ = app
-        .state::<AppState>()
-        .db
-        .add_audit("connect.stop", None, &server_name);
+    if let Some(name) = server_name {
+        let db = &app.state::<AppState>().db;
+        let _ = db.add_audit("connect.stop", None, &name);
+    }
     Ok(serde_json::json!({ "ok": true }))
 }
 

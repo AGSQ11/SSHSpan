@@ -999,7 +999,7 @@ async function scenarioSpelledNames(browser, server) {
     check('the transfer queue names the servers spelled out, each in a <bdi>, the tooltips keeping each to itself', await page.evaluate(({ a, b }) => {
       const copy = sftpQueueBuildRow({ id: 'j1', kind: 'serverCopy', serverName: a, targetServerName: b, remotePath: '/srv/notes.txt', targetRemotePath: '/data/notes.txt', state: 'queued', size: 10, bytesDone: 0 });
       const download = sftpQueueBuildRow({ id: 'j2', kind: 'download', serverName: a, localPath: '/tmp/notes.txt', remotePath: '/srv/notes.txt', state: 'paused' });
-      const [resume] = sftpQueueActionButtons({ id: 'j2', kind: 'download', serverName: a, remotePath: '/srv/notes.txt', state: 'paused' }, false);
+      const [resume] = sftpQueueActionButtons({ id: 'j2', kind: 'download', serverName: a, remotePath: '/srv/notes.txt', state: 'paused' });
       const bdi = (row, sel) => row.querySelector(sel + ' > bdi').textContent;
       return {
         copy: ['.q-from .q-on', '.q-to .q-on', '.q-server'].map((s) => bdi(copy, s)), copyTitles: ['.q-from', '.q-to'].map((s) => copy.querySelector(s).title),

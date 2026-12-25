@@ -104,13 +104,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Retry all is in the tab of the failed transfers. It leaves out what you cancelled, and files whose
   server is not connected, which a message counts. A running file that was cancelled says "Stopping"
   until it has stopped.
+- **A lost connection no longer fails its transfers.** All files that ran or waited on it used to land
+  in the failed ones. Now they say "Waits for connection" in their places, and go on by themselves
+  from where they were when the server is connected again, in the same tab or in another one. You can
+  pause, cancel or remove them meanwhile, and files that you had paused stay paused. SSHSpan does not
+  reconnect by itself: a message says it when the list of transfers is not in view. A lock of the
+  vault, also the idle lock, pauses the files that wait: after the unlock, reconnect and press Resume
+  all.
 - **How much is left.** The same line says how many files run, how fast, how much is left of all of
   them and for how long, such as "4 active, 27.9 MB/s, 716.3 MB left, under 1 min".
 - **One message when all transfers are over**, such as "Transfers finished: 14 files, 2 failed.". A
   file that stays paused does not hold it back.
 - **Disconnect asks first in Files and Split**, because the shell of the tab ends too and Files does
-  not show it. In Shell it asks while transfers run or files are open for editing. It says what would
-  be cut off, and so do the questions before a tab is closed and before Restart session.
+  not show it. In Shell it asks while transfers run or files are open for editing. It says how many
+  transfers will pause and how many open files will no longer be saved, and so do the questions before
+  a tab is closed and before Restart session.
 - **F5 refreshes the file lists.** It lists the remote folder again, and the local one when its pane
   is open. It works in Files, and in Split when the focus is not in the terminal. The selection, the
   filter bar, the scroll position and the focused row stay. A link that was broken is checked again
@@ -187,6 +195,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is while files end.
 - **Thousands of transfers are saved in one step.** Each file was saved on its own, so adding,
   pausing or resuming 5,000 of them, or locking the vault meanwhile, took seconds.
+- **Disconnect and `exit` pause the transfers of the connection**, and so does closing the tab. The
+  waiting ones used to fail, and the running ones kept the connection open until they were done. A
+  file that is just being put in its place is finished first. Resume continues the others after you
+  connect again.
+- **Retry goes on from the partial file**, and so do the automatic retries. They started at zero. They
+  still do when the check with SHA-256 failed.
 - **The activity log has no "queued" lines any more.** Each file has a line when it starts. The
   message after you queue files still says how many there are.
 - **Files does less work while transfers run.** Each number that changed laid out the whole screen
@@ -276,8 +290,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **An unknown action for an existing file is refused.** The backend read it as "Overwrite".
 - **A download that goes on after a pause notices a replaced file.** If the file was replaced on the
   server meanwhile, the finished copy was the start of the old one joined to the end of the new one.
-  The last 64 KiB of the partial file are now compared with the source, as for uploads, and the
-  download starts over when they differ.
+  The last 64 KiB of the partial file are now compared with the source, and the download starts over
+  when they differ.
+- **A file that you save again while its transfer is paused or waits is sent from the start.** The
+  same mix could happen in all directions when only an earlier part of the file had changed. The
+  transfer now starts over when the size or the time of its source is another one.
+- **A transfer does not go on from the partial file of another one.** When a transfer to the same
+  name had begun while the first one was paused, the first one went on from the other's partial
+  file, and the finished copy could be the start of one file joined to the end of the other. It now
+  starts over.
 - **The transfer list shows the last state of every transfer.** Now and then, a transfer that had
   ended stayed listed as queued or active, or "Clear finished" brought back what it had cleared.
 - **A finished transfer is not listed as paused after a restart.** An older state could replace its
@@ -289,17 +310,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A paused transfer can be resumed right after a reconnect.** Its button stayed off until
   something else changed in the list, and stayed on when the connection closed.
 - **A paused "Send to" names the server that is missing.** When only the server that gets the file was
-  not connected, it told you to reconnect to the other one.
+  not connected, it told you to reconnect to the other one. When both are missing it names both.
 - **A paused transfer stays in the list when more than 100 wait.** It could fall out of the rows that
   are drawn, and then only "Resume all" started it again.
 - **A cancelled transfer says so.** It kept the note of its last retry.
 - **A cancelled transfer does not come back as paused.** It did when the app was closed before the
   transfer had stopped, or when Cancel came right after Pause.
+- **An upload on a line that went silent no longer hangs for ever**, for example after a change of the
+  Wi-Fi. It stayed active, took one of the places for running transfers and could not be paused or
+  cancelled. Pause, Cancel and Disconnect now stop a transfer at once, and a connection without a sign
+  of life counts as lost after two minutes. For an upload on Windows and macOS the system decides when.
+- **A busy shell no longer blocks the whole connection.** When it printed much while a transfer
+  started, or while a long text was pasted, everything else on the connection could stop.
+- **An upload or a "Send to" whose last answer was lost is not listed as failed.** The file was
+  complete, but the next attempt said that it already existed.
+- **An upload that the server had refused in part could end with wrong bytes** when it was paused and
+  resumed. It now goes on before the part that may be missing.
+- **A replaced file could disappear when the server was slow.** SSHSpan waited ten seconds for the
+  server to remove the old file, and then listed the transfer as failed. A retry put the new file in
+  place, and the server could still remove it after that. SSHSpan now waits until the server has
+  answered. This holds for files that you save from your editor too.
 - **No key reloads the window.** F5 and Ctrl+R, also with Shift or Ctrl, are the webview's reload
   keys, and a reload drops every open tab. They are stopped in every view. So are the webview's keys
   for find, print, downloads and caret browsing. In a focused terminal they go to the shell as
   before.
-- **A file that fails when its connection ends is in the activity log.** It was in no log.
 - **A file that is open in your editor when the connection ends is named.** What you save after that
   does not go to the server, and nothing said so. A message and the activity log say it now.
 - **The list of servers shows a session that is open** when another tab of the same server has lost
@@ -309,7 +343,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is grey for a tab without one, and for a server that you have only selected.
 - **The terminal says each time with which status the shell ended.** Many servers send the status
   after the end of the output, and the session did not wait for it. So "[process exited with status
-  0]" was often missing after `exit`.
+  0]" was often missing after `exit`. Others send the status first, and then the end of a long output
+  was missing.
+- **Reconnect and Restart keep the last lines of the terminal.** The new session was written over the
+  top of the screen, also over the line that says why the last one had ended.
 - **Text in the activity log can be selected while files run.** Each new line took the selection away
   and scrolled to the end.
 - **A folder that cannot be opened is named.** The message gave only the reason. It now names the

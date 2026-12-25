@@ -43,6 +43,11 @@ pub struct SessionHandle {
     pub sftp_tx: tokio::sync::mpsc::UnboundedSender<
         tokio::sync::oneshot::Sender<anyhow::Result<russh_sftp::client::SftpSession>>,
     >,
+    /// Whether the connection is gone. The session's task sees that too, and takes
+    /// the session out of the registry a moment later.
+    pub is_lost: Box<dyn Fn() -> bool + Send + Sync>,
+    /// Whether the page has the session (see [`SessionRegistry::take`]).
+    pub taken: bool,
 }
 
 /// Registry of all live SSH sessions (Tauri-managed state).
@@ -112,13 +117,32 @@ impl SessionRegistry {
             .map(|s| s.server_id.clone())
     }
 
-    /// `(session_id, server_id, started_at_ms)` of every live session - what
-    /// the SFTP transfer queue matches paused jobs against after a reconnect.
+    /// Whether the connection of a session broke; `None` when the session is not
+    /// here. One that was ended from this side is taken out first, so it never
+    /// looks broken.
+    pub fn is_lost(&self, id: &str) -> Option<bool> {
+        self.sessions.lock().unwrap().get(id).map(|s| (s.is_lost)())
+    }
+
+    /// The page has taken a new session. Only then transfers go on over it: a connect
+    /// that the user cancelled can still end in a session, which the page then ends.
+    /// True the first time.
+    pub fn take(&self, id: &str) -> bool {
+        let mut sessions = self.sessions.lock().unwrap();
+        sessions
+            .get_mut(id)
+            .is_some_and(|s| !std::mem::replace(&mut s.taken, true))
+    }
+
+    /// `(session_id, server_id, started_at_ms)` of every live session that the page
+    /// has - what the SFTP transfer queue matches paused jobs against after a
+    /// reconnect.
     pub fn live_server_sessions(&self) -> Vec<(String, String, i64)> {
         self.sessions
             .lock()
             .unwrap()
             .values()
+            .filter(|s| s.taken)
             .map(|s| (s.session_id.clone(), s.server_id.clone(), s.started_at_ms))
             .collect()
     }
@@ -463,10 +487,52 @@ pub struct TerminalHandler {
     /// PMXSpan's proposals and the rotation question.
     policy: HostKeyPolicy,
     watch: Arc<HandshakeWatch>,
+    /// A second handle of the socket, to drop what is left in it at the end.
+    socket: Option<std::net::TcpStream>,
+}
+
+/// How long the server has to take the last bytes of a connection that ended.
+const LAST_BYTES: Duration = Duration::from_secs(5);
+
+/// Close a socket and drop what it still has to send. The system would try to send it for
+/// minutes, long after the connection has ended for this app. When the network is back,
+/// an old REMOVE could then reach the server after the next connection has put the new file
+/// in its place.
+fn drop_unsent(socket: std::net::TcpStream) {
+    let closed = tokio::net::TcpStream::from_std(socket).and_then(|s| s.set_zero_linger());
+    if let Err(e) = closed {
+        log::warn!("[sshspan-terminal] a socket could not be reset: {e}");
+    }
 }
 
 impl client::Handler for TerminalHandler {
     type Error = russh::Error;
+
+    /// russh has ended and closes its handle of the socket after this. Channels hear of
+    /// the end only then, so no transfer goes on elsewhere before a dead line is closed.
+    async fn disconnected(
+        &mut self,
+        reason: client::DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        use client::DisconnectReason::{Error, ReceivedDisconnect};
+        // One of the two sides has ended the connection.
+        let ended = matches!(
+            reason,
+            ReceivedDisconnect(_) | Error(russh::Error::Disconnect)
+        );
+        match self.socket.take() {
+            Some(socket) if ended => drop(tokio::spawn(async move {
+                tokio::time::sleep(LAST_BYTES).await;
+                drop_unsent(socket);
+            })),
+            Some(socket) => drop_unsent(socket),
+            None => {}
+        }
+        match reason {
+            ReceivedDisconnect(_) => Ok(()),
+            Error(e) => Err(e),
+        }
+    }
 
     async fn check_server_key(
         &mut self,
@@ -1560,6 +1626,43 @@ pub struct ConnectParams {
 /// Streamed (interactive) session error sentinel types used across IPC.
 pub type SessionId = String;
 
+/// How long a connection may stay without a sign of life. russh asks for one every 30
+/// seconds and gives up at the fourth silence.
+const DEAD_LINE: Duration = Duration::from_secs(120);
+
+/// The same once this side has ended the session. Only a file in its last step, or one
+/// that is saved from an editor, still uses the connection then. While it is silent, what
+/// was sent before the end can reach the server late, after the next connection has sent
+/// the file again. It is longer than the ten seconds that one SFTP request may take.
+const SILENT_END: Duration = Duration::from_secs(15);
+
+/// Let the system end a connection whose data is not taken for `limit`. russh does not
+/// look for a dead line while it waits to write, which is where an upload is when the
+/// network is cut, and Linux alone tries for 15 minutes.
+#[cfg(target_os = "linux")]
+fn give_up_after(tcp: &impl std::os::fd::AsRawFd, limit: Duration) {
+    let limit = limit.as_millis() as libc::c_uint;
+    // SAFETY: the socket is open, and the option reads one unsigned int.
+    let refused = unsafe {
+        libc::setsockopt(
+            tcp.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_USER_TIMEOUT,
+            (&raw const limit).cast(),
+            std::mem::size_of_val(&limit) as libc::socklen_t,
+        )
+    } != 0;
+    if refused {
+        log::warn!(
+            "[sshspan-terminal] TCP_USER_TIMEOUT: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn give_up_after<S>(_: &S, _: Duration) {}
+
 fn base_client_config() -> client::Config {
     client::Config {
         // None disables the inactivity timer so an interactive shell can sit
@@ -1635,6 +1738,17 @@ pub async fn open_authenticated(
     prompt: HostTrustPrompt,
     deadlines: Deadlines,
 ) -> Result<Handle<TerminalHandler>, String> {
+    let opened = open_with_socket(params, db, prompt, deadlines).await;
+    opened.map(|(session, _)| session)
+}
+
+/// [`open_authenticated`], with a second handle of the socket.
+async fn open_with_socket(
+    params: &ConnectParams,
+    db: &Database,
+    prompt: HostTrustPrompt,
+    deadlines: Deadlines,
+) -> Result<(Handle<TerminalHandler>, Option<std::net::TcpStream>), String> {
     let (host, port) = (params.server.host.as_str(), params.server.port);
     let watch = Arc::new(HandshakeWatch::default());
     let handler = TerminalHandler {
@@ -1644,6 +1758,7 @@ pub async fn open_authenticated(
         prompt,
         policy: params.host_keys.clone(),
         watch: watch.clone(),
+        socket: None,
     };
     let config = Arc::new(base_client_config());
     // russh runs the handshake in a task of its own that owns the socket; a
@@ -1657,8 +1772,14 @@ pub async fn open_authenticated(
         if config.nodelay {
             let _ = tcp.set_nodelay(true);
         }
+        give_up_after(&tcp, DEAD_LINE);
         let tcp = keep_socket_handle(tcp, &socket_handle)
             .map_err(|e| format!("Connection failed: {e}"))?;
+        let socket = lock(&socket_handle).as_ref().map(|s| s.try_clone());
+        let handler = TerminalHandler {
+            socket: socket.and_then(Result::ok),
+            ..handler
+        };
         client::connect_stream(config, tcp, handler)
             .await
             .map_err(|e| match watch.refusal_message(host, port) {
@@ -1680,9 +1801,8 @@ pub async fn open_authenticated(
             ));
         }
     };
-    drop(socket);
     match tokio::time::timeout(deadlines.auth, authenticate(&mut session, params)).await {
-        Ok(Ok(())) => Ok(session),
+        Ok(Ok(())) => Ok((session, socket)),
         Ok(Err(e)) => Err(e.to_string()),
         // Dropping the handle ends russh's session task and its socket.
         Err(_) => Err(format!(
@@ -1923,21 +2043,27 @@ pub struct ResolvedConnection {
 const AFTER_OUTPUT: Duration = Duration::from_secs(2);
 
 /// The next message of a shell, or None when its session is over. Many servers send
-/// the exit status after the end of the output, so that does not end the session at
-/// once. But a program can close its output and run on, and then nothing follows:
-/// `status_by` keeps from one call to the next until when to wait.
+/// the exit status after the end of the output, and others send output after the status, so
+/// neither ends the session at once. But a program can close its output and run on, and
+/// then nothing follows. `ended` keeps from one call to the next when the server ended the
+/// output, sent the status or closed the channel. A session that is over without that has
+/// lost its connection.
 async fn next_message(
-    channel: &mut russh::Channel<client::Msg>,
-    status_by: &mut Option<tokio::time::Instant>,
+    output: &mut russh::ChannelReadHalf,
+    ended: &mut Option<tokio::time::Instant>,
 ) -> Option<ChannelMsg> {
+    use tokio::time::{timeout_at, Instant};
     loop {
-        let msg = match *status_by {
-            Some(by) => tokio::time::timeout_at(by, channel.wait()).await.ok()?,
-            None => channel.wait().await,
+        let msg = match *ended {
+            Some(at) => timeout_at(at + AFTER_OUTPUT, output.wait()).await.ok()?,
+            None => output.wait().await,
         };
         match msg? {
-            ChannelMsg::Eof => *status_by = Some(tokio::time::Instant::now() + AFTER_OUTPUT),
-            ChannelMsg::Close => return None,
+            ChannelMsg::Eof => *ended = Some(Instant::now()),
+            ChannelMsg::Close => {
+                ended.get_or_insert_with(Instant::now);
+                return None;
+            }
             other => return Some(other),
         }
     }
@@ -1967,7 +2093,7 @@ pub async fn start_interactive(
     let pre_connect_known_host = db.get_known_host(&known_host_lookup).ok().flatten();
 
     let t0 = std::time::Instant::now();
-    let session = open_authenticated(
+    let (session, socket) = open_with_socket(
         &ConnectParams {
             server: params.server.clone(),
             username: params.username.clone(),
@@ -1991,7 +2117,7 @@ pub async fn start_interactive(
     // after it learns the session id. The terminal_modes list must include
     // at least Pty::ECHO - many sshd implementations REJECT a PTY request with
     // no modes at all (silent PTY rejection = no input echo, no prompt).
-    let mut channel = session.channel_open_session().await?;
+    let channel = session.channel_open_session().await?;
     channel
         .request_pty(
             false,
@@ -2040,11 +2166,13 @@ pub async fn start_interactive(
     }
 
     let session_id = uuid::Uuid::new_v4().to_string();
-    let (input_tx, mut input_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-    let (resize_tx, mut resize_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, u32)>();
-    let (sftp_tx, mut sftp_rx) = tokio::sync::mpsc::unbounded_channel::<
+    let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (resize_tx, resize_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, u32)>();
+    let (sftp_tx, sftp_rx) = tokio::sync::mpsc::unbounded_channel::<
         tokio::sync::oneshot::Sender<anyhow::Result<russh_sftp::client::SftpSession>>,
     >();
+    let session = Arc::new(session);
+    let connection = Arc::downgrade(&session);
 
     registry.insert(SessionHandle {
         session_id: session_id.clone(),
@@ -2056,6 +2184,8 @@ pub async fn start_interactive(
         input_tx,
         resize_tx,
         sftp_tx,
+        is_lost: Box::new(move || connection.upgrade().is_none_or(|c| c.is_closed())),
+        taken: false,
     });
 
     let server_name = params.server.name.clone();
@@ -2092,99 +2222,29 @@ pub async fn start_interactive(
         }
     }
 
-    // The spawned task owns the russh session handle (it is not Clone), so
-    // SFTP channel opens are requested from the registry via sftp_tx and
-    // serviced here alongside shell I/O.
+    let task_app = app.clone();
     tauri::async_runtime::spawn(async move {
-        // stdout and stderr are separate byte streams: each keeps its own
-        // unfinished character (A7-08).
-        let mut stdout_text = Utf8Stream::default();
-        let mut stderr_text = Utf8Stream::default();
-        let mut status_by = None;
-        loop {
-            tokio::select! {
-                msg = next_message(&mut channel, &mut status_by) => {
-                    match msg {
-                        Some(ChannelMsg::Data { data }) => {
-                            let text = stdout_text.push(&data);
-                            if text.is_empty() {
-                                continue;
-                            }
-                            if let Err(e) = on_data.send(text) {
-                                // Renderer channel died - tear the session down,
-                                // but leave a stderr trail so it is diagnosable.
-                                eprintln!("[sshspan-terminal] data send failed, closing session {reg_session_id}: {e}");
-                                break;
-                            }
-                        }
-                        Some(ChannelMsg::ExtendedData { data, .. }) => {
-                            let text = stderr_text.push(&data);
-                            if text.is_empty() {
-                                continue;
-                            }
-                            if let Err(e) = on_data.send(text) {
-                                eprintln!("[sshspan-terminal] stderr-send failed, closing session {reg_session_id}: {e}");
-                                break;
-                            }
-                        }
-                        Some(ChannelMsg::ExitStatus { exit_status }) => {
-                            for text in [stdout_text.finish(), stderr_text.finish()] {
-                                if !text.is_empty() {
-                                    let _ = on_data.send(text);
-                                }
-                            }
-                            let _ = on_data.send(format!(
-                                "\r\n\x1b[1;31m[process exited with status {exit_status}]\x1b[0m\r\n"
-                            ));
-                            break;
-                        }
-                        None => break,
-                        _ => {}
-                    }
-                }
-                input = input_rx.recv() => {
-                    match input {
-                        Some(bytes) => {
-                            if channel.data(&bytes[..]).await.is_err() { break; }
-                        }
-                        None => break, // sender dropped => disconnect requested
-                    }
-                }
-                resize = resize_rx.recv() => {
-                    match resize {
-                        Some((cols, rows)) => {
-                            if channel.window_change(cols, rows, 0, 0).await.is_err() { break; }
-                        }
-                        None => break,
-                    }
-                }
-                req = sftp_rx.recv() => {
-                    match req {
-                        Some(reply) => {
-                            // Open a fresh session channel on the authenticated
-                            // connection and run the SFTP subsystem over it.
-                            let result = (|| async {
-                                let ch = session.channel_open_session().await
-                                    .map_err(|e| anyhow::anyhow!("channel open failed: {e}"))?;
-                                ch.request_subsystem(true, "sftp").await
-                                    .map_err(|e| anyhow::anyhow!("sftp subsystem failed: {e}"))?;
-                                russh_sftp::client::SftpSession::new(ch.into_stream()).await
-                                    .map_err(|e| anyhow::anyhow!("sftp init failed: {e}"))
-                            })().await;
-                            let _ = reply.send(result);
-                        }
-                        None => {} // registry gone; keep the shell alive
-                    }
-                }
-            }
+        let requests = SessionRequests {
+            input_rx,
+            resize_rx,
+            sftp_rx,
+        };
+        let lost = run_session(&reg_session_id, channel, &session, &on_data, requests).await;
+        // The page tells the two apart (terminal.js).
+        let last = if lost {
+            "\r\n\x1b[1;33m[connection lost]\x1b[0m\r\n"
+        } else {
+            "\r\n\x1b[1;33m[connection closed]\x1b[0m\r\n"
+        };
+        let _ = on_data.send(last.to_string());
+        if let Some(socket) = socket.filter(|_| !lost) {
+            give_up_after(&socket, SILENT_END);
         }
-        for text in [stdout_text.finish(), stderr_text.finish()] {
-            if !text.is_empty() {
-                let _ = on_data.send(text);
-            }
+        // Whoever ends a session from this side takes it out of the registry, and has said
+        // what becomes of its transfers.
+        if registry2.is_lost(&reg_session_id).is_some() {
+            crate::sftp::queue::session_ended(&task_app, &reg_session_id, lost);
         }
-        let _ = on_data.send("\r\n\x1b[1;33m[connection closed]\x1b[0m\r\n".to_string());
-        registry2.remove(&reg_session_id);
     });
 
     // Mark the server as last-connected - that column only. Writing back the
@@ -2194,6 +2254,133 @@ pub async fn start_interactive(
     let _ = db.touch_server_last_connected(&params.server.id, chrono::Utc::now());
 
     Ok(session_id)
+}
+
+/// What the registry's senders ([`SessionHandle`]) ask of a session.
+struct SessionRequests {
+    input_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    resize_rx: tokio::sync::mpsc::UnboundedReceiver<(u32, u32)>,
+    sftp_rx: tokio::sync::mpsc::UnboundedReceiver<
+        tokio::sync::oneshot::Sender<anyhow::Result<russh_sftp::client::SftpSession>>,
+    >,
+}
+
+/// Carry the bytes of a shell session until it ends. True when the connection broke:
+/// neither the shell nor this side ended the session.
+async fn run_session(
+    session_id: &str,
+    channel: russh::Channel<client::Msg>,
+    session: &Handle<TerminalHandler>,
+    on_data: &Channel<String>,
+    requests: SessionRequests,
+) -> bool {
+    let SessionRequests {
+        mut input_rx,
+        mut resize_rx,
+        mut sftp_rx,
+    } = requests;
+    // What waits for the server runs beside the reading of the output: the typing, while a
+    // program does not read, the window's size, and a new file channel. If nobody took the
+    // output meanwhile, russh would soon wait for that, and nothing else of the connection
+    // would get through, not even its end.
+    let (mut output, shell) = channel.split();
+    let typing = async {
+        while let Some(bytes) = input_rx.recv().await {
+            // An error means that russh has ended. The output says how, when all that is
+            // left of it has been read.
+            if shell.data(&bytes[..]).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        } // sender dropped => disconnect requested
+    };
+    let resizing = async {
+        while let Some((cols, rows)) = resize_rx.recv().await {
+            if shell.window_change(cols, rows, 0, 0).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    // SFTP channels run over the authenticated connection of the shell.
+    let opening = async {
+        while let Some(reply) = sftp_rx.recv().await {
+            let result = (|| async {
+                let ch = session
+                    .channel_open_session()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("channel open failed: {e}"))?;
+                ch.request_subsystem(true, "sftp")
+                    .await
+                    .map_err(|e| anyhow::anyhow!("sftp subsystem failed: {e}"))?;
+                russh_sftp::client::SftpSession::new(ch.into_stream())
+                    .await
+                    .map_err(|e| anyhow::anyhow!("sftp init failed: {e}"))
+            })()
+            .await;
+            let _ = reply.send(result);
+        }
+        std::future::pending::<()>().await // the typing ends the session
+    };
+    tokio::pin!(typing, resizing, opening);
+    // stdout and stderr are separate byte streams: each keeps its own
+    // unfinished character (A7-08).
+    let mut stdout_text = Utf8Stream::default();
+    let mut stderr_text = Utf8Stream::default();
+    let mut ended = None;
+    let mut status = None;
+    let lost = loop {
+        tokio::select! {
+            msg = next_message(&mut output, &mut ended) => {
+                match msg {
+                    Some(ChannelMsg::Data { data }) => {
+                        let text = stdout_text.push(&data);
+                        if text.is_empty() {
+                            continue;
+                        }
+                        if let Err(e) = on_data.send(text) {
+                            // Renderer channel died - tear the session down,
+                            // but leave a stderr trail so it is diagnosable.
+                            eprintln!("[sshspan-terminal] data send failed, closing session {session_id}: {e}");
+                            break false;
+                        }
+                    }
+                    Some(ChannelMsg::ExtendedData { data, .. }) => {
+                        let text = stderr_text.push(&data);
+                        if text.is_empty() {
+                            continue;
+                        }
+                        if let Err(e) = on_data.send(text) {
+                            eprintln!("[sshspan-terminal] stderr-send failed, closing session {session_id}: {e}");
+                            break false;
+                        }
+                    }
+                    Some(ChannelMsg::ExitStatus { exit_status }) => {
+                        status = Some(exit_status);
+                        // The rest of the output can come after it, and then its end.
+                        if ended.replace(tokio::time::Instant::now()).is_some() {
+                            break false;
+                        }
+                    }
+                    // A shell that had ended lost nothing.
+                    None => break ended.is_none(),
+                    _ => {}
+                }
+            }
+            () = &mut typing => break false,
+            () = &mut resizing => break false,
+            () = &mut opening => {}
+        }
+    };
+    for text in [stdout_text.finish(), stderr_text.finish()] {
+        if !text.is_empty() {
+            let _ = on_data.send(text);
+        }
+    }
+    if let Some(exit_status) = status {
+        let _ = on_data.send(format!(
+            "\r\n\x1b[1;31m[process exited with status {exit_status}]\x1b[0m\r\n"
+        ));
+    }
+    lost
 }
 
 /// Send raw bytes (keystrokes) to a live session's stdin.
@@ -2820,6 +3007,8 @@ mod tests {
             input_tx,
             resize_tx,
             sftp_tx,
+            is_lost: Box::new(|| false),
+            taken: true,
         }
     }
 
@@ -3156,6 +3345,8 @@ mod ru4_tests {
         /// When set, the server tries each kind of channel right after
         /// authentication and records the outcome.
         opens: Option<ServerOpens>,
+        /// The channels in which nothing runs yet.
+        channels: std::collections::HashMap<ChannelId, russh::Channel<russh::server::Msg>>,
     }
 
     fn password_prompt() -> Auth {
@@ -3221,11 +3412,80 @@ mod ru4_tests {
         /// it): a test can show that a connection still carries traffic.
         async fn channel_open_session(
             &mut self,
-            _channel: russh::Channel<russh::server::Msg>,
+            channel: russh::Channel<russh::server::Msg>,
             reply: russh::server::ChannelOpenHandle,
             _session: &mut russh::server::Session,
         ) -> Result<(), Self::Error> {
+            self.channels.insert(channel.id(), channel);
             reply.accept().await;
+            Ok(())
+        }
+
+        /// An SFTP server without files.
+        #[cfg(unix)]
+        async fn subsystem_request(
+            &mut self,
+            channel: ChannelId,
+            _name: &str,
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            session.channel_success(channel)?;
+            let stream = self.channels.remove(&channel).unwrap().into_stream();
+            let (_, files) = crate::sftp::testkit::serve().await;
+            crate::sftp::testkit::answer(&files, stream).await;
+            tokio::spawn(async move {
+                let _files = files; // until the runtime of the test ends
+                std::future::pending::<()>().await
+            });
+            Ok(())
+        }
+
+        /// What the client types ends the shell or the connection in one of the ways a
+        /// server does it.
+        async fn data(
+            &mut self,
+            channel: ChannelId,
+            data: &[u8],
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            match data {
+                b"exit" => {
+                    session.exit_status_request(channel, 0)?;
+                    session.close(channel)?;
+                }
+                // The last words come after the status, or the connection ends with them.
+                b"status first" | b"logout" => {
+                    let last = data == b"logout";
+                    if last {
+                        session.data(channel, "goodbye")?;
+                    }
+                    session.exit_status_request(channel, 7)?;
+                    if !last {
+                        session.data(channel, "goodbye")?;
+                    }
+                    session.eof(channel)?;
+                    session.close(channel)?;
+                    if last {
+                        session.disconnect(Disconnect::ByApplication, "", "en")?;
+                    }
+                }
+                b"close" => session.close(channel)?,
+                b"end" => session.eof(channel)?,
+                b"goodbye" => session.disconnect(Disconnect::ByApplication, "goodbye", "en")?,
+                b"cut" => return Err(russh::Error::Disconnect),
+                // A long paste. Its echo is more than the client's buffer holds, and no
+                // room is made for more of the paste before the cut.
+                paste if paste.starts_with(b"paste") => {
+                    for _ in 0..300 {
+                        session.data(channel, "echo")?;
+                    }
+                }
+                paste if paste.starts_with(b"x") => {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    return Err(russh::Error::Disconnect);
+                }
+                _ => {}
+            }
             Ok(())
         }
 
@@ -3339,6 +3599,7 @@ mod ru4_tests {
                     behaviour,
                     kbd_rounds: 0,
                     opens: opens.clone(),
+                    channels: Default::default(),
                 };
                 tokio::spawn(async move {
                     if let Ok(running) = russh::server::run_stream(config, socket, handler).await {
@@ -3489,12 +3750,13 @@ mod ru4_tests {
         let session = open(&t.db, params(server.port, "password"), prompt)
             .await
             .unwrap();
-        let mut channel = session.channel_open_session().await.unwrap();
+        let channel = session.channel_open_session().await.unwrap();
         channel.exec(false, says).await.unwrap();
+        let (mut output, _shell) = channel.split();
         let started = Instant::now();
-        let mut status_by = None;
+        let mut ended = None;
         let status = loop {
-            let next = next_message(&mut channel, &mut status_by);
+            let next = next_message(&mut output, &mut ended);
             match tokio::time::timeout(GUARD, next).await.unwrap() {
                 Some(ChannelMsg::ExitStatus { exit_status }) => break Some(exit_status),
                 Some(_) => {}
@@ -3521,6 +3783,294 @@ mod ru4_tests {
         let (status, took) = exit_status_of("eof").await;
         assert_eq!(status, None);
         assert!(took >= AFTER_OUTPUT, "{took:?}");
+    }
+
+    /// The senders of a session whose loop runs against the server in the test, as the
+    /// registry has them.
+    struct Running {
+        input_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
+        _resize_tx: tokio::sync::mpsc::UnboundedSender<(u32, u32)>,
+        _sftp_tx: tokio::sync::mpsc::UnboundedSender<
+            tokio::sync::oneshot::Sender<anyhow::Result<russh_sftp::client::SftpSession>>,
+        >,
+        /// Whether its connection was lost, and whether it is closed now.
+        end: tokio::task::JoinHandle<(bool, bool)>,
+        /// What the terminal shows.
+        shown: Arc<Mutex<String>>,
+        _db: TestDb,
+    }
+
+    impl Running {
+        async fn new() -> Self {
+            Self::with(|_| ()).await
+        }
+
+        /// `on_text` runs before the terminal takes a text.
+        async fn with(on_text: impl Fn(&str) + Send + Sync + 'static) -> Self {
+            let server = start_server(Behaviour::default()).await;
+            let t = test_db();
+            pin(&t.db, server.port, &server.blob_b64);
+            let (ok_prompt, _) = prompt(true, Duration::ZERO);
+            let session = open(&t.db, params(server.port, "password"), ok_prompt)
+                .await
+                .unwrap();
+            let channel = session.channel_open_session().await.unwrap();
+            let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (resize_tx, resize_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (sftp_tx, sftp_rx) = tokio::sync::mpsc::unbounded_channel();
+            let requests = SessionRequests {
+                input_rx,
+                resize_rx,
+                sftp_rx,
+            };
+            let shown = Arc::<Mutex<String>>::default();
+            let screen = shown.clone();
+            let end = tokio::spawn(async move {
+                let on_data = Channel::new(move |body| {
+                    let tauri::ipc::InvokeResponseBody::Json(text) = body else {
+                        unreachable!()
+                    };
+                    let text: String = serde_json::from_str(&text).unwrap();
+                    on_text(&text);
+                    screen.lock().unwrap().push_str(&text);
+                    Ok(())
+                });
+                let lost = run_session("s1", channel, &session, &on_data, requests).await;
+                (lost, session.is_closed())
+            });
+            Running {
+                input_tx: Some(input_tx),
+                _resize_tx: resize_tx,
+                _sftp_tx: sftp_tx,
+                end,
+                shown,
+                _db: t,
+            }
+        }
+
+        fn types(&self, text: &str) {
+            let tx = self.input_tx.as_ref().unwrap();
+            tx.send(text.as_bytes().to_vec()).unwrap();
+        }
+
+        async fn end(self) -> (bool, bool) {
+            tokio::time::timeout(GUARD, self.end)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    }
+
+    /// Only a connection that broke lets its transfers go on by themselves later. A
+    /// shell that ended does not, nor does a session that this side ended: a lock, a
+    /// Disconnect and a closed tab all drop the registry's senders.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn only_a_broken_connection_counts_as_lost() {
+        let long_paste = format!("paste{}", "x".repeat(8 << 20));
+        for (typed, lost) in [
+            (&["exit"] as &[&str], false),
+            (&["close"], false),
+            (&["end"], false),
+            (&[], false),
+            (&["cut"], true),
+            (&[&long_paste], true),
+            (&["goodbye"], true),
+        ] {
+            let mut session = Running::new().await;
+            for text in typed {
+                session.types(text);
+            }
+            if typed.is_empty() {
+                session.input_tx = None;
+            }
+            let shown = typed.first().map(|text| text.split('x').next());
+            assert_eq!(session.end().await, (lost, lost), "{shown:?}");
+        }
+    }
+
+    /// The shell has ended its output, and its session waits for the exit status. Until
+    /// that is over the files of the connection go on, and new ones begin. When the
+    /// connection breaks meanwhile, the user has ended the shell all the same.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn files_go_on_while_a_session_waits_for_the_exit_status() {
+        for then_cut in [false, true] {
+            let session = Running::new().await;
+            let files = || async {
+                let (reply, answer) = tokio::sync::oneshot::channel();
+                session._sftp_tx.send(reply).ok().unwrap();
+                tokio::time::timeout(GUARD, answer)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap()
+            };
+            let first = files().await;
+            let started = Instant::now();
+            session.types("end");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            first.canonicalize("/").await.unwrap();
+            files().await.canonicalize("/").await.unwrap();
+            assert!(!session.end.is_finished());
+            if then_cut {
+                session.types("cut");
+            }
+            assert_eq!(session.end().await, (false, then_cut));
+            assert_eq!(started.elapsed() < AFTER_OUTPUT, then_cut);
+        }
+    }
+
+    /// Output that the server sends after the exit status is shown before it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_last_output_is_shown_before_the_exit_status() {
+        let session = Running::new().await;
+        session.types("status first");
+        let shown = session.shown.clone();
+        assert_eq!(session.end().await, (false, false));
+        let last = "goodbye\r\n\x1b[1;31m[process exited with status 7]\x1b[0m\r\n";
+        assert_eq!(*shown.lock().unwrap(), last);
+    }
+
+    /// A server can close the connection together with the shell. Whatever is typed in
+    /// that moment, or the new size of the window, cannot be sent any more. The shell has
+    /// ended all the same, and all that it said is shown.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_shell_that_ended_is_not_a_lost_connection() {
+        for typed in [true, false] {
+            for _ in 0..10 {
+                // The terminal takes the last words only when the connection is closed.
+                let slow = |_: &str| std::thread::sleep(Duration::from_millis(100));
+                let session = Running::with(slow).await;
+                session.types("logout");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if typed {
+                    session.types("ls");
+                } else {
+                    session._resize_tx.send((100, 30)).unwrap();
+                }
+                let shown = session.shown.clone();
+                assert!(!session.end().await.0, "typed: {typed}");
+                assert!(shown.lock().unwrap().contains("exited with status 7"));
+            }
+        }
+    }
+
+    /// What was to be sent when a connection ended does not reach the server later. Here
+    /// the server reads nothing until then. When it gives no sign of life either, that is
+    /// so at once, otherwise it has a moment to take the last bytes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_connection_that_ended_sends_nothing_more() {
+        use client::Handler as _;
+        use std::io::{Read, Write};
+        let t = test_db();
+        for (reason, at_once) in [
+            (russh::Error::KeepaliveTimeout, true),
+            (russh::Error::Disconnect, false),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut near = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut far, _) = listener.accept().unwrap();
+            near.set_nonblocking(true).unwrap();
+            let mut sent = 0;
+            while let Ok(n) = near.write(&[7; 65536]) {
+                sent += n;
+            }
+            let mut handler = TerminalHandler {
+                host: String::new(),
+                port: 22,
+                db: t.db.clone(),
+                prompt: prompt(true, Duration::ZERO).0,
+                policy: HostKeyPolicy::default(),
+                watch: Arc::default(),
+                socket: Some(near.try_clone().unwrap()),
+            };
+            let end = client::DisconnectReason::Error(reason);
+            assert!(
+                handler.disconnected(end).await.is_err(),
+                "russh wants it back"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            // As russh does it.
+            let _ = near.shutdown(std::net::Shutdown::Write);
+            drop((near, handler));
+            far.set_read_timeout(Some(GUARD)).unwrap();
+            let mut buf = vec![0; 65536];
+            let mut arrived = 0;
+            let end = loop {
+                match far.read(&mut buf) {
+                    Ok(0) => break Ok(()),
+                    Ok(n) => arrived += n,
+                    Err(e) => break Err(e.kind()),
+                }
+            };
+            if at_once {
+                assert_eq!(end, Err(std::io::ErrorKind::ConnectionReset));
+                assert!(arrived < sent, "{arrived} of {sent}");
+            } else {
+                assert_eq!((end, arrived), (Ok(()), sent));
+            }
+        }
+    }
+
+    /// The transfer queue hears of every end, and of a new session only when the page has
+    /// it. The functions need the app and its window, so this looks at their text.
+    #[test]
+    fn the_transfer_queue_hears_how_a_session_ends() {
+        let body = |source: &'static str, name: &str| {
+            let rest = source.split(name).nth(1).unwrap();
+            rest.split("\n}\n").next().unwrap()
+        };
+        let here = include_str!("mod.rs");
+        let commands = include_str!("../commands/terminal.rs");
+        let start = body(here, "pub async fn start_interactive(");
+        assert!(start.contains("queue::session_ended(&task_app, &reg_session_id, lost);"));
+        assert!(start.contains("taken: false,"));
+        let end = "socket.filter(|_| !lost) {\n            give_up_after(&socket, SILENT_END);";
+        assert!(start.contains(end));
+        let connect = body(here, "async fn open_with_socket(");
+        assert!(connect.contains("give_up_after(&tcp, DEAD_LINE);"));
+        assert!(connect.contains("socket: socket.and_then(Result::ok),"));
+        // Both can wait for a save of thousands of transfers, and the window must not.
+        assert!(commands.contains("command(async)]\npub fn terminal_disconnect("));
+        let disconnect = body(commands, "pub fn terminal_disconnect(");
+        assert!(disconnect.contains("queue::session_ended(&app, &session_id, false);"));
+        let resize = body(commands, "pub fn terminal_resize(");
+        let taken = resize.split("registry.take(&session_id)").nth(1).unwrap();
+        assert!(taken.contains("spawn(async move { crate::sftp::queue::dispatch(&app) });"));
+        // The other way round a worker can miss its session before its job is told.
+        let ended = body(include_str!("../sftp/queue.rs"), "pub fn session_ended<");
+        let (told, gone) = ended.split_once("session_disconnect(").unwrap();
+        assert!(told.contains("stop_jobs(") && !gone.contains("stop_jobs("));
+    }
+
+    /// A dead line is given up after the same time whether russh waits to read or the
+    /// system waits to write.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_silent_line_is_given_up_after_two_minutes() {
+        use std::os::fd::AsRawFd as _;
+        let config = base_client_config();
+        let silences = config.keepalive_max as u32 + 1;
+        assert_eq!(config.keepalive_interval.unwrap() * silences, DEAD_LINE);
+
+        let server = start_server(Behaviour::default()).await;
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", server.port))
+            .await
+            .unwrap();
+        give_up_after(&tcp, DEAD_LINE);
+        let mut limit: libc::c_uint = 0;
+        let mut size = std::mem::size_of_val(&limit) as libc::socklen_t;
+        // SAFETY: the socket is open, and the option writes one unsigned int.
+        let read = unsafe {
+            libc::getsockopt(
+                tcp.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_USER_TIMEOUT,
+                (&raw mut limit).cast(),
+                &mut size,
+            )
+        };
+        assert_eq!((read, limit), (0, 120_000));
     }
 
     // ── A7-15: deadlines ─────────────────────────────────────────────────────
@@ -3997,6 +4547,8 @@ mod ru4_tests {
             input_tx,
             resize_tx,
             sftp_tx,
+            is_lost: Box::new(|| false),
+            taken: true,
         });
         // The session task as `start_interactive` spawns it: it ends when the
         // input sender is dropped and then deregisters itself.

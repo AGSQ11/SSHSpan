@@ -48,8 +48,25 @@ pub struct Knobs {
     pub read_delay: Option<std::time::Duration>,
     /// Fail a WRITE at or past this offset.
     pub write_fail_at: Option<u64>,
+    /// Once: fail the next WRITE at or past this offset, and take those after it (a
+    /// disk that was full for a moment).
+    pub write_refused_once_at: Option<u64>,
     /// Answer no WRITE while this is set (a line that went silent).
     pub writes_stall: bool,
+    /// Nothing of the server reaches its clients while this is set.
+    pub silent: bool,
+    /// Once: set `silent` when a request of this name comes, at or past this offset ("read"
+    /// or "write"), or when it was carried out ("rename").
+    pub silent_from: Option<(&'static str, u64)>,
+    /// Once for each: carry out the next request of this name ("lstat", "remove" or
+    /// "rename") only after this time.
+    pub late: Vec<(&'static str, std::time::Duration)>,
+    /// How long the next clients wait for an answer, in seconds.
+    pub patience: Option<u64>,
+    /// Answer every REMOVE only after this time.
+    pub remove_delay: Option<std::time::Duration>,
+    /// Once: refuse to OPEN this server path ("permission denied").
+    pub open_refused_once: Option<String>,
     /// Answer only so many more OPENDIRs, until this is set to another number.
     pub listings_left: Option<usize>,
     /// Server paths (spelled as the client sends them) whose OPENDIR is refused
@@ -118,9 +135,16 @@ pub struct Fixture {
     /// The directory the server treats as `/`.
     pub root: PathBuf,
     pub knobs: Arc<Mutex<Knobs>>,
+    line: Arc<tokio::sync::Notify>,
 }
 
 impl Fixture {
+    /// Cut the lines of all clients, as a relay between them and the server does it.
+    /// Later ones get through.
+    pub fn cut(&self) {
+        self.line.notify_waiters();
+    }
+
     /// The real path behind a server path such as `/a/b.txt`.
     pub fn path(&self, virt: &str) -> PathBuf {
         self.root.join(virt.trim_start_matches('/'))
@@ -177,26 +201,61 @@ pub async fn serve() -> (SftpSession, Fixture) {
         rename_refuses_existing: true,
         ..Knobs::default()
     }));
-    let fx = Fixture { root, knobs };
+    let line = Arc::default();
+    let fx = Fixture { root, knobs, line };
     (connect(&fx).await, fx)
 }
 
 /// Another client of the same server: each transfer has its own.
 pub async fn connect(fx: &Fixture) -> SftpSession {
-    let (client_io, server_io) = tokio::io::duplex(1 << 20);
-    russh_sftp::server::run(
-        server_io,
-        FsHandler {
-            root: fx.root.clone(),
-            knobs: fx.knobs.clone(),
-            handles: HashMap::new(),
-            next: 1,
-        },
-    )
-    .await;
-    SftpSession::new(client_io)
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (client_io, near) = tokio::io::duplex(1 << 20);
+    let (far, server_io) = tokio::io::duplex(1 << 20);
+    let (line, knobs) = (fx.line.clone(), fx.knobs.clone());
+    tokio::spawn(async move {
+        let (mut from_client, mut to_client) = tokio::io::split(near);
+        let (mut from_server, mut to_server) = tokio::io::split(far);
+        let up = async {
+            let _ = tokio::io::copy(&mut from_client, &mut to_server).await;
+            let _ = to_server.shutdown().await;
+        };
+        let down = async {
+            let mut buf = vec![0; 1 << 16];
+            while let Ok(n @ 1..) = from_server.read(&mut buf).await {
+                let silent = knobs.lock().unwrap().silent;
+                if !silent && to_client.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+            let _ = to_client.shutdown().await;
+        };
+        tokio::select! {
+            _ = async { tokio::join!(up, down) } => {}
+            () = line.notified() => {}
+        }
+    });
+    answer(fx, server_io).await;
+    let sftp = SftpSession::new(client_io)
         .await
-        .expect("sftp handshake with the test server")
+        .expect("sftp handshake with the test server");
+    if let Some(secs) = fx.knobs.lock().unwrap().patience {
+        sftp.set_timeout(secs);
+    }
+    sftp
+}
+
+/// The server at its end of a stream.
+pub async fn answer<S>(fx: &Fixture, stream: S)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let handler = FsHandler {
+        root: fx.root.clone(),
+        knobs: fx.knobs.clone(),
+        handles: HashMap::new(),
+        next: 1,
+    };
+    russh_sftp::server::run(stream, handler).await;
 }
 
 enum Open {
@@ -235,6 +294,27 @@ impl FsHandler {
 
     fn log(&self, op: String) {
         self.knobs.lock().unwrap().ops.push(op);
+    }
+
+    /// See `Knobs::silent_from`.
+    fn fall_silent(&self, request: &str, offset: u64) {
+        let mut knobs = self.knobs.lock().unwrap();
+        let here = |(name, at): &mut (&str, u64)| *name == request && offset >= *at;
+        if knobs.silent_from.take_if(here).is_some() {
+            knobs.silent = true;
+        }
+    }
+
+    /// See `Knobs::late`.
+    async fn wait_if_late(&self, request: &str) {
+        let late = {
+            let mut knobs = self.knobs.lock().unwrap();
+            let at = knobs.late.iter().position(|(name, _)| *name == request);
+            at.map(|at| knobs.late.remove(at).1)
+        };
+        if let Some(late) = late {
+            tokio::time::sleep(late).await;
+        }
     }
 
     fn entry(&self, path: &Path, name: &str) -> Option<File> {
@@ -276,6 +356,11 @@ impl russh_sftp::server::Handler for FsHandler {
         attrs: FileAttributes,
     ) -> Result<Handle, Self::Error> {
         self.log(format!("open {filename} {pflags:?}"));
+        let mine = |path: &mut String| *path == filename;
+        let refused = self.knobs.lock().unwrap().open_refused_once.take_if(mine);
+        if refused.is_some() {
+            return Err(StatusCode::PermissionDenied);
+        }
         let path = self.real(&filename);
         let swap = {
             let mut knobs = self.knobs.lock().unwrap();
@@ -361,6 +446,7 @@ impl russh_sftp::server::Handler for FsHandler {
             let mut k = self.knobs.lock().unwrap();
             (k.read_eof_at, k.read_fail_at, k.read_delay.take())
         };
+        self.fall_silent("read", offset);
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }
@@ -406,6 +492,17 @@ impl russh_sftp::server::Handler for FsHandler {
         while self.knobs.lock().unwrap().writes_stall {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
+        self.fall_silent("write", offset);
+        let here = |at: &mut u64| offset >= *at;
+        let refused = self
+            .knobs
+            .lock()
+            .unwrap()
+            .write_refused_once_at
+            .take_if(here);
+        if refused.is_some() {
+            return Err(StatusCode::Failure);
+        }
         let Some(Open::File { file, .. }) = self.handles.get(&handle) else {
             return Err(StatusCode::Failure);
         };
@@ -415,6 +512,7 @@ impl russh_sftp::server::Handler for FsHandler {
     }
 
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+        self.wait_if_late("lstat").await;
         if self.knobs.lock().unwrap().lstat_refused.contains(&path) {
             return Err(StatusCode::PermissionDenied);
         }
@@ -632,6 +730,7 @@ impl russh_sftp::server::Handler for FsHandler {
     }
 
     async fn remove(&mut self, id: u32, filename: String) -> Result<Status, Self::Error> {
+        self.wait_if_late("remove").await;
         self.log(format!("remove {filename}"));
         let refuse_open = self.knobs.lock().unwrap().refuse_remove_open;
         if refuse_open
@@ -663,6 +762,10 @@ impl russh_sftp::server::Handler for FsHandler {
             return Err(StatusCode::PermissionDenied);
         }
         std::fs::remove_file(self.real(&filename)).map_err(|e| io_status(&e))?;
+        let delay = self.knobs.lock().unwrap().remove_delay;
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         Ok(status(id))
     }
 
@@ -672,6 +775,7 @@ impl russh_sftp::server::Handler for FsHandler {
         oldpath: String,
         newpath: String,
     ) -> Result<Status, Self::Error> {
+        self.wait_if_late("rename").await;
         self.log(format!("rename {oldpath} {newpath}"));
         if let Some(code) = self.knobs.lock().unwrap().rename_status {
             return Err(code);
@@ -686,6 +790,7 @@ impl russh_sftp::server::Handler for FsHandler {
             return Err(StatusCode::Failure);
         }
         std::fs::rename(self.real(&oldpath), to).map_err(|e| io_status(&e))?;
+        self.fall_silent("rename", 0);
         Ok(status(id))
     }
 }

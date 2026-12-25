@@ -564,7 +564,18 @@ in a host-key dialog excluded, and a timed-out handshake shuts its socket down. 
 refused without a question and a declined dialog are distinct errors. Fingerprints are shown as
 `SHA256:` unpadded base64. Terminal bytes are
 decoded with a per-session UTF-8 carry so a character split across packets survives, and stream
-over the channel; input returns by `terminal_send`. The SSH library zeroizes the password it
+over the channel; input returns by `terminal_send`. `run_session` carries a session until it ends, and
+says whether the connection broke: the server did not close the shell, and this side did not end it.
+After the end of the output it waits two seconds for the exit status, and after the status for the rest
+of the output. A shell that ended is not a lost connection. What waits for the server (typing, the
+window's size, a new SFTP channel) runs beside the reading of the output, because russh stops the whole
+connection when nobody takes that. The last line, `[connection lost]` or `[connection closed]`, tells
+the page which it was. russh gives up a silent connection after 120 seconds, but not while it waits to
+write: on Linux `give_up_after` sets the same limit for the socket (`TCP_USER_TIMEOUT`). When russh has
+ended, `TerminalHandler::disconnected` drops what the socket still had to send: the system would send it
+for minutes, also after the next connection has done its work. The page has a new session when it sends
+the size of the terminal (`SessionRegistry::take`): a cancelled connect can still end in a session, which
+nothing may use. The SSH library zeroizes the password it
 takes, but builds the authentication packets in a buffer it clears without wiping and frees
 keyboard-interactive answers unwiped (accepted limit, A6-11). A key file named by `pemPath` is read
 by `resolve_for_server` (Connect and Test connection share it); a key file protected by a passphrase
@@ -696,15 +707,48 @@ restart. A transfer that ends short of its expected size is an error. Folder dow
 64 and at most 10,000 entries per picked item (a recursive chmod to depth 64 and 200,000 entries),
 skip symlinks, and collect per-item warnings; `sftp_queue_add` returns one result per picked item. A
 server that reports no file type bits is handled without assuming entries are files (deletes try
-remove first and empty a folder only when it really is one). Transfers write
-`<name>.sshspan-part` (`PART_SUFFIX`) and rename it when it is complete; downloads sync it to disk
-first. A paused transfer continues from it only when it is shorter than the source and its last
-64 KiB (`RESUME_CHECK_BYTES`) are the source's at the same place. `open_upload_part` and
-`open_download_part` read both through the opened files (`continues_source`); otherwise the transfer
-starts over. If the server does not answer during this check, or not in time, a download fails like
-at any other moment and keeps its partial file. A failed transfer that was never paused starts over
-on Retry. With SHA-256 checking on, `finish_remote` and `finish_download` compare the partial file
-with its source before the rename.
+remove first and empty a folder only when it really is one). Transfers write `<name>.sshspan-part`
+(`PART_SUFFIX`) and rename it when it is complete; downloads sync it to disk first. A job that has
+opened one goes on from it after a pause, a lost connection, an automatic retry and Retry
+(`continue_part`), but only when it is not longer than the source, the 64 KiB (`RESUME_CHECK_BYTES`)
+before the place where it goes on are the source's, and the source has the size and time that it had
+when the partial file was begun (`Version`; not saved, so not known after a restart).
+`open_upload_part` and `open_download_part` read both through the opened files (`continues_source`);
+otherwise the transfer starts over. If the server does not answer during this check, or not in time,
+the transfer fails like at any other moment and keeps its partial file. An upload goes on 2 MiB before
+the end of the partial file (`UNCONFIRMED`): up to eight writes are on their way at once, and when the
+server refused one and took the next, the file has a hole that its length and its end do not show.
+Every write names its place and never appends: data of a lost connection can still arrive, and there
+it has the same bytes. With SHA-256 checking on, `finish_remote` and `finish_download` compare the
+partial file with its source before the rename.
+
+Two jobs with one destination have one name for their `.part`. They never run at the same time
+(`next_jobs`), and when one has opened its `.part`, every other job in the list that had one there
+loses it and starts over (`part_opened`). The rows of those jobs are saved before the first byte is
+written. A row has bytes only when its job has a `.part`: `job_from_row` takes bytes for the sign of
+one, because rows of older versions do not say it. "Download as..." is no job, and takes the `.part`
+of one just before it replaces it (`local_part_taken`). `written` says which files are one: the same
+saved server and the same path, without regard to case, "//" and "/./". Links are not resolved.
+
+SFTP cannot replace a file, so the old one is removed first (`rename_over`). When the answer to this
+REMOVE, or to a rename, is late, the server can still carry it out, and would take the file of the
+next attempt. So `over` asks the same channel until the server answers: it handles the requests for a
+file in their order. Without an answer for three minutes the transfer fails and is not tried again by
+itself.
+
+A job whose session ends does not fail. `session_ended` pauses the running and waiting jobs of the
+session. When the connection was lost it also marks them (`waits`), and `dispatch` queues a marked
+job again as soon as its servers are connected (`go_on`). It runs when a session begins or ends and
+when a worker stops, so no event can be missed. Pause, a lock and every other end of a session take
+the mark away. It is not saved: a restart brings all jobs back as paused. The task of a session and
+`terminal_disconnect`, which the page also calls for a dead tab that is closed, both end a session
+through `session_ended`; only the lock empties the registry itself and then pauses all. A worker that
+fails while its connection is gone waits until its session is over, and then rests like the others
+(`connection_gone`). `run_job` stops a worker within 100 ms wherever it waits (`must_stop`), but not
+in its last step: between the removal of an old file and the rename neither file would be there. When
+an attempt of an upload or a "Send to" got that far and its answer was lost (`placed`), the next one
+looks whether the file has arrived (`arrived`), before a rule judges what is there. The queue may
+look at the session registry while the job list is locked, never the other way round.
 
 `sftp-queue` events can reach the page in another order than they were made in: a thread can be held
 up between its look at the jobs and the send, and Tauri runs an event of the main thread at once but
@@ -712,8 +756,9 @@ queues one of a worker. `TransferQueue::event` therefore numbers them (`seq`) wh
 locked, and `queueEventJobs` in `app.js` skips a job whose newer state the page already has. A whole
 list says so (`all`): the page drops the rows that it is without ("Clear finished"), also when an
 older event brings one back. A job that starts or ends sends an event of its own, made with the
-change. `sftp_queue_clear_finished` empties one of the page's two lists of ended jobs (`EndedList`):
-`failed`, with the cancelled and the held-back ones, or `done`.
+change, and jobs that lose their `.part` send one about themselves. `sftp_queue_clear_finished`
+empties one of the page's two lists of ended jobs (`EndedList`): `failed`, with the cancelled and the
+held-back ones, or `done`.
 
 In the table `transfer_queue` no older state replaces a newer one either: a save does not get rows,
 but reads the jobs itself (`TransferQueue::save`), one save at a time, and removes the rows of jobs
@@ -725,7 +770,7 @@ thread. `change_jobs` makes the change for all of them under one lock, then send
 once, in this order: the page shows the change at once, and the exit waits for a save that runs
 (`exit_teardown`). `sftp_queue_cancel` takes jobs that are not over. They are listed as cancelled, or
 with `remove` they leave the list; `sftp_queue_remove` takes those that are over. A running job stops
-at its next chunk. Until then its snapshot has `stopping: true` and its row says cancelled. A removed
+soon after that. Until then its snapshot has `stopping: true` and its row says cancelled. A removed
 one leaves with its end (`remove_stopped`); its snapshots have `removed: true`, so the activity log
 has no line for that end, but one for all that the user removed. `sftp_queue_cancel_all` also raises a
 counter.

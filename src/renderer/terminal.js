@@ -35,8 +35,8 @@ let activeTabId = null;
 /// The backend's own closing line, sent on a session's channel as one message
 /// when the session ends (ssh_client). When it arrives the renderer adds none
 /// of its own: every ended session used to say "[connection closed]" twice
-/// (A3-34 #5).
-const BACKEND_CLOSED_LINE = '\r\n\x1b[1;33m[connection closed]\x1b[0m\r\n';
+/// (A3-34 #5). "lost": the connection broke, and nobody had ended the session.
+const BACKEND_CLOSED_LINE = /^\r\n\x1b\[1;33m\[connection (closed|lost)\]\x1b\[0m\r\n$/;
 /// The line before it when the shell ended by itself: its status is the reason that
 /// the activity log gives (onSessionClosed, app.js).
 const BACKEND_EXIT_LINE = /^\r\n\x1b\[1;31m\[process exited with status (\d+)\]\x1b\[0m\r\n$/;
@@ -593,7 +593,7 @@ function createTabTerminal(tabId) {
     term, fitAddon, hostEl: host,
     sessionId: null, pollHandle: null, dataSub: null,
     attempt: 0, connecting: false, sessionEnded: false,
-    closedLineSeen: false, closedLineWritten: false,
+    endedBy: null, closedLineWritten: false,
     fitFrame: 0, resizeObserver: null,
   };
   sshTabs.set(tabId, record);
@@ -722,7 +722,7 @@ function terminalConnectInTab(tabId, server, opts) {
     rec.sessionEnded = false;
     rec.sessionId = null;
     rec.connecting = true;
-    rec.closedLineSeen = false;
+    rec.endedBy = null; // 'closed' | 'lost', from the closing line
     rec.closedLineWritten = false;
     rec.exitStatus = null;
     rec.sentCols = undefined;
@@ -732,9 +732,11 @@ function terminalConnectInTab(tabId, server, opts) {
     // output (A3-36). The old session's terminal modes are reset softly (no
     // RIS: that wipes the scrollback): back to the main screen, DECSTR,
     // bracketed paste and mouse reporting off. A line marks where the new
-    // session starts.
+    // session starts. ESC 7 comes first, because 1049l takes the cursor back to
+    // where it was saved: on the main screen that was its first cell, and the new
+    // session wrote over the last lines.
     if (attempt > 1) {
-      try { t.write('\x1b[?1049l\x1b[!p\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l'); } catch (e) {}
+      try { t.write('\x1b7\x1b[?1049l\x1b[!p\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l'); } catch (e) {}
       // The host spelled out (spellOut, app.js), as the tab and the status
       // line show it; in the trace, too, it carries no control of its own.
       terminalNotice(rec, `--- reconnecting to ${spellOut(server.host)}:${server.port || 22} ---`, '90');
@@ -750,9 +752,10 @@ function terminalConnectInTab(tabId, server, opts) {
       // terminal after a restart (A3-13).
       if (!current()) return;
       if (typeof text !== 'string' || text.length === 0) return;
-      if (text === BACKEND_CLOSED_LINE) {
+      const closing = BACKEND_CLOSED_LINE.exec(text);
+      if (closing) {
         if (rec.closedLineWritten) return;
-        rec.closedLineSeen = true;
+        rec.endedBy = closing[1];
       } else {
         // The last words count: a program can print such a line too, and run on.
         rec.exitStatus = BACKEND_EXIT_LINE.exec(text)?.[1] ?? null;
@@ -816,7 +819,7 @@ function terminalConnectInTab(tabId, server, opts) {
       dropSubscription();
       // The backend says it on the channel as the session ends; only when
       // that line never came does the tab say it itself.
-      if (!rec.closedLineSeen) {
+      if (!rec.endedBy) {
         rec.closedLineWritten = true;
         terminalNotice(rec, '[connection closed]');
       }
@@ -847,7 +850,7 @@ function terminalConnectInTab(tabId, server, opts) {
         try { window.onHostKeyVerifiedByPmxspan(tabId); } catch (e) { /* the notice is lost, the session is not */ }
       }
       trace(tabId, `[sshspan] session established (id=${sessionId.slice(0, 8)}...)`);
-      sendTerminalSize(rec, true);
+      sendTerminalSize(rec, true); // it also tells the backend that the tab has the session
 
       // Close detection via the backend's session registry. Each attempt's
       // poll clears only its own interval: a stale one used to clear the

@@ -112,8 +112,9 @@ impl EndedList {
 /// What a transfer does with a leftover `.part` of an interrupted earlier
 /// attempt - never with an existing DESTINATION, which is [`OnExists`]:
 /// - `Overwrite` - start from byte 0;
-/// - `Resume` - continue it when it is a real prefix of the source. Only
-///   pausing and resuming a job sets it ([`resume_paused`]).
+/// - `Resume` - continue it when it is a real prefix of the source. Set when a job
+///   that opened one starts again: after a pause or a lost connection, for an
+///   automatic retry and for Retry ([`TransferJob::continue_part`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ResumeMode {
@@ -295,6 +296,33 @@ impl SizeTime {
     }
 }
 
+/// What tells two versions of a source apart: its size, and its time as exactly as it is
+/// known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Version {
+    size: Option<u64>,
+    time: Option<std::time::SystemTime>,
+}
+
+impl Version {
+    fn of_remote(md: &russh_sftp::protocol::FileAttributes) -> Self {
+        let since_1970 = |secs: u32| std::time::Duration::from_secs(secs.into());
+        Self {
+            size: md.size,
+            time: md
+                .mtime
+                .map(|secs| std::time::UNIX_EPOCH + since_1970(secs)),
+        }
+    }
+
+    fn of_local(md: &std::fs::Metadata) -> Self {
+        Self {
+            size: Some(md.len()),
+            time: md.modified().ok(),
+        }
+    }
+}
+
 /// Staging suffix for in-flight transfers. Transfers write `<dest>` plus this
 /// suffix and rename to `<dest>` only after a full flush, so a crash/cancel
 /// leaves a resumable partial instead of a corrupt "complete" file. It names
@@ -470,9 +498,10 @@ async fn ensure_remote_dir(sftp: &russh_sftp::client::SftpSession, remote_path: 
 }
 
 /// Alignment check shared by both directions: a `.part` is resumable only
-/// when its length is a strict prefix of a known total. A partial that
-/// equals or exceeds the total is stale garbage from a different source; an
-/// unknown total (the u64::MAX sentinel) cannot be verified at all.
+/// when it is not longer than a known total. One that has the whole length lacks
+/// only its last step, the rename: the connection was lost just before it. A longer
+/// one is stale garbage from a different source; an unknown total (the u64::MAX
+/// sentinel) cannot be verified at all.
 /// Returns `Err(reason)` when the caller must fall back to Overwrite (the
 /// reason is logged), `Ok(offset)` with 0 = start fresh.
 fn part_alignment(part_len: u64, total: u64) -> Result<u64, String> {
@@ -482,9 +511,9 @@ fn part_alignment(part_len: u64, total: u64) -> Result<u64, String> {
     if total == u64::MAX {
         return Err("source size unknown; cannot verify .part alignment - starting over".into());
     }
-    if part_len >= total {
+    if part_len > total {
         return Err(format!(
-            ".part ({part_len} B) is not smaller than the source ({total} B) - starting over"
+            ".part ({part_len} B) is larger than the source ({total} B) - starting over"
         ));
     }
     Ok(part_len)
@@ -495,21 +524,30 @@ fn part_alignment(part_len: u64, total: u64) -> Result<u64, String> {
 /// file is continued: it is examined with LSTAT, never STAT - STAT follows a
 /// link planted at `<remote>.sshspan-part`, and the upload was then appended to the
 /// link's target.
+///
+/// It goes on [`UNCONFIRMED`] bytes before the end of the `.part`. When the server does
+/// not answer, nothing is known: that is an error, and the `.part` stays.
 async fn remote_part_offset(
     sftp: &russh_sftp::client::SftpSession,
     rpart: &str,
     total: u64,
 ) -> Result<u64, String> {
-    if sftp.symlink_metadata(rpart).await.is_err() {
-        return Ok(0);
-    }
-    match crate::commands::sftp::regular_file_attrs(sftp, rpart, None).await {
-        Ok(md) => match md.size {
-            Some(len) => part_alignment(len, total),
-            None => Err(format!("size of {rpart} unknown - starting over")),
-        },
-        Err(why) => Err(format!("{why} - starting over")),
-    }
+    use crate::commands::sftp::{if_regular_file, sftp_error_detail};
+    use russh_sftp::client::error::Error;
+    let md = match sftp.symlink_metadata(rpart).await {
+        Ok(md) => md,
+        Err(Error::Status(_)) => return Ok(0),
+        Err(e) => return Err(sftp_error_detail(e)),
+    };
+    let found = if_regular_file(sftp, rpart, md, None).await.and_then(|md| {
+        let len = md.size.ok_or("its size is not known")?;
+        part_alignment(len, total)
+    });
+    let len = found.unwrap_or_else(|why| {
+        log::info!("[sshspan-sftp] {rpart} is not continued: {why}");
+        0
+    });
+    Ok(len.saturating_sub(UNCONFIRMED))
 }
 
 /// Rename a COMPLETE remote file `from` onto `to`, replacing whatever is at
@@ -530,9 +568,10 @@ async fn remote_part_offset(
 /// check-and-rename); the names are unpredictable or created exclusively, so
 /// something has to be swapped in during it.
 ///
-/// The error is the first rename's failure, rendered for the user. A server
+/// The error is that of the step that failed, rendered for the user. A server
 /// that refuses the rename itself (no permission, not supported) would refuse
-/// the second one too, so `to` is not deleted then.
+/// the second one too, so `to` is not deleted then. When this returns, no request of it
+/// is still to be carried out, unless the error is [`NO_ANSWER`] (see [`over`]).
 ///
 /// `written`: the bytes just written to `from`, when known - on a server
 /// that leaves the type bits out it is how `from` is recognised as the file
@@ -544,23 +583,66 @@ pub(crate) async fn rename_over(
     written: Option<u64>,
 ) -> Result<(), String> {
     use crate::commands::sftp::{regular_file_attrs, sftp_error_detail, sftp_status};
+    use russh_sftp::client::error::Error;
     use russh_sftp::protocol::StatusCode;
     let refused = [StatusCode::PermissionDenied, StatusCode::OpUnsupported];
     regular_file_attrs(sftp, from, written)
         .await
         .map_err(|why| format!("{why}, so {to} was left as it was"))?;
-    let first = match sftp.rename(from, to).await {
+    match over(sftp, from, Some(to), sftp.rename(from, to)).await {
         Ok(()) => return Ok(()),
         Err(e) if sftp_status(&e, &refused) => return Err(sftp_error_detail(e)),
-        Err(e) => sftp_error_detail(e),
-    };
-    if regular_file_attrs(sftp, from, written).await.is_ok()
-        && sftp.remove_file(to).await.is_ok()
-        && sftp.rename(from, to).await.is_ok()
-    {
-        return Ok(());
+        // Refused because `to` is there, maybe late.
+        Err(Error::Status(_) | Error::Timeout) => {}
+        Err(e) => return Err(sftp_error_detail(e)),
     }
-    Err(first)
+    regular_file_attrs(sftp, from, written).await?;
+    over(sftp, to, None, sftp.remove_file(to))
+        .await
+        .map_err(sftp_error_detail)?;
+    over(sftp, from, Some(to), sftp.rename(from, to))
+        .await
+        .map_err(sftp_error_detail)
+}
+
+/// The error for a server that is silent although its connection lives. It is not tried
+/// again by itself ([`classify_error`]), because of what [`over`] says.
+const NO_ANSWER: &str = "no answer from the server";
+
+/// The outcome of a request that takes the file at `path` away, by REMOVE or by RENAME to
+/// `to`, when it is over. Its answer can be late, and until it comes nobody knows what
+/// happens to the file: a REMOVE that the server carries out late takes the file that
+/// the next attempt has put there. So the server is asked for `path` until it answers. It
+/// handles the requests for a file in their order, so by then the first one is over.
+///
+/// Without any answer this ends with the channel, or after three minutes. A connection that
+/// is silent is given up before that ([`crate::ssh_client`]).
+async fn over(
+    sftp: &russh_sftp::client::SftpSession,
+    path: &str,
+    to: Option<&str>,
+    request: impl std::future::Future<Output = Result<(), russh_sftp::client::error::Error>>,
+) -> Result<(), russh_sftp::client::error::Error> {
+    use russh_sftp::client::error::Error;
+    use russh_sftp::protocol::StatusCode;
+    let late = match request.await {
+        Err(e @ Error::Timeout) => e,
+        done => return done,
+    };
+    for _ in 0..18 {
+        match sftp.symlink_metadata(path).await {
+            Err(Error::Timeout) => {}
+            Err(e) if crate::commands::sftp::sftp_status(&e, &[StatusCode::NoSuchFile]) => {
+                return match to {
+                    Some(to) => sftp.symlink_metadata(to).await.map(drop),
+                    None => Ok(()),
+                }
+            }
+            Ok(_) | Err(Error::Status(_)) => return Err(late),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(Error::UnexpectedBehavior(NO_ANSWER.into()))
 }
 
 /// Where an upload (or a server copy's second leg) writes, and what is there.
@@ -704,13 +786,11 @@ async fn put_remote_in_place(
             .await
             .map_err(|d| format!("final rename failed: {d} (the new content is at {part})"));
     }
-    let Err(e) = sftp.rename(part, to).await else {
+    let Err(e) = over(sftp, part, Some(to), sftp.rename(part, to)).await else {
         return Ok(());
     };
-    match tokio::join!(remote_entry(sftp, to), remote_entry(sftp, part)) {
-        // It went through, only the answer said otherwise (a timeout).
-        (Ok(Some((_, md))), Ok(None)) if written.is_none() || md.size == written => Ok(()),
-        (Ok(Some((kind, _))), _) => Err(remote_obstacle(sftp, to, kind)
+    match remote_entry(sftp, to).await {
+        Ok(Some((kind, _))) => Err(remote_obstacle(sftp, to, kind)
             .await
             .unwrap_or_else(|| target_exists_error(to))),
         _ => Err(format!("final rename failed: {}", sftp_error_detail(e))),
@@ -912,11 +992,27 @@ fn local_obstacle(path: &std::path::Path, md: &std::fs::Metadata) -> Option<Stri
 /// [`put_remote_in_place`] for a download. A free name is claimed first with an
 /// exclusive create, which is atomic on every file system (FAT included), so a
 /// file that turns up at the last moment is not replaced.
+///
+/// The `.part` must hold the `written` bytes here too: on a disk that hung, the last
+/// remove of an attempt that was given up can come late and take the one of this attempt.
 pub(crate) fn put_local_in_place(
     part: &std::path::Path,
+    written: u64,
     target: &LocalTarget,
 ) -> Result<(), String> {
     let to = std::path::Path::new(&target.path);
+    let left = |why| {
+        format!(
+            "{} {why}, so {} was left as it was",
+            part.display(),
+            target.path
+        )
+    };
+    match std::fs::symlink_metadata(part) {
+        Ok(md) if md.is_file() && md.len() == written => {}
+        Ok(md) => return Err(left(format!("holds {} of {written} bytes", md.len()))),
+        Err(e) => return Err(left(format!("could not be checked ({e})"))),
+    }
     let taken = |md: &std::fs::Metadata| {
         local_obstacle(to, md).or_else(|| match (&target.old, target.rule) {
             (None, _) => Some(target_exists_error(&target.path)),
@@ -973,23 +1069,17 @@ async fn prepare_upload(
     remote: &str,
     local_size: u64,
     resume: Option<ResumeMode>,
-) -> (String, u64) {
+) -> Result<(String, u64), String> {
     let rpart = part_path(remote);
     ensure_remote_dir(sftp, remote).await;
     let offset = match resume {
-        Some(ResumeMode::Resume) => match remote_part_offset(sftp, &rpart, local_size).await {
-            Ok(off) => off,
-            Err(note) => {
-                log::info!("[sshspan-sftp] upload {remote}: {note}");
-                0
-            }
-        },
+        Some(ResumeMode::Resume) => remote_part_offset(sftp, &rpart, local_size).await?,
         _ => 0,
     };
     if offset == 0 {
         remove_remote_part(sftp, &rpart).await;
     }
-    (rpart, offset)
+    Ok((rpart, offset))
 }
 
 /// Remove a stale `.part`; which kinds, and why, is said at [`prepare_upload`].
@@ -1027,6 +1117,48 @@ async fn left_alone_local(local: &str, on_exists: OnExists, resume: Option<Resum
     on_exists.skip_note().into()
 }
 
+/// Whether an upload, or a server copy, is complete although nobody heard so: the
+/// connection was lost between the final rename and its answer. The file there would now
+/// count as one that must not be replaced. Only asked when the attempt before got as far
+/// as that rename ([`TransferJob::placed`]), because another transfer can have sent a
+/// file there. Then it is ours when our `.part` is gone and the file is regular and has
+/// the size and the last 64 KiB of the `source`.
+async fn arrived<L>(
+    sftp: &russh_sftp::client::SftpSession,
+    remote: &str,
+    source: &mut L,
+    size: u64,
+) -> bool
+where
+    L: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin,
+{
+    use crate::commands::sftp::{regular_file_attrs, remote_entry};
+    let (part, there) = tokio::join!(
+        async { remote_entry(sftp, &part_path(remote)).await },
+        regular_file_attrs(sftp, remote, None)
+    );
+    if !matches!((part, there), (Ok(None), Ok(md)) if md.size == Some(size)) {
+        return false;
+    }
+    match sftp.open(remote).await {
+        Ok(mut file) => matches!(continues_source(&mut file, source, size).await, Ok(true)),
+        Err(_) => false,
+    }
+}
+
+/// For [`arrived`] when transfers are verified: whether the whole file is the source, which
+/// has this hash.
+async fn same_content(
+    sftp: &russh_sftp::client::SftpSession,
+    remote: &str,
+    source_hash: impl std::future::Future<Output = Result<String, String>>,
+    cancel: &AtomicBool,
+) -> bool {
+    let ours = source_hash.await;
+    let there = crate::commands::sftp::remote_sha256(sftp, remote, Some(cancel)).await;
+    same_checksum(ours, there.map_err(|e| e.0)) == Ok(true)
+}
+
 /// The error for a `.part` that cannot be safely created or continued.
 fn part_in_the_way(rpart: &str) -> String {
     format!(
@@ -1034,6 +1166,16 @@ fn part_in_the_way(rpart: &str) -> String {
          upload SSHSpan can continue or replace. Move or delete it, then retry."
     )
 }
+
+/// The most that one read of a transfer takes, and so one write.
+const CHUNK: usize = 256 * 1024;
+
+/// How far before the end of its `.part` an upload goes on. Up to eight writes are on
+/// their way at once (`max_concurrent_writes` of russh-sftp). When an attempt ends, the
+/// server can have refused one of them and taken those after it, and maybe nobody has
+/// heard that. Then the `.part` has a hole that neither its length nor its end shows. All
+/// before these writes was confirmed.
+const UNCONFIRMED: u64 = 8 * CHUNK as u64;
 
 /// Bytes before the resume point that are read back from a `.part` and
 /// compared with the source before it is continued.
@@ -1046,16 +1188,24 @@ const RESUME_CHECK_BYTES: u64 = 64 * 1024;
 /// A fresh one (`offset` 0) is created EXCLUSIVELY (CREATE|EXCL): an existing
 /// name - a link or file someone planted after the pre-clean, or anything the
 /// pre-clean would not remove - fails the open instead of being truncated or
-/// written through. A continued one is opened READ|WRITE|APPEND, and before
-/// anything is written its FSTAT size (of the file actually opened) must be
-/// `offset` AND the last `min(offset, 64 KiB)` bytes before it, read back
-/// through that very handle, must be the source's bytes at the same offsets.
-/// The size alone used to decide, and whoever planted the `.part` controls
-/// it: a `.part` the size of a victim file, swapped for a link to the victim
-/// between the LSTAT and the OPEN, had the upload appended to the victim
-/// (and a `.part` of other content was continued into a corrupt file). One
-/// that fails either check is not this upload's: it is removed (REMOVE never
-/// follows a link) and the upload starts over, exclusively.
+/// written through. The pre-clean is done once more then: the attempt before this
+/// one can have asked for its `.part` just before its connection was lost. A
+/// continued one is opened READ|WRITE, and before anything is written its FSTAT
+/// size (of the file actually opened) must be `offset` or at most [`UNCONFIRMED`]
+/// bytes more AND the last `min(offset, 64 KiB)` bytes before `offset`, read back
+/// through that very handle, must be the source's bytes at the same offsets. The size
+/// alone used to decide, and whoever planted the `.part` controls it: a `.part` the size
+/// of a victim file, swapped for a link to the victim between the LSTAT and the OPEN,
+/// had the upload appended to the victim (and a `.part` of other content was continued
+/// into a corrupt file). One that fails either check is not this upload's: it is removed
+/// (REMOVE never follows a link) and the upload starts over, exclusively. So does
+/// one that the server refuses to open: it can have the permissions of a read-only
+/// file that it was about to replace. When the server does not answer, nothing is
+/// known: that is an error, and the `.part` stays.
+///
+/// Never with APPEND: data that was on its way when a connection was lost can reach
+/// the server after the next attempt has begun. Each write names its place, and there
+/// it has the same bytes. Appended, it would be in the file twice.
 ///
 /// `old`: the file being replaced. A fresh `.part` gets its permissions and
 /// owner before any data, so the new content of a private file is never
@@ -1073,20 +1223,31 @@ where
     L: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin,
 {
     use crate::commands::sftp::sftp_error_detail;
+    use russh_sftp::client::error::Error;
     if offset > 0 {
-        let mut file = sftp
-            .open_with_flags(
-                rpart,
-                OpenFlags::READ | OpenFlags::WRITE | OpenFlags::APPEND,
-            )
-            .await
-            .map_err(sftp_error_detail)?;
-        let size_ok = matches!(file.metadata().await, Ok(md) if md.size == Some(offset));
-        if size_ok && matches!(continues_source(&mut file, local, offset).await, Ok(true)) {
-            return Ok((file, offset));
-        }
-        let _ = file.close().await;
-        log::warn!("[sshspan-sftp] {rpart} is not this file's partial upload - starting over");
+        let flags = OpenFlags::READ | OpenFlags::WRITE;
+        let why = match sftp.open_with_flags(rpart, flags).await {
+            Ok(mut file) => {
+                let fits = offset..=offset + UNCONFIRMED;
+                let ours = match file.metadata().await {
+                    Ok(md) if md.size.is_some_and(|size| fits.contains(&size)) => {
+                        continues_source(&mut file, local, offset).await
+                    }
+                    Ok(_) => Ok(false),
+                    Err(e) => Err(std::io::Error::other(e.to_string())),
+                };
+                match ours {
+                    Ok(true) => return Ok((file, offset)),
+                    Err(e) if unanswered(&file, &e).await => return Err(e.to_string()),
+                    _ => {}
+                }
+                let _ = file.close().await;
+                "is not this file's partial upload".into()
+            }
+            Err(e @ Error::Status(_)) => format!("cannot be opened ({})", sftp_error_detail(e)),
+            Err(e) => return Err(sftp_error_detail(e)),
+        };
+        log::warn!("[sshspan-sftp] {rpart} {why} - starting over");
         if let Err(e) = sftp.remove_file(rpart).await {
             log::debug!("[sshspan-sftp] could not remove {rpart}: {e}");
         }
@@ -1101,22 +1262,26 @@ where
             .map(|mode| mode & 0o777 | 0o600),
         ..Default::default()
     };
-    match sftp
-        .open_with_flags_and_attributes(
-            rpart,
-            OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
-            attrs,
-        )
-        .await
-    {
-        Ok(file) => {
-            if let Some(old) = old {
-                keep_attributes(&file, old, 0o600).await;
+    let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
+    let mut cleaned = false;
+    loop {
+        let opened = sftp.open_with_flags_and_attributes(rpart, flags, attrs.clone());
+        match opened.await {
+            Ok(file) => {
+                if let Some(old) = old {
+                    keep_attributes(&file, old, 0o600).await;
+                }
+                return Ok((file, 0));
             }
-            Ok((file, 0))
+            Err(_) if sftp.symlink_metadata(rpart).await.is_ok() => {
+                if cleaned {
+                    return Err(part_in_the_way(rpart));
+                }
+                remove_remote_part(sftp, rpart).await;
+                cleaned = true;
+            }
+            Err(e) => return Err(sftp_error_detail(e)),
         }
-        Err(_) if sftp.symlink_metadata(rpart).await.is_ok() => Err(part_in_the_way(rpart)),
-        Err(e) => Err(sftp_error_detail(e)),
     }
 }
 
@@ -1147,10 +1312,19 @@ where
     Ok(local_read.is_ok() && theirs == ours)
 }
 
+/// Whether `e`, from a read of `remote`, means that the server does not answer, or not
+/// in time. After a timeout it can answer again, but the block was only late. (The
+/// error is a text by now.)
+async fn unanswered(remote: &russh_sftp::client::fs::File, e: &std::io::Error) -> bool {
+    use russh_sftp::client::error::Error;
+    let answers = |md| matches!(md, Ok(_) | Err(Error::Status(_)));
+    e.to_string() == Error::Timeout.to_string() || !answers(remote.metadata().await)
+}
+
 /// [`open_upload_part`] for a download: the `.part` it writes, and the offset it
 /// goes on from, where `remote`, the opened source of `size` bytes, is left too.
 ///
-/// Only `Resume` continues a `.part`, and only one that is shorter than the source
+/// Only `Resume` continues a `.part`, and only one that is not longer than the source
 /// and whose last `min(length, 64 KiB)` bytes are the source's at the same offsets.
 /// The length alone used to decide: when the file on the server was replaced during
 /// a pause, the start of the old version was joined to the end of the new one.
@@ -1168,7 +1342,6 @@ async fn open_download_part(
     size: u64,
     resume: Option<ResumeMode>,
 ) -> Result<(tokio::fs::File, u64), String> {
-    use russh_sftp::client::error::Error;
     let path = std::path::Path::new(lpart);
     if resume == Some(ResumeMode::Resume) {
         let why = match crate::sftp::open_transfer_file_append(path).await {
@@ -1177,16 +1350,10 @@ async fn open_download_part(
                 Ok(offset) => match continues_source(remote, &mut file, offset).await {
                     Ok(true) => return Ok((file, offset)),
                     Ok(false) => "not the start of the source - starting over".into(),
-                    Err(e) => {
-                        // After a timeout the server can answer again, but the block
-                        // was only late. (The error is a text by now.)
-                        let late = e.to_string() == Error::Timeout.to_string();
-                        let answers = |md| matches!(md, Ok(_) | Err(Error::Status(_)));
-                        if late || !answers(remote.metadata().await) {
-                            return Err(crate::commands::sftp::describe_download_read_error(e).0);
-                        }
-                        format!("the source could not be compared ({e}) - starting over")
+                    Err(e) if unanswered(remote, &e).await => {
+                        return Err(crate::commands::sftp::describe_download_read_error(e).0)
                     }
+                    Err(e) => format!("the source could not be compared ({e}) - starting over"),
                 },
                 Err(why) => why,
             },
@@ -1237,6 +1404,23 @@ pub struct TransferJob {
     /// The user took it off the list while it ran: it goes when its worker has stopped.
     #[serde(skip)]
     remove: bool,
+    /// A lost connection stopped the job and not the user: it goes on by itself as soon
+    /// as its server is connected ([`go_on`]). Every later pause, by the user, by a lock
+    /// or by the end of a session, takes that away. Not saved: after a restart every job
+    /// waits for the user.
+    #[serde(skip)]
+    waits: bool,
+    /// The worker puts the file in its place, which can replace another one: it is not
+    /// stopped in the middle ([`TransferJob::must_stop`]).
+    #[serde(skip)]
+    finishing: bool,
+    /// An attempt got as far as the last step, and none has opened a `.part` since: the
+    /// file can be in its place although nobody heard so ([`arrived`]). Not saved.
+    #[serde(skip)]
+    placed: bool,
+    /// The source as it was when the job's `.part` was opened. Not saved.
+    #[serde(skip)]
+    source: Option<Version>,
     /// When it last began to run (`dispatch`): anew after a pause and for every retry.
     /// Not saved, like `ended_at`: after a restart both are unknown.
     pub started_at: Option<std::time::SystemTime>,
@@ -1255,8 +1439,9 @@ pub struct TransferJob {
     /// ServerCopy only: absolute remote destination path on the target.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_remote_path: Option<String>,
-    /// What to do with a leftover `.part`. `None` until the job has opened one: one
-    /// that is there is then not this job's, and the job starts over.
+    /// What to do with a leftover `.part`. `None` until the job has opened one, and when it
+    /// has lost that again ([`TransferJob::lose_part`]): one that is there is then not this
+    /// job's, and the job starts over.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resume: Option<ResumeMode>,
     /// What the user chose for a destination that already exists.
@@ -1317,13 +1502,55 @@ impl TransferJob {
         }
     }
 
-    /// Whether it was cancelled and its worker has yet to stop, at its next chunk.
+    /// Whether it was cancelled and its worker has yet to stop.
     fn stopping(&self) -> bool {
         self.state == JobState::Active
             && self
                 .cancel
                 .as_ref()
                 .is_some_and(|c| c.load(Ordering::SeqCst))
+    }
+
+    /// Whether it was paused and its worker has yet to stop.
+    fn pausing(&self) -> bool {
+        self.state == JobState::Active
+            && self
+                .pause
+                .as_ref()
+                .is_some_and(|p| p.load(Ordering::SeqCst))
+    }
+
+    /// Whether its worker has to stop now, whatever it waits for. The last step goes to
+    /// its end, or the old file could be gone and the new one not there yet. Only an
+    /// upload without its connection has nothing left to end.
+    fn must_stop(&self) -> bool {
+        let cut_off = self.waits && self.kind == JobKind::Upload;
+        (self.stopping() || self.pausing()) && (!self.finishing || cut_off)
+    }
+
+    /// The next attempt goes on from the job's own `.part`, if it has opened one.
+    fn continue_part(&mut self) {
+        self.resume = self.resume.map(|_| ResumeMode::Resume);
+    }
+
+    /// The job's `.part` is gone, or what has that name is not its own: the next attempt
+    /// starts over.
+    fn lose_part(&mut self) {
+        self.resume = None;
+        self.bytes_done = 0;
+        self.source = None;
+        self.placed = false;
+    }
+
+    /// `files` are written by another transfer now ([`written`]): the job loses its `.part`
+    /// if that is one of them.
+    fn part_taken(&mut self, files: &[Written]) -> Change {
+        let has_part = self.state != JobState::Done && self.resume.is_some();
+        if !has_part || !files.contains(&self.writes()[1]) {
+            return Change::Nothing;
+        }
+        self.lose_part();
+        Change::Made
     }
 
     /// The state that a job comes to when its worker reports `state`: one that was
@@ -1344,6 +1571,7 @@ impl TransferJob {
             JobState::Done | JobState::Failed | JobState::Cancelled
         );
         self.ended_at = ended.then(std::time::SystemTime::now);
+        self.waits &= state == JobState::Paused;
     }
 
     fn snapshot(&self, speed: Option<f64>) -> serde_json::Value {
@@ -1360,6 +1588,7 @@ impl TransferJob {
             "state": self.state,
             "stopping": self.stopping(),
             "removed": self.remove,
+            "waits": self.state == JobState::Paused && self.waits,
             "error": self.error,
             "speed": speed,
             "targetSessionId": self.target_session_id,
@@ -1397,7 +1626,9 @@ impl TransferJob {
             local_path: self.local_path.clone(),
             remote_path: self.remote_path.clone(),
             size: self.size as i64,
-            bytes_done: self.bytes_done as i64,
+            // Only those of a `.part`: `job_from_row` takes bytes for the sign of one. A
+            // "Send to" has some from its first leg, which starts over after a restart.
+            bytes_done: self.resume.map_or(0, |_| self.bytes_done) as i64,
             state: if self.exists {
                 HELD_STATE.to_string()
             } else if self.stopping() {
@@ -1420,11 +1651,9 @@ impl TransferJob {
         }
     }
 
-    /// The files this job writes: its destination and the `.part` beside it.
-    /// Two running jobs must not share one. Each is named with the server it is
-    /// on (`None`: this computer). Case does not count, because some file systems
-    /// ignore it, on servers too. At worst a job waits for another for nothing.
-    fn writes(&self) -> [(Option<&str>, String); 2] {
+    /// The files this job writes. Two running jobs must not share one, and only one job
+    /// may go on from a `.part` ([`part_opened`]).
+    fn writes(&self) -> [Written; 2] {
         let (place, path) = match self.kind {
             JobKind::Download => (None, self.local_path.as_str()),
             JobKind::Upload => (
@@ -1439,10 +1668,28 @@ impl TransferJob {
                 self.target_remote_path.as_deref().unwrap_or_default(),
             ),
         };
-        let path = path.to_lowercase();
-        let part = part_path(&path);
-        [(place, path), (place, part)]
+        written(place, path)
     }
+}
+
+/// A file that a transfer writes: the server it is on (`None`: this computer), and its path.
+type Written = (Option<String>, String);
+
+/// The destination `path` and the `.part` beside it, each in one spelling: "a//b/./c" is
+/// "a/b/c". Case does not count, because some file systems ignore it, on servers too. At
+/// worst a job waits for another for nothing, or starts over.
+fn written(place: Option<&str>, path: &str) -> [Written; 2] {
+    let mut names = Vec::new();
+    for name in path.split('/') {
+        match name {
+            "" | "." => {}
+            ".." => drop(names.pop()),
+            _ => names.push(name),
+        }
+    }
+    let path = names.join("/").to_lowercase();
+    let part = part_path(&path);
+    [path, part].map(|path| (place.map(str::to_string), path))
 }
 
 /// Milliseconds since the Unix epoch, or `None` for a `SystemTime` that
@@ -1667,11 +1914,47 @@ impl TransferQueue {
     }
 
     /// The job has a `.part` of its own from here on, which a later attempt may
-    /// continue or remove. Saved with the next progress.
-    fn part_opened(&self, job_id: u64) {
+    /// continue or remove. Saved with the next progress. The files that the job writes.
+    fn part_opened(&self, job_id: u64, source: Version) -> Option<[Written; 2]> {
+        let mut jobs = self.jobs.lock().unwrap();
+        let job = jobs.iter_mut().find(|j| j.id == job_id)?;
+        job.resume.get_or_insert(ResumeMode::Overwrite);
+        job.source = Some(source);
+        job.placed = false;
+        Some(job.writes())
+    }
+
+    /// How an attempt begins that finds this `source`: with `resume`, or anew when its
+    /// `.part` was made from another version. And whether the attempt before it can have
+    /// put this version in its place already.
+    fn begin(
+        &self,
+        job_id: u64,
+        source: Version,
+        resume: Option<ResumeMode>,
+    ) -> (Option<ResumeMode>, bool) {
+        let jobs = self.jobs.lock().unwrap();
+        let Some(job) = jobs.iter().find(|j| j.id == job_id) else {
+            return (resume, false);
+        };
+        if job.source.is_some_and(|then| then != source) {
+            return (resume.map(|_| ResumeMode::Overwrite), false);
+        }
+        (resume, job.placed)
+    }
+
+    /// See [`TransferJob::placed`].
+    fn placed(&self, job_id: u64) -> bool {
+        let jobs = self.jobs.lock().unwrap();
+        jobs.iter().any(|j| j.id == job_id && j.placed)
+    }
+
+    /// The worker of a job begins its last step (see [`TransferJob::finishing`]).
+    fn finishing(&self, job_id: u64) {
         let mut jobs = self.jobs.lock().unwrap();
         if let Some(job) = jobs.iter_mut().find(|j| j.id == job_id) {
-            job.resume.get_or_insert(ResumeMode::Overwrite);
+            job.finishing = true;
+            job.placed = true;
         }
     }
 
@@ -1780,6 +2063,39 @@ fn write_rows(db: &crate::db::Database, rows: &[crate::db::QueueJobRow], gone: &
         let n = rows.len() + gone.len();
         log::warn!("[sshspan-sftp] queue persistence: save of {n} job(s) failed: {e}");
     }
+}
+
+/// See [`TransferQueue::part_opened`]. A `.part` that another job had at that name is gone.
+/// If that job went on from this one, the start of one file would be joined to the end of
+/// the other, and with two versions of one file the comparison before that can be blind to
+/// it. So it starts over. Its row says so before this `.part` has any bytes: a restart must
+/// not bring that back. The event is about those jobs only: every file of a folder can come
+/// here, and the whole list each time would be too much for the page.
+fn part_opened<R: tauri::Runtime>(app: &tauri::AppHandle<R>, job_id: u64, source: Version) {
+    let q = app.state::<TransferQueue>();
+    let Some(files) = q.part_opened(job_id, source) else {
+        return;
+    };
+    let taken = q.change(None, |j| match j.id == job_id {
+        true => Change::Nothing,
+        false => j.part_taken(&files),
+    });
+    if taken.is_empty() {
+        return;
+    }
+    let event = {
+        let jobs = q.jobs.lock().unwrap();
+        q.event(jobs.iter().filter(|j| taken.contains(&j.id)), None)
+    };
+    let _ = app.emit("sftp-queue", event);
+    persist_jobs(app, &taken);
+}
+
+/// [`part_opened`] for a file on this computer that is not downloaded by the queue. That
+/// one deletes its `.part` when it ends, but not when the app is killed.
+pub fn local_part_taken<R: tauri::Runtime>(app: &tauri::AppHandle<R>, local: &str) {
+    let files = written(None, local);
+    change_jobs(app, None, |j| j.part_taken(&files));
 }
 
 /// The name was free when the job looked, so its answer had no file to cover.
@@ -1925,9 +2241,12 @@ impl QueuedItem {
 }
 
 /// Add jobs and kick the dispatcher. `items` are fully-expanded file pairs
-/// (directories were expanded by the caller).
-pub fn enqueue<R: tauri::Runtime>(app: &tauri::AppHandle<R>, items: Vec<QueuedItem>) {
-    enqueue_more(app, items, cancels(app));
+/// (directories were expanded by the caller). The error says why nothing was added.
+pub fn enqueue<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    items: Vec<QueuedItem>,
+) -> Result<(), String> {
+    enqueue_more(app, items, cancels(app))
 }
 
 /// How often all transfers were cancelled, for [`enqueue_more`].
@@ -1936,14 +2255,15 @@ pub fn cancels<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> u64 {
     q.cancels.load(Ordering::SeqCst)
 }
 
-/// [`enqueue`] for the files of folders, which take a while to find. False, and nothing
-/// is added, if the user cancelled all transfers since `cancels` was read, which is when
-/// the search began.
+/// [`enqueue`] for the files of folders, which take a while to find. The connection can
+/// be gone by then: a job without a known server could never go on. And the user can have
+/// cancelled all transfers since `cancels` was read, which is when the search began. The
+/// error is the reason, as a sentence: the user reads it after what was not queued.
 pub fn enqueue_more<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     items: Vec<QueuedItem>,
     cancels: u64,
-) -> bool {
+) -> Result<(), String> {
     let q = app.state::<TransferQueue>();
     let verify = verify_enabled(app);
     // Remember which SAVED SERVER each session belongs to: the session ids die
@@ -1954,6 +2274,10 @@ pub fn enqueue_more<R: tauri::Runtime>(
         let registry = app.state::<Arc<SessionRegistry>>();
         endpoint_server_ids(&items, |session| registry.server_id_of(session))
     };
+    let mut ends = items.iter().zip(&server_ids);
+    if ends.any(|(i, (from, to))| from.is_none() || i.target.is_some() && to.is_none()) {
+        return Err("The connection has ended.".into());
+    }
     let mut jobs = Vec::new();
     for (item, (server_id, target_server_id)) in items.into_iter().zip(server_ids) {
         let id = q.next_id.fetch_add(1, Ordering::SeqCst);
@@ -1963,13 +2287,13 @@ pub fn enqueue_more<R: tauri::Runtime>(
     let state = app.state::<crate::AppState>();
     if !q.add(jobs, cancels, |rows| write_rows(&state.db, rows, &[])) {
         persist_jobs(app, &ids);
-        return false;
+        return Err("Cancel all removed these files too, while they were looked up.".into());
     }
     q.generation.fetch_add(1, Ordering::SeqCst);
     drop(q);
     emit_queue(app);
     dispatch(app);
-    true
+    Ok(())
 }
 
 /// The saved-server id of each item's session and, for a server copy, of its
@@ -2017,6 +2341,10 @@ fn new_job(
         cancel: None,
         pause: None,
         remove: false,
+        waits: false,
+        finishing: false,
+        placed: false,
+        source: None,
         started_at: None,
         ended_at: None,
         target_session_id: item.target.as_ref().map(|t| t.session_id.clone()),
@@ -2071,14 +2399,34 @@ fn next_jobs(jobs: &[TransferJob], limit: usize, now: std::time::SystemTime) -> 
     next
 }
 
+/// Queue the jobs that wait for their connection and have it. One that waits for its
+/// other server too moves to the session of this one, which the user can end. Whether a job
+/// changed.
+fn go_on(jobs: &mut [TransferJob], live: &[LiveSession]) -> bool {
+    let mut changed = false;
+    for j in jobs {
+        if !j.waits || j.state != JobState::Paused {
+            continue;
+        }
+        let was = (j.session_id.clone(), j.target_session_id.clone());
+        if rebind_job(j, live) == Rebind::Ready {
+            queue_again(j);
+        }
+        changed |= !j.waits || was != (j.session_id.clone(), j.target_session_id.clone());
+    }
+    changed
+}
+
 /// Spawn workers for queued jobs while fewer than the limit are active.
 /// Cheap to call repeatedly: each call checks state under the lock and only
-/// spawns when there is work and capacity.
+/// spawns when there is work and capacity. Jobs that wait for their connection are
+/// looked at here too ([`go_on`]), so it is also called when a session begins or ends.
 pub fn dispatch<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     let q = app.state::<TransferQueue>();
     let limit = parallel_limit(app);
 
     let event;
+    let changed;
     let to_start: Vec<(
         u64,
         String,
@@ -2093,6 +2441,9 @@ pub fn dispatch<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
         bool,
     )> = {
         let mut guard = q.jobs.lock().unwrap();
+        // Read under the lock, under which a session also ends (`session_ended`): one
+        // that is over is never taken for a live one.
+        changed = go_on(&mut guard, &live_sessions(app));
         let next = next_jobs(&guard, limit, std::time::SystemTime::now());
         let mut started = Vec::new();
         for &i in &next {
@@ -2100,6 +2451,7 @@ pub fn dispatch<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
             j.state = JobState::Active;
             j.cancel = Some(Arc::new(AtomicBool::new(false)));
             j.pause = Some(Arc::new(AtomicBool::new(false)));
+            j.finishing = false;
             j.started_at = Some(std::time::SystemTime::now());
             let target = match (
                 j.target_session_id.clone(),
@@ -2131,6 +2483,9 @@ pub fn dispatch<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
         started
     };
 
+    if changed {
+        emit_queue(app);
+    }
     if to_start.is_empty() {
         return;
     }
@@ -2177,22 +2532,58 @@ pub fn dispatch<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     }
 }
 
+/// How often it is looked whether a worker has to stop, or whether its session is over.
+const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Wait until a running job has to stop ([`TransferJob::must_stop`]).
+async fn stopped<R: tauri::Runtime>(app: &tauri::AppHandle<R>, job_id: u64) {
+    let q = app.state::<TransferQueue>();
+    let must_stop = |j: &TransferJob| j.id == job_id && j.must_stop();
+    while !q.jobs.lock().unwrap().iter().any(must_stop) {
+        tokio::time::sleep(LOOK_AGAIN).await;
+    }
+}
+
+/// Whether the connection of one of the sessions is gone. Then it returns when that
+/// session is over: before, nobody has said what becomes of its jobs ([`session_ended`]).
+async fn connection_gone<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    sessions: &[String],
+) -> bool {
+    let registry = app.state::<Arc<SessionRegistry>>();
+    if sessions
+        .iter()
+        .all(|id| registry.is_lost(id) == Some(false))
+    {
+        return false;
+    }
+    while sessions.iter().all(|id| registry.is_lost(id).is_some()) {
+        tokio::time::sleep(LOOK_AGAIN).await;
+    }
+    true
+}
+
 /// Ask the SSH session actor for a fresh SFTP channel (browse session stays
 /// untouched - each transfer gets its own channel over the same connection).
 pub(crate) async fn open_transfer_channel<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     session_id: &str,
 ) -> Result<russh_sftp::client::SftpSession, String> {
-    let tx = app
-        .state::<std::sync::Arc<SessionRegistry>>()
+    let registry = app.state::<Arc<SessionRegistry>>();
+    let tx = registry
         .get_sftp_tx(session_id)
         .ok_or_else(|| "Session closed.".to_string())?;
     let (reply, rx) = tokio::sync::oneshot::channel();
-    tx.send(reply)
-        .map_err(|_| "Session is closing.".to_string())?;
-    rx.await
-        .map_err(|_| "Session closed before channel opened.".to_string())?
-        .map_err(|e| format!("channel open failed: {e}"))
+    let _ = tx.send(reply); // refused or dropped, it is the same
+    let Ok(opened) = rx.await else {
+        // The session is over. In a moment `session_ended` says what becomes of its jobs,
+        // and until then this one would count as failed.
+        while registry.is_lost(session_id).is_some() {
+            tokio::time::sleep(LOOK_AGAIN).await;
+        }
+        return Err("Session closed before channel opened.".into());
+    };
+    opened.map_err(|e| format!("channel open failed: {e}"))
 }
 
 /// Chunked copy with progress + cancellation. Returns bytes copied.
@@ -2283,7 +2674,8 @@ where
             .to_string();
         format!("{inner} (at offset {off}, len {len})")
     };
-    let mut buf = vec![0u8; 256 * 1024];
+    let write_err = |e: std::io::Error| format!("write failed: {e}");
+    let mut buf = vec![0u8; CHUNK];
     let mut done: u64 = 0;
     let mut last_emit = std::time::Instant::now();
     let mut last_bytes: u64 = 0;
@@ -2316,10 +2708,7 @@ where
         if n == 0 {
             break;
         }
-        writer
-            .write_all(&buf[..n])
-            .await
-            .map_err(|e| e.to_string())?;
+        writer.write_all(&buf[..n]).await.map_err(write_err)?;
         done += n as u64;
 
         throttle(n as u64).await;
@@ -2340,7 +2729,7 @@ where
     if last_bytes > 0 && done > last_bytes {
         on_progress(progress_offset.saturating_add(done), speed);
     }
-    writer.flush().await.map_err(|e| e.to_string())?;
+    writer.flush().await.map_err(write_err)?;
     // Not shut down here: for a russh-sftp File that sends the CLOSE, and an
     // upload first sets its `.part`'s attributes through the handle
     // (`keep_attributes`). The callers close it. A second CLOSE is answered
@@ -2561,6 +2950,30 @@ async fn read_via_session<RT: tauri::Runtime>(
     Ok(())
 }
 
+/// [`arrived`] for a server copy, with its source as `md` says, and with `verify` also
+/// [`same_content`].
+async fn copy_arrived(
+    source: &russh_sftp::client::SftpSession,
+    source_remote: &str,
+    md: &russh_sftp::protocol::FileAttributes,
+    sftp: &russh_sftp::client::SftpSession,
+    target: &ServerCopyTarget,
+    verify: bool,
+    cancel: &AtomicBool,
+) -> bool {
+    let (Some(size), Ok(mut file)) = (md.size, source.open(source_remote).await) else {
+        return false;
+    };
+    let there = &target.remote_path;
+    let hash = async {
+        crate::commands::sftp::remote_sha256(source, source_remote, Some(cancel))
+            .await
+            .map_err(|e| e.0)
+    };
+    arrived(sftp, there, &mut file, size).await
+        && (!verify || same_content(sftp, there, hash, cancel).await)
+}
+
 /// Run one server-to-server copy: fresh-channel download from the source
 /// session into a temp staging file, then fresh-channel upload to the target
 /// session. Never touches the interactive SftpRegistry sessions - both legs
@@ -2597,10 +3010,11 @@ async fn run_server_copy<RT: tauri::Runtime>(
         Ok::<_, String>((sftp, md))
     };
     // The destination first, before the source is copied to this computer. Only a
-    // rule needs to know the source for that.
-    let judged = match on_exists.rule() {
-        Some(_) => Some(open_source().await?),
-        None => None,
+    // rule needs to know the source for that, and the look for a copy that has arrived.
+    let placed = app.state::<TransferQueue>().placed(job_id);
+    let judged = match placed || on_exists.rule().is_some() {
+        true => Some(open_source().await?),
+        false => None,
     };
     let dest = {
         let source = judged.as_ref().map(|(_, md)| SizeTime::of_remote(md));
@@ -2608,6 +3022,15 @@ async fn run_server_copy<RT: tauri::Runtime>(
         let sftp = open_transfer_channel(app, &target.session_id)
             .await
             .map_err(|e| format!("target channel: {e}"))?;
+        // Before the look at what is there, as for an upload.
+        if let Some((from, md)) = judged.as_ref().filter(|_| placed) {
+            let version = Version::of_remote(md);
+            let (_, placed) = app.state::<TransferQueue>().begin(job_id, version, resume);
+            if placed && copy_arrived(from, source_remote, md, &sftp, target, verify, &cancel).await
+            {
+                return Ok(None);
+            }
+        }
         match remote_target(&sftp, &target.remote_path, on_exists, source).await? {
             Some(dest) => dest,
             None => {
@@ -2635,6 +3058,8 @@ async fn run_server_copy<RT: tauri::Runtime>(
         Some(source) => source,
         None => open_source().await?,
     };
+    let version = Version::of_remote(&md);
+    let (resume, _) = app.state::<TransferQueue>().begin(job_id, version, resume);
     let size = md.size;
     // Single-file Send-to jobs are enqueued with size 0 ("stat'd by the
     // worker") - write the stat'd size back into the job record so the queue
@@ -2793,7 +3218,7 @@ async fn run_server_copy<RT: tauri::Runtime>(
     // expands into nested per-file jobs, and the server does not create
     // missing parents on open), and the `.part` is checked before it is
     // continued or replaced.
-    let (tpart, offset) = prepare_upload(&target_sftp, &dest.path, size, resume).await;
+    let (tpart, offset) = prepare_upload(&target_sftp, &dest.path, size, resume).await?;
     // Leaves `lf` at the offset the upload goes on from (0 when the `.part`
     // was not this copy's and was replaced).
     let (mut rf, offset) =
@@ -2803,7 +3228,7 @@ async fn run_server_copy<RT: tauri::Runtime>(
                 log::error!("[sshspan-sftp] sendto leg2 open {tpart}: {d}");
                 format!("target open: {d}")
             })?;
-    app.state::<TransferQueue>().part_opened(job_id);
+    part_opened(app, job_id, version);
     // Progress = second half of the overall copy, reported absolutely
     // (leg 1 already covered 0..size; a resumed leg 2 starts at
     // size + already-uploaded prefix).
@@ -2873,9 +3298,18 @@ async fn run_server_copy<RT: tauri::Runtime>(
             .map_err(|e| e.0)
     });
     let written = (size != u64::MAX).then_some(size);
-    finish_remote(&target_sftp, &tpart, &dest, written, source_hash, &cancel)
-        .await
-        .inspect_err(|d| log::error!("[sshspan-sftp] sendto leg2 {tpart} -> {}: {d}", dest.path))?;
+    let last_step = || app.state::<TransferQueue>().finishing(job_id);
+    finish_remote(
+        &target_sftp,
+        &tpart,
+        &dest,
+        written,
+        source_hash,
+        &cancel,
+        last_step,
+    )
+    .await
+    .inspect_err(|d| log::error!("[sshspan-sftp] sendto leg2 {tpart} -> {}: {d}", dest.path))?;
     // Preserve timestamps (after the rename finalizes the destination): stat
     // the STAGED file (its data equals the remote source) and push its mtime
     // onto the target. Best-effort setstat.
@@ -2913,9 +3347,78 @@ async fn run_job<RT: tauri::Runtime + 'static>(
         finish_job(&app, job_id, JobState::Failed, Some("job vanished".into()));
         return;
     };
+    // A "Send to" runs on two.
+    let mut sessions = vec![session_id.clone()];
+    sessions.extend(target.as_ref().map(|t| t.session_id.clone()));
 
-    // `Ok(Some(note))`: finished, with something to say about it.
-    let result: Result<Option<String>, String> = match (kind, target) {
+    let mut part = None;
+    let work = transfer(
+        app.clone(),
+        job_id,
+        session_id,
+        kind,
+        local,
+        remote,
+        target,
+        resume,
+        on_exists,
+        preserve_ts,
+        verify,
+        cancel,
+        pause.clone(),
+        &mut part,
+    );
+    let result = tokio::select! {
+        biased;
+        result = work => result,
+        // The work looks at the flags too, but not while it waits for a server that is
+        // silent, and a write waits without a limit.
+        () = stopped(&app, job_id) => Err(PAUSED_SENTINEL.into()),
+    };
+    // The system can still be writing the last block. The next attempt goes on from the
+    // end of the file, so it must not begin before that.
+    if let Some(mut file) = part {
+        let _ = file.flush().await;
+    }
+
+    match result {
+        Ok(note) => finish_job(&app, job_id, JobState::Done, note),
+        Err(e) if e == CANCELLED_SENTINEL => finish_job(&app, job_id, JobState::Cancelled, None),
+        Err(e) if e == PAUSED_SENTINEL => finish_job(&app, job_id, JobState::Paused, None),
+        Err(e) => {
+            // Without its connection the file has not failed.
+            if connection_gone(&app, &sessions).await {
+                pause.store(true, Ordering::SeqCst);
+            }
+            handle_job_failure(&app, job_id, e)
+        }
+    }
+    let _ = size;
+}
+
+/// The work of a job, from the first look at both files to the last step. Dropped where
+/// it waits when the job has to stop. `Ok(Some(note))`: finished, with something to say
+/// about it. `part`: the file on this computer that a download writes to, until it is
+/// complete.
+#[allow(clippy::too_many_arguments)]
+async fn transfer<RT: tauri::Runtime + 'static>(
+    app: tauri::AppHandle<RT>,
+    job_id: u64,
+    session_id: String,
+    kind: JobKind,
+    local: String,
+    remote: String,
+    target: Option<ServerCopyTarget>,
+    resume: Option<ResumeMode>,
+    on_exists: OnExists,
+    preserve_ts: bool,
+    verify: bool,
+    cancel: Arc<AtomicBool>,
+    pause: Arc<AtomicBool>,
+    part: &mut Option<tokio::fs::File>,
+) -> Result<Option<String>, String> {
+    let last_step = || app.state::<TransferQueue>().finishing(job_id);
+    match (kind, target) {
         (JobKind::ServerCopy, Some(target)) => {
             run_server_copy(
                 &app,
@@ -2947,7 +3450,28 @@ async fn run_job<RT: tauri::Runtime + 'static>(
                             .map_err(|e| format!("local stat failed: {e}"))?;
                         let lsize = lmd.len();
                         let source = SizeTime::of_local(&lmd);
-                        let Some(dest) = remote_target(&sftp, &remote, on_exists, source).await?
+                        // Preserve timestamps (after the rename finalizes the
+                        // destination): the time of the version that was opened
+                        // and judged, so a file saved meanwhile is still newer.
+                        // Best-effort.
+                        let kept = source.secs.and_then(|secs| u32::try_from(secs).ok());
+                        let kept = kept.filter(|_| preserve_ts);
+                        let version = Version::of_local(&lmd);
+                        let (resume, placed) =
+                            app.state::<TransferQueue>().begin(job_id, version, resume);
+                        let hash = || local_sha256(std::path::Path::new(&local), cancel.clone());
+                        // Before the look at what is there: a rule would judge our own file.
+                        if placed
+                            && arrived(&sftp, &remote, &mut lf, lsize).await
+                            && (!verify || same_content(&sftp, &remote, hash(), &cancel).await)
+                        {
+                            if let Some(secs) = kept {
+                                set_remote_mtime(&sftp, &remote, secs).await;
+                            }
+                            return Ok(None);
+                        }
+                        let Some(dest) =
+                            remote_target(&sftp, &remote, on_exists, source).await?
                         else {
                             let note = left_alone_remote(&sftp, &remote, on_exists, resume).await;
                             return Ok(Some(note));
@@ -2960,7 +3484,7 @@ async fn run_job<RT: tauri::Runtime + 'static>(
                         // interrupted upload leaves a resumable partial (never
                         // a truncated file that looks complete).
                         let (rpart, offset) =
-                            prepare_upload(&sftp, &dest.path, lsize, resume).await;
+                            prepare_upload(&sftp, &dest.path, lsize, resume).await?;
                         // Leaves `lf` at the offset the upload goes on from
                         // (0 when the `.part` was not this upload's).
                         let old = dest.old.as_ref();
@@ -2968,7 +3492,7 @@ async fn run_job<RT: tauri::Runtime + 'static>(
                             open_upload_part(&sftp, &rpart, offset, &mut lf, old)
                                 .await
                                 .map_err(|d| format!("remote open failed: {d}"))?;
-                        app.state::<TransferQueue>().part_opened(job_id);
+                        part_opened(&app, job_id, version);
                         // Report progress absolutely: offset = already-uploaded
                         // prefix that this attempt skips.
                         copy_with_progress(
@@ -3007,16 +3531,19 @@ async fn run_job<RT: tauri::Runtime + 'static>(
                                 }
                             }
                         }
-                        let source_hash = verify
-                            .then(|| local_sha256(std::path::Path::new(&local), cancel.clone()));
-                        finish_remote(&sftp, &rpart, &dest, Some(lsize), source_hash, &cancel)
-                            .await?;
-                        // Preserve timestamps (after the rename finalizes the
-                        // destination): the time of the version that was opened
-                        // and judged, so a file saved meanwhile is still newer.
-                        // Best-effort.
-                        let kept = source.secs.and_then(|secs| u32::try_from(secs).ok());
-                        if let Some(secs) = kept.filter(|_| preserve_ts) {
+                        let source_hash = verify.then(hash);
+                        let written = Some(lsize);
+                        finish_remote(
+                            &sftp,
+                            &rpart,
+                            &dest,
+                            written,
+                            source_hash,
+                            &cancel,
+                            last_step,
+                        )
+                        .await?;
+                        if let Some(secs) = kept {
                             set_remote_mtime(&sftp, &dest.path, secs).await;
                         }
                         note
@@ -3074,6 +3601,9 @@ async fn run_job<RT: tauri::Runtime + 'static>(
                             Some(md) => md,
                             None => stat().await?,
                         };
+                        let version = Version::of_remote(&remote_md);
+                        let (resume, _) =
+                            app.state::<TransferQueue>().begin(job_id, version, resume);
                         let size = remote_md.size;
                         let remote_mtime = remote_md.mtime;
                         // Unknown remote size must never mean "0-byte file":
@@ -3092,17 +3622,18 @@ async fn run_job<RT: tauri::Runtime + 'static>(
                         // final file, so the completion rename is atomic on
                         // the same filesystem, never a cross-volume move).
                         let lpart = part_path(&local);
-                        let (mut lf, offset) =
+                        let (lf, offset) =
                             open_download_part(&mut rf, &lpart, size, resume).await?;
-                        app.state::<TransferQueue>().part_opened(job_id);
+                        let lf = part.insert(lf);
+                        part_opened(&app, job_id, version);
                         // As on the server (`open_upload_part`): the new
                         // content of a private file is private from the start.
-                        keep_local_mode(&lf, dest.old.as_ref(), 0o600).await;
-                        copy_with_progress(
+                        keep_local_mode(lf, dest.old.as_ref(), 0o600).await;
+                        let copied = copy_with_progress(
                             &app,
                             job_id,
                             &mut rf,
-                            &mut lf,
+                            lf,
                             cancel.clone(),
                             pause.clone(),
                             Some(size.saturating_sub(offset)),
@@ -3116,8 +3647,11 @@ async fn run_job<RT: tauri::Runtime + 'static>(
                             .await
                             .map_err(|e| format!("local fsync failed: {e}"))?;
                         let mtime = preservable_mtime(remote_mtime).filter(|_| preserve_ts);
-                        finish_download(&sftp, &remote, lf, lpart, dest, mtime, verify, &cancel)
-                            .await?;
+                        let whole = (lpart, offset + copied);
+                        finish_download(
+                            &sftp, &remote, part, whole, dest, mtime, verify, &cancel, last_step,
+                        )
+                        .await?;
                         None
                     }
                     JobKind::ServerCopy => unreachable!("handled above"),
@@ -3126,15 +3660,7 @@ async fn run_job<RT: tauri::Runtime + 'static>(
             }
             .await
         }
-    };
-
-    match result {
-        Ok(note) => finish_job(&app, job_id, JobState::Done, note),
-        Err(e) if e == CANCELLED_SENTINEL => finish_job(&app, job_id, JobState::Cancelled, None),
-        Err(e) if e == PAUSED_SENTINEL => finish_job(&app, job_id, JobState::Paused, None),
-        Err(e) => handle_job_failure(&app, job_id, e),
     }
-    let _ = size;
 }
 
 /// Stream a local file through SHA-256 in the same 256 KiB chunk size as
@@ -3187,7 +3713,8 @@ const CHECKSUM_MISMATCH: &str = "checksum mismatch: the new copy differs from it
 /// Finish an upload, or the second leg of a server copy, whose `.part` is
 /// complete. `source_hash` is given when transfers are verified: the `.part` is
 /// checked BEFORE the rename, so a bad copy costs only itself and never the
-/// file it was to replace.
+/// file it was to replace. `last_step` is told when that is done: from there on the
+/// worker is not stopped any more.
 async fn finish_remote(
     sftp: &russh_sftp::client::SftpSession,
     part: &str,
@@ -3195,6 +3722,7 @@ async fn finish_remote(
     written: Option<u64>,
     source_hash: Option<impl std::future::Future<Output = Result<String, String>>>,
     cancel: &AtomicBool,
+    last_step: impl FnOnce(),
 ) -> Result<(), String> {
     if let Some(source_hash) = source_hash {
         let source = source_hash.await;
@@ -3204,31 +3732,35 @@ async fn finish_remote(
             return Err(CHECKSUM_MISMATCH.into());
         }
     }
+    last_step();
     put_remote_in_place(sftp, part, dest, written).await
 }
 
-/// [`finish_remote`] for a download. `file` is the synced `.part`, `mtime` the
-/// remote file's time when timestamps are preserved (A7-36).
+/// [`finish_remote`] for a download. `file` is the synced `.part`, which is closed
+/// before it is renamed, with its path and the bytes written to it, `mtime` the remote
+/// file's time when timestamps are preserved (A7-36).
 #[allow(clippy::too_many_arguments)]
 async fn finish_download(
     sftp: &russh_sftp::client::SftpSession,
     remote: &str,
-    file: tokio::fs::File,
-    part: String,
+    file: &mut Option<tokio::fs::File>,
+    (part, written): (String, u64),
     dest: LocalTarget,
     mtime: Option<u32>,
     verify: bool,
     cancel: &Arc<AtomicBool>,
+    last_step: impl FnOnce(),
 ) -> Result<(), String> {
     if verify {
         let source = crate::commands::sftp::remote_sha256(sftp, remote, Some(cancel)).await;
         let copy = local_sha256(std::path::Path::new(&part), cancel.clone()).await;
         if !same_checksum(source.map_err(|e| e.0), copy)? {
-            drop(file);
+            *file = None;
             let _ = tokio::fs::remove_file(&part).await;
             return Err(CHECKSUM_MISMATCH.into());
         }
     }
+    last_step();
     // Stamped before the `.part` gets the permissions of the file it replaces,
     // which can be read-only. Best-effort like the upload side - a refused
     // timestamp must never fail a completed download.
@@ -3242,9 +3774,11 @@ async fn finish_download(
             Err(e) => log::warn!("[sshspan-sftp] mtime task for {part} failed: {e}"),
         }
     }
-    keep_local_mode(&file, dest.old.as_ref(), 0).await;
-    drop(file);
-    tokio::task::spawn_blocking(move || put_local_in_place(std::path::Path::new(&part), &dest))
+    if let Some(file) = file.take() {
+        keep_local_mode(&file, dest.old.as_ref(), 0).await;
+    }
+    let part = std::path::PathBuf::from(part);
+    tokio::task::spawn_blocking(move || put_local_in_place(&part, written, &dest))
         .await
         .unwrap_or_else(|e| Err(format!("final rename failed: {e}")))
 }
@@ -3292,6 +3826,7 @@ fn classify_error(msg: &str) -> ErrorClass {
         "is a directory",
         "checksum mismatch",
         "not replaced: ", // NOT_REPLACED, whatever the file is called
+        NO_ANSWER,
     ];
     const RETRYABLE: &[&str] = &[
         "connection reset",
@@ -3345,12 +3880,15 @@ fn handle_job_failure<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, job_id: u6
         let Some(j) = guard.iter_mut().find(|j| j.id == job_id) else {
             return;
         };
-        let paused = j.pause.as_ref().is_some_and(|p| p.load(Ordering::SeqCst));
+        if error.contains(CHECKSUM_MISMATCH) {
+            j.lose_part(); // it was deleted
+        }
         if j.stopping() {
             j.settle(JobState::Cancelled);
             j.error = None;
-        } else if paused {
+        } else if j.pausing() {
             j.state = JobState::Paused;
+            j.error = None;
         } else {
             let retryable =
                 classify_error(&error) == ErrorClass::Retryable && j.attempts < MAX_AUTO_RETRIES;
@@ -3358,6 +3896,7 @@ fn handle_job_failure<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, job_id: u6
                 j.attempts += 1;
                 let delay = backoff_delay(j.attempts);
                 j.state = JobState::Queued;
+                j.continue_part();
                 j.retry_at = Some(std::time::SystemTime::now() + delay);
                 j.error = Some(format!(
                     "{error} - retrying ({}/{MAX_AUTO_RETRIES})",
@@ -3446,7 +3985,7 @@ pub fn cancel_all<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>) {
 
 fn cancel(j: &mut TransferJob, remove: bool) -> Change {
     match j.state {
-        // Its worker stops at the next chunk, and then the job ends.
+        // Its worker stops (`must_stop`), and then the job ends.
         JobState::Active => {
             if let Some(c) = &j.cancel {
                 c.store(true, Ordering::SeqCst);
@@ -3519,21 +4058,18 @@ fn retry_failed(j: &mut TransferJob, live: &[LiveSession], on_exists: Option<OnE
     };
     j.exists = false;
     j.on_exists = on_exists.unwrap_or(had);
-    // bytes_done resets, but a leftover `.part` is deliberately
-    // NOT deleted: with Resume mode the retried job continues
-    // from it. Cleanup of stale `.part` files is the user's /
-    // clear_finished's concern, not retry's.
-    j.bytes_done = 0;
+    // Its own `.part` is continued, so the row keeps its position.
+    j.continue_part();
+    if j.resume.is_none() {
+        j.bytes_done = 0;
+    }
     j.cancel = None;
     j.pause = None;
     j.attempts = 0;
     j.retry_at = None;
 }
 
-/// Paused → Queued, forcing `ResumeMode::Resume` (the whole point of pausing
-/// is that the `.part` survives, so the resumed attempt must continue from it
-/// rather than restart from `Overwrite`/`Ask` semantics). A job that has not opened
-/// a `.part` yet has none to continue. A job whose session
+/// Paused → Queued, on a session that is live (see [`queue_again`]). A job whose session
 /// died is first re-pointed at a reconnected session of the same saved server
 /// (see [`rebind_job`]); if there is none it stays Paused with a reconnect
 /// note instead of being started only to fail with "Session closed.".
@@ -3542,10 +4078,18 @@ fn resume_paused(j: &mut TransferJob, live: &[LiveSession]) {
         j.error = Some(reconnect_note(j, live, "resume"));
         return;
     }
+    queue_again(j);
+}
+
+/// Paused → Queued, to go on from its own `.part`: the whole point of pausing is that it
+/// survives. What failed before that, maybe because the line was dying, does not count.
+fn queue_again(j: &mut TransferJob) {
     j.state = JobState::Queued;
+    j.waits = false;
     j.error = None;
     j.retry_at = None;
-    j.resume = j.resume.map(|_| ResumeMode::Resume);
+    j.attempts = 0;
+    j.continue_part();
 }
 
 /// Re-queue failed/cancelled jobs - see [`retry_failed`]. An answer is only for those
@@ -3585,10 +4129,9 @@ pub fn clear_finished<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, ended: End
 // SAVED SERVER its session belonged to, and resume/retry re-point it at the
 // newest live session of that same server.
 //
-// (This replaces `cancel_for_session`, which nothing ever called and whose
-// "cancel everything on disconnect" meaning is the opposite of what the
-// persistence feature promises: a dropped connection pauses nothing, fails
-// the in-flight attempts, and leaves the rest resumable after reconnect.)
+// A job whose session has ended pauses and does not fail ([`session_ended`]). What a
+// LOST connection stopped goes on by itself when the server is connected again; after a
+// lock, a Disconnect, a closed tab or the end of the shell the user has to press Resume.
 
 /// A live SSH session as far as rebinding queued transfers is concerned.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3598,10 +4141,9 @@ struct LiveSession {
     started_at_ms: i64,
 }
 
-/// Snapshot of the live sessions. Callers take it BEFORE they lock the queue
-/// (`run_again`; `enqueue` does the same for its
-/// server-id lookup), so the session-registry lock is never held inside the
-/// queue lock.
+/// Snapshot of the live sessions that the page has. `run_again` takes it before it locks
+/// the queue. `dispatch` and `session_ended` look at the registry with the queue locked:
+/// never lock the queue while the registry is locked.
 fn live_sessions<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Vec<LiveSession> {
     app.state::<Arc<SessionRegistry>>()
         .live_server_sessions()
@@ -3641,49 +4183,106 @@ fn rebind_endpoint(current: &str, server_id: Option<&str>, live: &[LiveSession])
 }
 
 /// Point `job` at live sessions (see [`rebind_endpoint`]; a ServerCopy has two
-/// endpoints and needs both). Mutates the job only on [`Rebind::Ready`].
+/// endpoints and needs both). Each endpoint moves by itself: a job that waits for its other
+/// server must hear when the user ends this one ([`stop_jobs`]).
 fn rebind_job(job: &mut TransferJob, live: &[LiveSession]) -> Rebind {
-    let source = rebind_endpoint(&job.session_id, job.server_id.as_deref(), live);
-    let target = match job.target_session_id.as_deref() {
-        Some(t) => rebind_endpoint(t, job.target_server_id.as_deref(), live).map(Some),
-        None => Some(None),
-    };
-    match (source, target) {
-        (Some(source), Some(target)) => {
-            job.session_id = source;
-            if target.is_some() {
-                job.target_session_id = target;
-            }
-            Rebind::Ready
+    let mut found = Rebind::Ready;
+    let mut rebind = |session: &mut String, server_id: Option<&str>| {
+        let now = rebind_endpoint(session, server_id, live);
+        match now {
+            Some(now) => *session = now,
+            None => found = Rebind::NeedsReconnect,
         }
-        _ => Rebind::NeedsReconnect,
-    }
-}
-
-/// The note a paused/failed job carries while it waits for its server to come
-/// back; `then` finishes the sentence ("resume", "retry"). Of a ServerCopy it
-/// names the target when the source is connected.
-fn reconnect_note(job: &TransferJob, live: &[LiveSession], then: &str) -> String {
-    let source = rebind_endpoint(&job.session_id, job.server_id.as_deref(), live);
-    let name = match &job.target_server_name {
-        Some(target) if source.is_some() => target,
-        _ => &job.server_name,
     };
-    format!("Reconnect to \"{name}\" to {then}.")
+    rebind(&mut job.session_id, job.server_id.as_deref());
+    if let Some(target) = &mut job.target_session_id {
+        rebind(target, job.target_server_id.as_deref());
+    }
+    found
 }
 
-/// Pause jobs, or all. An Active job winds down at its next chunk boundary - only
-/// the flag is raised here; `copy_with_progress` observes it and `run_job`
-/// finalizes the state to `Paused` once the worker actually exits, leaving
-/// its `.part` (or partial ServerCopy leg) exactly where it stood. A Queued
-/// job (including one sitting out an auto-retry backoff) has no worker to
-/// observe a flag, so it is paused immediately. Any other state
-/// (Done/Failed/Cancelled/already Paused) is left untouched.
+/// The note a paused/failed job carries while it waits for a server to come
+/// back; `then` finishes the sentence ("resume", "retry"). It names the servers that are
+/// not connected, after [`rebind_job`] has looked for them.
+fn reconnect_note(j: &TransferJob, live: &[LiveSession], then: &str) -> String {
+    let source = Some((&j.session_id, &j.server_name));
+    let target = j
+        .target_session_id
+        .as_ref()
+        .zip(j.target_server_name.as_ref());
+    let mut names: Vec<_> = [source, target]
+        .into_iter()
+        .flatten()
+        .filter(|(session, _)| !live.iter().any(|s| s.session_id == **session))
+        .map(|(_, name)| format!("\"{name}\""))
+        .collect();
+    names.dedup();
+    format!("Reconnect to {} to {then}.", names.join(" and "))
+}
+
+/// A session has ended: take it out of the registry and pause its running and waiting
+/// jobs. When its connection was `lost` they go on by themselves as soon as the server
+/// is connected, here also in another tab. After every other end they are for the user
+/// to resume, and so are those that waited for the connection until now.
+///
+/// The rows are not saved: whatever they say, a restart brings these jobs back as paused.
+pub fn session_ended<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, session_id: &str, lost: bool) {
+    let changed = {
+        let q = app.state::<TransferQueue>();
+        let mut jobs = q.jobs.lock().unwrap();
+        let changed = stop_jobs(&mut jobs, session_id, lost);
+        // After that: a worker that misses its session raises its own pause flag, and the
+        // job would look as if the user had paused it.
+        let registry = app.state::<Arc<SessionRegistry>>();
+        crate::ssh_client::session_disconnect(&registry, session_id);
+        changed
+    };
+    if changed {
+        emit_queue(app);
+    }
+    dispatch(app);
+}
+
+/// See [`session_ended`]. Whether that changed a job.
+fn stop_jobs(jobs: &mut [TransferJob], session_id: &str, lost: bool) -> bool {
+    let mut changed = false;
+    for j in jobs {
+        let target = j.target_session_id.as_deref();
+        if j.session_id != session_id && target != Some(session_id) {
+            continue;
+        }
+        let stopped = match (j.state, &j.pause) {
+            // Its worker puts it to rest. One that the user has paused stays paused.
+            (JobState::Active, Some(flag)) => !flag.swap(true, Ordering::SeqCst),
+            (JobState::Queued, _) => {
+                j.state = JobState::Paused;
+                j.retry_at = None;
+                j.error = None;
+                true
+            }
+            (JobState::Paused, _) => false,
+            _ => continue,
+        };
+        let waits = lost && (stopped || j.waits);
+        changed |= stopped || waits != j.waits;
+        j.waits = waits;
+    }
+    changed
+}
+
+/// Pause jobs, or all. Of an Active job only the flag is raised here: its worker stops
+/// ([`TransferJob::must_stop`]), leaving its `.part` (or partial ServerCopy leg) exactly
+/// where it stood, and `run_job` finalizes the state to `Paused`. A Queued job
+/// (including one sitting out an auto-retry backoff) has no worker to observe a flag,
+/// so it is paused immediately. One that waits for its connection does not go on by
+/// itself any more. Any other state (Done/Failed/Cancelled/already Paused) is left
+/// untouched.
 pub fn pause_jobs<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, ids: Option<&[u64]>) {
     change_jobs(app, ids, pause);
 }
 
 fn pause(j: &mut TransferJob) -> Change {
+    let waited = std::mem::take(&mut j.waits);
     match j.state {
         JobState::Active => {
             if let Some(p) = &j.pause {
@@ -3696,12 +4295,13 @@ fn pause(j: &mut TransferJob) -> Change {
             j.retry_at = None;
             Change::Made
         }
+        JobState::Paused if waited => Change::Made,
         _ => Change::Nothing,
     }
 }
 
-/// Pause every Active/Queued job, and those that are being added (see
-/// [`TransferQueue::add`]).
+/// Pause every job, and those that are being added (see [`TransferQueue::add`]). Every
+/// lock of the vault calls this, so nothing goes on by itself after one.
 pub fn pause_all<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>) {
     let q = app.state::<TransferQueue>();
     q.pauses.fetch_add(1, Ordering::SeqCst);
@@ -3762,6 +4362,10 @@ fn job_from_row(row: crate::db::QueueJobRow) -> Result<TransferJob, String> {
         cancel: None,
         pause: None,
         remove: false,
+        waits: false,
+        finishing: false,
+        placed: false,
+        source: None,
         started_at: None,
         ended_at: None,
         target_session_id: row.target_session_id,
@@ -3788,6 +4392,24 @@ fn job_from_row(row: crate::db::QueueJobRow) -> Result<TransferJob, String> {
         verify: row.verify,
         last_persist_at: None,
     })
+}
+
+/// When the rows of two jobs say that they have the same `.part`, it is not known whose it
+/// is, and both start over. The save that takes it from one of them ([`part_opened`]) can
+/// have failed.
+fn share_no_part(jobs: &mut [TransferJob]) {
+    let has = |j: &TransferJob| j.resume.is_some().then(|| j.writes()[1].clone());
+    let mut seen = HashSet::new();
+    let of_two: HashSet<_> = jobs
+        .iter()
+        .filter_map(has)
+        .filter(|part| !seen.insert(part.clone()))
+        .collect();
+    for j in jobs {
+        if has(j).is_some_and(|part| of_two.contains(&part)) {
+            j.lose_part();
+        }
+    }
 }
 
 /// Reload jobs left `Queued`/`Active`/`Paused` from a previous run and bring
@@ -3839,6 +4461,7 @@ pub fn restore_pending<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> usize {
             restored.push(id);
             guard.push(job);
         }
+        share_no_part(&mut guard);
         q.next_id.store(max_id, Ordering::SeqCst);
     }
     drop(q);
@@ -3904,13 +4527,13 @@ mod tests {
     }
 
     #[test]
-    fn alignment_allows_strict_prefix_only() {
+    fn alignment_allows_no_part_longer_than_the_source() {
         // Missing/empty partial → fresh start.
         assert_eq!(part_alignment(0, 500), Ok(0));
-        // Strict prefix → resume at that offset.
+        // Prefix → resume at that offset. A whole one lacks only the rename.
         assert_eq!(part_alignment(300, 500), Ok(300));
-        // Equal or larger partial → stale, must fall back to Overwrite.
-        assert!(part_alignment(500, 500).is_err());
+        assert_eq!(part_alignment(500, 500), Ok(500));
+        // Larger partial → stale, must fall back to Overwrite.
         assert!(part_alignment(700, 500).is_err());
         // Unknown total (the u64::MAX sentinel) is unverifiable → Overwrite.
         assert!(part_alignment(300, u64::MAX).is_err());
@@ -4071,10 +4694,10 @@ mod tests {
         let count = |text: &str| code.matches(text).count();
         assert_eq!(
             count("\"sftp-queue\""),
-            5,
-            "list, start, progress, end and failure of a job"
+            6,
+            "list, start, lost partial file, progress, end and failure of a job"
         );
-        assert_eq!(count(".emit(\"sftp-queue\", event)"), 5);
+        assert_eq!(count(".emit(\"sftp-queue\", event)"), 6);
         assert_eq!(count("q.event(std::slice::from_ref(j), "), 3);
         assert_eq!(count("= q.list_event();"), 1);
         // The start is told as it was made too, before the list is free again.
@@ -4173,7 +4796,7 @@ mod tests {
         );
         let at = |text| add.find(text).expect(text);
         assert!(at("let cancels = tfq::cancels(&app);") < at("expand_upload_batch("));
-        assert!(at("expand_download_batch(") < at("if !tfq::enqueue_more(&app, jobs, cancels) {"));
+        assert!(at("expand_download_batch(") < at("tfq::enqueue_more(&app, jobs, cancels)"));
     }
 
     /// The text of the function that begins with `head`.
@@ -4812,7 +5435,13 @@ mod tests {
             ("less than a block", 10, &old, true),
             ("less than a block of a longer file", 10, &longer, false),
             ("nothing yet", 0, &old, false),
-            ("as long as the source", 200_000, &old, false),
+            ("as long as the source", 200_000, &old, true),
+            (
+                "as long as another source",
+                200_000,
+                &changed_at(199_999),
+                false,
+            ),
             ("longer than the source", 200_001, &changed_at(0), false),
         ] {
             fx.write("/a", source);
@@ -4947,11 +5576,15 @@ mod tests {
         // Paused while it waited, or failed at once; with a restart in between.
         assert_eq!(again(&q, resumed), None);
         assert_eq!(again(&q, retried), None);
-        q.part_opened(1);
-        // A retry starts over, a resume goes on, and later attempts do the same.
-        assert_eq!(again(&q, retried), Some(ResumeMode::Overwrite));
+        let version = |secs| Version {
+            size: Some(9),
+            time: Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)),
+        };
+        q.part_opened(1, version(1));
+        // It goes on, by a retry as by a resume, and later attempts do the same.
+        assert_eq!(again(&q, retried), Some(ResumeMode::Resume));
         assert_eq!(again(&q, resumed), Some(ResumeMode::Resume));
-        q.part_opened(1);
+        q.part_opened(1, version(1));
         assert_eq!(again(&q, retried), Some(ResumeMode::Resume));
 
         // Rows of older versions: a "resume" goes on, and so does a job that was
@@ -4987,7 +5620,9 @@ mod tests {
         // The three legs say so, and nothing else sets it on the way.
         let source = include_str!("queue.rs");
         let code = source.split("\nmod tests {").next().unwrap();
-        assert_eq!(code.matches(".part_opened(job_id)").count(), 3);
+        let legs = code.matches("part_opened(app, job_id, version);").count()
+            + code.matches("part_opened(&app, job_id, version);").count();
+        assert_eq!(legs, 3);
         assert_eq!(code.matches("resume.get_or_insert(").count(), 1);
     }
 
@@ -5084,8 +5719,9 @@ mod tests {
     async fn upload_preparation_creates_the_missing_remote_directories() {
         let (sftp, fx) = crate::sftp::testkit::serve().await;
 
-        let (rpart, offset) =
-            prepare_upload(&sftp, "/up/a/b/f.bin", 10, Some(ResumeMode::Resume)).await;
+        let (rpart, offset) = prepare_upload(&sftp, "/up/a/b/f.bin", 10, Some(ResumeMode::Resume))
+            .await
+            .unwrap();
 
         assert_eq!((rpart.as_str(), offset), ("/up/a/b/f.bin.sshspan-part", 0));
         assert!(fx.path("/up/a/b").is_dir());
@@ -5098,39 +5734,43 @@ mod tests {
         .expect("destination directory exists");
         // Existing directories are left alone: the second job of the same
         // folder must not fail on a mkdir of something that is already there.
-        prepare_upload(&sftp, "/up/a/b/g.bin", 10, None).await;
+        prepare_upload(&sftp, "/up/a/b/g.bin", 10, None)
+            .await
+            .unwrap();
         assert!(fx.path("/up/a/b").is_dir());
     }
 
-    /// The resume decision made against an earlier attempt's `.part`: a strict
-    /// prefix continues, anything else (or any non-Resume mode) starts over and
-    /// clears the stale partial.
+    /// The resume decision made against an earlier attempt's `.part`: it is continued
+    /// before the writes that nobody confirmed. One that is longer than the source, or
+    /// any non-Resume mode, starts over and clears the stale partial.
     #[cfg(unix)]
     #[tokio::test]
     async fn upload_preparation_resumes_a_matching_part_and_clears_a_stale_one() {
+        // As russh-sftp sends them.
+        let config = russh_sftp::client::Config::default();
+        let on_their_way = config.max_concurrent_writes as u64 * u64::from(config.max_packet_len);
+        assert_eq!(on_their_way, UNCONFIRMED);
+
         let (sftp, fx) = crate::sftp::testkit::serve().await;
-        fx.write("/d/f.bin.sshspan-part", b"0123");
-
-        // 4 of 10 bytes already there: continue at 4.
-        let (_, offset) = prepare_upload(&sftp, "/d/f.bin", 10, Some(ResumeMode::Resume)).await;
-        assert_eq!(offset, 4);
-        assert!(
-            fx.exists("/d/f.bin.sshspan-part"),
-            "a resumable part is kept"
-        );
-
-        // The source is now SHORTER than the part: it cannot be a prefix.
-        let (_, offset) = prepare_upload(&sftp, "/d/f.bin", 3, Some(ResumeMode::Resume)).await;
-        assert_eq!(offset, 0);
-        assert!(
-            !fx.exists("/d/f.bin.sshspan-part"),
-            "a stale part is removed"
-        );
-
-        // Overwrite never resumes, even when the part would fit.
-        fx.write("/d/f.bin.sshspan-part", b"0123");
-        let (_, offset) = prepare_upload(&sftp, "/d/f.bin", 10, Some(ResumeMode::Overwrite)).await;
-        assert_eq!(offset, 0);
+        let part = noise(1, AT_WORST + 4);
+        let len = part.len() as u64;
+        for (total, resume, offset) in [
+            (len + 6, ResumeMode::Resume, 4),
+            (len, ResumeMode::Resume, 4),
+            // The source is now SHORTER than the part: it cannot be a prefix.
+            (len - 1, ResumeMode::Resume, 0),
+            // Overwrite never resumes, even when the part would fit.
+            (len + 6, ResumeMode::Overwrite, 0),
+        ] {
+            fx.write("/d/f.bin.sshspan-part", &part);
+            let begun = prepare_upload(&sftp, "/d/f.bin", total, Some(resume)).await;
+            assert_eq!(begun.unwrap().1, offset, "{total} {resume:?}");
+            assert_eq!(fx.exists("/d/f.bin.sshspan-part"), offset > 0);
+        }
+        // Too short to have any confirmed bytes.
+        fx.write("/d/f.bin.sshspan-part", &part[..AT_WORST]);
+        let begun = prepare_upload(&sftp, "/d/f.bin", len, Some(ResumeMode::Resume)).await;
+        assert_eq!(begun.unwrap().1, 0);
         assert!(!fx.exists("/d/f.bin.sshspan-part"));
     }
 
@@ -5158,6 +5798,10 @@ mod tests {
 
     // ── A `.part` someone else planted ──────────────
 
+    /// So many bytes before the end of a partial upload are sent again.
+    #[cfg(unix)]
+    const AT_WORST: usize = UNCONFIRMED as usize;
+
     /// Upload `bytes` to `remote` the way the upload leg does (prepare, open,
     /// write, close, rename) and return the `.part` offset it went on from.
     #[cfg(unix)]
@@ -5168,7 +5812,8 @@ mod tests {
         resume: ResumeMode,
     ) -> Result<u64, String> {
         use tokio::io::AsyncWriteExt;
-        let (rpart, offset) = prepare_upload(sftp, remote, bytes.len() as u64, Some(resume)).await;
+        let size = bytes.len() as u64;
+        let (rpart, offset) = prepare_upload(sftp, remote, size, Some(resume)).await?;
         let mut local = std::io::Cursor::new(bytes.to_vec());
         let (mut rf, offset) = open_upload_part(sftp, &rpart, offset, &mut local, None).await?;
         assert_eq!(local.position(), offset, "the source is left at the offset");
@@ -5176,7 +5821,7 @@ mod tests {
             .await
             .map_err(|e| e.to_string())?;
         rf.shutdown().await.map_err(|e| e.to_string())?;
-        rename_over(sftp, &rpart, remote, Some(bytes.len() as u64)).await?;
+        rename_over(sftp, &rpart, remote, Some(size)).await?;
         Ok(offset)
     }
 
@@ -5207,7 +5852,7 @@ mod tests {
             return Ok(None);
         };
         let size = bytes.len() as u64;
-        let (part, offset) = prepare_upload(sftp, &dest.path, size, None).await;
+        let (part, offset) = prepare_upload(sftp, &dest.path, size, None).await?;
         let mut local = std::io::Cursor::new(bytes.to_vec());
         let old = dest.old.as_ref();
         let (mut rf, _) = open_upload_part(sftp, &part, offset, &mut local, old).await?;
@@ -5643,7 +6288,8 @@ mod tests {
         file.flush().await.unwrap();
         keep_local_mode(&file, dest.old.as_ref(), 0).await;
         drop(file);
-        put_local_in_place(std::path::Path::new(&part), &dest).map(Some)
+        let size = bytes.len() as u64;
+        put_local_in_place(std::path::Path::new(&part), size, &dest).map(Some)
     }
 
     /// The download side, on every platform: the look at the destination and
@@ -5761,13 +6407,13 @@ mod tests {
 
         let dest = free("a");
         std::fs::write(dir.join("a"), b"theirs").unwrap();
-        let err = put_local_in_place(&part, &dest).unwrap_err();
+        let err = put_local_in_place(&part, 3, &dest).unwrap_err();
         assert!(err.starts_with(NOT_REPLACED), "{err}");
         assert_eq!(std::fs::read(dir.join("a")).unwrap(), b"theirs");
 
         let dest = free("b");
         std::fs::create_dir(dir.join("b")).unwrap();
-        assert!(put_local_in_place(&part, &dest).is_err());
+        assert!(put_local_in_place(&part, 3, &dest).is_err());
         assert!(dir.join("b").is_dir());
 
         #[cfg(unix)]
@@ -5782,7 +6428,7 @@ mod tests {
             .unwrap();
             std::fs::rename(&to, dir.join("moved")).unwrap();
             std::os::unix::fs::symlink("moved", &to).unwrap();
-            let err = put_local_in_place(&part, &dest).unwrap_err();
+            let err = put_local_in_place(&part, 3, &dest).unwrap_err();
             assert!(err.contains("is a link to "), "{err}");
             assert!(err.starts_with(NOT_REPLACED), "{err}");
             assert!(to.is_symlink());
@@ -5792,18 +6438,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A claimed name does not stay behind as an empty file when the rename
-    /// then fails.
+    /// Only the partial file with the bytes that were written takes the final name. What
+    /// was there stays, and a free name is not left with an empty file.
     #[test]
-    fn a_failed_finish_leaves_no_empty_file() {
+    fn a_partial_file_that_is_not_ours_any_more_is_not_put_in_place() {
         let dir = scratch();
-        let dest = LocalTarget {
-            path: dir.join("a").display().to_string(),
-            old: None,
-            rule: None,
-        };
-        assert!(put_local_in_place(&dir.join("gone.sshspan-part"), &dest).is_err());
-        assert!(!dir.join("a").exists());
+        let part = dir.join("a.sshspan-part");
+        for old in [None, Some(b"old")] {
+            let to = dir.join(format!("{}", old.is_some()));
+            if let Some(old) = old {
+                std::fs::write(&to, old).unwrap();
+            }
+            let path = to.to_str().unwrap();
+            let dest = local_target(path, OnExists::Overwrite, SizeTime::default());
+            let dest = dest.unwrap().unwrap();
+            for left in [None, Some(&b""[..]), Some(b"ne")] {
+                let _ = std::fs::remove_file(&part);
+                if let Some(left) = left {
+                    std::fs::write(&part, left).unwrap();
+                }
+                let err = put_local_in_place(&part, 3, &dest).unwrap_err();
+                assert!(err.ends_with("was left as it was"), "{err}");
+                assert_eq!(std::fs::read(&to).ok().as_deref(), old.map(|o| &o[..]));
+            }
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -6017,7 +6675,11 @@ mod tests {
             + count("open_upload_part(&target_sftp,")
             + count("open_download_part(&mut rf,");
         assert_eq!(opens, looks);
-        assert_eq!(count("continues_source("), 2, "one for each side");
+        assert_eq!(
+            count("continues_source("),
+            3,
+            "one for each side, and `arrived`"
+        );
     }
 
     /// "Keep times" gives an upload the time that a rule judged. A time read after
@@ -6070,9 +6732,15 @@ mod tests {
                         .map_err(|e| e.0)
                 };
                 let part = part_path(&dest.path);
+                let hash = Some(source_hash);
+                let mut last_step = false;
                 checked(
-                    finish_remote(&sftp, &part, &dest, Some(4), Some(source_hash), &cancel).await,
+                    finish_remote(&sftp, &part, &dest, Some(4), hash, &cancel, || {
+                        last_step = true
+                    })
+                    .await,
                 );
+                assert_eq!(last_step, ok, "it can be stopped until it is checked");
                 assert_eq!(fx.read("/d/a"), expected, "send_to={send_to}");
                 assert!(!fx.exists(&part), "send_to={send_to}");
             }
@@ -6093,19 +6761,22 @@ mod tests {
                 .open(&part)
                 .await
                 .unwrap();
+            let mut last_step = false;
             checked(
                 finish_download(
                     &source_sftp,
                     "/source",
-                    file,
-                    part.clone(),
+                    &mut Some(file),
+                    (part.clone(), sent.len() as u64),
                     dest,
                     None,
                     true,
                     &cancel,
+                    || last_step = true,
                 )
                 .await,
             );
+            assert_eq!(last_step, ok);
             assert_eq!(std::fs::read(&to).unwrap(), expected);
             assert!(!std::path::Path::new(&part).exists());
         }
@@ -6299,10 +6970,10 @@ mod tests {
                 left_alone_local(&local, rule, job.resume).await;
                 assert_eq!(fx.exists("/a.sshspan-part"), stays, "{rule:?}");
                 assert_eq!(part.exists(), stays, "{rule:?}");
-                // The mark does not make a retry continue the partial file.
-                let mark = (!stays).then_some(ResumeMode::Overwrite);
+                // Its own is what a retry continues.
+                let mark = (!stays).then_some(ResumeMode::Resume);
                 assert_eq!(job.resume, mark);
-                q.part_opened(1);
+                q.part_opened(1, Version::of_local(&std::fs::metadata(&dir).unwrap()));
             }
         }
         let _ = std::fs::remove_dir_all(dir);
@@ -6480,7 +7151,7 @@ mod tests {
                 };
                 let err = put_remote_in_place(&sftp, &part_path("/a"), &up, Some(4)).await;
                 assert_eq!(err, Err(why("/a")));
-                let err = put_local_in_place(std::path::Path::new(&part), &down);
+                let err = put_local_in_place(std::path::Path::new(&part), 4, &down);
                 assert_eq!(err, Err(why(local.to_str().unwrap())));
 
                 assert_eq!(std::fs::read(&remote).unwrap(), theirs.as_bytes());
@@ -6621,9 +7292,20 @@ mod tests {
             .await
             .unwrap();
         let (time, cancel) = (Some(1_600_000_000), Arc::default());
-        finish_download(&sftp, "/unused", file, part, dest, time, false, &cancel)
-            .await
-            .unwrap();
+        let file = &mut Some(file);
+        finish_download(
+            &sftp,
+            "/unused",
+            file,
+            (part, 0),
+            dest,
+            time,
+            false,
+            &cancel,
+            || (),
+        )
+        .await
+        .unwrap();
         let md = std::fs::metadata(&to).unwrap();
         assert_eq!(md.permissions().mode() & 0o7777, 0o444);
         assert_eq!((md.len(), md.mtime()), (0, 1_600_000_000));
@@ -6677,6 +7359,10 @@ mod tests {
         assert_eq!(a.writes(), other_case.writes(), "nor on a server");
         copy.target_remote_path = Some("/Remote/a".into());
         assert_eq!(a.writes(), copy.writes(), "nor for a copy to one");
+        for path in ["//remote/a", "/remote/./a", "/x/../remote/a"] {
+            other_case.remote_path = path.into();
+            assert_eq!(a.writes(), other_case.writes(), "{path}");
+        }
         assert_ne!(a.writes(), down[0].writes());
         // The `.part` of one is the destination of the other.
         let mut beside = test_job(6, JobState::Queued);
@@ -6693,18 +7379,20 @@ mod tests {
     async fn ru6a_fix1_a_planted_part_link_is_never_written_through() {
         for resume in [ResumeMode::Resume, ResumeMode::Overwrite] {
             let (sftp, fx) = crate::sftp::testkit::serve().await;
-            fx.write("/victim", b"victim data");
+            // Long enough to be continued, and with the start of the upload.
+            let payload = noise(1, AT_WORST + 200);
+            let victim = &payload[..AT_WORST + 100];
+            fx.write("/victim", victim);
             fx.mkdir("/up");
             fx.symlink("../victim", "/up/f.bin.sshspan-part");
-            let payload = vec![b'u'; 100];
 
             let offset = upload_via_part(&sftp, "/up/f.bin", &payload, resume)
                 .await
                 .unwrap_or_else(|e| panic!("{resume:?}: {e}"));
 
             assert_eq!(offset, 0, "{resume:?}: a link is never resumed");
-            assert_eq!(fx.read("/victim"), b"victim data", "{resume:?}");
-            assert_eq!(fx.read("/up/f.bin"), payload, "{resume:?}");
+            assert!(fx.read("/victim") == victim, "{resume:?}");
+            assert!(fx.read("/up/f.bin") == payload, "{resume:?}");
             assert!(
                 !std::fs::symlink_metadata(fx.path("/up/f.bin"))
                     .unwrap()
@@ -6721,17 +7409,20 @@ mod tests {
     #[tokio::test]
     async fn ru6a_fix1_an_untyped_part_is_resumed_only_when_it_is_not_a_link() {
         let (sftp, fx) = crate::sftp::testkit::serve().await;
-        fx.write("/d/real.bin.sshspan-part", b"0123");
-        fx.write("/victim", b"0123");
+        let begun = noise(1, AT_WORST + 4);
+        fx.write("/d/real.bin.sshspan-part", &begun);
+        fx.write("/victim", &begun);
         fx.symlink("../victim", "/d/link.bin.sshspan-part");
         fx.knobs.lock().unwrap().untyped_modes = true;
+        let offset = async |path| {
+            let resume = Some(ResumeMode::Resume);
+            let begun = prepare_upload(&sftp, path, AT_WORST as u64 + 10, resume).await;
+            begun.unwrap().1
+        };
 
-        let (_, real) = prepare_upload(&sftp, "/d/real.bin", 10, Some(ResumeMode::Resume)).await;
-        let (_, link) = prepare_upload(&sftp, "/d/link.bin", 10, Some(ResumeMode::Resume)).await;
-
-        assert_eq!(real, 4, "a regular .part is continued");
-        assert_eq!(link, 0, "a link is not");
-        assert_eq!(fx.read("/victim"), b"0123");
+        assert_eq!(offset("/d/real.bin").await, 4, "a regular .part goes on");
+        assert_eq!(offset("/d/link.bin").await, 0, "a link does not");
+        assert!(fx.read("/victim") == begun);
     }
 
     /// `rename_over` checked `from` with STAT - which follows a link - before it
@@ -6806,22 +7497,18 @@ mod tests {
     #[tokio::test]
     async fn ru6a_fix2_a_resumed_part_swapped_for_a_link_is_not_appended_to() {
         let (sftp, fx) = crate::sftp::testkit::serve().await;
-        fx.write("/d/victim", b"VICTIMDATA");
-        fx.write("/d/f.bin.sshspan-part", b"0123456789");
+        let source = noise(1, AT_WORST + 20);
+        let victim = noise(2, AT_WORST + 10);
+        fx.write("/d/victim", &victim);
+        fx.write("/d/f.bin.sshspan-part", &source[..AT_WORST + 10]);
         fx.knobs.lock().unwrap().swap_for_link_on_open =
             Some(("/d/f.bin.sshspan-part".into(), "victim".into()));
 
-        let offset = upload_via_part(
-            &sftp,
-            "/d/f.bin",
-            b"0123456789abcdefghij",
-            ResumeMode::Resume,
-        )
-        .await;
+        let offset = upload_via_part(&sftp, "/d/f.bin", &source, ResumeMode::Resume).await;
 
-        assert_eq!(fx.read("/d/victim"), b"VICTIMDATA", "{offset:?}");
+        assert!(fx.read("/d/victim") == victim, "{offset:?}");
         assert_eq!(offset, Ok(0));
-        assert_eq!(fx.read("/d/f.bin"), b"0123456789abcdefghij");
+        assert!(fx.read("/d/f.bin") == source);
     }
 
     /// A `.part` whose bytes are not the start of this source (the
@@ -6832,27 +7519,13 @@ mod tests {
     #[tokio::test]
     async fn ru6a_fix2_a_part_that_is_not_this_upload_is_started_over() {
         let (sftp, fx) = crate::sftp::testkit::serve().await;
-        fx.write("/d/f.bin.sshspan-part", b"XXXXXXXXXX");
-        let offset = upload_via_part(
-            &sftp,
-            "/d/f.bin",
-            b"0123456789abcdefghij",
-            ResumeMode::Resume,
-        )
-        .await;
-        assert_eq!(offset, Ok(0));
-        assert_eq!(fx.read("/d/f.bin"), b"0123456789abcdefghij");
-
-        fx.write("/d/g.bin.sshspan-part", b"0123456789");
-        let offset = upload_via_part(
-            &sftp,
-            "/d/g.bin",
-            b"0123456789abcdefghij",
-            ResumeMode::Resume,
-        )
-        .await;
-        assert_eq!(offset, Ok(10));
-        assert_eq!(fx.read("/d/g.bin"), b"0123456789abcdefghij");
+        let source = noise(1, AT_WORST + 20);
+        for (seed, goes_on_at) in [(2, 0), (1, 10)] {
+            fx.write("/d/f.bin.sshspan-part", &noise(seed, AT_WORST + 10));
+            let offset = upload_via_part(&sftp, "/d/f.bin", &source, ResumeMode::Resume).await;
+            assert_eq!(offset, Ok(goes_on_at));
+            assert!(fx.read("/d/f.bin") == source);
+        }
     }
 
     /// On a server whose attributes carry no file type, every
@@ -7173,6 +7846,10 @@ mod tests {
             cancel: None,
             pause: None,
             remove: false,
+            waits: false,
+            finishing: false,
+            placed: false,
+            source: None,
             started_at: None,
             ended_at: None,
             target_session_id: None,
@@ -7190,6 +7867,277 @@ mod tests {
         }
     }
 
+    // ── a lost connection ────────────────────────────────────────────────────
+
+    /// The jobs as the page sees them. "waits": paused until its server is connected.
+    fn listed(q: &TransferQueue) -> Vec<String> {
+        let state = |j: &serde_json::Value| match j["waits"] == true {
+            true => "waits".to_string(),
+            false => j["state"].as_str().unwrap().to_string(),
+        };
+        let jobs = q.list_event().jobs;
+        jobs.iter()
+            .map(|j| format!("{} {}", j["id"], state(j)))
+            .collect()
+    }
+
+    /// Jobs 1 and 2 run and 3 waits on session "s1"; the user has paused 4, and 5
+    /// while it runs. 6 and 7 are on another server, 8 has failed.
+    fn busy_queue() -> TransferQueue {
+        use JobState::*;
+        let states = [
+            Active, Active, Queued, Paused, Active, Active, Queued, Failed,
+        ];
+        let mut jobs: Vec<_> = (1..).zip(states).map(|(id, s)| test_job(id, s)).collect();
+        for job in &mut jobs {
+            if job.state == Active {
+                job.cancel = Some(Arc::default());
+                job.pause = Some(Arc::new(AtomicBool::new(job.id == 5)));
+                job.resume = Some(ResumeMode::Overwrite);
+            }
+            if job.id == 6 || job.id == 7 {
+                job.session_id = "s2".into();
+                job.server_id = Some("server-2".into());
+            }
+        }
+        jobs[2].attempts = 2;
+        jobs[2].retry_at = Some(std::time::SystemTime::now());
+        jobs[2].error = Some("Timeout - retrying (2/3)".into());
+        let q = TransferQueue::new();
+        q.add(jobs, 0, |_| ());
+        q
+    }
+
+    /// What `finish_job` does when the workers have seen their flags.
+    fn workers_stop(q: &TransferQueue) {
+        q.change(None, |j| {
+            if j.must_stop() {
+                j.settle(j.end_state(JobState::Paused));
+            }
+            remove_stopped(j)
+        });
+    }
+
+    /// A session has ended, as [`session_ended`] tells the jobs.
+    fn ended(q: &TransferQueue, session: &str, lost: bool) -> bool {
+        stop_jobs(&mut q.jobs.lock().unwrap(), session, lost)
+    }
+
+    /// [`dispatch`] looks for the jobs that can go on over these sessions.
+    fn connected(q: &TransferQueue, live: &[LiveSession]) -> bool {
+        go_on(&mut q.jobs.lock().unwrap(), live)
+    }
+
+    /// The jobs of a lost connection pause, and none fails. A new connection to the same
+    /// saved server resumes exactly these: what the user paused stays paused.
+    #[test]
+    fn a_reconnect_resumes_what_the_lost_connection_stopped() {
+        let q = busy_queue();
+        assert!(ended(&q, "s1", true));
+        workers_stop(&q);
+        let lost = [
+            "1 waits", "2 waits", "3 waits", "4 paused", "5 paused", "6 active", "7 queued",
+            "8 failed",
+        ];
+        assert_eq!(listed(&q), lost);
+        assert!(!ended(&q, "s1", true), "nothing is left to pause");
+
+        assert!(!connected(&q, &[live("s2", "server-2", 1)]));
+        assert_eq!(listed(&q), lost);
+
+        let both = [live("s2", "server-2", 1), live("s9", "server-1", 9)];
+        assert!(connected(&q, &both));
+        assert_eq!(listed(&q)[..3], ["1 queued", "2 queued", "3 queued"]);
+        assert_eq!(listed(&q)[3..], lost[3..]);
+        let jobs = q.jobs.lock().unwrap();
+        assert_eq!(jobs[0].session_id, "s9");
+        assert_eq!(jobs[0].resume, Some(ResumeMode::Resume));
+        assert_eq!((jobs[2].resume, jobs[2].attempts), (None, 0));
+        assert_eq!((&jobs[2].error, jobs[2].retry_at), (&None, None));
+    }
+
+    /// After a lock, "Pause all", Pause on one file and every end of a session that is
+    /// not a loss nothing goes on by itself, whether it comes before the drop, after it
+    /// or while the workers still stop.
+    #[test]
+    fn a_pause_after_a_lost_connection_is_for_good() {
+        let back = [live("s9", "server-1", 9), live("s8", "server-2", 9)];
+        let paused =
+            |ids: &[u64]| -> Vec<_> { ids.iter().map(|i| format!("{i} paused")).collect() };
+        for workers_first in [true, false] {
+            let q = busy_queue();
+            ended(&q, "s1", true);
+            if workers_first {
+                workers_stop(&q);
+            }
+            let changed = q.change(None, pause);
+            workers_stop(&q);
+            if workers_first {
+                assert_eq!(changed, [1, 2, 3, 7], "their rows say it too");
+            }
+            assert!(!connected(&q, &back));
+            assert_eq!(listed(&q)[..7], paused(&[1, 2, 3, 4, 5, 6, 7]));
+        }
+        // A drop that is noticed only after the lock marks nothing.
+        let q = busy_queue();
+        q.change(None, pause);
+        assert!(!ended(&q, "s1", true));
+        workers_stop(&q);
+        assert!(!connected(&q, &back));
+
+        // Disconnect, and the dead tab that is closed.
+        for dropped_first in [false, true] {
+            let q = busy_queue();
+            if dropped_first {
+                ended(&q, "s1", true);
+                workers_stop(&q);
+            }
+            assert!(ended(&q, "s1", false));
+            workers_stop(&q);
+            assert!(!connected(&q, &back));
+            assert_eq!(listed(&q)[..5], paused(&[1, 2, 3, 4, 5]));
+        }
+    }
+
+    /// Rows that are selected together can be of every kind. Pause, Cancel and Remove take
+    /// those that wait for their connection, and they do not come back after that. Resume
+    /// and Retry do not start them: their server is not there.
+    #[test]
+    fn a_selection_can_have_files_that_wait() {
+        let run = |change: &dyn Fn(&mut TransferJob) -> Change| {
+            let q = busy_queue();
+            ended(&q, "s1", true);
+            workers_stop(&q);
+            let changed = q.change(Some(&[1, 3, 4, 7, 8]), change);
+            let after = listed(&q);
+            connected(&q, &[live("s9", "server-1", 9)]);
+            (changed, after, listed(&q))
+        };
+        let other = [live("s2", "server-2", 1)];
+
+        let (changed, after, back) = run(&pause);
+        assert_eq!(changed, [1, 3, 7]);
+        assert_eq!(after[..4], ["1 paused", "2 waits", "3 paused", "4 paused"]);
+        assert_eq!(back[..4], ["1 paused", "2 queued", "3 paused", "4 paused"]);
+
+        let (changed, after, back) = run(&|j| cancel(j, false));
+        assert_eq!(changed, [1, 3, 4, 7]);
+        assert_eq!(after[..3], ["1 cancelled", "2 waits", "3 cancelled"]);
+        assert_eq!(back[..3], ["1 cancelled", "2 queued", "3 cancelled"]);
+
+        let (changed, _, back) = run(&|j| cancel(j, true));
+        assert_eq!(changed, [1, 3, 4, 7]);
+        assert_eq!(back, ["2 queued", "5 paused", "6 active", "8 failed"]);
+
+        let (_, after, back) = run(&|j| resume(j, &other));
+        assert_eq!(after[..4], ["1 waits", "2 waits", "3 waits", "4 paused"]);
+        assert_eq!(back[..3], ["1 queued", "2 queued", "3 queued"]);
+
+        let (changed, after, _) = run(&|j| retry(j, &other, None));
+        assert_eq!(changed, [8]);
+        assert_eq!(after[..3], ["1 waits", "2 waits", "3 waits"]);
+    }
+
+    /// The mark is about one pause. It must not turn up again after Cancel and Retry.
+    #[test]
+    fn a_cancelled_job_does_not_wait_for_its_connection() {
+        let q = busy_queue();
+        ended(&q, "s1", true);
+        workers_stop(&q);
+        let mut jobs = q.jobs.lock().unwrap();
+        jobs[0].settle(JobState::Cancelled);
+        retry_failed(&mut jobs[0], &[live("s9", "server-1", 9)], None);
+        assert_eq!((jobs[0].state, jobs[0].waits), (JobState::Queued, false));
+    }
+
+    /// A "Send to" waits for the server that was lost, whichever of the two it is, and
+    /// goes on when both are connected. When the user ends the other one, it is his.
+    #[test]
+    fn a_send_to_waits_for_both_servers() {
+        for (lost, other) in [("s1", "s2"), ("s2", "s1")] {
+            let copy = || {
+                let mut copy = test_job(1, JobState::Queued);
+                copy.kind = JobKind::ServerCopy;
+                copy.target_session_id = Some("s2".into());
+                copy.target_server_id = Some("server-2".into());
+                let q = TransferQueue::new();
+                q.add(vec![copy], 0, |_| ());
+                q
+            };
+            let both = [live("s9", "server-1", 9), live("s8", "server-2", 9)];
+            let q = copy();
+            assert!(ended(&q, lost, true));
+            for one in &both {
+                connected(&q, std::slice::from_ref(one));
+                assert_eq!(listed(&q), ["1 waits"], "without the other server");
+            }
+            assert!(connected(&q, &both));
+            assert_eq!(listed(&q), ["1 queued"]);
+
+            // One is back and is ended again, by the user.
+            for back in &both {
+                let q = copy();
+                ended(&q, "s1", true);
+                ended(&q, "s2", true);
+                assert!(
+                    connected(&q, std::slice::from_ref(back)),
+                    "the page is told"
+                );
+                assert_eq!(listed(&q), ["1 waits"]);
+                assert!(ended(&q, &back.session_id, false));
+                assert!(!connected(
+                    &q,
+                    &[live("s7", "server-1", 7), live("s6", "server-2", 6)]
+                ));
+                assert_eq!(listed(&q), ["1 paused"]);
+            }
+
+            let q = copy();
+            ended(&q, lost, true);
+            assert!(ended(&q, other, false));
+            assert!(!connected(&q, &both));
+            assert_eq!(listed(&q), ["1 paused"]);
+        }
+    }
+
+    /// The last step can replace a file, so it goes to its end. An upload cannot end it
+    /// without its connection.
+    #[test]
+    fn a_worker_is_not_stopped_in_its_last_step() {
+        for (kind, stopped_by_a_loss) in [
+            (JobKind::Upload, true),
+            (JobKind::Download, false),
+            (JobKind::ServerCopy, false),
+        ] {
+            let q = busy_queue();
+            let must_stop = || q.jobs.lock().unwrap()[0].must_stop();
+            q.jobs.lock().unwrap()[0].kind = kind;
+            assert!(!must_stop());
+            cancel(&mut q.jobs.lock().unwrap()[0], false);
+            assert!(must_stop());
+            q.finishing(1);
+            ended(&q, "s1", false);
+            assert!(!must_stop());
+
+            let q = busy_queue();
+            let must_stop = || q.jobs.lock().unwrap()[0].must_stop();
+            q.jobs.lock().unwrap()[0].kind = kind;
+            q.finishing(1);
+            ended(&q, "s1", true);
+            assert_eq!(must_stop(), stopped_by_a_loss, "{kind:?}");
+        }
+        let source = include_str!("queue.rs");
+        let code = source.split("\nmod tests {").next().unwrap();
+        // Every attempt begins without it.
+        assert!(body(code, "pub fn dispatch<").contains("j.finishing = false;"));
+        // A block that a download wrote can still be on its way to the disk. An attempt
+        // that begins before it is there would have it twice.
+        let job = body(code, "async fn run_job<");
+        let at = |text| job.find(text).expect(text);
+        assert!(at("= stopped(&app, job_id)") < at("file.flush().await"));
+        assert!(at("file.flush().await") < at("match result {"));
+    }
+
     // ── the queue as it runs in the app ──────────────────────────────────────
 
     /// The queue with its workers and a server that is a folder: sessions are real
@@ -7199,6 +8147,10 @@ mod tests {
         app: tauri::App<tauri::test::MockRuntime>,
         fx: Arc<crate::sftp::testkit::Fixture>,
         dir: std::path::PathBuf,
+        /// The sessions whose connection broke, before their task has seen it.
+        lost: Arc<Mutex<HashSet<String>>>,
+        /// A session that gives no channels: its shell has just ended.
+        deaf: AtomicBool,
     }
 
     #[cfg(unix)]
@@ -7210,6 +8162,8 @@ mod tests {
                 app: Self::start(&dir),
                 fx: Arc::new(fx),
                 dir,
+                lost: Arc::default(),
+                deaf: AtomicBool::default(),
             }
         }
 
@@ -7224,20 +8178,34 @@ mod tests {
             app
         }
 
+        /// The app as it is after a restart, with the same server.
+        fn started_again(&self) -> Self {
+            Rig {
+                app: Self::start(&self.dir),
+                fx: self.fx.clone(),
+                dir: scratch(),
+                lost: Arc::default(),
+                deaf: AtomicBool::default(),
+            }
+        }
+
         /// A session as `start_interactive` registers it.
-        fn connect(&self, session: &str) {
+        fn register(&self, session: &str) {
             let (input_tx, _) = tokio::sync::mpsc::unbounded_channel();
             let (resize_tx, _) = tokio::sync::mpsc::unbounded_channel();
             let (sftp_tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
-            let fx = self.fx.clone();
+            let (fx, deaf) = (self.fx.clone(), self.deaf.load(Ordering::SeqCst));
             tokio::spawn(async move {
                 while let Some(reply) = requests.recv().await {
                     let reply: tokio::sync::oneshot::Sender<_> = reply;
+                    if deaf {
+                        continue;
+                    }
                     let _ = reply.send(Ok(crate::sftp::testkit::connect(&fx).await));
                 }
             });
-            let registry = self.app.state::<Arc<SessionRegistry>>();
-            registry.insert(crate::ssh_client::SessionHandle {
+            let (lost, id) = (self.lost.clone(), session.to_string());
+            self.registry().insert(crate::ssh_client::SessionHandle {
                 session_id: session.into(),
                 server_id: "server-1".into(),
                 server_name: "shop".into(),
@@ -7247,24 +8215,93 @@ mod tests {
                 input_tx,
                 resize_tx,
                 sftp_tx,
+                is_lost: Box::new(move || lost.lock().unwrap().contains(&id)),
+                taken: false,
+            });
+        }
+
+        /// A session that the page has, as `terminal_resize` says.
+        fn connect(&self, session: &str) {
+            self.register(session);
+            assert!(self.registry().take(session));
+            dispatch(self.app.handle());
+        }
+
+        fn registry(&self) -> Arc<SessionRegistry> {
+            self.app.state::<Arc<SessionRegistry>>().inner().clone()
+        }
+
+        /// The network goes, and the task of the session sees it.
+        fn drop_line(&self, session: &str) {
+            self.lost.lock().unwrap().insert(session.into());
+            self.fx.cut();
+            self.end(session, true);
+        }
+
+        /// What the task of a session does at its end, and Disconnect.
+        fn end(&self, session: &str, lost: bool) {
+            session_ended(self.app.handle(), session, lost);
+        }
+
+        /// [`Rig::connect`], with `meanwhile` on another thread. That one can take the
+        /// session away.
+        fn connect_during(
+            &self,
+            session: &str,
+            meanwhile: impl FnOnce(tauri::AppHandle<tauri::test::MockRuntime>) + Send,
+        ) {
+            self.register(session);
+            let app = self.app.handle().clone();
+            std::thread::scope(|s| {
+                s.spawn(move || meanwhile(app));
+                if self.registry().take(session) {
+                    dispatch(self.app.handle());
+                }
             });
         }
 
         /// Upload `n` files of `size` bytes over a session.
         fn upload(&self, session: &str, n: u32, size: usize) {
+            self.send(session, n, size, OnExists::Ask);
+        }
+
+        fn send(&self, session: &str, n: u32, size: usize, on_exists: OnExists) {
             let items = (0..n).map(|i| {
                 let local = self.dir.join(format!("f{i}"));
                 std::fs::write(&local, noise(i, size)).unwrap();
-                QueuedItem::simple(
+                let mut item = QueuedItem::simple(
                     JobKind::Upload,
                     session.into(),
                     "shop".into(),
                     local.display().to_string(),
                     format!("/f{i}"),
                     size as u64,
-                )
+                );
+                item.on_exists = on_exists;
+                item
             });
-            enqueue(self.app.handle(), items.collect());
+            enqueue(self.app.handle(), items.collect()).unwrap();
+        }
+
+        /// The files `ids` are on the server as [`Rig::upload`] made them.
+        fn assert_sent(&self, ids: impl IntoIterator<Item = u32>, size: usize) {
+            for i in ids {
+                assert!(
+                    self.fx.read(&format!("/f{i}")) == noise(i, size),
+                    "f{i} differs"
+                );
+            }
+        }
+
+        /// Until the server has fallen silent (see `Knobs::silent_from`) and has carried
+        /// out what still reached it. Later clients get answers again.
+        async fn until_silent(&self) {
+            let start = std::time::Instant::now();
+            while !self.fx.knobs.lock().unwrap().silent {
+                assert!(start.elapsed().as_secs() < 20, "{}", self.reasons());
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
 
         fn stall(&self, on: bool) {
@@ -7272,17 +8309,49 @@ mod tests {
         }
 
         fn listed(&self) -> Vec<String> {
-            let jobs = self.app.state::<TransferQueue>().list_event().jobs;
-            jobs.iter()
-                .map(|j| format!("{} {}", j["id"], j["state"].as_str().unwrap()))
-                .collect()
+            listed(&self.app.state::<TransferQueue>())
         }
 
         async fn until(&self, want: &[&str]) {
             let start = std::time::Instant::now();
             while self.listed() != want {
-                assert!(start.elapsed().as_secs() < 20, "{:?}", self.listed());
+                assert!(start.elapsed().as_secs() < 20, "{}", self.reasons());
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+
+        /// How many jobs are in each state: "4 active, 6 queued".
+        fn count(&self) -> String {
+            let listed = self.listed();
+            ["active", "queued", "waits", "paused", "done", "failed"]
+                .into_iter()
+                .map(|state| (listed.iter().filter(|j| j.ends_with(state)).count(), state))
+                .filter(|(n, _)| *n > 0)
+                .map(|(n, state)| format!("{n} {state}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+
+        /// All jobs with their notes, for a wait that has failed.
+        fn reasons(&self) -> String {
+            let jobs = self.app.state::<TransferQueue>().list_event().jobs;
+            let note = |j: &serde_json::Value| format!("{} {} {}", j["id"], j["state"], j["error"]);
+            jobs.iter().map(note).collect::<Vec<_>>().join(", ")
+        }
+
+        async fn until_count(&self, want: &str) {
+            let start = std::time::Instant::now();
+            while self.count() != want {
+                assert!(start.elapsed().as_secs() < 20, "{}", self.reasons());
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+
+        /// Nothing changes for longer than a worker needs to see its flags.
+        async fn stays(&self, want: &str) {
+            for _ in 0..30 {
+                assert_eq!(self.count(), want);
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         }
 
@@ -7310,6 +8379,13 @@ mod tests {
         }
     }
 
+    /// What the lock of the vault does with sessions and transfers (`lock_vault_internal`).
+    #[cfg(unix)]
+    fn lock(app: &tauri::AppHandle<tauri::test::MockRuntime>) {
+        app.state::<Arc<SessionRegistry>>().kill_all();
+        pause_all(app);
+    }
+
     /// More bytes than are on their way at once: a worker whose writes get no answer still
     /// has some to send.
     #[cfg(unix)]
@@ -7330,9 +8406,7 @@ mod tests {
         rig.stall(false);
         rig.until(&["1 cancelled", "2 done", "3 done", "5 done"])
             .await;
-        for i in [2, 3, 5] {
-            assert!(rig.fx.read(&format!("/f{i}")) == noise(i, HALF_WAY));
-        }
+        rig.assert_sent([2, 3, 5], HALF_WAY);
         for i in [0, 1, 4] {
             assert!(!rig.fx.exists(&format!("/f{i}")), "f{i} was not sent");
         }
@@ -7367,7 +8441,8 @@ mod tests {
         rig.fx.knobs.lock().unwrap().listings_left = None;
         assert_eq!(
             send.await.unwrap().unwrap_err().0,
-            "The rest of /shop is not sent: all transfers were removed while it was read."
+            "The rest of /shop is not sent. Cancel all removed these files too, while they \
+             were looked up."
         );
         rig.stall(false);
         rig.until(&[]).await;
@@ -7424,6 +8499,1243 @@ mod tests {
         assert_eq!(restore_pending(next.handle()), 0);
         cancel.join().unwrap();
         let _ = std::fs::remove_dir_all(left);
+    }
+
+    /// 4 running and 50 waiting files, and one that the user has paused. The server does
+    /// not even answer when the connection breaks.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_drop_fails_no_transfer_and_a_reconnect_ends_them() {
+        let rig = Rig::new().await;
+        rig.connect("s1");
+        rig.stall(true);
+        rig.upload("s1", 55, HALF_WAY);
+        pause_jobs(rig.app.handle(), Some(&[54]));
+        rig.until_count("4 active, 50 queued, 1 paused").await;
+        rig.end("s1", true);
+        rig.until_count("54 waits, 1 paused").await;
+
+        rig.stall(false);
+        rig.connect("s2");
+        rig.until_count("1 paused, 54 done").await;
+        rig.assert_sent(0..54, HALF_WAY);
+    }
+
+    /// A transfer can fail with its connection before the session's task has seen the end.
+    /// It waits for that, and then for the connection, and goes on from where it was.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_transfer_that_fails_with_its_connection_waits_for_it() {
+        let rig = Rig::new().await;
+        rig.connect("s1");
+        // Between two blocks nothing is on its way: the next write is an error at once.
+        set_rate_limit(rig.app.handle(), 4_000_000);
+        rig.upload("s1", 1, 2 * HALF_WAY);
+        let part = rig.fx.path("/f0.sshspan-part");
+        let sent = || std::fs::metadata(&part).map_or(0, |md| md.len());
+        while sent() <= UNCONFIRMED {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        rig.lost.lock().unwrap().insert("s1".into());
+        rig.fx.cut();
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        rig.stays("1 active").await;
+        rig.end("s1", true);
+        rig.until_count("1 waits").await;
+
+        set_rate_limit(rig.app.handle(), 0);
+        rig.connect("s2");
+        rig.until_count("1 done").await;
+        rig.assert_sent([0], 2 * HALF_WAY);
+        let open = |flags: OpenFlags| format!("open /f0.sshspan-part {flags:?}");
+        assert_eq!(
+            rig.fx.ops(),
+            [
+                open(OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE),
+                open(OpenFlags::READ | OpenFlags::WRITE),
+                "rename /f0.sshspan-part /f0".into(),
+            ]
+        );
+    }
+
+    /// An automatic retry goes on from the partial file. After a wrong checksum there is
+    /// none any more, and not even a restart takes the bytes for a sign of one.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_automatic_retry_goes_on() {
+        let rig = Rig::new().await;
+        let q = rig.app.state::<TransferQueue>();
+        let checksum = CHECKSUM_MISMATCH.to_string();
+        for (id, error, state, next) in [
+            (
+                1,
+                "write failed: Timeout".to_string(),
+                JobState::Queued,
+                Some(ResumeMode::Resume),
+            ),
+            (2, checksum, JobState::Failed, None),
+        ] {
+            let mut job = test_job(id, JobState::Active);
+            job.resume = Some(ResumeMode::Overwrite);
+            job.bytes_done = 50;
+            q.add(vec![job], 0, |_| ());
+            handle_job_failure(rig.app.handle(), id, error);
+            let jobs = q.jobs.lock().unwrap();
+            let job = jobs.last().unwrap();
+            assert_eq!((job.state, job.resume), (state, next));
+            let restored = job_from_row(job.to_row()).unwrap();
+            assert_eq!(restored.resume, next);
+        }
+    }
+
+    /// Four ends after which a connect starts nothing: a Disconnect or `exit`, a lock, a
+    /// lock after a drop, and a dead tab that the user closes. And the user has a hung
+    /// file back at once, also with Pause alone.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn after_every_other_end_a_connect_starts_nothing() {
+        for how in ["disconnect", "lock", "drop, lock", "drop, close", "pause"] {
+            let rig = Rig::new().await;
+            rig.connect("s1");
+            rig.stall(true);
+            rig.upload("s1", 10, HALF_WAY);
+            rig.until_count("4 active, 6 queued").await;
+            if how.starts_with("drop") {
+                rig.end("s1", true);
+                rig.until_count("10 waits").await;
+            }
+            if how == "pause" {
+                pause_all(rig.app.handle());
+            } else if how.ends_with("lock") {
+                lock(rig.app.handle());
+            } else {
+                rig.end("s1", false);
+            }
+            rig.until_count("10 paused").await;
+            rig.connect("s2");
+            rig.stays("10 paused").await;
+        }
+    }
+
+    /// The vault locks while a reconnect brings the files back. Whichever comes first,
+    /// nothing runs after that.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_lock_during_the_reconnect_leaves_nothing_running() {
+        for _ in 0..20 {
+            let rig = Rig::new().await;
+            rig.connect("s1");
+            rig.stall(true);
+            rig.upload("s1", 6, HALF_WAY);
+            rig.end("s1", true);
+            rig.until_count("6 waits").await;
+            rig.connect_during("s2", |app| lock(&app));
+            rig.until_count("6 paused").await;
+            dispatch(rig.app.handle());
+            assert_eq!(rig.count(), "6 paused");
+        }
+    }
+
+    /// The user removes files that wait while the reconnect queues them again. They are
+    /// gone, whichever comes first, and the others go on.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_waiting_file_can_be_removed_while_the_reconnect_queues_it() {
+        for _ in 0..20 {
+            let rig = Rig::new().await;
+            rig.connect("s1");
+            rig.stall(true);
+            rig.upload("s1", 6, HALF_WAY);
+            rig.end("s1", true);
+            rig.until_count("6 waits").await;
+            rig.connect_during("s2", |app| cancel_jobs(&app, &[0, 5], true));
+            // One that had begun again leaves when its worker has stopped.
+            rig.until(&["1 active", "2 active", "3 active", "4 active"])
+                .await;
+            rig.stall(false);
+            rig.until_count("4 done").await;
+            rig.assert_sent(1..5, HALF_WAY);
+            assert!(!rig.fx.exists("/f0") && !rig.fx.exists("/f5"));
+            rig.until_saved(4).await;
+        }
+    }
+
+    /// "Cancel all" just after the connection broke, while the workers still stop: no file
+    /// comes back with the connection, or after a restart.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cancel_all_during_a_drop_leaves_nothing_waiting() {
+        for workers_first in [false, true] {
+            let rig = Rig::new().await;
+            rig.connect("s1");
+            rig.stall(true);
+            rig.upload("s1", 6, HALF_WAY);
+            rig.until_count("4 active, 2 queued").await;
+            rig.end("s1", true);
+            if workers_first {
+                rig.until_count("6 waits").await;
+            }
+            cancel_all(rig.app.handle());
+            rig.stall(false);
+            rig.connect("s2");
+            rig.until(&[]).await;
+            rig.until_saved(0).await;
+            for i in 0..6 {
+                assert!(!rig.fx.exists(&format!("/f{i}")), "f{i}");
+            }
+        }
+    }
+
+    /// A quit while files wait for their connection. The next start lists all of them, and
+    /// none goes on before the user says so.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn after_a_restart_nothing_waits_for_its_connection() {
+        let rig = Rig::new().await;
+        rig.connect("s1");
+        rig.stall(true);
+        rig.upload("s1", 6, HALF_WAY);
+        rig.until_count("4 active, 2 queued").await;
+        rig.end("s1", true);
+        rig.until_count("6 waits").await;
+        rig.app.state::<TransferQueue>().finish_save();
+        let next = rig.started_again();
+        assert_eq!(restore_pending(next.app.handle()), 6);
+        next.connect("s2");
+        next.stays("6 paused").await;
+        rig.stall(false);
+        resume_jobs(next.app.handle(), None);
+        next.until_count("6 done").await;
+        next.assert_sent(0..6, HALF_WAY);
+    }
+
+    /// OpenSSH does not rename over a file, so the old one goes first. Between the two
+    /// steps nothing may stop the worker while it still has its connection.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_end_of_the_session_leaves_no_replaced_file_missing() {
+        let rig = Rig::new().await;
+        rig.fx.write("/f0", b"old");
+        rig.fx.knobs.lock().unwrap().remove_delay = Some(3 * LOOK_AGAIN);
+        rig.connect("s1");
+        rig.send("s1", 1, 1000, OnExists::Overwrite);
+        while !rig.fx.ops().contains(&"remove /f0".to_string()) {
+            tokio::task::yield_now().await;
+        }
+        rig.end("s1", false);
+        rig.until_count("1 done").await;
+        rig.assert_sent([0], 1000);
+    }
+
+    /// While the user has not got the new session, nothing goes on over it. When he has
+    /// cancelled the connect, the page ends it, and the files wait for the next one.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_cancelled_reconnect_keeps_the_files_waiting() {
+        let rig = Rig::new().await;
+        rig.connect("s1");
+        rig.stall(true);
+        rig.upload("s1", 6, HALF_WAY);
+        rig.end("s1", true);
+        rig.until_count("6 waits").await;
+        rig.stall(false);
+        rig.register("s2");
+        dispatch(rig.app.handle());
+        rig.stays("6 waits").await;
+        rig.end("s2", false);
+        rig.stays("6 waits").await;
+        rig.connect("s3");
+        rig.until_count("6 done").await;
+    }
+
+    /// The user can be quicker than the app and have a new tab on the server before the
+    /// old connection is given up. The files go on there.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn files_go_on_over_another_tab_of_the_server() {
+        let rig = Rig::new().await;
+        rig.connect("s1");
+        rig.stall(true);
+        rig.upload("s1", 6, HALF_WAY);
+        rig.connect("s2");
+        rig.stays("4 active, 2 queued").await;
+        rig.end("s1", true);
+        rig.stall(false);
+        rig.until_count("6 done").await;
+
+        // Also when none of them ran: this one waits for its next try, and then finds no
+        // file to send.
+        let mut late = test_job(90, JobState::Queued);
+        late.session_id = "s2".into();
+        late.retry_at = Some(std::time::SystemTime::now() + std::time::Duration::from_secs(3600));
+        let q = rig.app.state::<TransferQueue>();
+        q.add(vec![late], 0, |_| ());
+        rig.connect("s3");
+        rig.stays("1 queued, 6 done").await;
+        rig.end("s2", true);
+        rig.until_count("6 done, 1 failed").await;
+    }
+
+    /// Files that are queued when their connection is gone could never go on.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn nothing_is_queued_on_a_connection_that_is_gone() {
+        let rig = Rig::new().await;
+        rig.connect("s1");
+        let item = |session: &str, target: &str| QueuedItem {
+            target: Some(ServerCopyTarget {
+                session_id: target.into(),
+                server_name: "shop".into(),
+                remote_path: "/b".into(),
+            }),
+            ..QueuedItem::simple(
+                JobKind::ServerCopy,
+                session.into(),
+                "shop".into(),
+                String::new(),
+                "/a".into(),
+                0,
+            )
+        };
+        for (session, target) in [("s1", "gone"), ("gone", "s1")] {
+            assert_eq!(
+                enqueue(rig.app.handle(), vec![item(session, target)]).unwrap_err(),
+                "The connection has ended."
+            );
+        }
+        rig.until(&[]).await;
+        rig.until_saved(0).await;
+    }
+
+    /// Eight writes are on their way at once. When the server refuses one and takes the
+    /// next, the partial file has a hole that its length and its end do not show. The next
+    /// attempt goes on before it, also when nobody has heard of the refusal, because the
+    /// connection was lost in that moment.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_refused_write_leaves_no_hole() {
+        for heard in [true, false] {
+            let rig = Rig::new().await;
+            rig.connect("s1");
+            let at = 12 * CHUNK as u64;
+            {
+                let mut knobs = rig.fx.knobs.lock().unwrap();
+                knobs.write_refused_once_at = Some(at);
+                knobs.silent_from = (!heard).then_some(("write", at));
+            }
+            rig.upload("s1", 1, 2 * HALF_WAY);
+            if heard {
+                rig.until_count("1 failed").await;
+                retry_jobs(rig.app.handle(), &[0], None);
+            } else {
+                rig.until_silent().await;
+                let part = std::fs::metadata(rig.fx.path("/f0.sshspan-part")).unwrap();
+                assert!(part.len() > at + CHUNK as u64, "later writes were taken");
+                rig.drop_line("s1");
+                rig.until_count("1 waits").await;
+                rig.fx.knobs.lock().unwrap().silent = false;
+                rig.connect("s2");
+            }
+            rig.until_count("1 done").await;
+            rig.assert_sent([0], 2 * HALF_WAY);
+            let goes_on = format!(
+                "open /f0.sshspan-part {:?}",
+                OpenFlags::READ | OpenFlags::WRITE
+            );
+            assert!(rig.fx.ops().contains(&goes_on), "it does not start over");
+        }
+    }
+
+    /// A file can be saved again while its transfer waits for the connection. What is
+    /// there of the old version is not joined to the new one, whatever they share. The
+    /// app notes the version with the partial file: an attempt that ends before it has made
+    /// a new one changes nothing.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_source_that_changed_meanwhile_is_sent_from_the_start() {
+        use JobKind::{Download, ServerCopy, Upload};
+        const SIZE: usize = 3 * HALF_WAY;
+        for kind in [Upload, Download, ServerCopy] {
+            let rig = Rig::new().await;
+            rig.connect("s1");
+            let local = rig.dir.join("local");
+            let (source, target) = match kind {
+                Upload => (local.clone(), rig.fx.path("/remote")),
+                Download => (rig.fx.path("/remote"), local.clone()),
+                ServerCopy => (rig.fx.path("/remote"), rig.fx.path("/copy")),
+            };
+            let mut version = noise(1, SIZE);
+            std::fs::write(&source, &version).unwrap();
+            set_local_mtime(&source, 1_600_000_000).unwrap();
+            let request = if kind == Download { "read" } else { "write" };
+            rig.fx.knobs.lock().unwrap().silent_from = Some((request, 5_000_000));
+            let mut item = QueuedItem::simple(
+                kind,
+                "s1".into(),
+                "shop".into(),
+                local.display().to_string(),
+                "/remote".into(),
+                SIZE as u64,
+            );
+            item.target = (kind == ServerCopy).then(|| ServerCopyTarget {
+                session_id: "s1".into(),
+                server_name: "shop".into(),
+                remote_path: "/copy".into(),
+            });
+            enqueue(rig.app.handle(), vec![item]).unwrap();
+            rig.until_silent().await;
+            rig.drop_line("s1");
+            rig.until_count("1 waits").await;
+            // Only the start and the end are new, and the time.
+            version[..1000].fill(7);
+            version[SIZE - 1000..].fill(7);
+            std::fs::write(&source, &version).unwrap();
+            set_local_mtime(&source, 1_600_000_001).unwrap();
+            // It is still silent: this attempt gets no answer to anything.
+            rig.connect("s2");
+            rig.until_count("1 active").await;
+            rig.drop_line("s2");
+            rig.until_count("1 waits").await;
+            rig.fx.knobs.lock().unwrap().silent = false;
+            rig.connect("s3");
+            rig.until_count("1 done").await;
+            assert!(std::fs::read(&target).unwrap() == version, "{kind:?}");
+        }
+    }
+
+    /// Which version a job's partial file was begun from, and whether the file can be in
+    /// its place.
+    #[test]
+    fn a_job_knows_the_source_of_its_partial_file() {
+        use ResumeMode::{Overwrite, Resume};
+        let version = |secs| Version {
+            size: Some(9),
+            time: Some(std::time::UNIX_EPOCH + std::time::Duration::from_millis(secs)),
+        };
+        let q = TransferQueue::new();
+        q.jobs.lock().unwrap().push(test_job(1, JobState::Active));
+        let begin = |version, resume| q.begin(1, version, resume);
+        // After a restart nobody knows: the block before the end decides.
+        assert_eq!(begin(version(2), Some(Resume)), (Some(Resume), false));
+        q.part_opened(1, version(1));
+        assert_eq!(begin(version(1), Some(Resume)), (Some(Resume), false));
+        q.finishing(1);
+        assert_eq!(begin(version(1), Some(Resume)), (Some(Resume), true));
+        // Less than a second later. It stays so until there is another partial file.
+        for _ in 0..2 {
+            assert_eq!(begin(version(2), Some(Resume)), (Some(Overwrite), false));
+        }
+        assert_eq!(begin(version(2), None), (None, false), "it opened none");
+        q.part_opened(1, version(2));
+        assert_eq!(begin(version(2), Some(Resume)), (Some(Resume), false));
+    }
+
+    /// Another transfer to the same name takes the partial file of a paused one away and
+    /// puts its own file there. With the same size and the same end, as two versions of a
+    /// disk image have, the paused one was listed as done.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_file_of_another_transfer_is_not_taken_for_our_own() {
+        let rig = Rig::new().await;
+        rig.connect("s1");
+        rig.stall(true);
+        rig.upload("s1", 1, HALF_WAY);
+        while !rig.fx.exists("/f0.sshspan-part") {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        pause_jobs(rig.app.handle(), Some(&[0]));
+        rig.until(&["0 paused"]).await;
+        rig.stall(false);
+        let mut other = noise(0, HALF_WAY);
+        other[..1000].fill(7);
+        let local = rig.dir.join("other");
+        std::fs::write(&local, &other).unwrap();
+        let item = QueuedItem::simple(
+            JobKind::Upload,
+            "s1".into(),
+            "shop".into(),
+            local.display().to_string(),
+            "/f0".into(),
+            HALF_WAY as u64,
+        );
+        enqueue(rig.app.handle(), vec![item]).unwrap();
+        rig.until(&["0 paused", "1 done"]).await;
+        resume_jobs(rig.app.handle(), None);
+        rig.until(&["0 failed", "1 done"]).await;
+        assert!(
+            rig.reasons().contains("already exists"),
+            "{}",
+            rig.reasons()
+        );
+        assert!(rig.fx.read("/f0") == other);
+    }
+
+    /// Two versions of a file, as those of a disk image: only the first MiB differs.
+    #[cfg(unix)]
+    fn two_versions() -> [Vec<u8>; 2] {
+        let a = noise(0, 6_000_000);
+        let mut b = a.clone();
+        b[..1 << 20].copy_from_slice(&noise(9, 1 << 20));
+        [a, b]
+    }
+
+    #[cfg(unix)]
+    impl Rig {
+        /// Queue a transfer of `file`, named `name`, to the one destination "shared".
+        fn share(&self, kind: JobKind, session: &str, name: &str, file: &[u8]) {
+            let local = match kind {
+                JobKind::Download => self.dir.join("shared"),
+                _ => self.dir.join(name),
+            };
+            let remote = match kind {
+                JobKind::Upload => "/shared".into(),
+                _ => format!("/{name}"),
+            };
+            match kind {
+                JobKind::Upload => std::fs::write(&local, file).unwrap(),
+                _ => self.fx.write(&remote, file),
+            }
+            let mut item = QueuedItem::simple(
+                kind,
+                session.into(),
+                "shop".into(),
+                local.display().to_string(),
+                remote,
+                file.len() as u64,
+            );
+            item.target = (kind == JobKind::ServerCopy).then(|| ServerCopyTarget {
+                session_id: session.into(),
+                server_name: "shop".into(),
+                remote_path: "/shared".into(),
+            });
+            enqueue(self.app.handle(), vec![item]).unwrap();
+        }
+
+        /// What [`Rig::share`] has made.
+        fn shared(&self, kind: JobKind) -> Vec<u8> {
+            match kind {
+                JobKind::Download => std::fs::read(self.dir.join("shared")).unwrap(),
+                _ => self.fx.read("/shared"),
+            }
+        }
+
+        /// The server fails each transfer after 4 MiB, or none.
+        fn fail(&self, on: bool) {
+            let at = on.then_some(16 * CHUNK as u64);
+            let mut knobs = self.fx.knobs.lock().unwrap();
+            (knobs.write_fail_at, knobs.read_fail_at) = (at, at);
+        }
+
+        /// Queue a transfer as [`Rig::share`] and pause it when most of it is there.
+        async fn share_and_pause(&self, id: u64, name: &str, file: &[u8]) {
+            self.fx.knobs.lock().unwrap().silent_from = Some(("write", 5_000_000));
+            self.share(JobKind::Upload, "s1", name, file);
+            self.until_silent().await;
+            pause_jobs(self.app.handle(), Some(&[id]));
+            let paused = format!("{id} paused");
+            while !self.listed().contains(&paused) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            self.fx.knobs.lock().unwrap().silent = false;
+        }
+    }
+
+    /// Two transfers to one name fail, the second one in another tab of the server. It has
+    /// removed the partial file of the first one and made its own. Retry of the first one
+    /// went on from that, and it was listed as done with the start of the other file.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn retry_does_not_go_on_from_the_partial_file_of_another_transfer() {
+        let [a, b] = two_versions();
+        let mut wrong = Vec::new();
+        for kind in [JobKind::Upload, JobKind::Download, JobKind::ServerCopy] {
+            let rig = Rig::new().await;
+            rig.connect("s1");
+            rig.connect("s2");
+            rig.fail(true);
+            // Both files of a "Send to" are read in full before it writes.
+            if kind == JobKind::ServerCopy {
+                rig.fx.knobs.lock().unwrap().read_fail_at = None;
+            }
+            rig.share(kind, "s1", "a", &a);
+            rig.until(&["0 failed"]).await;
+            rig.share(kind, "s2", "b", &b);
+            rig.until(&["0 failed", "1 failed"]).await;
+            rig.fail(false);
+            retry_jobs(rig.app.handle(), &[0], None);
+            rig.until(&["0 done", "1 failed"]).await;
+            if rig.shared(kind) != a {
+                wrong.push(kind);
+            }
+        }
+        assert_eq!(wrong, []);
+    }
+
+    /// The first one waits for its next try when the second one begins, and then both wait
+    /// for the same lost connection. They go on in their order.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn after_a_reconnect_no_transfer_goes_on_from_the_partial_file_of_another() {
+        let [a, b] = two_versions();
+        let rig = Rig::new().await;
+        rig.connect("s1");
+        rig.fail(true);
+        rig.share(JobKind::Upload, "s1", "a", &a);
+        rig.until(&["0 failed"]).await;
+        rig.fail(false);
+        {
+            // As after a timeout.
+            let q = rig.app.state::<TransferQueue>();
+            let first = &mut q.jobs.lock().unwrap()[0];
+            first.settle(JobState::Queued);
+            first.continue_part();
+            let hour = std::time::Duration::from_secs(3600);
+            first.retry_at = Some(std::time::SystemTime::now() + hour);
+        }
+        rig.fx.knobs.lock().unwrap().silent_from = Some(("write", 5_000_000));
+        rig.share(JobKind::Upload, "s1", "b", &b);
+        rig.until_silent().await;
+        rig.drop_line("s1");
+        rig.until(&["0 waits", "1 waits"]).await;
+        rig.fx.knobs.lock().unwrap().silent = false;
+        rig.connect("s2");
+        rig.until(&["0 done", "1 failed"]).await;
+        assert!(rig.shared(JobKind::Upload) == a, "the two files were mixed");
+        assert!(
+            rig.reasons().contains("already exists"),
+            "{}",
+            rig.reasons()
+        );
+    }
+
+    /// The same after a restart. Then the app does not know any more from which version of
+    /// its source a partial file was made.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn after_a_restart_no_transfer_goes_on_from_the_partial_file_of_another() {
+        let [a, b] = two_versions();
+        let rig = Rig::new().await;
+        rig.connect("s1");
+        rig.share_and_pause(0, "a", &a).await;
+        rig.share_and_pause(1, "b", &b).await;
+        rig.app.state::<TransferQueue>().finish_save();
+        let next = rig.started_again();
+        assert_eq!(restore_pending(next.app.handle()), 2);
+        next.connect("s2");
+        resume_jobs(next.app.handle(), Some(&[0]));
+        next.until(&["0 done", "1 paused"]).await;
+        assert!(
+            next.shared(JobKind::Upload) == a,
+            "the two files were mixed"
+        );
+    }
+
+    /// Who loses its partial file when another transfer opens one, and that this is saved.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_new_partial_file_is_only_of_the_transfer_that_opened_it() {
+        use JobState::*;
+        let version = Version {
+            size: Some(100),
+            time: Some(std::time::UNIX_EPOCH),
+        };
+        let job = |id, state, change: fn(&mut TransferJob)| {
+            let mut job = test_job(id, state);
+            job.resume = Some(ResumeMode::Overwrite);
+            job.bytes_done = 50;
+            job.source = Some(version);
+            job.placed = true;
+            change(&mut job);
+            job
+        };
+        let rig = Rig::new().await;
+        let app = rig.app.handle();
+        let q = app.state::<TransferQueue>();
+        q.jobs.lock().unwrap().extend([
+            job(1, Active, |j| j.placed = false),
+            job(2, Failed, |_| ()),
+            job(3, Paused, |j| j.remote_path = "/Remote//A".into()),
+            job(4, Cancelled, |j| {
+                j.kind = JobKind::ServerCopy;
+                j.remote_path = "/elsewhere".into();
+                j.server_id = Some("server-2".into());
+                j.target_server_id = Some("server-1".into());
+                j.target_remote_path = Some("/remote/a".into());
+            }),
+            job(5, Done, |_| ()),
+            job(6, Paused, |j| j.server_id = Some("server-2".into())),
+            job(7, Paused, |j| j.remote_path = "/remote/b".into()),
+            job(8, Paused, |j| {
+                j.kind = JobKind::Download;
+                j.local_path = "/remote/a".into();
+            }),
+        ]);
+        let without = || {
+            let jobs = q.jobs.lock().unwrap();
+            let lost = |j: &&TransferJob| {
+                let has = (j.resume.is_some(), j.source.is_some(), j.bytes_done > 0);
+                assert!(has == (true, true, true) || has == (false, false, false));
+                !has.0 && !j.placed
+            };
+            jobs.iter().filter(lost).map(|j| j.id).collect::<Vec<_>>()
+        };
+        persist_jobs(app, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let page = events.clone();
+        tauri::Listener::listen(app, "sftp-queue", move |event| {
+            let event: serde_json::Value = serde_json::from_str(event.payload()).unwrap();
+            let jobs = event["jobs"].as_array().unwrap();
+            let ids: Vec<_> = jobs.iter().map(|j| j["id"].as_u64().unwrap()).collect();
+            page.lock().unwrap().push((event["all"] == true, ids));
+        });
+        part_opened(app, 1, version);
+        assert_eq!(without(), [2, 3, 4]);
+        // Told about those only: every file that starts can do this, and a list with
+        // 10,000 jobs has 5 MB.
+        assert_eq!(*events.lock().unwrap(), [(false, vec![2, 3, 4])]);
+        part_opened(app, 1, version);
+        assert_eq!(events.lock().unwrap().len(), 1, "nothing was taken");
+        local_part_taken(app, "/remote/a");
+        assert_eq!(without(), [2, 3, 4, 8]);
+
+        let next = rig.started_again();
+        restore_pending(next.app.handle());
+        let q = next.app.state::<TransferQueue>();
+        let jobs = q.jobs.lock().unwrap();
+        let has: Vec<_> = jobs.iter().map(|j| (j.id, j.resume.is_some())).collect();
+        assert_eq!(
+            has,
+            [(1, true), (3, false), (6, true), (7, true), (8, false)]
+        );
+    }
+
+    /// "Download as..." is no job. It takes the partial file of one with the same
+    /// destination, but only when it replaces it: when it fails before that, the job still
+    /// goes on from there.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_download_as_takes_a_partial_file_only_when_it_replaces_it() {
+        let [a, _] = two_versions();
+        for (remote, taken) in [("/none", false), ("/a", true)] {
+            let rig = Rig::new().await;
+            rig.connect("s1");
+            rig.fail(true);
+            rig.share(JobKind::Download, "s1", "a", &a);
+            rig.until(&["0 failed"]).await;
+            let local = rig.dir.join("shared").display().to_string();
+            let part = std::path::PathBuf::from(part_path(&local));
+            let begun = std::fs::read(&part).unwrap();
+            assert!(begun == a[..begun.len()] && !begun.is_empty());
+            let sftp = crate::sftp::testkit::connect(&rig.fx).await;
+            // As `sftp_download` does it. Before the first byte is written, the job knows.
+            let begins = || {
+                assert!(std::fs::read(&part).unwrap() == begun);
+                local_part_taken(rig.app.handle(), &local);
+            };
+            let ended = crate::commands::sftp::download_to(&sftp, remote, &local, begins).await;
+            assert!(ended.is_err(), "{remote}");
+            assert_eq!(part.exists(), !taken, "{remote}");
+            rig.fail(false);
+            rig.fx.knobs.lock().unwrap().bytes_read = 0;
+            retry_jobs(rig.app.handle(), &[0], None);
+            rig.until(&["0 done"]).await;
+            assert!(rig.shared(JobKind::Download) == a);
+            let read = rig.fx.knobs.lock().unwrap().bytes_read;
+            let went_on = read < a.len() as u64;
+            assert_eq!(went_on, !taken, "{remote}: read {read}");
+        }
+        let code = include_str!("../commands/sftp.rs");
+        let command = body(code, "pub async fn sftp_download(");
+        assert!(command.contains("|| tfq::local_part_taken(&app, &local);"));
+        assert!(command.contains("download_to(&sftp, &remote, &local, begins)"));
+    }
+
+    /// A "Send to" counts its bytes from the first leg on, when it has no partial file yet,
+    /// and its source can have grown since it was queued. Its row looked like one of an
+    /// older version whose job had a partial file. After a restart it went on from the one
+    /// that another transfer had left there.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn after_a_restart_a_job_without_a_partial_file_has_none() {
+        let [a, b] = two_versions();
+        let rig = Rig::new().await;
+        rig.connect("s1");
+        rig.fx.write("/a", &a);
+        rig.fx.write("/b", &b);
+        let send = |from: &str, size| {
+            let (kind, session) = (JobKind::ServerCopy, String::from("s1"));
+            let mut item = QueuedItem::simple(
+                kind,
+                session.clone(),
+                "shop".into(),
+                String::new(),
+                from.into(),
+                size,
+            );
+            item.target = Some(ServerCopyTarget {
+                session_id: session,
+                server_name: "shop".into(),
+                remote_path: "/shared".into(),
+            });
+            enqueue(rig.app.handle(), vec![item]).unwrap();
+        };
+        rig.fx.knobs.lock().unwrap().write_fail_at = Some(5_000_000);
+        send("/b", 6_000_000);
+        rig.until(&["0 failed"]).await;
+        remove_jobs(rig.app.handle(), &[0]);
+        rig.fail(false);
+        assert!(rig.fx.exists("/shared.sshspan-part"));
+
+        set_rate_limit(rig.app.handle(), 8_000_000);
+        send("/a", 1000);
+        let q = rig.app.state::<TransferQueue>();
+        let start = std::time::Instant::now();
+        while q.jobs.lock().unwrap()[0].bytes_done <= 1000 {
+            assert!(start.elapsed().as_secs() < 20, "{}", rig.reasons());
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        pause_jobs(rig.app.handle(), Some(&[1]));
+        rig.until(&["1 paused"]).await;
+        q.finish_save();
+        {
+            let job = &q.jobs.lock().unwrap()[0];
+            assert!(job.resume.is_none() && job.bytes_done > job.size);
+        }
+        let next = rig.started_again();
+        restore_pending(next.app.handle());
+        next.connect("s2");
+        resume_jobs(next.app.handle(), Some(&[1]));
+        next.until(&["1 done"]).await;
+        assert!(rig.fx.read("/shared") == a, "the two files were mixed");
+    }
+
+    /// The same for a job that has lost its partial file while it runs: its next progress
+    /// writes bytes again.
+    #[test]
+    fn a_row_has_bytes_only_with_a_partial_file() {
+        let mut job = test_job(1, JobState::Active);
+        job.resume = Some(ResumeMode::Overwrite);
+        job.bytes_done = 40;
+        assert_eq!(job.to_row().bytes_done, 40);
+        let taken = [job.writes()[1].clone()];
+        assert!(job.part_taken(&taken) == Change::Made);
+        job.bytes_done = 50;
+        let row = job.to_row();
+        assert_eq!(row.bytes_done, 0);
+        assert_eq!(job_from_row(row).unwrap().resume, None);
+    }
+
+    /// The rows of two jobs name one partial file. It is not known whose it is.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_restored_jobs_do_not_share_a_partial_file() {
+        let rig = Rig::new().await;
+        let rows = [(1, "/a"), (2, "/A"), (3, "/b")].map(|(id, path)| {
+            let mut job = test_job(id, JobState::Paused);
+            job.remote_path = path.into();
+            job.resume = Some(ResumeMode::Resume);
+            job.bytes_done = 50;
+            job.to_row()
+        });
+        let app = rig.app.handle();
+        write_rows(&app.state::<crate::AppState>().db, &rows, &[]);
+        restore_pending(app);
+        let jobs = app.state::<TransferQueue>().jobs.lock().unwrap().clone();
+        let has: Vec<_> = jobs
+            .iter()
+            .map(|j| (j.id, j.resume, j.bytes_done))
+            .collect();
+        let resume = Some(ResumeMode::Resume);
+        assert_eq!(has, [(1, None, 0), (2, None, 0), (3, resume, 50)]);
+    }
+
+    /// The server put the file in its place, and the answer was lost with the connection.
+    /// The next attempt finds its own file there. A rule must not judge that one, and it
+    /// gets its time all the same.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_upload_that_nobody_heard_of_is_done() {
+        for (on_exists, verify) in [
+            (OnExists::Ask, false),
+            (OnExists::Overwrite, false),
+            (OnExists::Newer, false),
+            (OnExists::Newer, true),
+        ] {
+            let rig = Rig::new().await;
+            rig.connect("s1");
+            if on_exists != OnExists::Ask {
+                rig.fx.write("/f0", b"old");
+                set_local_mtime(&rig.fx.path("/f0"), 1_000_000_000).unwrap();
+            }
+            let local = rig.dir.join("f0");
+            std::fs::write(&local, noise(0, 1000)).unwrap();
+            set_local_mtime(&local, 1_600_000_000).unwrap();
+            let mut item = QueuedItem::simple(
+                JobKind::Upload,
+                "s1".into(),
+                "shop".into(),
+                local.display().to_string(),
+                "/f0".into(),
+                1000,
+            );
+            item.on_exists = on_exists;
+            item.preserve_ts = Some(true);
+            let verified = if verify { "true" } else { "false" };
+            let db = &rig.app.state::<crate::AppState>().db;
+            db.set_config("setting.sftpVerifyTransfers", verified)
+                .unwrap();
+            rig.fx.knobs.lock().unwrap().silent_from = Some(("rename", 0));
+            enqueue(rig.app.handle(), vec![item]).unwrap();
+            rig.until_silent().await;
+            let sent = rig.fx.ops().len();
+            rig.drop_line("s1");
+            rig.until_count("1 waits").await;
+            rig.fx.knobs.lock().unwrap().silent = false;
+            rig.connect("s2");
+            rig.until_count("1 done").await;
+            assert_eq!(rig.reasons(), "0 \"done\" null", "{on_exists:?}");
+            let last = rig.fx.ops().split_off(sent);
+            let read = format!("open /f0 {:?}", OpenFlags::READ);
+            let reads = 1 + usize::from(verify);
+            assert_eq!(last[..reads], vec![read; reads], "{on_exists:?}");
+            assert_eq!(last[reads..], ["setstat /f0"], "{on_exists:?}");
+            rig.assert_sent([0], 1000);
+            let time = std::fs::metadata(rig.fx.path("/f0")).unwrap().modified();
+            let time = time.unwrap().duration_since(std::time::UNIX_EPOCH).unwrap();
+            assert_eq!(time.as_secs(), 1_600_000_000, "{on_exists:?}");
+        }
+    }
+
+    /// The same for a "Send to". It said that the file already existed, at every Retry too,
+    /// or sent it again. A file that is not the one it sent is not taken for it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_send_to_that_nobody_heard_of_is_done() {
+        let ours = noise(0, 1000);
+        let mut other = ours.clone();
+        other[0] ^= 1;
+        for (on_exists, verify, there) in [
+            (OnExists::Ask, false, &ours),
+            (OnExists::Ask, true, &ours),
+            (OnExists::Overwrite, false, &ours),
+            (OnExists::Newer, false, &ours),
+            (OnExists::Ask, false, &other),
+        ] {
+            let case = format!("{on_exists:?}, verify {verify}, ours {}", *there == ours);
+            let rig = Rig::new().await;
+            rig.connect("s1");
+            rig.fx.write("/f0", &ours);
+            set_local_mtime(&rig.fx.path("/f0"), 1_600_000_000).unwrap();
+            if on_exists != OnExists::Ask {
+                rig.fx.write("/copy", b"old");
+                set_local_mtime(&rig.fx.path("/copy"), 1_000_000_000).unwrap();
+            }
+            let mut item = QueuedItem::simple(
+                JobKind::ServerCopy,
+                "s1".into(),
+                "shop".into(),
+                String::new(),
+                "/f0".into(),
+                1000,
+            );
+            item.on_exists = on_exists;
+            item.target = Some(ServerCopyTarget {
+                session_id: "s1".into(),
+                server_name: "shop".into(),
+                remote_path: "/copy".into(),
+            });
+            let verified = if verify { "true" } else { "false" };
+            let db = &rig.app.state::<crate::AppState>().db;
+            db.set_config("setting.sftpVerifyTransfers", verified)
+                .unwrap();
+            rig.fx.knobs.lock().unwrap().silent_from = Some(("rename", 0));
+            enqueue(rig.app.handle(), vec![item]).unwrap();
+            rig.until_silent().await;
+            rig.drop_line("s1");
+            rig.until_count("1 waits").await;
+            assert!(rig.fx.read("/copy") == ours, "{case}");
+            rig.fx.write("/copy", there);
+            let sent = rig.fx.ops().len();
+            rig.fx.knobs.lock().unwrap().silent = false;
+            rig.connect("s2");
+            if *there == ours {
+                rig.until_count("1 done").await;
+                assert_eq!(rig.reasons(), "0 \"done\" null", "{case}");
+            } else {
+                rig.until_count("1 failed").await;
+                assert!(rig.reasons().contains("already exists"), "{case}");
+            }
+            // It only looks.
+            let looks = rig.fx.ops().split_off(sent);
+            let read = format!("{:?}", OpenFlags::READ);
+            assert!(looks.iter().all(|op| op.ends_with(&read)), "{looks:?}");
+            assert!(rig.fx.read("/copy") == *there, "{case}");
+        }
+    }
+
+    /// The server can take longer for a request than the app waits for an answer. Before
+    /// that is over no other attempt begins: a REMOVE that is carried out late would take
+    /// its file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_late_answer_is_waited_for_before_a_file_is_given_up() {
+        let ms = std::time::Duration::from_millis;
+        let try_it = async |late: &'static str, old: bool, refused: bool| {
+            let (sftp, fx) = crate::sftp::testkit::serve().await;
+            sftp.set_timeout(1);
+            fx.write("/a.sshspan-part", b"new");
+            if old {
+                fx.write("/a", b"old");
+            }
+            let on_exists = OnExists::Overwrite;
+            let dest = remote_target(&sftp, "/a", on_exists, SizeTime::default()).await;
+            let dest = dest.unwrap().unwrap();
+            {
+                let mut knobs = fx.knobs.lock().unwrap();
+                knobs.late = vec![(late, ms(1500))];
+                knobs.remove_refused = refused.then(|| "/a".into()).into_iter().collect();
+            }
+            let put = put_remote_in_place(&sftp, "/a.sshspan-part", &dest, Some(3)).await;
+            (put, fx)
+        };
+        for (late, old) in [("rename", false), ("rename", true), ("remove", true)] {
+            let (put, fx) = try_it(late, old, false).await;
+            assert_eq!(put, Ok(()), "{late} {old}");
+            assert_eq!(fx.read("/a"), b"new", "{late} {old}");
+        }
+        // Our file is gone, but not to its new name: somebody took it away.
+        let (sftp, fx) = crate::sftp::testkit::serve().await;
+        sftp.set_timeout(1);
+        fx.write("/a.sshspan-part", b"new");
+        let dest = remote_target(&sftp, "/a", OnExists::Ask, SizeTime::default()).await;
+        let dest = dest.unwrap().unwrap();
+        fx.knobs.lock().unwrap().late = vec![("rename", ms(1500))];
+        let taken = async {
+            tokio::time::sleep(ms(500)).await;
+            std::fs::remove_file(fx.path("/a.sshspan-part")).unwrap();
+        };
+        let put = put_remote_in_place(&sftp, "/a.sshspan-part", &dest, Some(3));
+        let (put, ()) = tokio::join!(put, taken);
+        assert!(put.is_err());
+        // It was refused, late. Another attempt can do no harm.
+        let (put, fx) = try_it("remove", true, true).await;
+        assert_eq!(classify_error(&put.unwrap_err()), ErrorClass::Retryable);
+        assert_eq!(fx.read("/a"), b"old");
+    }
+
+    /// Without any answer the request can still be carried out later, so no attempt begins
+    /// by itself, whatever the file is called, and nothing more is asked of the server.
+    /// When the channel has ended, nothing is waited for.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_is_not_replaced_again_while_the_server_is_silent() {
+        for (late, closed) in [
+            ("remove", false),
+            ("remove", true),
+            ("rename", false),
+            ("rename", true),
+        ] {
+            let (sftp, fx) = crate::sftp::testkit::serve().await;
+            fx.write("/timeout", b"old");
+            fx.write("/timeout.sshspan-part", b"new");
+            let on_exists = OnExists::Overwrite;
+            let dest = remote_target(&sftp, "/timeout", on_exists, SizeTime::default()).await;
+            let dest = dest.unwrap().unwrap();
+            let long = std::time::Duration::from_millis(2500);
+            fx.knobs.lock().unwrap().late = vec![(late, long)];
+            sftp.set_timeout(1);
+            let put = put_remote_in_place(&sftp, "/timeout.sshspan-part", &dest, Some(3));
+            let meanwhile = async {
+                while !fx.knobs.lock().unwrap().late.is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                if closed {
+                    fx.cut();
+                } else {
+                    sftp.set_timeout(0); // the three minutes pass at once
+                }
+            };
+            let start = std::time::Instant::now();
+            let (put, ()) = tokio::join!(put, meanwhile);
+            let err = put.unwrap_err();
+            assert!(start.elapsed() < long, "{late}: {err}");
+            assert_eq!(err.contains(NO_ANSWER), !closed, "{late}: {err}");
+            if !closed {
+                assert_eq!(classify_error(&err), ErrorClass::Terminal, "{err}");
+            }
+            // What was asked is carried out all the same, and it was the last.
+            sftp.set_timeout(5);
+            tokio::time::sleep(long).await;
+            assert_eq!(fx.exists("/timeout"), late == "rename", "{late}");
+            assert_eq!(fx.read("/timeout.sshspan-part"), b"new");
+            let removes = fx.ops().into_iter().filter(|op| op.starts_with("remove"));
+            assert_eq!(removes.count(), usize::from(late == "remove"));
+        }
+    }
+
+    /// The same with a worker, on a connection that lives: the job runs until it knows.
+    /// The file used to be done and gone a moment later.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_replaced_file_is_not_taken_by_a_late_remove() {
+        let rig = Rig::new().await;
+        rig.fx.write("/f0", b"old");
+        {
+            let mut knobs = rig.fx.knobs.lock().unwrap();
+            knobs.patience = Some(1);
+            knobs.late = vec![("remove", std::time::Duration::from_millis(4500))];
+        }
+        rig.connect("s1");
+        rig.send("s1", 1, 1000, OnExists::Overwrite);
+        let start = std::time::Instant::now();
+        rig.until_count("1 done").await;
+        assert!(start.elapsed().as_millis() > 4500);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        rig.assert_sent([0], 1000);
+        let removes = rig.fx.ops().into_iter().filter(|op| op == "remove /f0");
+        assert_eq!(removes.count(), 1);
+    }
+
+    /// The shell can end while a file opens its channel. Its session is still listed for a
+    /// moment then, and its connection lives.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_file_that_opens_its_channel_when_the_shell_ends_does_not_fail() {
+        let rig = Rig::new().await;
+        rig.deaf.store(true, Ordering::SeqCst);
+        rig.connect("s1");
+        rig.upload("s1", 2, 1000);
+        rig.stays("2 active").await;
+        rig.end("s1", false);
+        rig.until_count("2 paused").await;
+    }
+
+    /// The connection can go between the final rename and its answer. The next attempt
+    /// then finds the file at the free name, and must not take it for somebody else's.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_upload_whose_last_answer_was_lost_has_arrived() {
+        let (sftp, fx) = crate::sftp::testkit::serve().await;
+        let source = noise(1, 100_000);
+        let mut local = std::io::Cursor::new(source.clone());
+        let mut there = async |bytes: &[u8]| {
+            fx.write("/a", bytes);
+            arrived(&sftp, "/a", &mut local, 100_000).await
+        };
+        assert!(there(&source).await);
+        assert!(!there(&source[1..]).await, "another size");
+        assert!(!there(&noise(2, 100_000)).await, "another content");
+        fx.write("/a.sshspan-part", b"half");
+        assert!(!there(&source).await, "ours is still there");
+        std::fs::remove_file(fx.path("/a.sshspan-part")).unwrap();
+        fx.symlink("a", "/link");
+        assert!(!arrived(&sftp, "/link", &mut local, 100_000).await);
+        assert!(!arrived(&sftp, "/none", &mut local, 100_000).await);
+        // An empty file is known by its size alone.
+        fx.write("/empty", b"");
+        assert!(arrived(&sftp, "/empty", &mut local, 0).await);
+
+        // Only a verified transfer looks at all of it.
+        let file = scratch().join("a");
+        std::fs::write(&file, &source).unwrap();
+        let cancel = AtomicBool::default();
+        let mut other = source.clone();
+        other[0] ^= 1;
+        for (there, same) in [(&source, true), (&other, false)] {
+            fx.write("/a", there);
+            assert!(arrived(&sftp, "/a", &mut local, 100_000).await);
+            let hash = local_sha256(&file, Arc::default());
+            assert_eq!(same_content(&sftp, "/a", hash, &cancel).await, same);
+        }
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    /// When the server does not answer in time, nobody knows how much of the file is there.
+    /// The partial file used to be deleted, and the upload started at zero.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_upload_without_an_answer_keeps_its_partial_file() {
+        let late = std::time::Duration::from_millis(1500);
+        let source = noise(1, AT_WORST + 200_000);
+        for begun in [AT_WORST + 100_000, source.len()] {
+            let (sftp, fx) = crate::sftp::testkit::serve().await;
+            fx.write("/a.sshspan-part", &source[..begun]);
+            sftp.set_timeout(1);
+            for request in ["lstat", "read"] {
+                match request {
+                    "read" => fx.knobs.lock().unwrap().read_delay = Some(late),
+                    _ => fx.knobs.lock().unwrap().late = vec![(request, late)],
+                }
+                let sent = upload_via_part(&sftp, "/a", &source, ResumeMode::Resume).await;
+                let class = classify_error(&sent.unwrap_err());
+                assert_eq!(class, ErrorClass::Retryable, "{request}");
+                assert!(fx.read("/a.sshspan-part") == source[..begun], "{request}");
+            }
+            // The next attempt goes on.
+            let next = upload_via_part(&sftp, "/a", &source, ResumeMode::Resume).await;
+            assert_eq!(next, Ok((begun - AT_WORST) as u64));
+            assert!(fx.read("/a") == source);
+        }
+    }
+
+    /// What was on its way when the connection was lost can reach the server while the next
+    /// attempt writes, or later. It must not get into the file a second time.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn late_data_of_a_lost_connection_does_no_harm() {
+        use tokio::io::AsyncWriteExt;
+        let (old, fx) = crate::sftp::testkit::serve().await;
+        let new = crate::sftp::testkit::connect(&fx).await;
+        let source = noise(1, 200_000);
+        let part = "/a.sshspan-part";
+        fx.write(part, &source[..100_000]);
+        let open = async |sftp| {
+            let mut local = std::io::Cursor::new(source.clone());
+            let opened = open_upload_part(sftp, part, 100_000, &mut local, None).await;
+            opened.unwrap().0
+        };
+        let (mut first, mut second) = (open(&old).await, open(&new).await);
+        first.write_all(&source[100_000..130_000]).await.unwrap();
+        first.flush().await.unwrap();
+        second.write_all(&source[100_000..]).await.unwrap();
+        second.flush().await.unwrap();
+        first.write_all(&source[130_000..150_000]).await.unwrap();
+        first.flush().await.unwrap();
+        assert!(fx.read(part) == source);
+    }
+
+    /// A partial file that is made only after the next attempt has looked for one, because
+    /// its connection was lost meanwhile, is replaced too. A link never leads anywhere.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_partial_file_that_turns_up_late_is_replaced() {
+        let (sftp, fx) = crate::sftp::testkit::serve().await;
+        fx.write("/victim", b"victim data");
+        fx.knobs.lock().unwrap().swap_for_link_on_open =
+            Some(("/a.sshspan-part".into(), "victim".into()));
+        let sent = upload_via_part(&sftp, "/a", b"new", ResumeMode::Overwrite).await;
+        assert_eq!(sent, Ok(0));
+        assert_eq!(fx.read("/a"), b"new");
+        assert_eq!(fx.read("/victim"), b"victim data");
+        // What cannot be cleaned away is not written to.
+        fx.mkdir("/b.sshspan-part");
+        let sent = upload_via_part(&sftp, "/b", b"new", ResumeMode::Overwrite).await;
+        assert_eq!(sent, Err(part_in_the_way("/b.sshspan-part")));
+    }
+
+    /// The connection can go after the partial file has got the permissions of the
+    /// read-only file that it replaces. The server does not open it for writing then, and
+    /// every later attempt would fail.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_partial_file_that_cannot_be_opened_is_made_anew() {
+        let (sftp, fx) = crate::sftp::testkit::serve().await;
+        let source = noise(1, AT_WORST + 1000);
+        fx.write("/a.sshspan-part", &source);
+        fx.knobs.lock().unwrap().open_refused_once = Some("/a.sshspan-part".into());
+        let sent = upload_via_part(&sftp, "/a", &source, ResumeMode::Resume).await;
+        assert_eq!(sent, Ok(0));
+        assert!(fx.read("/a") == source);
     }
 
     // ── rebinding to reconnected sessions (A7-17) ────────────────────────────
@@ -7521,10 +9833,18 @@ mod tests {
         job.target_session_id = Some("tgt-dead".into());
         job.target_server_id = Some("server-2".into());
 
-        // Only the source server is back: nothing changes.
+        // Only the source server is back: that end moves, and the note names the other.
+        job.target_server_name = Some("backup".into());
         let only_source = [live("src-new", "server-1", 10)];
-        assert_eq!(rebind_job(&mut job, &only_source), Rebind::NeedsReconnect);
-        assert_eq!(job.session_id, "src-dead");
+        let note = |job: &mut TransferJob, live: &[LiveSession]| {
+            assert_eq!(rebind_job(job, live), Rebind::NeedsReconnect);
+            reconnect_note(job, live, "resume")
+        };
+        let both_away = "Reconnect to \"srv\" and \"backup\" to resume.";
+        assert_eq!(note(&mut job, &[]), both_away);
+        let target_away = "Reconnect to \"backup\" to resume.";
+        assert_eq!(note(&mut job, &only_source), target_away);
+        assert_eq!(job.session_id, "src-new");
         assert_eq!(job.target_session_id.as_deref(), Some("tgt-dead"));
 
         // Both are back: both ends move.
@@ -7577,7 +9897,7 @@ mod tests {
         );
     }
 
-    /// The note of a server-to-server copy names the server that is missing.
+    /// The note of a server-to-server copy names the server that is missing, or both.
     #[test]
     fn the_note_of_a_server_copy_names_the_server_that_is_missing() {
         let mut job = test_job(1, JobState::Paused);
@@ -7589,22 +9909,19 @@ mod tests {
         let (source, target) = (live("a", "server-1", 5), live("b", "server-2", 5));
 
         for (sessions, missing) in [
-            (vec![source], "tgt"),
-            (vec![target], "srv"),
-            (Vec::new(), "srv"),
+            (vec![source], "\"tgt\""),
+            (vec![target], "\"srv\""),
+            (Vec::new(), "\"srv\" and \"tgt\""),
         ] {
             job.state = JobState::Paused;
             resume_paused(&mut job, &sessions);
             assert_eq!(
                 job.error,
-                Some(format!("Reconnect to \"{missing}\" to resume."))
+                Some(format!("Reconnect to {missing} to resume."))
             );
             job.state = JobState::Failed;
             retry_failed(&mut job, &sessions, None);
-            assert_eq!(
-                job.error,
-                Some(format!("Reconnect to \"{missing}\" to retry."))
-            );
+            assert_eq!(job.error, Some(format!("Reconnect to {missing} to retry.")));
         }
     }
 

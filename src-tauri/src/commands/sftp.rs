@@ -1978,7 +1978,8 @@ pub async fn sftp_download(
     let sftp = sftp_from_session(&app, &session_id)?;
     let granted = app.state::<super::DialogPathStore>().consume(&local);
     check_download_target(&local, granted, &SensitiveLocations::current())?;
-    download_to(&sftp, &remote, &local).await?;
+    let begins = || tfq::local_part_taken(&app, &local);
+    download_to(&sftp, &remote, &local, begins).await?;
     Ok(serde_json::json!({ "ok": true, "local": local }))
 }
 
@@ -2011,12 +2012,18 @@ pub async fn sftp_download(
 /// a pipe for reading blocks the server until a writer appears), is refused
 /// from its type before anything is opened - on a server that leaves the
 /// type bits out, after asking (see [`picked_root_kind`]).
+///
+/// `begins` is called when the partial file is about to be replaced. One that is there
+/// can be that of a transfer in the queue, which goes on from it if this never gets so far.
 pub async fn download_to(
     sftp: &russh_sftp::client::SftpSession,
     remote: &str,
     local: &str,
+    begins: impl FnOnce(),
 ) -> Result<(), CmdError> {
-    download_to_hashed(sftp, remote, local).await.map(drop)
+    download_to_hashed(sftp, remote, local, begins)
+        .await
+        .map(drop)
 }
 
 /// What [`download_to_hashed`] fetched.
@@ -2036,6 +2043,7 @@ async fn download_to_hashed(
     sftp: &russh_sftp::client::SftpSession,
     remote: &str,
     local: &str,
+    begins: impl FnOnce(),
 ) -> Result<Downloaded, CmdError> {
     use sha2::{Digest, Sha256};
     use tokio::io::AsyncReadExt;
@@ -2080,6 +2088,7 @@ async fn download_to_hashed(
     // turns up during the download.
     let dest = tfq::local_target(local, OnExists::Overwrite, tfq::SizeTime::default())?
         .ok_or_else(|| CmdError(format!("{local} was not replaced.")))?;
+    begins();
     // Removes the partial on every early exit; disarmed after the rename.
     let mut part_guard = PartFileGuard(Some(PathBuf::from(&part)));
     // Replace-without-following, not File::create: see create_transfer_file.
@@ -2140,7 +2149,7 @@ async fn download_to_hashed(
     #[cfg(test)]
     tests::note_download_step(local, "rename");
     super::run_blocking(move || {
-        tfq::put_local_in_place(std::path::Path::new(&part), &dest).map_err(CmdError)
+        tfq::put_local_in_place(std::path::Path::new(&part), done, &dest).map_err(CmdError)
     })
     .await?;
     part_guard.0 = None;
@@ -3230,7 +3239,7 @@ impl EditSync {
                     });
                 }
                 let local = self.staged.path().display().to_string();
-                let downloaded = download_to_hashed(&self.sftp, &self.target, &local)
+                let downloaded = download_to_hashed(&self.sftp, &self.target, &local, || ())
                     .await
                     .map_err(|e| e.0)?;
                 #[cfg(test)]
@@ -3530,7 +3539,7 @@ async fn stage_for_edit(
         .canonicalize(remote)
         .await
         .unwrap_or_else(|_| remote.to_string());
-    let downloaded = download_to_hashed(sftp, remote, &local.display().to_string())
+    let downloaded = download_to_hashed(sftp, remote, &local.display().to_string(), || ())
         .await
         .map_err(|e| e.0)?;
     Ok(StagedEdit {
@@ -4280,6 +4289,16 @@ pub(crate) async fn regular_file_attrs(
         .symlink_metadata(path)
         .await
         .map_err(|e| format!("{path} could not be checked ({})", sftp_error_detail(e)))?;
+    if_regular_file(sftp, path, md, written).await
+}
+
+/// [`regular_file_attrs`] for attributes `md` that LSTAT has just reported.
+pub(crate) async fn if_regular_file(
+    sftp: &russh_sftp::client::SftpSession,
+    path: &str,
+    md: russh_sftp::protocol::FileAttributes,
+    written: Option<u64>,
+) -> Result<russh_sftp::protocol::FileAttributes, String> {
     let untyped = match classify_attrs(&md) {
         Some(kind) => Untyped {
             kind,
@@ -5203,11 +5222,7 @@ pub async fn sftp_queue_add(
             "ok": true, "added": 0, "warnings": warnings, "items": outcomes,
         }));
     }
-    if !tfq::enqueue_more(&app, jobs, cancels) {
-        return Err(CmdError(
-            "Cancel all removed these files too, while they were looked up.".into(),
-        ));
-    }
+    tfq::enqueue_more(&app, jobs, cancels).map_err(CmdError)?;
     Ok(serde_json::json!({
         "ok": true, "added": count, "warnings": warnings, "items": outcomes,
     }))
@@ -5515,10 +5530,9 @@ pub fn sftp_queue_retry(
     Ok(serde_json::json!({ "ok": true }))
 }
 
-/// Suspend transfers without losing their place: an active job winds down at
-/// the next chunk boundary and its `.part` is left where it stands, so
-/// resuming continues rather than restarting. Distinct from cancel, which
-/// abandons the partial.
+/// Suspend transfers without losing their place: the worker of an active job stops
+/// and its `.part` is left where it stands, so resuming continues rather than
+/// restarting. Distinct from cancel, which abandons the partial.
 #[tauri::command(async)]
 pub fn sftp_queue_pause(app: AppHandle, job_ids: Vec<u64>) -> CmdResult<serde_json::Value> {
     tfq::pause_jobs(&app, Some(&job_ids));
@@ -5667,12 +5681,8 @@ pub(crate) async fn server_copy<R: tauri::Runtime>(
         let scanned = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let cancels = tfq::cancels(&app);
         let enqueue = |batch: Vec<QueuedItem>| {
-            if tfq::enqueue_more(&app, batch, cancels) {
-                return Ok(());
-            }
-            Err(format!(
-                "The rest of {remote} is not sent: all transfers were removed while it was read."
-            ))
+            tfq::enqueue_more(&app, batch, cancels)
+                .map_err(|why| format!("The rest of {remote} is not sent. {why}"))
         };
         let walk = expand_server_copy(
             &enqueue,
@@ -5757,7 +5767,8 @@ pub(crate) async fn server_copy<R: tauri::Runtime>(
                 remote_path: base_target.clone(),
             }),
         }],
-    );
+    )
+    .map_err(CmdError)?;
     Ok(serde_json::json!({ "ok": true, "target": base_target, "count": 1 }))
 }
 
@@ -5777,7 +5788,8 @@ pub(crate) async fn server_copy<R: tauri::Runtime>(
 /// - A path-prefix visited-set breaks directory cycles that survive the above.
 /// - A hard cap on scanned files prevents a pathological tree from flooding
 ///   the queue.
-/// - An error of `enqueue` ends the walk: the user cancelled all transfers.
+/// - An error of `enqueue` ends the walk: the user cancelled all transfers, or the
+///   connection closed.
 #[allow(clippy::too_many_arguments)]
 fn expand_server_copy<'a>(
     enqueue: &'a (dyn Fn(Vec<QueuedItem>) -> Result<(), String> + Send + Sync),
@@ -10216,6 +10228,16 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// [`super::download_to`] beside an empty queue.
+    #[cfg(unix)]
+    async fn download_to(
+        sftp: &russh_sftp::client::SftpSession,
+        remote: &str,
+        local: &str,
+    ) -> Result<(), CmdError> {
+        super::download_to(sftp, remote, local, || ()).await
     }
 
     /// The scenario of the finding: the user picks an EXISTING file in the save
