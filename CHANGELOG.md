@@ -33,21 +33,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rekey and run another.
 - **F5 refreshes the file lists.** It lists the remote folder again, and the local one when its pane
   is open. It works in Files, and in Split when the focus is not in the terminal. The selection, the
-  type filter, the scroll position and the focused row stay. A link that was broken is checked again
+  filter bar, the scroll position and the focused row stay. A link that was broken is checked again
   the next time you open it. In the terminal F5 still goes to the shell. The Refresh button, and
   Refresh in the remote folder's menu, do the same as F5.
 - **A slow folder shows that it is loading.** When a listing takes longer than a moment,
   "Loading..." appears over that list, for the remote and the local side separately. The old rows
   stay until the new ones are there.
-- **An empty folder says so.** A folder with only hidden items gives their number, and a type filter
-  that matches nothing says that.
+- **An empty folder says so.** A folder with only hidden items gives their number, and a filter that
+  matches nothing says that.
 - **Both file lists work with the keyboard.** The arrow keys, Home, End, Page Up and Page Down
   move, with Shift they select a range, and with Ctrl they move without selecting; Ctrl+Space then
   adds or removes a row, and Ctrl+A selects all. Enter opens a folder or sends what is selected to
-  the other side, Backspace and Alt+Up go to the parent folder, F2 renames, and the Menu key or
-  Shift+F10 opens the menu. Delete deletes and always asks first. Typing still filters the remote
-  list, and the keys then work on the rows shown; Backspace goes up when no filter is on. Each list
-  is one Tab stop, and the row the keyboard is on is framed and told to screen readers.
+  the other side. Alt+Right only opens, and Alt+Down only sends. Backspace, Alt+Up and Alt+Left go
+  to the parent folder, F2 renames, and the Menu key or Shift+F10 opens the menu. Delete deletes and
+  always asks first. Each list is one Tab stop, and the row the keyboard is on is framed and told to
+  screen readers.
+- **A filter bar for each file list.** Ctrl+F opens it under the list, also from the folder's menu.
+  The list then shows only names that contain the text, or with Invert only the others, and the bar
+  counts them. Enter or the down arrow goes to the first match. Escape or the close button brings the
+  full list back. As in FileZilla, the bar and its text stay when you open another folder. Selecting,
+  deleting, renaming and sending act only on rows that are shown.
+- **More keys, as in FileZilla.** Ctrl+O compares the two lists (by size, by time, off), F3 opens the
+  search bar, and Ctrl+P pauses all transfers, or resumes all when none runs or waits. They work in
+  Files, and in Split when the focus is not in the terminal, but not in a text field. The menus and
+  the tooltips of the file browser show the keys, and the README lists them. On a Mac, Cmd works as
+  Ctrl.
 - **F7 goes to the other file list, and F6 to the path boxes in turn.** Both work in Files, and in
   Split when the focus is not in the terminal.
 - **".." is the first row of a folder**, on both sides. Enter or a double-click on it goes up. It is
@@ -68,6 +78,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Typing in the remote file list no longer filters it.** As in FileZilla, it now goes to the next
+  name that begins with what you type, in both lists. Characters typed within a second are one text,
+  and the same letter again steps through its names. All rows stay. To filter, press Ctrl+F. Backspace
+  now always goes to the parent folder.
+- **Ctrl+Y turns synchronized browsing on and off. It was the key for comparing**, which is now
+  Ctrl+O, as in FileZilla. Ctrl+Shift+B, the old key for synchronized browsing, does nothing.
+- **Hidden files are shown until you hide them**, on both sides, as in FileZilla. The remote list hid
+  them at first, and the local list could not. The Hidden button now changes both lists in all tabs
+  and is saved. It is the same setting as "Show hidden files in the file browser". If you turned that
+  off before, it stays off.
+- **The comparison counts and marks only what the two lists show**, with the Hidden button and the
+  filter bars. It writes its line to the activity log when you switch it on or change it, not at every
+  refresh.
 - **Enter and a double-click send everything selected**, folders included, in one batch and with one
   question about files that exist. They sent one file. One selected folder still opens, and a
   double-click on a row that is not selected acts on that row alone.
@@ -164,9 +187,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the folder of the new one was listed, and an action took the file of the same name there.
 - **Tab leaves the remote list with one press.** Each file was a stop.
 - **A click beside the files clears the selection in the remote list**, as in the local one.
-- **Escape clears a type filter and nothing else.** It left Maximize as well.
-- **A type filter stays when the folder is listed again.** A finished transfer took it off, also
-  while you were typing.
+- **Escape closes the filter and nothing else.** It left Maximize as well.
+- **A filter stays when the folder is listed again.** A finished transfer took it off, also while you
+  were typing.
+- **Renaming a file whose name ends in a space.** Confirmed without a change, the prompt dropped the
+  space and renamed the file. It now sends nothing then, and otherwise the name exactly as typed. A
+  name of nothing but spaces is not accepted.
+- **A local rename shows at once.** If the folder could not be listed after it, the old name stayed
+  on screen and the next action looked for a file that was gone.
+- **A click on a part of the remote path puts the keyboard in the list.** The focus was lost.
+- **Screen readers name the file in the "already exists" dialog.** The answers of each file are now a
+  group with its name.
 - **A bookmark leaves no old files in the local pane.** If the pane was closed, the files of the
   folder before stayed on screen until the new folder was listed, and an action took the file of
   the same name in the new folder.

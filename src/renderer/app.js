@@ -1339,7 +1339,9 @@ async function addCategoryPrompt(parentId) {
 /// The open menu's bookkeeping: { anchor, opener, onClose, cleanup }, or null.
 let activeMenu = null;
 
-/// items: { label, icon, sub, danger, disabled, onSelect } or 'sep'.
+/// items: { label, icon, sub, danger, disabled, key, onSelect } or 'sep'. key:
+/// the key that does the same without the menu ("Ctrl+F", "Alt+Down", "Del"),
+/// drawn at the item's right end (styles.css).
 /// at: the anchor element (the menu opens below it; above with opts.above,
 /// right-aligned with opts.alignRight) or a { x, y } point.
 /// opts.label names the menu for assistive tech; opts.onClose runs once when
@@ -1379,6 +1381,10 @@ function openMenu(at, items, opts) {
       text.append(' ', small);
     }
     b.appendChild(text);
+    if (it.key) {
+      b.dataset.key = it.key;
+      b.setAttribute('aria-keyshortcuts', it.key.replace('Ctrl', 'Control').replace('Del', 'Delete').replace('Down', 'ArrowDown'));
+    }
     b.addEventListener('click', () => {
       // Closed first, with the focus back where it was, so an action that
       // opens a dialog hands the focus on from there (and gets it back).
@@ -1547,7 +1553,7 @@ function beginPointerDrag(ev, o) {
   };
   const onKey = (e) => {
     if (e.key !== 'Escape' || !g.started || g.cancelled) return;
-    // Only the drag hears this Escape - not a quick-find, not a dialog.
+    // Only the drag hears this Escape - not a filter bar, not a dialog.
     e.preventDefault();
     e.stopImmediatePropagation();
     g.cancelled = true;
@@ -1958,6 +1964,10 @@ function treeHasMatchingDescendant(catId, lower) {
 /// masked, the value is handed over exactly as typed - edge whitespace is part
 /// of a password, so it is not trimmed - and the field is emptied and put back
 /// to plain text whenever the prompt closes, however it closes.
+///
+/// opts.exact marks it as the name of a file that exists, whose spaces are part
+/// of it: it is handed over as typed too, and as `initial` when the field was
+/// not changed. The field itself may show another text: it drops line breaks.
 function promptModal(title, message, initial, onOk, opts) {
   const secret = !!(opts && opts.secret);
   const input = el('promptInput');
@@ -1971,6 +1981,7 @@ function promptModal(title, message, initial, onOk, opts) {
   const reveal = revealButtonFor(input);
   if (reveal) { reveal.hidden = !secret; paintRevealButton(reveal, false); }
   input.value = initial || '';
+  state.promptExact = opts && opts.exact ? { initial, shown: input.value } : null;
   state.promptCallback = onOk;
   state.promptSecret = secret;
   el('promptModal').hidden = false;
@@ -1985,6 +1996,7 @@ function closePrompt() {
   if (reveal) { reveal.hidden = true; paintRevealButton(reveal, false); }
   state.promptCallback = null;
   state.promptSecret = false;
+  state.promptExact = null;
   el('promptModal').hidden = true;
 }
 
@@ -2156,6 +2168,7 @@ const state = window.state = {
   // prompt
   promptCallback: null,
   promptSecret: false,
+  promptExact: null,
   // connect / saved servers
   servers: [],
   // Quick connect's unsaved servers, by id (the backend holds the real
@@ -5747,14 +5760,17 @@ async function loadSettings() {
 
   /// A toggle for one setting. `isOn` reads the stored value the way that
   /// setting's consumer does; `on`/`off` are the exact spellings the key
-  /// accepts (settings_set validates them per key).
-  const toggleFor = (key, isOn, on, off) => {
+  /// accepts (settings_set validates them per key). `onSaved` runs once a
+  /// change is saved.
+  const toggleFor = (key, isOn, on, off, onSaved) => {
     const box = document.createElement('input');
     box.type = 'checkbox';
     const shown = () => { box.checked = isOn(state.settings[key]); };
     shown();
     box.addEventListener('change', async () => {
-      if (await save(key, box.checked ? on : off, shown)) toast('Saved.', 'ok');
+      if (!(await save(key, box.checked ? on : off, shown))) return;
+      if (onSaved) onSaved();
+      toast('Saved.', 'ok');
     });
     return box;
   };
@@ -5873,9 +5889,12 @@ async function loadSettings() {
   mkRow('Parallel file transfers', sftpParallel,
     'More streams help on fast links and hurt on congested ones. 1 to 4.');
 
-  const sftpHidden = toggleFor('sftpShowHidden', (v) => v === '1', '1', '0');
+  // The file browser's Hidden button is the same setting (sftp.js).
+  const sftpHidden = toggleFor('sftpShowHidden', (v) => v !== '0', '1', '0', () => {
+    if (typeof window.sftpApplyHidden === 'function') window.sftpApplyHidden();
+  });
   mkRow('Show hidden files in the file browser', sftpHidden,
-    'Dotfiles are hidden by default; you can always toggle this per session.');
+    'Names that begin with a dot, in both lists of every tab. The Hidden button in the file browser changes this too.');
 
   // sftpMaxBps and sftpVerifyTransfers are in settings_get's (Rust) key
   // allowlist, so the persisted value comes back through `state.settings` like
@@ -6201,14 +6220,15 @@ async function reloadAfterRestore() {
 
 /// Put stored settings into effect: the SFTP dual-pane default, the interface
 /// scale, the idle timer (measured from the last real input, so this never
-/// extends it) and the open terminals. Boot and a restore both do this, here,
-/// so the two cannot drift apart.
+/// extends it), the open terminals and the file lists. Boot and a restore both
+/// do this, here, so the two cannot drift apart.
 function applyStoredSettings(stored) {
   state.settings = stored || {};
   state.sftpDualPane = state.settings.sftpDualPane === '1';
   applyUiScale(currentUiScale());
   armAutoLockTimer();
   if (typeof window.terminalApplySettings === 'function') window.terminalApplySettings();
+  if (typeof window.sftpApplyHidden === 'function') window.sftpApplyHidden();
 }
 
 // ─── known hosts (Settings panel) ──────────────────────────────────────────
@@ -6540,17 +6560,23 @@ async function switchView(view) {
 
 // ─── wiring ────────────────────────────────────────────────────────────────
 
+/// The letter of a chord, in lower case: what the key types, or the key itself
+/// where the layout types no Latin letter there (Ctrl+R on a Cyrillic one).
+function chordLetter(ev) {
+  return (/^[a-z]$/i.test(ev.key) ? ev.key : ev.code.replace(/^Key/, '')).toLowerCase();
+}
+
 /// A key the webview acts on itself: reload (F5, Ctrl+R, the refresh key some
-/// keyboards have), find (Ctrl+F, F3, Ctrl+G), print (Ctrl+P), downloads
-/// (Ctrl+J) and caret browsing (F7), with the Shift, Ctrl and Cmd forms of
-/// each. Alt with Ctrl is AltGr, which types characters. A letter goes by what
-/// the key types, or by the key itself where the layout types no Latin letter
-/// there (Ctrl+R on a Cyrillic one).
+/// keyboards have), find (Ctrl+F, F3, Ctrl+G), print (Ctrl+P), open (Ctrl+O),
+/// downloads (Ctrl+J), caret browsing (F7) and back and forward (Alt+Left,
+/// Alt+Right), with the Shift, Ctrl and Cmd forms of each. Alt with Ctrl is
+/// AltGr, which types characters, and on a Mac Alt with an arrow key moves by
+/// a word in a text field.
 function isWebviewKey(ev) {
   if (['F3', 'F5', 'F7', 'BrowserRefresh'].includes(ev.key)) return true;
-  if (!(ev.ctrlKey || ev.metaKey) || ev.altKey) return false;
-  const letter = /^[a-z]$/i.test(ev.key) ? ev.key : ev.code.replace(/^Key/, '');
-  return (ev.shiftKey ? /^[gpr]$/i : /^[fgjpr]$/i).test(letter);
+  const ctrl = ev.ctrlKey || ev.metaKey;
+  if (ev.altKey) return !ctrl && ['ArrowLeft', 'ArrowRight'].includes(ev.key) && !/^Mac/.test(navigator.platform);
+  return ctrl && (ev.shiftKey ? /^[gpr]$/ : /^[fgjopr]$/).test(chordLetter(ev));
 }
 
 function wire() {
@@ -6917,7 +6943,8 @@ function wire() {
   el('promptOkBtn').addEventListener('click', () => {
     // A secret (the backup password) is handed over exactly as typed.
     const raw = el('promptInput').value;
-    const v = state.promptSecret ? raw : raw.trim();
+    const exact = state.promptExact;
+    const v = exact ? (raw === exact.shown ? exact.initial : raw) : state.promptSecret ? raw : raw.trim();
     const cb = state.promptCallback;
     closePrompt();
     if (cb) cb(v);
@@ -6935,7 +6962,7 @@ function wire() {
   // is open on top of it.
   document.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape') {
-      if (modalStack.length) return;
+      if (modalStack.length || ev.isComposing) return;
       if (catDrawerOpen()) { setCatDrawer(false, { focusButton: true }); return; }
       if (el('app').classList.contains('term-max')) toggleTermMax();
       return;

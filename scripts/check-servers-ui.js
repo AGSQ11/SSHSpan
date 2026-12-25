@@ -1395,14 +1395,15 @@ async function scenarioChords(browser, server) {
   });
 }
 
-/// The keys a webview acts on itself (reload, find, print, downloads, caret
-/// browsing), and what a focused terminal sends for each.
+/// The keys a webview acts on itself (reload, find, print, open, downloads,
+/// caret browsing, back and forward), and what a focused terminal sends for each.
 const BROWSER_KEYS = {
   F5: '\x1b[15~', 'Control+F5': '\x1b[15;5~', 'Shift+F5': '\x1b[15;2~',
   'Control+r': '\x12', 'Control+Shift+R': '', 'Meta+r': '', 'Meta+Shift+R': '',
   'Control+f': '\x06', 'Meta+f': '', F3: '\x1bOR', 'Shift+F3': '\x1b[1;2R',
   'Control+g': '\x07', 'Meta+g': '', 'Control+Shift+G': '',
   'Control+p': '\x10', 'Meta+p': '', 'Control+Shift+P': '', 'Control+j': '\n', 'Meta+j': '', F7: '\x1b[18~',
+  'Control+o': '\x0f', 'Meta+o': '', 'Alt+ArrowLeft': '\x1b[1;5D', 'Alt+ArrowRight': '\x1b[1;5C',
 };
 
 /// Record each key press after every handler has run: [key, was it stopped].

@@ -591,15 +591,35 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   folder move there (after a question), local items dropped on the remote side upload, remote items
   dropped on the local side download, and Escape cancels. The menus offer the same without dragging
   (Move to..., Download, Upload).
-- **Both lists from the keyboard** - the arrow keys, Home, End and Page Up/Down move, Shift selects
-  a range, Ctrl moves without selecting (Ctrl+Space toggles a row), and Ctrl+A selects all. Enter or
-  a double-click opens a folder, and sends everything selected to the other side, folders included.
-  The ".." row on top, Backspace and Alt+Up go to the parent folder and show the folder you came
-  from. F2 renames, Delete always asks first, and the Menu key or Shift+F10 opens the menu. F7 goes
-  to the other list, and F6 to the path boxes in turn. In the remote list, typing filters the names;
-  Backspace takes a character off, and Escape clears the filter. Column titles sort a list, names
-  with their numbers in order (image2 before image10). A link is marked, and a linked folder can be
-  opened. Folders of 20,000 files open at once.
+- **Both lists from the keyboard** - Enter or a double-click opens a folder, and sends everything
+  selected to the other side, folders included. The ".." row on top goes to the parent folder and
+  shows the folder you came from. Column titles sort a list, names with their numbers in order
+  (image2 before image10). A link is marked, and a linked folder can be opened. Folders of 20,000
+  files open at once. The menus and tooltips name the keys, which are FileZilla's where it has one:
+
+  | Key | In Files, and in Split outside the terminal |
+  | --- | --- |
+  | letters | go to the next name that begins with the text typed within a second |
+  | arrows, Home, End, Page Up/Down | move; Shift selects a range, Ctrl moves only |
+  | Ctrl+Space, Ctrl+A | select or clear a row, select all |
+  | Enter, Alt+Right | open the folder or send the selection, open the folder only |
+  | Alt+Down | send the selection |
+  | Backspace, Alt+Left, Alt+Up | parent folder |
+  | F2, Delete, Menu or Shift+F10 | rename, delete (always asks), menu |
+  | Ctrl+F | filter bar of the list; Escape closes it |
+  | F3 | search this folder and its subfolders |
+  | F5 | refresh |
+  | F6, F7 | path boxes in turn, the other list |
+  | Ctrl+O | compare: by size, by time, off |
+  | Ctrl+Y | synchronized browsing on or off |
+  | Ctrl+P | pause all transfers, or resume all when none runs or waits |
+
+  The keys from the letters down to Menu work in the list that has the focus. On a Mac, Cmd works as
+  Ctrl. In a text field these letters keep their usual meaning, and in the terminal the keys go to
+  the shell.
+- **Filter bar** - Ctrl+F opens a bar under the list. It shows only the names that contain the text,
+  or with Invert only the others, and counts them ("3 of 40"). It stays with its text when you open
+  another folder. What it hides is not selected, sent or deleted.
 - **Files that already exist** - no upload, download or "Send to" replaces a file unless you chose
   so, also inside folders and also when the file appears during the transfer. The dialog offers
   Overwrite, "If newer", "If size differs", "If newer or size differs", Skip (the preselected
@@ -620,7 +640,9 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   does not continue a cut-off file that another program left under its final name.
 - **Folders** - folder uploads create the remote directories first; folder downloads skip symlinks
   and cap depth and entry counts.
-- **Compare & synchronized browsing** - diff the local and remote panes and keep them in step;
+- **Compare & synchronized browsing** - diff the local and remote panes and keep them in step. The
+  comparison is of what the two lists show: a file that the filter bar of one side hides counts as
+  missing there.
   "Keep times" keeps the modification time of uploads and downloads (not of "Send to").
 - **File permissions** - chmod dialog with an owner/group/other read/write/execute grid,
   live octal sync, recursion (symlinks are skipped), and files/directories/all targeting.
@@ -631,7 +653,8 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   the local pane is open) and returns to it in one click; the star in the local pane's header sets
   the server's default local folder instead.
 - **File-manager ergonomics** - multi-select (Ctrl-click, Shift-click, Ctrl+A), sortable
-  columns, hidden-dotfile toggle, context menu (download, move to..., delete,
+  columns, a Hidden button that shows or hides dotfiles in both lists of every tab (shown until you
+  hide them), context menu (download, move to..., delete,
   chmod, new file, copy path, copy `sftp://` URL), an Upload button that opens a native multi-file
   picker and reports each file, double-click to open or enqueue. A file name with control, invisible
   or text-direction characters is shown spelled out and flagged, and so is a name that shows nothing

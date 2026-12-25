@@ -305,7 +305,7 @@ async function checkSftpLocalPane(browser, server) {
   });
   check('the empty space below the rows is covered too', empty.prevented, true);
   check('with a directory-level menu', empty.items,
-    ['Parent directory', 'Copy current path', 'Set as default local directory', 'New folder...', 'Refresh']);
+    ['Parent directory', 'Copy current path', 'Set as default local directory', 'New folder...', 'Filter...', 'Refresh']);
 
   const sel = await page.evaluate(async () => {
     closeKeyConnectMenu();

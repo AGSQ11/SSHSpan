@@ -424,6 +424,7 @@ label:focus-within { color: var(--text); }
   background: linear-gradient(180deg, rgba(var(--accent-rgb), 0.09), rgba(var(--accent-rgb), 0.04)), var(--panel);
   box-shadow: 0 0 0 1px rgba(var(--accent-rgb), 0.12);
 }
+.sftp-filterbar input[type="checkbox"],
 .key-row input[type="checkbox"],
 .key-list-head input[type="checkbox"] {
   appearance: none; cursor: pointer;
@@ -434,13 +435,16 @@ label:focus-within { color: var(--text); }
   display: grid; place-content: center;
   transition: border-color 0.12s ease, background 0.12s ease;
 }
+.sftp-filterbar input[type="checkbox"]:hover,
 .key-row input[type="checkbox"]:hover,
 .key-list-head input[type="checkbox"]:hover { border-color: var(--text-faint); }
+.sftp-filterbar input[type="checkbox"]:checked,
 .key-row input[type="checkbox"]:checked,
 .key-list-head input[type="checkbox"]:checked,
 .key-list-head input[type="checkbox"]:indeterminate {
   background: var(--accent); border-color: var(--accent);
 }
+.sftp-filterbar input[type="checkbox"]:checked::after,
 .key-row input[type="checkbox"]:checked::after,
 .key-list-head input[type="checkbox"]:checked::after {
   content: ""; width: 8px; height: 8px;
@@ -1619,6 +1623,14 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
 .ctx-item.danger:hover, .ctx-item.danger:focus-visible { background: rgba(var(--danger-rgb), 0.12); }
 .ctx-item svg { width: 14px; height: 14px; flex: none; }
 .ctx-item small { color: var(--text-dim); font-size: 11px; }
+/* The key that does the same, at the right end. Drawn only: the item says it to
+   assistive tools itself (aria-keyshortcuts, openMenu). */
+.ctx-item[data-key]::after {
+  content: attr(data-key); /* for a webview that does not know the next one */
+  content: attr(data-key) / "";
+  margin-left: auto; padding-left: 24px; flex: none;
+  color: var(--text-dim); font-size: 11px;
+}
 /* A line of explanation in a menu (the key picker's left-out servers). */
 /* A line of text in a menu (the host picker says why some servers are not
    listed): readable, not an item - 4.9:1 on the menu background. */
@@ -1796,7 +1808,7 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
    list was squeezed to nothing under the toolbar and the transfer panel (and
    to one row with jobs listed, in the smallest window). Two, not three: in
    that window a third row would leave the transfer list no room for a job.
-   The quick-find indicator is placed over the pane (position: relative). */
+   The busy sign is placed over the pane (position: relative). */
 .sftp-pane {
   flex: 1 1 0; min-width: 0; min-height: 150px; display: flex; flex-direction: column;
   border: 1px solid var(--line); border-radius: 8px; overflow: hidden;
@@ -1903,8 +1915,8 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
   animation: sftpSpin 0.8s linear infinite;
 }
 @keyframes sftpSpin { to { transform: rotate(360deg); } }
-/* A slow listing (sftp.js): over the pane like the quick-find indicator, in
-   the other corner, and above it where the two would meet. */
+/* A slow listing (sftp.js): over the pane, above the filter bar when it is
+   open. */
 .sftp-busy {
   position: absolute; left: 10px; bottom: 10px; z-index: 3;
   display: flex; align-items: center; gap: 7px;
@@ -1914,7 +1926,7 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
   pointer-events: none;
 }
-.sftp-quickfind:not([hidden]) ~ .sftp-busy { bottom: 44px; }
+.sftp-filterbar:not([hidden]) ~ .sftp-busy { bottom: 44px; }
 /* Why a list shows no row (sftp-list.js sftpAddEmptyRow). As wide as the pane and
    held at its left edge, so it stays readable when the columns are wider. */
 .sftp-table .sftp-emptyrow td { padding: 0; border-bottom: 0; }
@@ -1923,17 +1935,34 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
   padding: 18px 12px; text-align: center; white-space: normal; overflow-wrap: anywhere;
   color: var(--text-dim); user-select: none;
 }
-/* Type-to-filter's indicator (A1-17): over the pane, opaque, out of the
-   list's way - it had no style, so it took a row's height from the list. */
-.sftp-quickfind {
-  position: absolute; right: 10px; bottom: 10px; z-index: 3;
-  max-width: calc(100% - 20px);
-  padding: 4px 10px; border: 1px solid var(--accent); border-radius: 6px;
-  background: var(--panel-2); color: var(--text);
-  font-family: var(--mono); font-size: 12px;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
-  pointer-events: none;
+/* The filter bar (sftp-list.js): one thin line between the list and the edge
+   of the pane, with room of its own. In a narrow pane the count gives way
+   first, then the word Invert: the box keeps room for a text, as long as the
+   check box and the close button (52px with the gaps) still fit. */
+.sftp-filterbar {
+  display: flex; align-items: center; gap: 8px; flex: none;
+  padding: 3px 4px 3px 8px; border-top: 1px solid var(--line);
+  background: var(--panel-2); color: var(--text-dim);
+  font-size: 12px; white-space: nowrap;
+}
+.sftp-filterbar input[type="text"] {
+  flex: 1; min-width: min(5em, 100% - 52px);
+  background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+  padding: 3px 8px; color: var(--text); font-size: 12px;
+}
+.sftp-filterbar input[type="text"]:focus { outline: none; border-color: var(--accent); }
+.sftp-filterbar label {
+  flex: 0 1 auto; min-width: 16px; overflow: hidden;
+  flex-direction: row; align-items: center; cursor: pointer;
+}
+.sftp-filtercount {
+  flex: 0 99 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
+}
+@container sftp-pane (max-width: 300px) {
+  .sftp-filterbar { gap: 5px; padding-left: 4px; }
+  .sftp-filterbar .icon-btn { width: 20px; }
+  .sftp-filterbar input[type="text"] { padding: 3px 6px; }
 }
 /* directory Size cell: muted placeholder reads as intentional */
 td.sftp-dirsize { color: var(--text-faint); font-size: 12px; }

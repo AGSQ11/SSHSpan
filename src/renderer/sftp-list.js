@@ -1,10 +1,10 @@
 /**
  * sftp-list.js - the rows of a file list.
  * ---------------------------------------------------------------------------
- * One list (sftpListCreate), which both panes use: it sorts and draws the
- * entries it is given, keeps the selection and the current row, and turns keys
- * and clicks into calls of the pane that owns it. It calls no backend and knows
- * no tab: what opening, renaming or deleting an entry means is the pane's
+ * One list (sftpListCreate), which both panes use: it sorts, filters and draws
+ * the entries it is given, keeps the selection and the current row, and turns
+ * keys and clicks into calls of the pane that owns it. It calls no backend and
+ * knows no tab: what opening, renaming or deleting an entry means is the pane's
  * (sftp.js). Above it, the windowed drawing of long lists, and sftpPlacer.
  *
  * Loaded dynamically by app.js just before sftp.js.
@@ -155,9 +155,9 @@ function sftpAddEmptyRow(tbody, text, colCount) {
   tbody.appendChild(tr);
 }
 
-/// Make `place`, which scrolls `wrap` for a folder just opened, wait if it has
-/// to. A list that is not on screen (its tab is behind another) cannot be
-/// scrolled: that is done when it is.
+/// Make `place`, which scrolls `wrap` or asks what is in view there, wait if it
+/// has to. A list that is not on screen (its tab is behind another) has no
+/// place: that is done when it is.
 function sftpPlacer(wrap, place) {
   let unplaced = false;
   const run = () => {
@@ -199,8 +199,28 @@ function sftpCompareNames(a, b) {
   return sftpNameCollator.compare(a, b) || (a < b ? -1 : a > b ? 1 : 0);
 }
 
-/// Make a list. It draws into `wrap`, which the pane places; the pane gives
-/// `tbody` its id before the first entries (the rows' ids are made from it).
+/// A name or a text to look for in names, in the form in which the two are
+/// compared: without regard to case, or to whether an accent is a character of
+/// its own (Macs store some names so).
+const sftpFold = (text) => text.normalize('NFC').toLowerCase();
+
+/// Typed characters within this time are one text.
+const SFTP_TYPED_MS = 1000;
+
+/// The character that a key press types, or '' when it is another key or a
+/// shortcut. AltGr types characters: Windows may report it as Ctrl+Alt, which
+/// types neither a plain letter nor a digit. On a Mac Option does.
+function sftpTypedChar(ev) {
+  if ([...ev.key].length !== 1 || ev.metaKey) return '';
+  if (!ev.ctrlKey && !ev.altKey) return ev.key;
+  const mac = /^Mac/.test(navigator.platform);
+  const altGr = mac ? !ev.ctrlKey : ev.ctrlKey && ev.altKey && !/[a-z0-9 ]/i.test(ev.key);
+  return altGr ? ev.key : '';
+}
+
+/// Make a list. It draws into `wrap` and has its filter bar in `bar`, which the
+/// pane places, the bar below the list. The pane gives `tbody` its id before
+/// the first entries (the rows' ids are made from it).
 ///
 ///   o.label          what assistive tools call it
 ///   o.columns        [{ key, label, cell(entry) -> <td>, compare(a, b),
@@ -209,17 +229,17 @@ function sftpCompareNames(a, b) {
 ///   o.withFolders(e) whether an entry sorts with the folders
 ///   o.selected       a Set, shared with the pane: the names selected
 ///   o.hasUp()        whether the folder has a parent, and so a ".." row
-///   o.emptyText()    what a list with no entry says
+///   o.emptyText()    what a list that was given no entry says
 ///   o.rowClass(e), o.rowTitle(e)   a class and a tooltip for a row, or ''
-///   o.onKey(ev)             optional: a key the pane has a use for, ahead of
-///                           the list's own; true when it took it
 ///   o.onOpen(entries, chosen)   Enter or a double-click: what it is about, and
 ///                           whether the user chose it, by a selection or a
 ///                           click, or the keyboard is merely on it
-///   o.onUp()                the way up: ".." opened, Backspace, Alt+Up
+///   o.onSend(entries)       Alt+Down: send the selection
+///   o.onUp()                the way up: ".." opened, Backspace, Alt+Up, Alt+Left
 ///   o.onMenu(x, y, entry)   the menu, of an entry or (null) of the folder
 ///   o.onRename(entry), o.onDelete(entries)   F2, Delete
 ///   o.onChange()            the selection changed
+///   o.onFilter()            the filter bar changed what is shown
 ///   o.covered()             whether a dialog is open: keys are not the list's
 ///
 /// The box that scrolls is the list's one Tab stop and holds the focus itself;
@@ -256,12 +276,16 @@ function sftpListCreate(o) {
   wrap.appendChild(table);
 
   const { selected, sort } = o;
-  let entries = []; // as the pane gave them
-  let rows = [];    // as drawn: '..' first, then the entries in order
+  let all = [];     // as the pane gave them
+  let sorted = [];  // the same in order
+  let entries = []; // those the filter bar lets through
+  let rows = [];    // as drawn: '..' first, then the entries
   let current = -1; // the index in `rows` of the current row
   let anchor = -1;  // ...and of the row a Shift range starts from
-  let found = false; // whether typing put the keyboard there (toFirst), not the user
   let left = null;  // the row the keyboard was on before it was on none
+  let typed = '';   // the text typed last, folded, and when
+  let typedAt = 0;
+  let stepping = false; // whether its one letter steps through the names
   let ranks = new Map(); // name -> its place in the order of names
 
   /// What tells a row from the others, also after a refresh has replaced them.
@@ -272,10 +296,9 @@ function sftpListCreate(o) {
   const chosen = () => (selected.size ? picked() : entryAt(current) ? [entryAt(current)] : []);
   /// What Enter is about: the selection, or a folder or link the keyboard is on.
   /// Not a file: the row it is on may have come there by itself, in the place
-  /// of one that is gone, and a file nobody chose must not be sent. A selection
-  /// made before typing found another row does not count either.
-  const bySelection = () => selected.size > 0 && (!found || selected.has((entryAt(current) || {}).name));
-  const opened = () => (bySelection() ? picked() : [entryAt(current)].filter((e) => e && (e.isDir || e.isLink)));
+  /// of one that is gone, and a file nobody chose must not be sent.
+  const folderHere = () => [entryAt(current)].filter((e) => e && (e.isDir || e.isLink));
+  const opened = () => (selected.size ? picked() : folderHere());
 
   // ── drawing ──
   function buildRow(row, i) {
@@ -329,7 +352,6 @@ function sftpListCreate(o) {
 
   /// The selection changed, not the current row.
   function changed() {
-    found = false;
     paint();
     o.onChange();
   }
@@ -343,16 +365,25 @@ function sftpListCreate(o) {
   /// the folders, first in one, are last in the other; ".." stays first. The
   /// order of the names is kept: most draws are of names there were before.
   function arrange() {
-    if (entries.some((e) => !ranks.has(e.name))) {
-      ranks = new Map(entries.map((e) => e.name).sort(sftpCompareNames).map((name, i) => [name, i]));
+    if (all.some((e) => !ranks.has(e.name))) {
+      ranks = new Map(all.map((e) => e.name).sort(sftpCompareNames).map((name, i) => [name, i]));
     }
     const col = o.columns.find((c) => c.key === sort.key);
     const dir = sort.desc ? -1 : 1;
-    const sorted = entries.map((e) => ({ e, folder: !!o.withFolders(e), rank: ranks.get(e.name) }))
+    sorted = all.map((e) => ({ e, folder: !!o.withFolders(e), rank: ranks.get(e.name) }))
       .sort((a, b) => dir * (
         (b.folder - a.folder) || (col.compare ? col.compare(a.e, b.e) : 0) || a.rank - b.rank))
       .map((x) => x.e);
-    rows = o.hasUp() ? [SFTP_UP_ROW, ...sorted] : sorted;
+    narrow();
+  }
+  /// Take the entries that the filter bar lets through: all of them while its
+  /// box is empty, as it is when it is closed. ".." is no entry and stays.
+  function narrow() {
+    const text = sftpFold(box.value);
+    entries = text ? sorted.filter((e) => sftpFold(e.name).includes(text) !== invert.checked) : sorted;
+    rows = o.hasUp() ? [SFTP_UP_ROW, ...entries] : entries;
+    const shows = `${entries.length} of ${all.length}`;
+    if (count.textContent !== shows) count.textContent = shows; // said once by a screen reader
   }
 
   function paintHead() {
@@ -368,7 +399,10 @@ function sftpListCreate(o) {
   function draw() {
     wrap.setAttribute('aria-rowcount', String(rows.length + 1));
     sftpRenderRows(tbody, rows, buildRow, o.columns.length, paint);
-    if (!entries.length) sftpAddEmptyRow(tbody, o.emptyText(), o.columns.length);
+    if (!entries.length) {
+      const none = `${invert.checked ? 'Every' : 'No'} name contains "${box.value}".`;
+      sftpAddEmptyRow(tbody, all.length ? none : o.emptyText(), o.columns.length);
+    }
     o.onChange();
   }
 
@@ -383,8 +417,13 @@ function sftpListCreate(o) {
     const above = r.top - (top + headHeight());
     return above < 0 ? above : Math.max(0, r.bottom - (top + wrap.clientHeight));
   }
-  /// Within a pixel: a webview may scroll to whole ones only.
-  const inView = (i) => { const tr = rowDrawn(i); return !!tr && Math.abs(outOfView(tr)) < 1; };
+  /// Within a pixel: a webview may scroll to whole ones only. A long list that
+  /// was not on screen has yet to draw the rows it is scrolled to.
+  const inView = (i) => {
+    if (tbody._sftpWin) sftpReflowWindow(tbody);
+    const tr = rowDrawn(i);
+    return !!tr && Math.abs(outOfView(tr)) < 1;
+  };
   function reveal(i) {
     const win = tbody._sftpWin;
     if (win && !rowDrawn(i)) { // bring its part of a long list up first
@@ -457,6 +496,12 @@ function sftpListCreate(o) {
   }
   /// Do what a key means here; false for one the list has no use for.
   function useKey(ev) {
+    if (ev.key === 'Escape') {
+      if (ev.repeat) return true; // held, it closes only what it was pressed for
+      if (bar.hidden) return false;
+      closeBar();
+      return true;
+    }
     const mod = ev.ctrlKey || ev.metaKey;
     const to = {
       ArrowUp: () => current - 1, ArrowDown: () => current + 1, Home: () => 0, End: () => rows.length - 1,
@@ -476,8 +521,14 @@ function sftpListCreate(o) {
       return true;
     }
     if (ev.shiftKey) return false;
-    const act = ev.altKey ? { ArrowUp: o.onUp }[ev.key] : {
-      Enter: () => { if (rows[current] === SFTP_UP_ROW) o.onUp(); else if (opened().length) o.onOpen(opened(), bySelection()); },
+    const enter = (what, chosen) => { if (rows[current] === SFTP_UP_ROW) o.onUp(); else if (what.length) o.onOpen(what, chosen); };
+    const act = ev.altKey ? {
+      ArrowUp: o.onUp,
+      ArrowLeft: o.onUp,
+      ArrowRight: () => enter(folderHere(), false),
+      ArrowDown: () => { if (selected.size) o.onSend(picked()); },
+    }[ev.key] : {
+      Enter: () => enter(opened(), selected.size > 0),
       Backspace: o.onUp,
       F2: () => { if (entryAt(current)) o.onRename(entryAt(current)); },
       Delete: () => { if (chosen().length) o.onDelete(chosen()); },
@@ -487,9 +538,41 @@ function sftpListCreate(o) {
     if (!ev.repeat) act();
     return true;
   }
+  /// Go to the next name that begins with what was typed, from the current row
+  /// on and round. The same letter again steps through its names, unless one
+  /// begins with it twice. No match changes nothing. False for a Space that no
+  /// text is running for.
+  function jump(char, at) {
+    if (at - typedAt >= SFTP_TYPED_MS) typed = '';
+    if (char === ' ' && !typed) return false;
+    typedAt = at;
+    const ch = sftpFold(char);
+    const find = (text, from) => {
+      for (let k = 0; k < rows.length; k++) {
+        const i = (from + k) % rows.length;
+        if (entryAt(i) && sftpFold(rows[i].name).startsWith(text)) return i;
+      }
+      return -1;
+    };
+    const here = Math.max(0, current);
+    const again = !!typed && !typed.replaceAll(ch, '');
+    // Folded again: the accent of a letter may have been typed after it.
+    const text = sftpFold(typed + ch);
+    let to = again && stepping ? -1 : find(text, here);
+    stepping = again && to < 0;
+    if (stepping) to = find(ch, here + 1);
+    typed = stepping ? ch : text;
+    if (to >= 0) move(to);
+    return true;
+  }
   wrap.addEventListener('keydown', (ev) => {
     // Typed ahead of a dialog that has yet to take the focus: not for the list.
-    if (o.covered() || !((o.onKey && o.onKey(ev)) || useKey(ev))) return;
+    if (o.covered()) return;
+    const char = sftpTypedChar(ev);
+    if (!char || !jump(char, ev.timeStamp)) {
+      if (!useKey(ev)) return;
+      typed = ''; // the next character begins a text
+    }
     ev.preventDefault();
     ev.stopPropagation(); // the page has uses of its own for keys (Escape, Ctrl+A)
   });
@@ -513,6 +596,7 @@ function sftpListCreate(o) {
   const rowOf = (click) => rows.findIndex((row) => keyOf(row) === click.key);
   wrap.addEventListener('blur', () => { first = null; });
   wrap.addEventListener('click', (ev) => {
+    typed = '';
     const th = ev.target.closest('th');
     if (th) { first = null; sortBy(th.dataset.sort); return; }
     if (ev.detail < 2 || ev.detail % 2) first = firstClick(ev); // else the second of a pair
@@ -540,6 +624,79 @@ function sftpListCreate(o) {
     menuFor(rowUnder(ev), ev.clientX, ev.clientY);
   });
 
+  // ── the filter bar ──
+  // It takes room under the list and covers no row. What it lets through is all
+  // there is for the keys and the clicks: a row that is not shown is not
+  // selected. It stays, with its text, when another folder opens.
+  const bar = document.createElement('div');
+  bar.className = 'sftp-filterbar';
+  bar.hidden = true;
+  bar.setAttribute('role', 'group');
+  bar.setAttribute('aria-label', `Filter: ${o.label}`);
+  const box = document.createElement('input');
+  box.type = 'text';
+  box.placeholder = 'Show names that contain...';
+  box.setAttribute('aria-label', `Filter: ${o.label}`);
+  box.spellcheck = false;
+  box.autocomplete = 'off';
+  const invert = document.createElement('input');
+  invert.type = 'checkbox';
+  const invertLabel = document.createElement('label');
+  invertLabel.title = 'Show the names that do not contain the text';
+  invertLabel.append(invert, 'Invert');
+  const count = document.createElement('span');
+  count.className = 'sftp-filtercount';
+  count.setAttribute('role', 'status');
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'icon-btn';
+  closeBtn.title = 'Close the filter (Escape)';
+  closeBtn.setAttribute('aria-label', 'Close the filter');
+  closeBtn.innerHTML = ico('x');
+  bar.append(box, invertLabel, count, closeBtn);
+
+  /// The text or Invert changed. `top`: show the rows from the first one on.
+  function refilter(top) {
+    const held = hold();
+    narrow();
+    settle(held, top);
+    o.onFilter();
+  }
+  function closeBar() {
+    bar.hidden = true;
+    box.value = '';
+    invert.checked = false;
+    refilter(false);
+    reveal(current);
+    wrap.focus();
+  }
+  /// Open the bar, or go back to it, with its text selected.
+  function openBar() {
+    bar.hidden = false;
+    box.focus();
+    box.select();
+  }
+  box.addEventListener('input', () => refilter(true));
+  invert.addEventListener('change', () => refilter(true));
+  closeBtn.addEventListener('click', closeBar);
+  bar.addEventListener('keydown', (ev) => {
+    if (ev.isComposing) return;
+    const find = (ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey && chordLetter(ev) === 'f';
+    if (ev.key === 'Escape') { if (!ev.repeat) closeBar(); }
+    else if (find) openBar();
+    else if (ev.target === box && ['Enter', 'ArrowDown'].includes(ev.key)) {
+      // To the list, on the first match, as an arrow key goes to a row. Not
+      // with the Enter that chose "Filter..." in a menu and is still held.
+      if (!ev.repeat) {
+        wrap.focus();
+        selectOnly(entries.length ? rows.length - entries.length : -1);
+        moved();
+      }
+    } else return;
+    ev.preventDefault();
+    ev.stopPropagation();
+  });
+
   // ── sorting ──
   function sortBy(key) {
     if (key === sort.key) sort.desc = !sort.desc; // another column keeps the direction
@@ -555,31 +712,41 @@ function sftpListCreate(o) {
   }
 
   // ── what the pane calls ──
-  /// Show the entries of the folder listed before, read again, or others of
-  /// them. The current row, the start of a range, the selection and the scroll
-  /// position stay; a current row that is gone passes to the next one that is
-  /// not, and is brought into view only if it was in view. True when the
-  /// keyboard was on no row (toFirst): it is back on the one it was on before.
-  function update(next) {
-    const none = !!left && current < 0;
-    const seen = none || inView(current);
-    const from = rows[anchor];
+  /// What outlasts a change of the rows, taken before it (settle).
+  const hold = () => {
+    const none = !!left && current < 0; // the filter had no match
+    const held = { seen: none || inView(current), from: rows[anchor], was: none ? [left] : rows };
     left = rows[current] || left;
-    const was = none ? [left] : rows;
-    entries = next;
-    arrange();
+    return held;
+  };
+  /// Draw the changed rows. The current row, the start of a range, the
+  /// selection and the scroll position stay (`top`: scroll to the first row
+  /// instead). A current row that is gone passes to the next one that is not,
+  /// and is brought into view only if it was in view.
+  function settle({ seen, from, was }, top) {
     const at = new Map(rows.map((row, i) => [keyOf(row), i]));
     for (const n of [...selected]) if (!at.has(n)) selected.delete(n);
     // The current row, then those below it, then those above it, nearest first.
-    // If all are gone the first entry: nobody chose the way up.
+    // If all are gone the first entry: nobody chose the way up. For the same
+    // reason it is none when the filter has no match, until it has one again.
     const kept = (row) => at.has(keyOf(row));
     const here = Math.max(0, current);
     const on = was.slice(here).find(kept) || was.slice(0, here).reverse().find((row) => row !== SFTP_UP_ROW && kept(row));
-    current = on ? at.get(keyOf(on)) : was.length && entries.length ? rows.length - entries.length : 0;
+    if (!entries.length && all.length) current = -1;
+    else current = on ? at.get(keyOf(on)) : was.length && entries.length ? rows.length - entries.length : 0;
     anchor = from && at.has(keyOf(from)) ? at.get(keyOf(from)) : -1;
+    if (top) wrap.scrollTop = 0;
     draw();
-    if (seen) reveal(current);
-    return none;
+    if (seen && !top) reveal(current);
+  }
+
+  /// Show the entries of the folder listed before, read again, or others of
+  /// them (settle).
+  function update(next) {
+    const held = hold();
+    all = next;
+    arrange();
+    settle(held);
   }
 
   /// Show the entries of another folder: nothing is selected, and the current
@@ -587,23 +754,12 @@ function sftpListCreate(o) {
   function open(next, on) {
     selected.clear();
     first = null;
-    entries = next;
+    all = next;
     arrange();
     anchor = -1;
     current = Math.max(0, rows.findIndex((r) => r !== SFTP_UP_ROW && r.name === on));
     draw();
     place();
-  }
-
-  /// Put the keyboard on the first entry, not on "..", or on no row when there
-  /// is none: nobody chose the way up. For entries the user finds by typing.
-  /// Nothing is selected by it.
-  function toFirst() {
-    current = entries.length ? rows.length - entries.length : -1;
-    anchor = -1;
-    found = true;
-    place();
-    paint();
   }
 
   /// Scroll a folder just opened to its top, then to its current row.
@@ -613,5 +769,7 @@ function sftpListCreate(o) {
   });
 
   paintHead();
-  return { wrap, tbody, open, update, toFirst, selectAll };
+  /// The entries that are shown.
+  const shown = () => entries;
+  return { wrap, bar, tbody, open, update, shown, openBar, selectAll };
 }

@@ -73,12 +73,29 @@ function sftpDialogOpen() {
 /// panel but leaves the tab active) and no dialog over it? Window-wide input -
 /// an OS file drop, the SFTP shortcuts - acts only on a panel that passes:
 /// a key file dropped on the Keys view used to be uploaded to the active
-/// tab's server, and Ctrl+A/Ctrl+Y were taken from every text field in the app.
+/// tab's server, and Ctrl+A was taken from every text field in the app.
 function sftpPanelOnScreen(tab) {
   if (!sftpPanelVisible(tab) || tab.tabId !== state.activeTabId) return false;
   if (state.view !== 'connect' || sftpDialogOpen()) return false;
   const panel = document.getElementById('sftpPanel-' + tab.tabId);
   return !!panel && panel.getClientRects().length > 0;
+}
+
+/// Whether hidden files, whose names begin with a dot, are shown: one switch
+/// for both lists of every tab. They are when it was never set.
+function sftpHiddenShown() {
+  return state.settings?.sftpShowHidden !== '0';
+}
+
+/// Of the entries of a folder those that are listed.
+function sftpListed(entries) {
+  return sftpHiddenShown() ? entries : entries.filter((e) => !e.name.startsWith('.'));
+}
+
+/// A control's tooltip, with the key that does the same, if there is one.
+function sftpTitle(b, title, key) {
+  b.title = key ? `${title} (${key})` : title;
+  if (key) b.setAttribute('aria-keyshortcuts', key.replace('Ctrl', 'Control'));
 }
 
 /// Ensure the tab record has all the SFTP fields this module uses.
@@ -88,18 +105,10 @@ function sftpTabState(tab) {
   if (!tab.sftpSort) tab.sftpSort = { key: 'name', desc: false };
   if (!tab.localSort) tab.localSort = { key: 'name', desc: false };
   if (!tab.log) tab.log = [];
-  // Tri-state: undefined = follow the persisted sftpShowHidden setting;
-  // true/false = the user's explicit per-tab choice, which must win over the
-  // setting. The old falsy-guard (`if (!tab.showHidden) ...`) could not tell
-  // "user turned it off" from "never touched", so every re-entry into this
-  // function (each refreshSftpPanel navigation, mkdir, chmod...) silently
-  // re-applied the SETTING over the user's choice - and the button lost its
-  // active state with it.
-  if (tab.showHidden === undefined) tab.showHidden = state.settings?.sftpShowHidden === '1';
   if (tab.dualPane === undefined) tab.dualPane = state.sftpDualPane === true;
   // Per-server default local directory, if the user has set one (Task 6);
   // falls back to '' (the OS home directory, sftp_local_list's own default)
-  // exactly like before this existed. Tri-state like its neighbours: '' is
+  // exactly like before this existed. Tri-state like dualPane: '' is
   // the deliberate "Home" choice set by the pane's Home button, so a falsy
   // guard would silently re-seed the remembered default over it on every
   // re-entry here.
@@ -417,10 +426,10 @@ function buildSftpPanel(tabId) {
   // name, and the secondary buttons fold into More (A5-07, styles.css).
   const toolbar = document.createElement('div');
   toolbar.className = 'sftp-toolbar';
-  const mkBtn = (icon, title, fn, label) => {
+  const mkBtn = (icon, title, fn, label, key) => {
     const b = document.createElement('button');
     b.className = 'ghost-btn';
-    b.title = title;
+    sftpTitle(b, title, key);
     b.innerHTML = `${ico(icon)}${label ? `<span class="btn-label">${label}</span>` : ''}`;
     b.addEventListener('click', fn);
     return b;
@@ -437,33 +446,24 @@ function buildSftpPanel(tabId) {
     return b;
   };
 
-  const upBtn = mkBtn('arrow-up', 'Parent directory', () => sftpNavigateUp(tabId), 'Up');
-  const refreshBtn = mkBtn('refresh-cw', 'Refresh (F5)', () => sftpRefreshLists(tabId), 'Refresh');
+  const upBtn = mkBtn('arrow-up', 'Parent directory', () => sftpNavigateUp(tabId), 'Up', 'Backspace');
+  const refreshBtn = mkBtn('refresh-cw', 'Refresh', () => sftpRefreshLists(tabId), 'Refresh', 'F5');
   const mkdirBtn = mkBtn('folder-plus', 'New folder', () => sftpMkdirPrompt(tabId), 'Folder');
   const newFileBtn = mkBtn('file-text', 'New empty file', () => sftpTouchPrompt(tabId), 'File');
   const uploadBtn = mkBtn('upload-cloud',
     'Upload files from this computer to this folder (or drop them from your file manager onto the list)',
     () => sftpUploadSelected(tabId), 'Upload');
   const bookmarkBtn = mkBtn('star', 'Bookmarks', (ev) => openBookmarkMenu(ev, tabId), 'Bookmarks');
-  const searchBtn = mkBtn('search', 'Search recursively (in current tree)', () => toggleSearchBar(tabId), 'Search');
-  const hiddenBtn = mkBtn('eye', 'Show/hide dotfiles', () => {
-    const tab = sftpTabState(sftpTab(tabId));
-    tab.showHidden = !tab.showHidden;
-    // Client-side re-filter only: sftp_list_dir already returned the hidden
-    // entries (the server doesn't filter them), so this never needs a
-    // network round trip - just re-run the existing cached listing. The
-    // button's active class is set inside renderEntries from tab.showHidden,
-    // the single place that keeps it in sync with what the list shows.
-    renderEntries(tabId);
-    if (typeof sftpCmpAfterRefresh === 'function') sftpCmpAfterRefresh(tabId);
-  }, 'Hidden');
+  const searchBtn = mkBtn('search', 'Search the names in this folder and its subfolders', () => toggleSearchBar(tabId), 'Search', 'F3');
+  const hiddenBtn = mkBtn('eye', 'Show/hide dotfiles', sftpToggleHidden, 'Hidden');
+  hiddenBtn.classList.add('sftp-hidden-btn');
+  hiddenBtn.classList.toggle('active', sftpHiddenShown());
   const dualBtn = mkBtn('folder-open', 'Toggle local pane', () => toggleDualPane(tabId), 'Dual');
   const colsBtn = mkBtn('settings', 'Show/hide permissions & owner columns', () => sftpToggleOwnerCols(tabId, panel), 'Columns');
   colsBtn.classList.add('sftp-cols-btn');
   const logBtn = mkBtn('history', 'Activity log', () => sftpToggleLog(tabId), 'Log');
   {
     const t = sftpTabState(sftpTab(tabId));
-    if (t && t.showHidden) hiddenBtn.classList.add('active');
     if (t && t.showOwnerCols) colsBtn.classList.add('active');
   }
   panel.classList.toggle('show-owner-cols', !!(sftpTab(tabId) && sftpTab(tabId).showOwnerCols));
@@ -526,6 +526,8 @@ function buildSftpPanel(tabId) {
       runSearch(tabId, searchInput.value.trim());
     } else if (ev.key === 'Escape') {
       searchBar.hidden = true;
+      sftpListInUse(sftpTab(tabId)).wrap.focus();
+      ev.stopPropagation(); // the page's Escape leaves Maximize
     }
   });
 
@@ -570,17 +572,8 @@ function buildSftpPanel(tabId) {
   remoteHead.appendChild(remoteCopy);
 
   remotePane.appendChild(remoteHead);
-  remotePane.appendChild(sftpMakeRemoteList(tabId).wrap);
-
-  // Quick-find indicator: hidden until the user types in the list;
-  // positioned over the pane (not the scrolling tablewrap) so it stays put
-  // regardless of scroll/virtualization state.
-  const quickFind = document.createElement('div');
-  quickFind.className = 'sftp-quickfind';
-  quickFind.id = 'sftpQuickFind-' + tabId;
-  quickFind.hidden = true;
-  remotePane.appendChild(quickFind);
-  remotePane.appendChild(sftpMakeBusySign());
+  const remoteList = sftpMakeRemoteList(tabId);
+  remotePane.append(remoteList.wrap, remoteList.bar, sftpMakeBusySign());
 
   // ── local pane (dual mode): slim header with editable path + listing ──
   const localPane = document.createElement('div');
@@ -592,7 +585,7 @@ function buildSftpPanel(tabId) {
   const localTitle = document.createElement('span');
   localTitle.className = 'sftp-panetitle';
   localTitle.textContent = 'Local site';
-  const localUp = mkBtn('arrow-up', 'Parent directory', () => localNavigateUp(tabId), 'Up');
+  const localUp = mkBtn('arrow-up', 'Parent directory', () => localNavigateUp(tabId), 'Up', 'Backspace');
   const localHome = mkBtn('folder', 'Home', () => sftpLocalNavigate(tabId, ''), 'Home');
   const localPath = document.createElement('input');
   localPath.className = 'sftp-path';
@@ -621,8 +614,8 @@ function buildSftpPanel(tabId) {
   localHead.appendChild(localCopy);
   localHead.appendChild(localSetDefault);
   localPane.appendChild(localHead);
-  localPane.appendChild(sftpMakeLocalList(tabId).wrap);
-  localPane.appendChild(sftpMakeBusySign());
+  const localList = sftpMakeLocalList(tabId);
+  localPane.append(localList.wrap, localList.bar, sftpMakeBusySign());
 
   // ── splitter between the local and the remote pane (A1-15) ──
   // ONE share: --local-pct sizes the local pane and the remote pane takes
@@ -716,7 +709,7 @@ function ensureSftpPreserveTsToggle(tabId, root) {
   if (!panel || panel.querySelector('#' + CSS.escape('sftpPreserveTsBtn-' + tabId))) return;
   const toolbar = panel.querySelector('.sftp-toolbar');
   if (!toolbar) return;
-  const hiddenBtn = [...toolbar.querySelectorAll('button')].find(b => b.title === 'Show/hide dotfiles');
+  const hiddenBtn = toolbar.querySelector('.sftp-hidden-btn');
   const tab = sftpTabState(sftpTab(tabId));
   const btn = document.createElement('button');
   btn.className = 'ghost-btn';
@@ -764,6 +757,24 @@ async function sftpSaveSetting(key, value, revert) {
   return true;
 }
 
+/// The Hidden button: show hidden files in both lists of every tab, or do not,
+/// once that is saved.
+async function sftpToggleHidden() {
+  if (await sftpSaveSetting('sftpShowHidden', sftpHiddenShown() ? '0' : '1')) sftpApplyHidden();
+}
+
+/// Draw the lists of every tab again as the Hidden switch has them, from what
+/// was listed before. Settings and a restored backup change it too (app.js).
+function sftpApplyHidden() {
+  for (const [tabId, tab] of state.sessions) {
+    const btn = document.querySelector(`#sftpPanel-${tabId} .sftp-hidden-btn`);
+    if (!btn) continue; // no panel yet
+    btn.classList.toggle('active', sftpHiddenShown());
+    tab._remoteList.relist();
+    tab._localList.relist();
+  }
+}
+
 /// Columns: the remote listing's Permissions and Owner columns.
 function sftpToggleOwnerCols(tabId, root) {
   const tab = sftpTabState(sftpTab(tabId));
@@ -801,9 +812,9 @@ function openSftpMoreMenu(tabId, anchor) {
     // The next step of each cycle, as an action - "Compare directories off"
     // read as the item that turns comparing off.
     { label: cmp === 'size' ? 'Compare directories by modified time' : cmp === 'mtime' ? 'Stop comparing directories' : 'Compare directories by size',
-      icon: 'eye', onSelect: () => sftpCmpToggle(tabId) },
+      icon: 'eye', key: 'Ctrl+O', onSelect: () => sftpCmpToggle(tabId) },
     { label: sftpSyncIsOn(tabId) ? 'Turn off synchronized browsing' : 'Turn on synchronized browsing', icon: 'folder-tree',
-      onSelect: () => sftpSyncToggle(tabId) },
+      key: 'Ctrl+Y', onSelect: () => sftpSyncToggle(tabId) },
   ], { alignRight: true, label: 'More file browser actions' });
 }
 
@@ -995,7 +1006,7 @@ function renderRemoteCrumbs(tabId) {
     b.title = sftpSpell(target);
     b.addEventListener('click', (ev) => {
       ev.stopPropagation();
-      if (!isLast) sftpUiNavigateRemote(tabId, target);
+      sftpUiNavigateRemote(tabId, target);
     });
     crumbs.appendChild(b);
   };
@@ -1052,8 +1063,10 @@ async function sftpUiNavigateRemote(tabId, input) {
     return;
   }
   // Whether you typed a path or clicked a crumb, you end up back on the
-  // breadcrumb - the field is a detour, not the resting state.
+  // breadcrumb - the field is a detour, not the resting state. What had the
+  // focus goes either way, so the list gets it.
   showRemoteCrumbs(tabId);
+  tab._remoteList.wrap.focus();
   if (norm.path === tab.sftpPath) { box.value = tab.sftpPath; return; }
   if (!(await refreshSftpPanel(tabId, { path: norm.path }))) box.value = tab.sftpPath || '/';
 }
@@ -1076,9 +1089,9 @@ function sftpUpdateStatusBar(tabId) {
   const el = document.getElementById('sftpStatusLeft-' + tabId);
   if (!tab || !el) return;
   sftpTabState(tab);
-  // Hidden-filtered count (quick-find intentionally excluded - its own
-  // indicator shows "matched of shown"; this line is "how big is this dir").
-  const total = (tab._listedEntries || []).length;
+  // Without the hidden files that are not shown. The filter bar has a count of
+  // its own; this line is "how big is this dir".
+  const total = sftpListed(tab._entries || []).length;
   // O(1) lookups (Task 5) - was entries.find() per selected item, O(n) each,
   // so select-all on a 10k-entry directory was ~10^8 string comparisons.
   const map = tab._entryMap || new Map((tab._entries || []).map(e => [e.name, e]));
@@ -1104,7 +1117,7 @@ function sftpUpdateStatusBar(tabId) {
   }
   if (tab.dualPane) {
     // _localEntries is the cached local-entry ARRAY (see sftpUiLocalLoad).
-    const localTotal = (tab._localEntries || []).length;
+    const localTotal = sftpListed(tab._localEntries || []).length;
     if (localTotal) {
       text += ` · local: ${localTotal} item${localTotal === 1 ? '' : 's'}`;
       // Without this the only "N selected" on the line is the remote pane's,
@@ -1170,19 +1183,13 @@ function sftpCacheInvalidateTree(tab, path) {
 /// moved (`trees`) - and list the folder on screen again if it is one of
 /// them. Refreshing whatever folder happened to be on screen instead missed
 /// the one that changed when the tab had moved on.
-/// `filter`: given when something got a name, the type filter that was on when
-/// that was asked for. It may hide the name, so it goes. One typed since stays.
-async function sftpAfterRemoteChange(tabId, tab, { dirs = [], trees = [], filter }) {
+async function sftpAfterRemoteChange(tabId, tab, { dirs = [], trees = [] }) {
   for (const t of trees) sftpCacheInvalidateTree(tab, t);
   for (const d of dirs) sftpCacheInvalidate(tab, d);
   if (sftpTab(tabId) !== tab || !tab.sftpPath) return;
   const cur = tab.sftpPath;
   const shown = dirs.includes(cur) || trees.some((t) => cur === t || cur.startsWith(t.endsWith('/') ? t : t + '/'));
   if (!shown) return;
-  if (filter !== undefined) {
-    if (tab._quickFind === filter) tab._quickFind = '';
-    renderEntries(tabId);
-  }
   await refreshSftpPanel(tabId, { forceFresh: true });
 }
 
@@ -1273,9 +1280,7 @@ function sftpForgetPendingListings(tab) {
   tab._localRefreshSeq = 0;
   tab._localRefreshAfterNav = false;
   sftpBusyEnd(tab, 'local');
-  tab._entries = tab._entryMap = tab._listedEntries = null;
-  tab._quickFind = '';
-  sftpUpdateQuickFindIndicator(tab.tabId, 0, 0);
+  tab._entries = tab._entryMap = null;
   if (tab._remoteList) tab._remoteList.open([], null);
 }
 
@@ -1334,9 +1339,8 @@ function sftpListingFailed(tabId, folder, e, quiet) {
 /// List a remote folder and show it: the tab's current one, or `opts.path` to
 /// navigate. `opts.localPath` also moves the local pane once the remote side
 /// has succeeded (bookmarks, synchronized browsing); otherwise the open local
-/// pane is listed again then, unless `opts.remoteOnly`. A navigation drops the
-/// type filter; a refresh, which may come while the user is typing one, does
-/// not. Resolves true when the listing was applied.
+/// pane is listed again then, unless `opts.remoteOnly`. Resolves true when the
+/// listing was applied.
 ///
 /// Every remote navigation goes through here, and it is a transaction: the
 /// tab's folder changes only once the new listing has ARRIVED, and only the
@@ -1411,13 +1415,16 @@ async function sftpShowListing(tabId, tab, opts, seq) {
   }
   if (seq !== tab._listSeq || sftpTab(tabId) !== tab || tab.sessionId !== sessionId) return false;
   const from = tab.sftpPath;
-  if (opts.path || canonicalPath !== from) tab._quickFind = '';
   tab.sftpPath = canonicalPath;
   sftpSetEntries(tab, entries);
   const pathBox = document.getElementById('sftpPath-' + tabId);
   if (pathBox && document.activeElement !== pathBox) pathBox.value = tab.sftpPath;
   renderRemoteCrumbs(tabId);
-  renderEntries(tabId, canonicalPath === from ? {} : { from });
+  const listed = sftpListed(tab._entries);
+  // The list keeps the selection to what it shows: Delete reached a .ssh
+  // folder that the dotfile toggle had hidden.
+  if (canonicalPath === from) tab._remoteList.update(listed);
+  else tab._remoteList.open(listed, sftpWayBack(canonicalPath, from));
   applySftpDualChrome(tabId);
   if (tab.dualPane) {
     if (opts.localPath !== undefined) sftpLocalNavigate(tabId, opts.localPath);
@@ -1440,7 +1447,7 @@ async function sftpShowListing(tabId, tab, opts, seq) {
 
 /// F5, the Refresh button and the menu item: both sides again, from the server and from the
 /// disk, each on its own - a slow server, or one that refuses, does not hold up
-/// the local list. The type filter, the selection, the scroll position and the
+/// the local list. The filter bar, the selection, the scroll position and the
 /// current row outlast it. Links are looked up again when next used.
 function sftpRefreshLists(tabId) {
   const tab = sftpTab(tabId);
@@ -1451,16 +1458,6 @@ function sftpRefreshLists(tabId) {
 }
 
 // ─── the file lists: cells, columns, what their rows do ─────────────────────
-
-function sftpUpdateQuickFindIndicator(tabId, totalShown, matched) {
-  const box = document.getElementById('sftpQuickFind-' + tabId);
-  const tab = sftpTab(tabId);
-  if (!box || !tab) return;
-  const q = tab._quickFind || '';
-  if (!q) { box.hidden = true; return; }
-  box.hidden = false;
-  box.textContent = `Filter: "${q}" - ${matched} of ${totalShown}`;
-}
 
 /// Size cell for one row. Files: formatted byte count. Directories: a muted
 /// placeholder until "Calculate size" (Task 9, context menu) has run for
@@ -1542,27 +1539,44 @@ const SFTP_REMOTE_COLUMNS = [
 ];
 
 /// The list of one pane (sftpListCreate): in `o` what that pane has of its own,
-/// here what both have. `enter(entry, chosen)` opens a folder or link, and
-/// `send(names)` sends entries to the other side.
-function sftpMakeList(tabId, side, { enter, send, ...o }) {
+/// here what both have. `enter(entry, chosen)` opens a folder or link,
+/// `send(names)` sends entries to the other side, and `entries()` is all of the
+/// folder, or null before it was listed.
+function sftpMakeList(tabId, side, { enter, send, entries, ...o }) {
   const tab = sftpTabState(sftpTab(tabId));
+  const sendAll = (picked) => send(picked.map((e) => e.name));
   const list = sftpListCreate({
     // The comparison's tint, for rows drawn after it ran (sftpCmpRun).
     rowClass: (e) => (!e.isDir && tab._sftpCmpClasses && tab._sftpCmpClasses[side].get(e.name)) || '',
     covered: sftpDialogOpen,
     // One folder or link alone is opened, anything else is sent, a folder in a
     // larger selection too.
-    onOpen: (entries, chosen) => {
-      if (entries.length === 1 && (entries[0].isDir || entries[0].isLink)) enter(entries[0], chosen);
-      else send(entries.map((e) => e.name));
+    onOpen: (picked, chosen) => {
+      if (picked.length === 1 && (picked[0].isDir || picked[0].isLink)) enter(picked[0], chosen);
+      else sendAll(picked);
     },
+    onSend: sendAll,
     onChange: () => sftpUpdateStatusBar(tabId),
+    onFilter: () => sftpCmpAfterRefresh(tabId),
+    /// Why the folder shows no row, the filter bar aside.
+    emptyText: () => {
+      const is = entries();
+      return !is ? '' : is.length ? `Only hidden items in this folder: ${is.length}.` : 'This folder is empty.';
+    },
     ...o,
+  });
+  /// Show what is listed of the entries now (sftpApplyHidden), or once the list
+  /// is on screen: its current row must stay in view.
+  list.relist = sftpPlacer(list.wrap, () => {
+    if (entries()) list.update(sftpListed(entries()));
+    sftpCmpAfterRefresh(tabId);
   });
   // Dragged to the other pane, or onto a remote folder, by the pointer.
   list.wrap.addEventListener('pointerdown', (ev) => sftpRowPointerDown(ev, tabId, side));
-  // Ctrl+A with nothing focused is for the pane last used.
-  for (const type of ['click', 'focusin']) list.wrap.addEventListener(type, () => { tab._lastPane = side; });
+  // Ctrl+A with nothing focused, and Ctrl+F, are for the pane last used.
+  for (const part of [list.wrap, list.bar]) {
+    for (const type of ['click', 'focusin']) part.addEventListener(type, () => { tab._lastPane = side; });
+  }
   return list;
 }
 
@@ -1577,13 +1591,12 @@ function sftpMakeRemoteList(tabId) {
     withFolders: (e) => e.isDir || e.isLink,
     selected: tab.sftpSelected,
     hasUp: () => sftpParent(tab.sftpPath) !== tab.sftpPath,
-    emptyText: () => (tab._entries ? sftpEmptyReason(tab) : ''),
+    entries: () => tab._entries,
     rowTitle: (e) => (sftpUnusualName(e.name) ? sftpUnusualNote(e.name) + ' ' : '') + (e.isLink
       ? 'Symlink - double-click to resolve and open'
       : e.isDir ? 'Double-click to open folder' : 'Double-click to download'),
     enter: (entry, chosen) => sftpRemoteEnter(tabId, entry, chosen),
     send: (names) => queueDownloads(tabId, names.map((n) => sftpJoin(tab.sftpPath, n))),
-    onKey: (ev) => sftpFilterKey(tabId, ev),
     onUp: () => sftpNavigateUp(tabId),
     onMenu: (x, y, entry) => (entry ? openSftpFileMenu(x, y, tabId, entry) : openSftpDirMenu(x, y, tabId)),
     onRename: (entry) => sftpRenamePrompt(tabId, entry),
@@ -1593,60 +1606,11 @@ function sftpMakeRemoteList(tabId) {
   return list;
 }
 
-/// Why the remote list shows no row: the folder is empty, holds only hidden
-/// items that are not shown, or has no name the type filter matches.
-function sftpEmptyReason(tab) {
-  if (!tab._entries.length) return 'This folder is empty.';
-  if (!tab._listedEntries.length) return `Only hidden items in this folder: ${tab._entries.length}.`;
-  return `No name contains "${tab._quickFind}".`;
-}
-
-/// Show the tab's remote entries as the Hidden switch and the type filter have
-/// them. `o.from`: they are of another folder than before, that one. `o.typed`:
-/// the filter was just typed.
-function renderEntries(tabId, o = {}) {
-  const tab = sftpTab(tabId);
-  if (!tab || !tab._entries) return;
-  // The Hidden button's active class is display state, set here from the
-  // tab's actual flag rather than only in the click handler: anything that
-  // re-renders (navigation, mode switch, compare refresh) then re-asserts it,
-  // so the button can never drift out of sync with what the list shows.
-  const hiddenBtn = document.querySelector(`#sftpPanel-${tabId} .sftp-toolbar button[title="Show/hide dotfiles"]`);
-  if (hiddenBtn) hiddenBtn.classList.toggle('active', !!tab.showHidden);
-  const listed = tab._listedEntries = tab._entries.filter((e) => tab.showHidden || !e.name.startsWith('.'));
-  // Type-to-filter: a plain substring match on the current listing.
-  // Deliberately separate from the recursive server-side search (runSearch).
-  const q = (tab._quickFind || '').toLowerCase();
-  const visible = q ? listed.filter((e) => e.name.toLowerCase().includes(q)) : listed;
-  sftpUpdateQuickFindIndicator(tabId, listed.length, visible.length);
-  // The list keeps the selection to what it shows: Delete reached a .ssh
-  // folder that the dotfile toggle had hidden.
-  let found = o.typed;
-  if (o.from !== undefined) tab._remoteList.open(visible, sftpWayBack(tab.sftpPath, o.from));
-  else if (tab._remoteList.update(visible) && q) found = true; // the filter had no match before
-  if (found || (q && !visible.length)) tab._remoteList.toFirst();
-}
-
 /// The name in the remote folder `dir` that leads to `from`, a folder
 /// somewhere below it; null when it is not below.
 function sftpWayBack(dir, from) {
   const top = dir.endsWith('/') ? dir : dir + '/';
   return from.startsWith(top) ? from.slice(top.length).split('/')[0] : null;
-}
-
-/// The keys of the type filter (sftpListCreate's onKey): a character begins or
-/// extends it, Backspace takes the last one off - without it a typo filtered
-/// the list to nothing - and Escape clears it. False for any other key, and for
-/// these two while there is no filter.
-function sftpFilterKey(tabId, ev) {
-  const tab = sftpTab(tabId);
-  const filter = tab._quickFind || '';
-  const typed = ev.key.length === 1 && !ev.ctrlKey && !ev.metaKey && !ev.altKey;
-  if (ev.key === 'Escape' && ev.repeat) return true; // held, it cleared the filter and left Maximize as well
-  if (!typed && !(filter && (ev.key === 'Backspace' || ev.key === 'Escape'))) return false;
-  tab._quickFind = typed ? filter + ev.key : ev.key === 'Escape' ? '' : filter.slice(0, -1);
-  renderEntries(tabId, { typed: !!tab._quickFind });
-  return true;
 }
 
 /// Open a folder of the remote pane, or a link. What a link leads to is asked
@@ -1719,17 +1683,45 @@ function sftpMarkLinkRow(tabId, name, broken) {
 
 /// The tab an SFTP keyboard shortcut may act on, or null. Only while its file
 /// panel is in front of the user (sftpPanelOnScreen: no dialog over it, the
-/// Servers view showing) and never for a key typed into a text field, where
-/// Ctrl+A is "select all" and Ctrl+Y "redo": both used to be taken from every
-/// input in the app - the rename prompt, the path field, the Keys search -
+/// Servers view showing) with no menu open, never in the terminal, whose
+/// programs use the same keys, and never for a key typed into a text field,
+/// where Ctrl+A is "select all" and Ctrl+Y "redo": both used to be taken from
+/// every input in the app - the rename prompt, the path field, the Keys search -
 /// while a Files tab was active, changing the file selection behind them.
 function sftpShortcutTab(ev) {
   const tab = sftpTab(state.activeTabId);
-  if (!tab || !sftpPanelOnScreen(tab)) return null;
+  if (!tab || !sftpPanelOnScreen(tab) || terminalMenuOpen()) return null;
   const t = ev.target;
-  if (t && t.closest && t.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])')) return null;
+  if (t && t.closest && t.closest('#terminalBody, input:not([type="checkbox"]), textarea, select, [contenteditable]:not([contenteditable="false"])')) return null;
   return tab;
 }
+
+/// The list the user works in: that of the pane with the focus, else the one
+/// last used, else the remote one.
+function sftpListInUse(tab) {
+  const pane = document.activeElement && document.activeElement.closest('.sftp-pane');
+  const local = pane ? pane.matches('.sftp-local') : tab._lastPane === 'local';
+  return tab.dualPane && local ? tab._localList : tab._remoteList;
+}
+
+/// What the keys of the panel do: a letter with Ctrl, Cmd on a Mac, or F3.
+const SFTP_PANEL_KEYS = {
+  f: (tab) => sftpListInUse(tab).openBar(),
+  o: (tab) => sftpCmpToggle(tab.tabId),
+  y: (tab) => sftpSyncToggle(tab.tabId),
+  p: () => sftpQueuePauseOrResume(),
+  F3: (tab) => openSearchBar(tab.tabId),
+};
+// While the panel is in front (sftpShortcutTab). A held key counts once. That
+// the webview does not act on them is app.js's part (isWebviewKey).
+document.addEventListener('keydown', (ev) => {
+  if (ev.shiftKey || ev.altKey) return;
+  const act = SFTP_PANEL_KEYS[ev.ctrlKey || ev.metaKey ? chordLetter(ev) : ev.key === 'F3' ? 'F3' : ''];
+  const tab = act && sftpShortcutTab(ev);
+  if (!tab) return;
+  ev.preventDefault();
+  if (!ev.repeat) act(tab);
+});
 
 // Ctrl+A with no element in particular focused (the page body) selects all in
 // the list last used. A list that has the focus takes the key itself
@@ -1739,7 +1731,7 @@ document.addEventListener('keydown', (ev) => {
   const active = sftpShortcutTab(ev);
   if (!active || ![document, document.body, document.documentElement].includes(ev.target)) return;
   ev.preventDefault();
-  (active.dualPane && active._lastPane === 'local' ? active._localList : active._remoteList).selectAll();
+  sftpListInUse(active).selectAll();
 });
 
 // F5 lists the folders on screen again. F7 goes to the other list, or to the
@@ -1837,11 +1829,10 @@ function sftpCreatePrompt(tabId, dir, title, ask, initial, create, verb) {
   promptModal(title, `${ask} ${sftpInText(dir)}:`, initial, async (name) => {
     if (!name) return;
     if (!sftpSameSession(tabId, tab, sessionId)) return;
-    const filter = tab._quickFind || '';
     try {
       await create(sessionId, sftpJoin(dir, name));
       sftpLog(tabId, `${verb} ${sftpInText(sftpJoin(dir, name))}`);
-      await sftpAfterRemoteChange(tabId, tab, { dirs: [dir], filter });
+      await sftpAfterRemoteChange(tabId, tab, { dirs: [dir] });
     } catch (e) { toast(errSpelled(e), 'err'); }
   });
 }
@@ -1968,25 +1959,40 @@ function sftpRenamePrompt(tabId, entry, dir) {
   dir = dir || tab.sftpPath;
   const sessionId = tab.sessionId;
   const fullPath = sftpJoin(dir, entry.name);
-  promptModal('Rename', 'New name:', entry.name, async (newName) => {
-    if (!newName || newName === entry.name) return;
+  sftpAskNewName(entry, async (newName) => {
     if (!sftpSameSession(tabId, tab, sessionId)) return;
-    const filter = tab._quickFind || '';
     try {
       await sftpCall('sftp_rename', { sessionId, from: fullPath, to: sftpJoin(dir, newName) });
       sftpLog(tabId, `rename ${sftpInText(entry.name)} → ${sftpInText(newName)}`);
-      // Renamed in the list too, whose next listing may be slow or fail: if the
-      // keyboard is on it, or it is selected, it stays so.
-      const shown = tab.sftpPath === dir && (tab._entries || []).find((e) => e.name === entry.name);
-      if (shown) {
-        if (tab.sftpSelected.delete(shown.name)) tab.sftpSelected.add(newName);
-        shown.name = newName;
-        sftpSetEntries(tab, tab._entries);
-      }
+      if (tab.sftpPath === dir) sftpRenameShown(tab, 'remote', entry.name, newName);
       // Its folder changed; a renamed folder's old subtree is gone.
-      await sftpAfterRemoteChange(tabId, tab, { dirs: [dir], trees: entry.isDir ? [fullPath] : [], filter });
+      await sftpAfterRemoteChange(tabId, tab, { dirs: [dir], trees: entry.isDir ? [fullPath] : [] });
     } catch (e) { toast(errSpelled(e), 'err'); }
   });
+}
+
+/// Ask for the new name of an entry of either side and hand it to `rename` as
+/// it was typed: a space at its end is part of a name. Nothing is renamed when
+/// the name was not changed, or is nothing but spaces, which nobody could see.
+function sftpAskNewName(entry, rename) {
+  const from = entry.name; // an earlier rename that finishes now changes it
+  promptModal('Rename', 'New name:', entry.name, (name) => {
+    if (name !== from && name.trim()) rename(name);
+  }, { exact: true });
+}
+
+/// An entry was renamed: in its list too, whose next listing may be slow or
+/// fail. If the keyboard is on it, or it is selected, it stays so.
+function sftpRenameShown(tab, side, from, to) {
+  const local = side === 'local';
+  const entries = (local ? tab._localEntries : tab._entries) || [];
+  const entry = entries.find((e) => e.name === from);
+  if (!entry) return;
+  const selected = local ? tab.localSelected : tab.sftpSelected;
+  if (selected.delete(from)) selected.add(to);
+  entry.name = to;
+  if (!local) sftpSetEntries(tab, entries);
+  (local ? tab._localList : tab._remoteList).update(sftpListed(entries));
 }
 
 /// On-demand recursive directory size (Task 9, context menu "Calculate
@@ -2044,7 +2050,8 @@ function openSftpDirMenu(x, y, tabId) {
     { label: 'Upload...', icon: 'upload-cloud', onSelect: () => sftpUploadSelected(tabId, dir) },
     { label: 'New folder...', icon: 'folder-plus', onSelect: () => sftpMkdirPrompt(tabId, dir) },
     { label: 'New file...', icon: 'file-text', onSelect: () => sftpTouchPrompt(tabId, dir) },
-    { label: 'Refresh', icon: 'refresh-cw', onSelect: () => sftpRefreshLists(tabId) },
+    { label: 'Filter...', icon: 'search', key: 'Ctrl+F', onSelect: () => sftpTab(tabId)._remoteList.openBar() },
+    { label: 'Refresh', icon: 'refresh-cw', key: 'F5', onSelect: () => sftpRefreshLists(tabId) },
   ], { label: 'Folder' });
 }
 
@@ -2147,9 +2154,9 @@ function openSftpFileMenu(x, y, tabId, entry) {
   // (Shift+F10, the Menu key) and walks, Escape closes, and the focus goes
   // back to the row (A2-50).
   const items = [];
-  const mk = (label, icon, fn, danger) => { items.push({ label, icon, onSelect: fn, danger: !!danger }); };
+  const mk = (label, icon, fn, o) => { items.push({ label, icon, onSelect: fn, ...o }); };
 
-  mk(multi ? `Download ${about.length} items` : 'Download', 'download', () => queueDownloads(tabId, paths));
+  mk(multi ? `Download ${about.length} items` : 'Download', 'download', () => queueDownloads(tabId, paths), { key: 'Alt+Down' });
   if (!multi && !entry.isDir) {
     mk('Download as...', 'download', () => sftpDownloadTo(tabId, fullPath, entry.name));
     mk('Open with system app', 'pencil', () => sftpOpenForEdit(tabId, fullPath, entry.name));
@@ -2165,16 +2172,16 @@ function openSftpFileMenu(x, y, tabId, entry) {
   mk(multi ? `Rename... (${sftpInText(about[0].name)} +${about.length - 1})` : 'Rename...', 'pencil', () => {
     if (multi) { toast('Rename applies to a single item - select one.', 'info'); return; }
     sftpRenamePrompt(tabId, entry, dir); // the same flow as F2
-  });
+  }, multi ? {} : { key: 'F2' });
   // What a drag onto a folder does, without dragging (SC 2.5.7).
   mk(multi ? `Move ${about.length} items to...` : 'Move to...', 'move', () => sftpMoveToPrompt(tabId, entry, picked));
-  mk(multi ? `Delete ${about.length} items` : 'Delete', 'trash-2', () => sftpRemoteDelete(picked), true);
+  mk(multi ? `Delete ${about.length} items` : 'Delete', 'trash-2', () => sftpRemoteDelete(picked), { danger: true, key: 'Del' });
   mk('Copy path', 'copy', () => copyText(fullPath).then(ok => ok && toast('Path copied.', 'ok')));
   mk('Copy URL (sftp://)', 'copy', () => {
     const url = `sftp://${tab.host || 'host'}:${tab.port || 22}${fullPath}`;
     copyText(url).then(ok => ok && toast('URL copied.', 'ok'));
   });
-  mk('Select all', 'check-circle', () => { if (tab.sftpPath === dir) tab._remoteList.selectAll(); });
+  mk('Select all', 'check-circle', () => { if (tab.sftpPath === dir) tab._remoteList.selectAll(); }, { key: 'Ctrl+A' });
 
   // Send to → other connected SFTP tabs (download → temp → upload).
   const others = [...state.sessions.values()].filter(t =>
@@ -2452,8 +2459,14 @@ sftpListen('sftp-search', sftpOnSearchEvent).catch(() => {});
 function toggleSearchBar(tabId) {
   const bar = document.getElementById('sftpSearchBar-' + tabId);
   if (!bar) return;
-  bar.hidden = !bar.hidden;
-  if (!bar.hidden) document.getElementById('sftpSearchInput-' + tabId).focus();
+  if (bar.hidden) openSearchBar(tabId);
+  else bar.hidden = true;
+}
+
+/// Open the search bar, or go back to it, with the text of its box selected.
+function openSearchBar(tabId) {
+  document.getElementById('sftpSearchBar-' + tabId).hidden = false;
+  document.getElementById('sftpSearchInput-' + tabId).select();
 }
 
 async function runSearch(tabId, query) {
@@ -2656,8 +2669,9 @@ async function sftpLocalShowListing(tabId, tab, path, seq) {
   // Another folder starts with nothing selected, like the remote pane: a
   // selection of names must not follow the user to files that share them.
   // Up from a folder leaves the keyboard on that folder.
-  if (sameFolder) tab._localList.update(tab._localEntries);
-  else tab._localList.open(tab._localEntries, sftpLocalParent(from) === resolved ? sftpLocalName(from) : null);
+  const listed = sftpListed(tab._localEntries);
+  if (sameFolder) tab._localList.update(listed);
+  else tab._localList.open(listed, sftpLocalParent(from) === resolved ? sftpLocalName(from) : null);
   // Re-run directory comparison with the fresh local entries (no-op when the
   // pane is closed or comparison is off).
   if (typeof sftpCmpAfterRefresh === 'function') sftpCmpAfterRefresh(tabId);
@@ -2709,8 +2723,7 @@ function sftpMakeLocalList(tabId) {
     withFolders: (e) => e.isDir,
     selected: tab.localSelected,
     hasUp: () => sftpLocalHasParent(tab.localPath),
-    // This list hides nothing, so no entries means an empty folder, once listed.
-    emptyText: () => (tab._localLoaded ? 'This folder is empty.' : ''),
+    entries: () => (tab._localLoaded ? tab._localEntries : null),
     rowTitle: (e) => (e.isLink ? 'Link - double-click to open its folder or upload its file' : ''),
     enter: (entry, chosen) => sftpLocalEnter(tabId, entry, chosen),
     send: (names) => sftpLocalUpload(tabId, names),
@@ -2787,18 +2800,18 @@ function openSftpLocalMenu(x, y, tabId, entry) {
     if (tab.localPath === dir) fn();
     else toast('The local pane shows another folder now, so nothing was done.', 'warn');
   };
-  const mk = (label, icon, fn, danger) => { items.push({ label, icon, onSelect: act(fn), danger: !!danger }); };
+  const mk = (label, icon, fn, o) => { items.push({ label, icon, onSelect: act(fn), ...o }); };
   const sep = () => { items.push('sep'); };
 
   if (entry) {
     const names = tab.localSelected.size ? [...tab.localSelected] : [entry.name];
     const multi = names.length > 1;
-    if (!multi && (entry.isDir || entry.isLink)) mk('Open', 'folder-open', () => sftpLocalEnter(tabId, entry));
+    if (!multi && (entry.isDir || entry.isLink)) mk('Open', 'folder-open', () => sftpLocalEnter(tabId, entry), { key: 'Enter' });
     // The queue expands a folder into one transfer per file (sftp_queue_add),
     // so this is the same entry for files and folders rather than two that
     // differ only in wording.
     mk(multi ? `Upload ${names.length} items` : (entry.isDir ? 'Upload folder' : 'Upload'), 'upload-cloud',
-      () => sftpLocalUpload(tabId, names));
+      () => sftpLocalUpload(tabId, names), { key: 'Alt+Down' });
     sep();
     mk(multi ? `Copy ${names.length} paths` : 'Copy path', 'copy', () => {
       const text = names.map(n => joinPlatformPath(tab.localPath, n)).join('\n');
@@ -2810,10 +2823,10 @@ function openSftpLocalMenu(x, y, tabId, entry) {
     // app-data + system-directory rules as the transfer paths, and every
     // destructive one confirms first.
     if (!multi) {
-      mk('Rename...', 'pencil', () => sftpLocalRenamePrompt(tabId, entry));
+      mk('Rename...', 'pencil', () => sftpLocalRenamePrompt(tabId, entry), { key: 'F2' });
     }
     mk(multi ? `Delete ${names.length} items` : 'Delete', 'trash-2',
-      () => sftpLocalDelete(tabId, names, entry), true);
+      () => sftpLocalDelete(tabId, names, entry), { danger: true, key: 'Del' });
     mk(multi ? 'Open containing folder' : (entry.isDir ? 'Open in file manager' : 'Open containing folder'),
       'folder-open', () => {
         const target = multi ? tab.localPath : joinPlatformPath(tab.localPath, entry.name);
@@ -2821,16 +2834,17 @@ function openSftpLocalMenu(x, y, tabId, entry) {
           .catch((e) => toast(errSpelled(e), 'err'));
       });
   } else {
-    mk('Parent directory', 'arrow-up', () => localNavigateUp(tabId));
+    mk('Parent directory', 'arrow-up', () => localNavigateUp(tabId), { key: 'Backspace' });
     mk('Copy current path', 'copy', () => {
       if (!tab.localPath) { toast('Local pane has no path yet.', 'info'); return; }
       copyText(tab.localPath).then(ok => toast(ok ? 'Path copied.' : 'Clipboard unavailable.', ok ? 'ok' : 'err'));
     });
     mk('Set as default local directory', 'star', () => sftpSetLocalDirDefault(tabId));
     mk('New folder...', 'folder-plus', () => sftpLocalMkdirPrompt(tabId));
+    mk('Filter...', 'search', () => tab._localList.openBar(), { key: 'Ctrl+F' });
     sep();
   }
-  mk('Refresh', 'refresh-cw', () => refreshLocalPane(tabId));
+  mk('Refresh', 'refresh-cw', () => refreshLocalPane(tabId), { key: 'F5' });
 
   openMenu({ x, y }, items, { label: entry ? 'Local file ' + sftpSpell(entry.name) : 'Local folder' });
 }
@@ -2859,18 +2873,14 @@ function sftpLocalRenamePrompt(tabId, entry) {
   if (!tab || !entry) return;
   // The folder the prompt is about: a slow listing may move the pane under it.
   const dir = tab.localPath;
-  promptModal('Rename', 'New name:', entry.name, async (name) => {
-    const trimmed = (name || '').trim();
-    if (!trimmed || trimmed === entry.name) return;
+  const from = entry.name;
+  sftpAskNewName(entry, async (name) => {
     try {
       await call('sftp_local_rename', {
-        from: joinPlatformPath(dir, entry.name),
-        to: joinPlatformPath(dir, trimmed),
+        from: joinPlatformPath(dir, from),
+        to: joinPlatformPath(dir, name),
       });
-      tab.localSelected.delete(entry.name);
-      // Renamed in the list too: if the keyboard is on it, it stays on it.
-      const shown = tab.localPath === dir && tab._localEntries.find((e) => e.name === entry.name);
-      if (shown) shown.name = trimmed;
+      if (tab.localPath === dir) sftpRenameShown(tab, 'local', from, name);
       await refreshLocalPane(tabId);
       toast('Renamed.', 'ok');
     } catch (e) { toast(errSpelled(e), 'err'); }
@@ -3378,6 +3388,8 @@ async function resolveBatchConflicts(tabId, direction, conflicts, question) {
 
       const actions = document.createElement('div');
       actions.className = 'conflict-actions';
+      actions.setAttribute('role', 'radiogroup');
+      actions.setAttribute('aria-label', sftpSpell(srcName || '?'));
       for (const act of CONFLICT_ACTIONS) {
         const id = `conflict-${idx}-${act}`;
         const rb = document.createElement('input');
@@ -4225,18 +4237,16 @@ function buildQueuePanel() {
   headActions.className = 'sftp-queueactions-head';
   // Icon and label; in a narrow panel the label is visually hidden but stays
   // the button's name, so the header keeps to one line (A1-02).
-  const headBtn = (iconHtml, label, title) => {
+  const headBtn = (iconHtml, label, title, key) => {
     const b = document.createElement('button');
     b.className = 'ghost-btn';
-    b.title = title;
+    sftpTitle(b, title, key);
     b.innerHTML = `${iconHtml}<span class="btn-label">${label}</span>`;
     return b;
   };
-  const pauseAllBtn = headBtn(Q_ICON_PAUSE, 'Pause all', 'Pause every active and queued transfer');
-  pauseAllBtn.addEventListener('click', async () => {
-    try { await call('sftp_queue_pause_all'); } catch (e) { toast(errSpelled(e), 'err'); }
-  });
-  const resumeAllBtn = headBtn(Q_ICON_RESUME, 'Resume all', 'Resume every paused transfer whose server is connected');
+  const pauseAllBtn = headBtn(Q_ICON_PAUSE, 'Pause all', 'Pause every active and queued transfer', 'Ctrl+P');
+  pauseAllBtn.addEventListener('click', sftpQueuePauseAll);
+  const resumeAllBtn = headBtn(Q_ICON_RESUME, 'Resume all', 'Resume every paused transfer whose server is connected (Ctrl+P when none runs or waits)');
   resumeAllBtn.addEventListener('click', () => sftpQueueResumeAllResumable());
   const clearBtn = headBtn(ico('trash-2'), 'Clear finished', 'Remove finished, failed and cancelled transfers from the list');
   clearBtn.addEventListener('click', async () => {
@@ -4287,6 +4297,17 @@ function buildQueuePanel() {
   panel.appendChild(colhead);
   panel.appendChild(list);
   return panel;
+}
+
+async function sftpQueuePauseAll() {
+  try { await call('sftp_queue_pause_all'); } catch (e) { toast(errSpelled(e), 'err'); }
+}
+
+/// Ctrl+P: "Pause all" while a transfer runs or waits, else "Resume all".
+function sftpQueuePauseOrResume() {
+  const going = [...queueJobs.values()].some((j) => j.state === 'active' || j.state === 'queued');
+  if (going) sftpQueuePauseAll();
+  else sftpQueueResumeAllResumable();
 }
 
 /// "Resume all": one sftp_queue_resume_all. The backend resumes what it can
@@ -5054,6 +5075,8 @@ async function sftpCmpToggle(tabId) {
   };
   show(next);
   sftpLog(tabId, `directory comparison: ${next ? 'by ' + (next === 'size' ? 'file size' : 'modified time') : 'off'}`);
+  // Once, here: a line for every refresh filled the log.
+  if (next && tab._sftpCmpCounts) sftpLog(tabId, `compare (${next === 'size' ? 'by size' : 'by mtime'}): ${tab._sftpCmpCounts}`);
   // Persist the last-used mode ('' when turned off from mtime → default off).
   // A mode the backend refuses to keep is taken back off the screen, with its
   // message, like every other setting saved from here (sftpSaveSetting) - the
@@ -5078,8 +5101,9 @@ function sftpCmpApplyPersisted(tabId) {
   else sftpCmpClear(tabId);
 }
 
-/// Hook invoked (guarded, idempotent) after every remote/local refresh.
-/// No-op when the pane is closed or comparison is off for this tab.
+/// Hook invoked (guarded, idempotent) after every remote/local refresh, and
+/// when a filter bar or the Hidden switch changed what is shown. No-op when the
+/// pane is closed or comparison is off for this tab.
 function sftpCmpAfterRefresh(tabId) {
   sftpCmpEnsureButtons(tabId);
   const tab = sftpTab(tabId);
@@ -5088,8 +5112,9 @@ function sftpCmpAfterRefresh(tabId) {
   sftpCmpRun(tabId);
 }
 
-/// Compute the comparison between tab._localEntries and tab._entries and
-/// tint rows in both panes. Files only - directories stay neutral.
+/// Compare the files that the two lists show, as the Hidden switch and the
+/// filter bars have them, and tint their rows. A file that only one list shows
+/// counts as being on that side only. Directories stay neutral.
 function sftpCmpRun(tabId) {
   const tab = sftpTab(tabId);
   if (!tab || !tab.dualPane) return;
@@ -5099,8 +5124,8 @@ function sftpCmpRun(tabId) {
   const localTbody = document.getElementById('sftpLocalTbody-' + tabId);
   if (!remoteTbody || !localTbody) return;
 
-  const remote = (tab._entries || []).filter(e => !e.isDir);
-  const local = (tab._localEntries || []).filter(e => !e.isDir);
+  const remote = tab._remoteList.shown().filter(e => !e.isDir);
+  const local = tab._localList.shown().filter(e => !e.isDir);
   const remoteByName = new Map(remote.map(e => [e.name, e]));
   const localByName = new Map(local.map(e => [e.name, e]));
 
@@ -5127,7 +5152,7 @@ function sftpCmpRun(tabId) {
   // a scroll came up untinted while the still-mounted ones kept theirs (a
   // contradictory half-tinted view).
   tab._sftpCmpClasses = cls;
-  sftpLog(tabId, `compare (${mode === 'size' ? 'by size' : 'by mtime'}): ${onlyLocal} only-local, ${onlyRemote} only-remote, ${differ} differ, ${same} identical`);
+  tab._sftpCmpCounts = `${onlyLocal} only-local, ${onlyRemote} only-remote, ${differ} differ, ${same} identical`;
 }
 
 /// Remove all comparison classes from both panes (mode turned off).
@@ -5163,17 +5188,16 @@ function sftpCmpEnsureButtons(tabId) {
   if (!toolbar) return;
   if (toolbar.querySelector('.sftp-cmp-btn')) return; // idempotent
 
-  const mkBtn = (cls, icon, title, label, fn) => {
+  const mkBtn = (cls, icon, label, fn) => {
     const b = document.createElement('button');
     // Secondary: on a narrow panel these fold into More (A5-07).
     b.className = 'ghost-btn sftp-tb-secondary ' + cls;
-    b.title = title;
     b.innerHTML = `${ico(icon)}<span class="btn-label">${label}</span>`;
     b.addEventListener('click', fn);
     return b;
   };
-  const cmpBtn = mkBtn('sftp-cmp-btn', 'eye', 'Compare directories (Ctrl+Y): off → by size → by mtime', 'Compare', () => sftpCmpToggle(tabId));
-  const syncBtn = mkBtn('sftp-sync-btn', 'folder-tree', 'Synchronized browsing (Ctrl+Shift+B): mirror navigation in both panes', 'Sync browse', () => sftpSyncToggle(tabId));
+  const cmpBtn = mkBtn('sftp-cmp-btn', 'eye', 'Compare', () => sftpCmpToggle(tabId));
+  const syncBtn = mkBtn('sftp-sync-btn', 'folder-tree', 'Sync browse', () => sftpSyncToggle(tabId));
   // With the other buttons, ahead of More - which stays last on the row.
   const more = toolbar.querySelector('.sftp-more-btn');
   toolbar.insertBefore(cmpBtn, more);
@@ -5190,20 +5214,10 @@ function sftpCmpUpdateButton(tabId) {
   btn.classList.toggle('active', !!mode);
   const span = btn.querySelector('span');
   if (span) span.textContent = mode === 'size' ? 'Cmp·size' : mode === 'mtime' ? 'Cmp·mtime' : 'Compare';
-  btn.title = mode
-    ? `Comparing by ${mode === 'size' ? 'file size' : 'modified time'} - click or Ctrl+Y to change`
-    : 'Compare directories (Ctrl+Y): off → by size → by mtime';
+  sftpTitle(btn, mode
+    ? `Comparing by ${mode === 'size' ? 'file size' : 'modified time'} - click to change`
+    : 'Compare directories: off → by size → by mtime', 'Ctrl+O');
 }
-
-// Keyboard shortcut: Ctrl+Y cycles comparison in the active SFTP tab - while
-// its panel is in front and the key is not for a text field (sftpShortcutTab).
-document.addEventListener('keydown', (ev) => {
-  if (!(ev.ctrlKey || ev.metaKey) || ev.shiftKey || ev.altKey || ev.key.toLowerCase() !== 'y') return;
-  const tab = sftpShortcutTab(ev);
-  if (!tab) return;
-  ev.preventDefault();
-  sftpCmpToggle(tab.tabId);
-});
 
 // ─── synchronized browsing ──────────────────────────────────────────────────
 //
@@ -5248,9 +5262,9 @@ function sftpSyncUpdateButton(tabId) {
   const btn = document.querySelector(`#sftpPanel-${tabId} .sftp-sync-btn`);
   if (!btn) return;
   btn.classList.toggle('active', sftpSyncTabs.has(tabId));
-  btn.title = sftpSyncTabs.has(tabId)
-    ? 'Synchronized browsing is ON - click or Ctrl+Shift+B to turn off'
-    : 'Synchronized browsing (Ctrl+Shift+B): mirror navigation in both panes';
+  sftpTitle(btn, sftpSyncTabs.has(tabId)
+    ? 'Synchronized browsing is ON - click to turn off'
+    : 'Synchronized browsing: mirror navigation in both panes', 'Ctrl+Y');
 }
 
 /// True if sync should mirror this tab right now (pane open, both sides
@@ -5323,16 +5337,6 @@ function sftpSyncLocalUp(tabId) {
   return true;
 }
 
-// Keyboard shortcut: Ctrl+Shift+B toggles synchronized browsing - under the
-// same conditions as Ctrl+Y (sftpShortcutTab).
-document.addEventListener('keydown', (ev) => {
-  if (!(ev.ctrlKey || ev.metaKey) || !ev.shiftKey || ev.altKey || ev.key.toLowerCase() !== 'b') return;
-  const tab = sftpShortcutTab(ev);
-  if (!tab) return;
-  ev.preventDefault();
-  sftpSyncToggle(tab.tabId);
-});
-
 // ─── exports ────────────────────────────────────────────────────────────────
 
 window.toggleSshSftpMode = toggleSshSftpMode;
@@ -5344,4 +5348,5 @@ window.setSessionMode = setSessionMode;
 window.sftpQueueDownloads = queueDownloads;
 window.sftpConflictDefaults = sftpConflictDefaults;
 window.sftpCmpToggle = sftpCmpToggle;
+window.sftpApplyHidden = sftpApplyHidden;
 window.sftpSyncToggle = sftpSyncToggle;
