@@ -171,7 +171,7 @@ async function serversView(page) {
 /// An SFTP tab record with a built panel, no shell (the Files surface alone).
 async function sftpTab(page, tabId) {
   await page.evaluate((t) => {
-    state.sessions.set(t, { tabId: t, sessionId: 'sess-sftp', serverId: 's1', serverName: 'files', host: '10.0.0.1', port: 22, mode: 'sftp', sftpReady: true, sftpPath: '/srv', ended: false });
+    state.sessions.set(t, { tabId: t, sessionId: 'sess-sftp', serverId: 's1', serverName: 'files', host: '10.0.0.1', port: 22, mode: 'sftp', sftpReady: true, sftpPath: '/srv', _startPath: '/srv', ended: false });
     const panel = buildSftpPanel(t);
     document.getElementById('sftpBody').appendChild(panel);
     panel.style.display = 'flex';
@@ -692,7 +692,7 @@ async function scenarioRows(browser, server) {
       await page.focus(more);
       await page.keyboard.press('Enter');
       await page.waitForTimeout(80);
-      check('A5-28 it opens the server menu', await menuLabels(page), ['Connect', 'Test connection', 'Edit', 'Delete']);
+      check('A5-28 it opens the server menu', await menuLabels(page), ['Connect', 'Open files', 'Test connection', 'Edit', 'Delete']);
       check('A5-28 and says it is open', await page.getAttribute(more, 'aria-expanded'), 'true');
       check('A5-28 Enter on it opened the menu only (no connect)', await app.count('terminal_connect'), 0);
       await page.keyboard.press('Escape');
@@ -1179,8 +1179,9 @@ async function scenarioRestart(browser, server) {
     await page.waitForTimeout(100);
     check('A3-13 OK ends the old session', (await app.calls('terminal_disconnect')).map((c) => c.args.sessionId), ['conn-1']);
     check('A3-13 and closes its file browser', (await app.calls('sftp_close')).map((c) => c.args.sessionId), ['conn-1']);
-    check('A3-13 the tab starts over in the shell; SFTP opens again when asked',
-      await page.evaluate((t) => { const s = state.sessions.get(t); return [s.mode, !!s.sftpReady, s.sessionId]; }, tab), ['ssh', false, 'conn-2']);
+    check('A3-13 the tab is in Split again, with SFTP open on the new session',
+      await page.evaluate((t) => { const s = state.sessions.get(t); return [s.mode, !!s.sftpReady, s.sessionId]; }, tab), ['split', true, 'conn-2']);
+    check('A3-13 opened once for each session', (await app.calls('sftp_open')).map((c) => c.args.sessionId), ['conn-1', 'conn-2']);
     check('no page errors', app.errors, []);
   });
 
@@ -3433,7 +3434,7 @@ async function scenarioRowTest(browser, server) {
     const more = (id) => `#serverList .server-row[data-id="${id}"] .server-row-more`;
     await page.click(more('s1'));
     await page.waitForTimeout(60);
-    check('fix1 #12 the row menu offers Test connection', await menuLabels(page), ['Connect', 'Test connection', 'Edit', 'Delete']);
+    check('fix1 #12 the row menu offers Test connection', await menuLabels(page), ['Connect', 'Open files', 'Test connection', 'Edit', 'Delete']);
     await clickMenuItem(page, /^Test connection$/);
     await page.waitForTimeout(150);
     check('fix1 #12 it tests that server', await lastArgs(app, 'server_test'), { serverId: 's1' });

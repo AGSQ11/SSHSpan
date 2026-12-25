@@ -385,7 +385,7 @@ those two shots no longer match a view you can navigate to.
   appear and the server is saved through the server dialog's own save - every check and warning
   applies - and then connected. The dialog remembers the tick. Host-key pinning, the connect and
   sign-in time limits, the vault gate and the audit log (`connect.quick`) apply as for a saved
-  server; an unsaved server keeps no SFTP bookmarks and no remembered local folder.
+  server; an unsaved server keeps no SFTP bookmarks and no remembered folders.
 - **Config import** reads your own `~/.ssh/config` (read-only, one level of `Include`, patterns
   and `Match` blocks skipped) and names the file it read; the host you pick prefills the server
   form, and that form's Save saves it.
@@ -447,8 +447,9 @@ those two shots no longer match a view you can navigate to.
   (time spent in a host-key dialog does not count); a changed host key refused as a possible
   man-in-the-middle and a declined host-key dialog or warning have different messages; closing or
   cancelling a tab mid-connect disconnects the session that arrives late; Reconnect and Restart
-  keep the tab's key and scrollback. Once connected, the terminal names the key exchange agreed at
-  connect and whether it is post-quantum ([docs/SECURITY.md](docs/SECURITY.md#ssh-key-exchange)).
+  keep the tab's key and scrollback, and Files or Split with its two folders. Once connected, the
+  terminal names the key exchange agreed at connect and whether it is post-quantum
+  ([docs/SECURITY.md](docs/SECURITY.md#ssh-key-exchange)).
 - **Links and paste** - every link in the terminal asks first and shows the real site; links
   that hide their address behind a user name or password are refused; only http and https open.
   Pasted text is stripped of control characters (a tab, carriage return and line feed stay) and
@@ -591,6 +592,12 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   remove them from the menu. Cancel all empties the queue and asks first. Retry all tries the failed
   ones again, but not those you cancelled. A file cancelled with the X on its row stays under Failed
   transfers, where Retry starts it again; removed files leave the list.
+- **Straight to the files** - "Open files" in the menu of a server shows its files at once, and you
+  can work with the local ones while it connects. If the server is open already, you go to that tab.
+  The files of a saved server open in the local and the remote folder you last used there. If a
+  folder is gone, that side opens in its start folder, and a message says so. When the connection
+  ends, Files and Split stay: a line says "Disconnected", after a failed attempt also why, and has a
+  Reconnect button. The local side goes on working, and Reconnect opens both folders again.
 - **Local and remote files side by side** - the local files are on the left and the remote files on
   the right from the start; the Local button closes the local side, and SSHSpan remembers it. Drag or
   double-click a local file to upload, double-click folders to navigate, drop files from your OS onto
@@ -601,9 +608,10 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   cancels. The menus offer the same without dragging (Move to..., Download, Upload).
 - **One line of buttons** - icons in groups, with labels where there is room. A pressed button means
   on: Log, Local, Queue, Filter, Hidden, Compare, Sync, Search. Pause becomes Resume when transfers
-  are only paused. Disconnect ends the session of the tab, its shell included, and asks first. What
-  is needed less often is under More: upload, new folder and file, the file times, the permission
-  and owner columns, the speed limit and the command palette.
+  are only paused. Disconnect ends the session of the tab, its shell included, and asks first. The
+  question counts the transfers and open edits that end with it, also when you close the tab or
+  restart its session. What is needed less often is under More: upload, new folder and file, the
+  file times, the permission and owner columns, the speed limit and the command palette.
 - **Path boxes** - each side shows its folder in a box: type a path, or open the drop-down with the
   folders above and up to 20 recent folders of this tab. Of a long path the end is in view.
 - **Status lines** - under each list: how many files, folders and links it shows or you selected, the
@@ -680,8 +688,7 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   folder levels down (deeper folders are skipped without a message), with live-streaming results;
   click a result to jump to its folder.
 - **Per-server bookmarks** - the toolbar star saves the remote directory (and the local one while
-  the local pane is open) and returns to it in one click. The drop-down of the local path box sets
-  the server's default local folder.
+  the local pane is open) and returns to it in one click.
 - **File-manager ergonomics** - multi-select (Ctrl-click, Shift-click, Ctrl+A), sortable columns, a
   Hidden button that shows or hides dotfiles in both lists of every tab (shown until you hide them),
   context menu (download, move to..., delete, chmod, new file, copy path, copy `sftp://` URL),

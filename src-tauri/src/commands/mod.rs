@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::config::SshConfigService;
 use crate::crypto::keys;
 use crate::crypto::keys::{KeyFormat, KeyType};
-use crate::db::{self, KeyRecord};
+use crate::db::{self, KeyRecord, SFTP_DIR_PREFIXES};
 use crate::ssh::{
     DeployFiles, DeployHostFields, DeployKey, DeployPlan, DeployTarget, RecordedDeployment,
     SshService,
@@ -2000,19 +2000,57 @@ mod tests {
         }
     }
 
-    /// The per-server local-directory family is addressed by prefix, so it is
-    /// valid even though it is not in the fixed list - and a bare prefix with
-    /// no server id is not.
+    /// The folders of a server are addressed by prefix, so their keys are valid
+    /// even though they are not in the fixed list - and a bare prefix with no
+    /// server id is not. A Quick connect that was not saved leaves none.
     #[test]
-    fn settings_allowlist_accepts_prefixed_local_dir_family() {
-        let known = |key: &str| {
-            SETTINGS_KEYS.contains(&key)
-                || (key.starts_with(SFTP_LOCAL_DIR_PREFIX)
-                    && key.len() > SFTP_LOCAL_DIR_PREFIX.len())
-        };
-        assert!(known("sftpLocalDir:server-1"));
-        assert!(!known(SFTP_LOCAL_DIR_PREFIX));
-        assert!(!known("bwSync.masterPassword"));
+    fn settings_allowlist_accepts_the_folders_of_a_server() {
+        let db = test_db();
+        let set = |key: &str| settings_set_in(&db, &unlocked_vault(), key, "/srv").map_err(|e| e.0);
+        for prefix in SFTP_DIR_PREFIXES {
+            set(&format!("{prefix}server-1")).unwrap();
+            assert_eq!(
+                set(prefix).unwrap_err(),
+                format!("Unknown setting: {prefix}")
+            );
+            let quick = format!("{prefix}{}1", crate::quick_connect::EPHEMERAL_PREFIX);
+            assert_eq!(
+                set(&quick).unwrap_err(),
+                "Save this server to remember its folders."
+            );
+        }
+        assert_eq!(
+            collect_stored_settings(&db)
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["sftpLocalDir:server-1", "sftpRemoteDir:server-1"]
+        );
+    }
+
+    /// Both folders of a server are in a backup and come back with it.
+    #[test]
+    fn a_backup_keeps_the_folders_of_a_server() {
+        let pw = "backup-folders-pw";
+        let src = test_db();
+        for (key, dir) in [
+            ("sftpLocalDir:server-1", "C:\\Users\\me\\site"),
+            ("sftpRemoteDir:server-1", "/var/www/site"),
+        ] {
+            settings_set_in(&src, &unlocked_vault(), key, dir).unwrap();
+        }
+        let doc = build_backup_document(&src, pw).unwrap().document;
+        let dst = test_db();
+        match apply_restore(&dst, &doc, pw, None, &|| Ok(())).unwrap() {
+            RestoreOutcome::Restored(r) => assert_eq!(r["counts"]["settingsDropped"], 0),
+            other => panic!("expected a restore, got {other:?}"),
+        }
+        assert_eq!(
+            collect_stored_settings(&dst).unwrap(),
+            collect_stored_settings(&src).unwrap()
+        );
+        assert_eq!(collect_stored_settings(&dst).unwrap().len(), 2);
     }
 
     /// A backup taken by an older build can carry keys this build no longer
@@ -2024,15 +2062,19 @@ mod tests {
         let mut settings = serde_json::Map::new();
         settings.insert("sftpParallel".into(), serde_json::json!("4"));
         settings.insert("sftpLocalDir:server-1".into(), serde_json::json!("/tmp"));
-        // Removed in this change, and a key that was never a setting at all.
+        settings.insert("sftpRemoteDir:server-1".into(), serde_json::json!("/srv"));
+        // A bare prefix, a key that is gone, and one that was never a setting at all.
+        settings.insert("sftpRemoteDir:".into(), serde_json::json!("/srv"));
         settings.insert("theme".into(), serde_json::json!("dark"));
         settings.insert("bwSync.masterPassword".into(), serde_json::json!("secret"));
 
         let dropped = sanitize_backup_settings(&mut settings);
 
-        assert_eq!(dropped, 2);
+        assert_eq!(dropped, 3);
         assert!(settings.contains_key("sftpParallel"));
         assert!(settings.contains_key("sftpLocalDir:server-1"));
+        assert!(settings.contains_key("sftpRemoteDir:server-1"));
+        assert!(!settings.contains_key("sftpRemoteDir:"));
         assert!(!settings.contains_key("theme"));
         assert!(!settings.contains_key("bwSync.masterPassword"));
     }
@@ -2844,6 +2886,7 @@ mod tests {
             ("sftpShowHidden", "1"),
             ("terminalBell", "sound"),
             ("sftpLocalDir:server-1", "/tmp"),
+            ("sftpRemoteDir:server-1", "/srv"),
         ] {
             settings_set_in(&db, &locked_vault(), key, value)
                 .unwrap_or_else(|e| panic!("{key} must stay writable while locked: {}", e.0));
@@ -2854,7 +2897,7 @@ mod tests {
 
     /// Every value the renderer writes through `settings_set` today, per key:
     /// the app.js Settings rows and the sftp.js toggles, conflict dialog and
-    /// local-directory default. All of them must be accepted.
+    /// folders last used. All of them must be accepted.
     const RENDERER_SETTING_VALUES: &[(&str, &[&str])] = &[
         // String(mins), mins = min(1440, parseInt of /^\d+$/)
         ("autoLockMinutes", &["0", "1", "15", "60", "1440"]),
@@ -2923,11 +2966,12 @@ mod tests {
         ("quickConnectSave", &["1", "0"]),
         // Settings > Integrations: "Register sshspan:// links"
         ("deepLinkRegister", &["true", "false"]),
-        // the local pane's current directory
+        // the folder each side of a server's files went to last
         (
             "sftpLocalDir:server-1",
             &["/home/me/projects", "C:\\Users\\me\\Downloads"],
         ),
+        ("sftpRemoteDir:server-1", &["/", "/var/www/site"]),
     ];
 
     /// Values outside each key's domain - what the old allowlist-only check
@@ -2958,6 +3002,7 @@ mod tests {
         ("sftpDualPane", &["", "yes"]),
         ("sftpCmpMode", &["off", "SIZE", "hash"]),
         ("sftpLocalDir:server-1", &["", "bad\0path"]),
+        ("sftpRemoteDir:server-1", &["", "bad\0path"]),
         ("quickConnectSave", &["", "true", "yes"]),
         ("deepLinkRegister", &["", "1", "on"]),
     ];
@@ -7406,14 +7451,17 @@ fn audit_clear_in(db: &db::Database, vault: &VaultPasswordStore) -> CmdResult<se
 //  SETTINGS commands
 // ═════════════════════════════════════════════════════════════════════════════
 
-/// Key prefix for the per-server default local directory (`sftpLocalDir:<id>`).
-/// Shared by `settings_get`'s prefix read and `settings_set`'s validation so
-/// the two can never disagree about what the family is called.
-const SFTP_LOCAL_DIR_PREFIX: &str = "sftpLocalDir:";
+/// The server id in a key of [`SFTP_DIR_PREFIXES`]; none for a bare prefix.
+fn sftp_dir_server(key: &str) -> Option<&str> {
+    SFTP_DIR_PREFIXES
+        .iter()
+        .find_map(|prefix| key.strip_prefix(prefix))
+        .filter(|id| !id.is_empty())
+}
 
 /// Every setting key the app reads. `settings_get` returns these (plus the
-/// `sftpLocalDir:` family) and `settings_set` accepts only these, so the two
-/// cannot drift and the renderer cannot write keys nothing will ever read.
+/// [`SFTP_DIR_PREFIXES`] families) and `settings_set` accepts only these, so the
+/// two cannot drift and the renderer cannot write keys nothing will ever read.
 ///
 /// A key belongs here only if something actually reads it back. Four keys used
 /// to sit in this list with no reader anywhere - `theme` and `sshKeysDir` /
@@ -7471,8 +7519,8 @@ const SFTP_PARALLEL_DEFAULT: u64 = 4;
 /// Largest `sftpMaxBps` the Settings row can produce: 1,000,000 MB/s.
 const SFTP_MAX_BPS_LIMIT: u64 = 1_000_000 * 1_048_576;
 
-/// Longest value accepted for a `sftpLocalDir:<id>` directory.
-const MAX_LOCAL_DIR_SETTING_BYTES: usize = 32 * 1024;
+/// Longest directory accepted for a key of [`SFTP_DIR_PREFIXES`].
+const MAX_DIR_SETTING_BYTES: usize = 32 * 1024;
 
 /// The values `settings_set` accepts for one key.
 enum SettingDomain {
@@ -7480,8 +7528,8 @@ enum SettingDomain {
     Whole { min: u64, max: u64 },
     /// Exactly one of these strings.
     OneOf(&'static [&'static str]),
-    /// A local directory: non-empty, no NUL, bounded length.
-    LocalDir,
+    /// A directory, local or remote: non-empty, no NUL, bounded length.
+    Dir,
 }
 
 /// Each key's domain, taken from what the renderer writes for it - so nothing
@@ -7489,7 +7537,7 @@ enum SettingDomain {
 /// "true"/"false", others "1"/"0", and their readers compare against exactly
 /// that spelling, so each key accepts only its own.
 fn setting_domain(key: &str) -> Option<SettingDomain> {
-    use SettingDomain::{LocalDir, OneOf, Whole};
+    use SettingDomain::{Dir, OneOf, Whole};
     const TRUE_FALSE: &[&str] = &["true", "false"];
     const ONE_ZERO: &[&str] = &["1", "0"];
     Some(match key {
@@ -7531,7 +7579,7 @@ fn setting_domain(key: &str) -> Option<SettingDomain> {
         "terminalBackspace" => OneOf(&["default", "backspace"]),
         "terminalHomeEnd" => OneOf(&["default", "rxvt"]),
         "terminalAppCursorKeys" | "terminalAppKeypad" => OneOf(&["default", "disabled"]),
-        k if k.starts_with(SFTP_LOCAL_DIR_PREFIX) => LocalDir,
+        k if sftp_dir_server(k).is_some() => Dir,
         _ => return None,
     })
 }
@@ -7548,8 +7596,8 @@ fn validate_setting_value(key: &str, value: &str) -> CmdResult<()> {
                 && value.parse::<u64>().is_ok_and(|n| (min..=max).contains(&n))
         }
         Some(SettingDomain::OneOf(allowed)) => allowed.contains(&value),
-        Some(SettingDomain::LocalDir) => {
-            !value.is_empty() && value.len() <= MAX_LOCAL_DIR_SETTING_BYTES && !value.contains('\0')
+        Some(SettingDomain::Dir) => {
+            !value.is_empty() && value.len() <= MAX_DIR_SETTING_BYTES && !value.contains('\0')
         }
         None => false,
     };
@@ -7564,7 +7612,7 @@ fn validate_setting_value(key: &str, value: &str) -> CmdResult<()> {
             let shown: Vec<String> = allowed.iter().map(|a| format!("\"{a}\"")).collect();
             format!("one of {}", shown.join(", "))
         }
-        Some(SettingDomain::LocalDir) => "a directory path".to_string(),
+        Some(SettingDomain::Dir) => "a directory path".to_string(),
         None => "a known setting".to_string(),
     };
     Err(format!("Invalid value for {key}: expected {expected}.").into())
@@ -7616,12 +7664,12 @@ fn collect_settings(
 }
 
 /// Read every persisted setting into one map: the `SETTINGS_KEYS` allowlist
-/// plus the `sftpLocalDir:` family (one key per server id, so it cannot live in
-/// the fixed list). Shared by `settings_get` and the vault backup so the two
-/// can never disagree about what "the settings" are - the backup used to carry
-/// a hand-written list of six keys, three of which nothing read, and restore
-/// dropped the whole map on the floor. The backup takes only what is stored
-/// (no defaults): restoring it must not pin today's defaults over settings
+/// plus the [`SFTP_DIR_PREFIXES`] families (one key per server id, so they
+/// cannot live in the fixed list). Shared by `settings_get` and the vault backup
+/// so the two can never disagree about what "the settings" are - the backup used
+/// to carry a hand-written list of six keys, three of which nothing read, and
+/// restore dropped the whole map on the floor. The backup takes only what is
+/// stored (no defaults): restoring it must not pin today's defaults over settings
 /// the user set on the target machine.
 fn collect_stored_settings(
     db: &crate::db::Database,
@@ -7635,12 +7683,14 @@ fn collect_stored_settings(
             settings.insert(key.to_string(), serde_json::Value::String(val));
         }
     }
-    for (key, val) in db
-        .list_config_prefix(&format!("setting.{SFTP_LOCAL_DIR_PREFIX}"))
-        .map_err(|e| e.to_string())?
-    {
-        if let Some(bare) = key.strip_prefix("setting.") {
-            settings.insert(bare.to_string(), serde_json::Value::String(val));
+    for prefix in SFTP_DIR_PREFIXES {
+        for (key, val) in db
+            .list_config_prefix(&format!("setting.{prefix}"))
+            .map_err(|e| e.to_string())?
+        {
+            if let Some(bare) = key.strip_prefix("setting.") {
+                settings.insert(bare.to_string(), serde_json::Value::String(val));
+            }
         }
     }
     Ok(settings)
@@ -7660,8 +7710,7 @@ fn collect_stored_settings(
 fn sanitize_backup_settings(settings: &mut serde_json::Map<String, serde_json::Value>) -> usize {
     let before = settings.len();
     settings.retain(|key, value| {
-        let known = SETTINGS_KEYS.contains(&key.as_str())
-            || (key.starts_with(SFTP_LOCAL_DIR_PREFIX) && key.len() > SFTP_LOCAL_DIR_PREFIX.len());
+        let known = SETTINGS_KEYS.contains(&key.as_str()) || sftp_dir_server(key).is_some();
         known
             && value
                 .as_str()
@@ -7698,21 +7747,17 @@ fn settings_set_in(
         return Err("Bitwarden sync settings must be changed via the sync settings dialog.".into());
     }
     // Allowlist, not a denylist: `settings_get` only ever reads the keys in
-    // SETTINGS_KEYS plus the sftpLocalDir: family, so anything else written
+    // SETTINGS_KEYS plus the SFTP_DIR_PREFIXES families, so anything else written
     // here is unreadable clutter at best. Accepting arbitrary keys let a
     // compromised renderer write unbounded rows into the same `config` table
     // that holds the Bitwarden secrets, which is worth refusing outright.
-    let known = SETTINGS_KEYS.contains(&key)
-        || (key.starts_with(SFTP_LOCAL_DIR_PREFIX) && key.len() > SFTP_LOCAL_DIR_PREFIX.len());
-    if !known {
+    let server = sftp_dir_server(key);
+    if !SETTINGS_KEYS.contains(&key) && server.is_none() {
         return Err(format!("Unknown setting: {key}").into());
     }
     // A Quick connect that was not saved leaves nothing in the database.
-    if key.starts_with(&format!(
-        "{SFTP_LOCAL_DIR_PREFIX}{}",
-        crate::quick_connect::EPHEMERAL_PREFIX
-    )) {
-        return Err("Save this server to remember a local folder for it.".into());
+    if server.is_some_and(crate::quick_connect::is_ephemeral_id) {
+        return Err("Save this server to remember its folders.".into());
     }
     if SECURITY_SETTINGS.contains(&key) {
         require_unlocked(vault)?;

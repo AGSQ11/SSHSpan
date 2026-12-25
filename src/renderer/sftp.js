@@ -16,7 +16,10 @@ const sftpCore = window.__TAURI__.core;
 const sftpWindow = window.__TAURI__.window;
 const sftpListen = window.__TAURI__.event.listen;
 
+/// A command of the backend. One about a session is not sent without one: the tab
+/// may have lost it since a menu or a dialog opened.
 async function sftpCall(cmd, args) {
+  if (args && [args.sessionId, args.fromSessionId, args.targetSessionId].includes(null)) throw new Error('Not connected.');
   return await sftpCore.invoke(cmd, args);
 }
 
@@ -37,21 +40,39 @@ function sftpParent(dir) {
   return idx <= 0 ? '/' : trimmed.slice(0, idx);
 }
 
-// `settings_get` returns a fixed allowlist of keys plus every `sftpLocalDir:`
-// row read by prefix, so a per-server default round-trips through the same
-// config table as every other setting and arrives in `state.settings` like
-// the rest. Read it from there rather than keeping a second copy anywhere.
+// `settings_get` returns a fixed allowlist of keys plus the rows of sftpStartKey,
+// read by prefix, so the folders of a server round-trip through the same config
+// table as every other setting and arrive in `state.settings` like the rest. Read
+// them from there rather than keeping a second copy anywhere.
 function sftpSettingGet(key, fallback) {
   const v = state.settings && state.settings[key];
   return v === undefined || v === null ? fallback : v;
 }
 
-/// Namespaced settings key for a server's remembered local-pane directory
-/// (Task 6). Prefixed so it can't collide with any flat setting name, and
-/// keyed by the server's stable id (not its display name, which can repeat
-/// or be edited) or session id (which changes every connection).
-function sftpLocalDirKey(serverId) {
-  return 'sftpLocalDir:' + (serverId || 'unknown');
+/// The setting with the folder in which a side of a server's files opens. By the
+/// id of the server: its name can change, or be that of another one.
+function sftpStartKey(side, serverId) {
+  return (side === 'local' ? 'sftpLocalDir:' : 'sftpRemoteDir:') + serverId;
+}
+
+/// How long after the last step a folder is saved: a walk through folders is one
+/// write.
+const SFTP_KEEP_FOLDER_MS = 1000;
+const sftpFolderTimers = new Map(); // by sftpStartKey
+
+/// The user went to the folder `path` on a side: the files of this server open there
+/// next time. Not kept for a server that is not saved, or is deleted before the write.
+function sftpKeepFolder(tab, side, path) {
+  const { serverId } = tab;
+  const saved = () => state.servers.some((s) => s.id === serverId);
+  if (!saved()) return;
+  const key = sftpStartKey(side, serverId);
+  state.settings = state.settings || {};
+  state.settings[key] = path; // at once, for another tab of this server
+  clearTimeout(sftpFolderTimers.get(key));
+  sftpFolderTimers.set(key, setTimeout(() => {
+    if (saved()) call('settings_set', { key, value: path }).catch((e) => sftpLog(tab.tabId, `Could not remember the folder: ${errSpelled(e)}`));
+  }, SFTP_KEEP_FOLDER_MS));
 }
 
 /// Is the SFTP panel visible for this tab? Split shows the full file browser
@@ -107,13 +128,10 @@ function sftpTabState(tab) {
   if (!tab.localSort) tab.localSort = { key: 'name', desc: false };
   if (!tab.log) tab.log = [];
   if (tab.dualPane === undefined) tab.dualPane = state.sftpDualPane === true;
-  // Per-server default local directory, if the user has set one (Task 6);
-  // falls back to '' (the OS home directory, sftp_local_list's own default)
-  // exactly like before this existed. Tri-state like dualPane: '' is
-  // the deliberate "Home" choice (Home folder in the drop-down of its path
-  // box), so a falsy guard would silently re-seed the remembered default over
-  // it on every re-entry here.
-  if (tab.localPath === undefined) tab.localPath = sftpSettingGet(sftpLocalDirKey(tab.serverId), '');
+  // Both sides begin in the folder last used on this server. '' is the start folder
+  // of the side: home on this computer, on the server the one that sftp_open says.
+  if (tab.localPath === undefined) tab.localPath = sftpSettingGet(sftpStartKey('local', tab.serverId), '');
+  if (tab.sftpPath === undefined) tab.sftpPath = sftpSettingGet(sftpStartKey('remote', tab.serverId), '');
   if (tab.sftpPreserveTs === undefined) tab.sftpPreserveTs = state.settings?.sftpPreserveTs === '1';
   // Permissions and Owner are shown where the pane has room (styles.css), unless
   // More turned them off.
@@ -161,14 +179,15 @@ function sftpToggleLog(tabId) {
 
 // ─── mode switching ─────────────────────────────────────────────────────────
 
-/// Put the active session on one of the three surfaces. 'split' shows the file
-/// browser with the shell below it, because editing a file and running a
-/// command against it is one task - the old single toggle made you give up one
-/// to see the other.
-async function setSessionMode(mode) {
-  const tab = sftpTab(state.activeTabId);
+/// Put a tab, the active one if none is given, on one of the three surfaces. 'split'
+/// shows the file browser with the shell below it, because editing a file and running
+/// a command against it is one task - the old single toggle made you give up one
+/// to see the other. Without a session there is still a file browser to go back to if
+/// the tab had one (hasSurfaces, app.js).
+async function setSessionMode(mode, tab = sftpTab(state.activeTabId)) {
   if (!tab) return;
-  if (!window.tabSessionLive(tab.tabId)) {
+  const live = window.tabSessionLive(tab.tabId);
+  if (!live && !tab._remoteList) {
     toast('Connect first - the file browser runs over the live session.', 'err');
     return;
   }
@@ -176,17 +195,31 @@ async function setSessionMode(mode) {
   // the file browser is still opening, ends in Split - and so does nothing
   // else (A5-12 b).
   const turn = tab._modeTurn = (tab._modeTurn || 0) + 1;
-  if ((mode === 'sftp' || mode === 'split') && !tab.sftpReady) {
+  let onScreen = false; // the files, while they were opened
+  if (live && (mode === 'sftp' || mode === 'split') && !tab.sftpReady) {
+    onScreen = tab.mode === mode;
     tab._modeWanted = mode;
     const opened = await sftpOpenOnce(tab);
-    if (!opened || tab._modeTurn !== turn || sftpTab(tab.tabId) !== tab) return;
+    if (tab._modeTurn !== turn || sftpTab(tab.tabId) !== tab) return;
+    if (!opened) {
+      // The files are on screen already, but this server gives none: its shell works.
+      // Not when the session ended meanwhile.
+      if (tab.mode === 'ssh' || !window.tabSessionLive(tab.tabId)) return;
+      mode = 'ssh';
+      onScreen = false;
+    }
   } else if (tab._modeWanted) {
     // Shell while the file browser opens: it is no longer what was asked for.
     tab._modeWanted = null;
     sftpPaintModeBusy();
   }
   tab.mode = mode;
-  if (state.activeTabId === tab.tabId) {
+  // After Reconnect or Open files the user may be at work on the local side, and
+  // showing a surface moves the focus.
+  if (onScreen) {
+    updateTerminalHead();
+    focusFilesIfLost();
+  } else if (state.activeTabId === tab.tabId) {
     if (typeof window.activateSessionSurface === 'function') window.activateSessionSurface(tab.tabId);
   }
   if (mode === 'sftp' || mode === 'split') await refreshSftpPanel(tab.tabId);
@@ -200,29 +233,40 @@ async function setSessionMode(mode) {
 function sftpOpenOnce(tab) {
   if (tab._sftpOpening) { sftpPaintModeBusy(); return tab._sftpOpening; }
   const sessionId = tab.sessionId;
-  tab._sftpOpening = (async () => {
+  // The session can end - or be replaced by a reconnect - meanwhile. What comes
+  // then is about nothing any more, and the next session has a request of its own.
+  const ours = () => tab._sftpOpening === opening;
+  const opening = tab._sftpOpening = (async () => {
     try {
       const r = await sftpCall('sftp_open', { sessionId });
-      // The session can end - or be replaced by a reconnect - meanwhile.
-      if (tab.sessionId !== sessionId || !window.tabSessionLive(tab.tabId)) return false;
+      if (!ours() || !window.tabSessionLive(tab.tabId)) return false;
+      sftpTabState(tab);
       tab.sftpReady = true;
-      tab.sftpPath = r.cwd || '/';
-      tab._remoteBox?.show(); // it had the folder of the session before
-      sftpLog(tab.tabId, `SFTP opened at ${sftpInText(tab.sftpPath)}`);
+      tab._startPath = r.cwd || '/';
+      // The folder it was in before a reconnect, or the one last used on the server.
+      tab.sftpPath = tab.sftpPath || tab._startPath;
+      sftpLog(tab.tabId, `SFTP opened at ${sftpInText(tab._startPath)}`);
       sftpCall('sftp_keepalive_start', { sessionId }).catch(() => {});
-      wireQueueEvents();
+      // The mode and both folders come back, but not this.
+      if (tab._syncEnded) toast('Synchronized browsing is off: it ended with the connection.', 'info');
+      tab._syncEnded = false;
       return true;
     } catch (e) {
-      toast(errSpelled(e), 'err');
+      if (ours()) toast(errSpelled(e), 'err');
       return false;
     } finally {
-      tab._sftpOpening = null;
-      tab._modeWanted = null;
-      sftpPaintModeBusy();
+      if (ours()) sftpEndOpening(tab);
     }
   })();
   sftpPaintModeBusy();
-  return tab._sftpOpening;
+  return opening;
+}
+
+/// SFTP is not being opened on a tab any more.
+function sftpEndOpening(tab) {
+  tab._sftpOpening = null;
+  tab._modeWanted = null;
+  sftpPaintModeBusy();
 }
 
 /// The Shell/Files/Split control while the ACTIVE tab's file browser opens:
@@ -397,6 +441,7 @@ function showSftpForTab(tabId) {
     applySftpDualChrome(tabId);
   }
   if (sbody && !document.getElementById('sftpQueuePanel')) sbody.appendChild(buildQueuePanel());
+  wireQueueEvents();
   // What the queue knows, and which of its servers are connected by now.
   renderQueuePanel();
   sftpPaintLog(tabId);
@@ -505,16 +550,79 @@ function sftpPaintToolbar(tabId) {
   };
   for (const [name, is] of Object.entries(on)) b(name).setAttribute('aria-pressed', String(is));
   b('queue').disabled = !jobs.length;
+  b('disconnect').disabled = !window.tabSessionLive(tabId);
+  // Without a connection there is the local side, or nothing, to use these on.
+  for (const name of ['refresh', 'filter']) b(name).disabled = !tab.sftpReady && !tab.dualPane;
+  for (const name of ['compare', 'sync', 'search', 'bookmarks']) b(name).disabled = !tab.sftpReady;
   sftpTitle(b('compare'), compared === 'size' ? 'Comparing by size - click to compare by time'
     : compared === 'mtime' ? 'Comparing by time - click to stop' : 'Compare the two lists by size, then by time', 'Ctrl+O');
   // Pause while a transfer runs or waits, else Resume, as Ctrl+P does.
   const resume = !sftpQueueGoing() && jobs.some((j) => j.state === 'paused');
   const pause = b('pause');
-  pause.disabled = !resume && !sftpQueueGoing();
+  const idle = !resume && !sftpQueueGoing();
+  if (idle && document.activeElement === pause) sftpFocusQueue(); // the last transfer has ended
+  pause.disabled = idle;
   if (pause._resume === resume) return;
   pause._resume = resume;
   pause.innerHTML = `${ico(resume ? 'play' : 'pause')}<span class="btn-label">${resume ? 'Resume' : 'Pause'}</span>`;
   sftpTitle(pause, resume ? 'Resume the paused transfers' : 'Pause all transfers', 'Ctrl+P');
+}
+
+/// The line that stands in for the server while a tab has no file connection, under
+/// the toolbar, where it shows at every size of the parts below it.
+function sftpMakeConnectionLine() {
+  const line = document.createElement('div');
+  line.className = 'sftp-offline';
+  line.tabIndex = -1; // see sftpFocusList
+  line.setAttribute('role', 'group');
+  line.setAttribute('aria-label', 'Connection');
+  const text = document.createElement('span');
+  text.className = 'sftp-offline-text';
+  text.setAttribute('role', 'status');
+  const again = document.createElement('button');
+  again.type = 'button';
+  again.className = 'primary-btn';
+  again.innerHTML = `${ico('refresh-cw')}<span class="btn-label">Reconnect</span>`;
+  again.title = 'Reconnect this tab';
+  again.addEventListener('click', () => reconnectActiveTab());
+  line.append(text, again);
+  return line;
+}
+
+/// Show in the file panel of a tab whether it has a connection. Without one the
+/// remote side is out of reach of the mouse and the keyboard (inert) and its list
+/// says so; the local side works as before.
+function sftpPaintConnection(tabId) {
+  const tab = sftpTab(tabId);
+  const panel = document.getElementById('sftpPanel-' + tabId);
+  if (!tab || !panel) return;
+  const on = !!tab.sftpReady;
+  const coming = !!tab.connecting || window.tabSessionLive(tabId);
+  const line = panel.querySelector('.sftp-offline');
+  if (line.hidden !== on) ignoreSecondClick(); // the lists move by its height
+  line.hidden = on;
+  line.classList.toggle('coming', coming);
+  // After an attempt that failed also why: the log can be closed.
+  const says = coming ? tab.status : tab.connectError ? `Disconnected: ${tab.connectError}` : 'Disconnected';
+  sftpSay(line.firstChild, says);
+  line.firstChild.title = says; // whole, where the line is cut
+  line.lastChild.disabled = coming; // Cancel is in the header
+  const remote = panel.querySelector('.sftp-remote');
+  if (remote.inert === on) { // it changed
+    remote.inert = !on;
+    panel.classList.toggle('local-used', sftpListInUse(tab) === tab._localList);
+    tab._remoteBox.show(); // the folder it opens in is known before
+    if (!on) {
+      document.getElementById('sftpSearchBar-' + tabId).hidden = true;
+      // The local side comes with the first remote folder, which does not come now.
+      if (tab.dualPane && !tab._localLoaded) refreshLocalPane(tabId);
+    }
+    if (!tab._entries) {
+      tab._remoteList.open([], null); // draws why it is empty
+      document.getElementById('sftpFsInfo-' + tabId).textContent = '';
+    }
+  }
+  sftpPaintToolbar(tabId);
 }
 
 /// The lists on screen whose filter bar is open.
@@ -670,7 +778,7 @@ function buildSftpPanel(tabId) {
   hint.textContent = 'Drop files to upload to the current remote folder';
   panesWrap.append(panes, hint);
 
-  panel.append(sftpMakeToolbar(tabId), searchBar, log, panesWrap);
+  panel.append(sftpMakeToolbar(tabId), sftpMakeConnectionLine(), searchBar, log, panesWrap);
   remoteBox.show(); // known before it is listed
   wireSftpDrop(panel, tabId, hint);
   // The saved comparison applies to a tab that opens with both sides.
@@ -744,10 +852,11 @@ function sftpToggleOwnerCols(tabId) {
 function openSftpMoreMenu(tabId, anchor) {
   const tab = sftpTabState(sftpTab(tabId));
   if (!tab) return;
+  const disabled = !tab.sftpReady;
   openMenu(anchor, [
-    { label: 'Upload files...', icon: 'upload-cloud', onSelect: () => sftpUploadSelected(tabId) },
-    { label: 'New folder on the server...', icon: 'folder-plus', onSelect: () => sftpMkdirPrompt(tabId) },
-    { label: 'New file on the server...', icon: 'file-text', onSelect: () => sftpTouchPrompt(tabId) },
+    { label: 'Upload files...', icon: 'upload-cloud', disabled: !sftpUploadDir(tab), onSelect: () => sftpUploadSelected(tabId) },
+    { label: 'New folder on the server...', icon: 'folder-plus', disabled, onSelect: () => sftpMkdirPrompt(tabId) },
+    { label: 'New file on the server...', icon: 'file-text', disabled, onSelect: () => sftpTouchPrompt(tabId) },
     'sep',
     { label: tab.sftpPreserveTs ? 'Do not keep file times' : 'Keep file times', sub: 'when files are transferred', icon: 'history',
       onSelect: () => sftpPreserveTsToggle(tabId) },
@@ -1091,8 +1200,10 @@ async function sftpGoTo(tabId, side, path) {
 }
 
 /// A side of the tab shows the folder `path`: the newest of its recent folders,
-/// each of which is kept once.
-function sftpRemember(tab, side, path) {
+/// each of which is kept once. `chosen`: the user went there, by its path; it is not a
+/// refresh, nor the folder in which the side began.
+function sftpRemember(tab, side, path, chosen) {
+  if (chosen) sftpKeepFolder(tab, side, path);
   const recent = tab._recent || (tab._recent = { local: [], remote: [] });
   recent[side] = [path, ...recent[side].filter((p) => p !== path)].slice(0, SFTP_RECENT_MAX + 1);
 }
@@ -1117,8 +1228,7 @@ function sftpFolderMenu(tabId, side, anchor) {
   };
   const more = [{ label: 'Copy path', icon: 'copy', disabled: !here, onSelect: () => sftpCopyPath(here) }];
   if (local) {
-    more.unshift({ label: 'Home folder', icon: 'folder-open', onSelect: () => { sftpGoTo(tabId, side, ''); tab._localList.wrap.focus(); } });
-    more.push({ label: 'Set as default local folder for this server', icon: 'star', disabled: !here, onSelect: () => sftpSetLocalDirDefault(tabId) });
+    more.unshift({ label: 'Home folder', icon: 'folder-open', onSelect: () => { sftpGoTo(tabId, side, tab._localHome || ''); tab._localList.wrap.focus(); } });
   }
   const groups = [above.map(folder('folder')), recent.map(folder('folder-clock')), more].filter((g) => g.length);
   openMenu(anchor, groups.flatMap((g, i) => (i ? ['sep', ...g] : g)), { alignRight: true, label: local ? 'Local folders' : 'Remote folders' });
@@ -1315,26 +1425,29 @@ window.onSessionClosed = function sftpOnSessionClosedWithCacheDrop(tabId) {
   renderQueuePanel(); // its paused transfers cannot go on now
 };
 
-/// The session of a tab closed: its listings still in flight are about nothing
-/// any more. Make them stale (their answers and errors are dropped) and drop
-/// the "navigation pending" state, or the reconnected tab's first refresh
-/// would wait behind the dead request - up to its timeout - and its error
-/// would still be shown. The local pane is reset the same way; it is listed
-/// again when the files surface is shown again. The remote rows go: the next
-/// session may begin in another folder, where the same names are other files.
+/// The session of a tab closed: its SFTP still being opened and its remote
+/// listings still in flight are about nothing any more. Make them stale (their
+/// answers and errors are dropped) and drop the "navigation pending" state, or the
+/// reconnected tab's first refresh would wait behind the dead request - up to its
+/// timeout - and its error would still be shown. The remote rows go, and nothing can
+/// be done with a file that may not be there any more; the folder stays, for the next
+/// session. The local side is not about the session.
 function sftpForgetPendingListings(tab) {
   tab._listSeq = (tab._listSeq || 0) + 1;
   tab._navSeq = 0;
   tab._refreshSeq = 0;
   tab._refreshAfterNav = false;
   sftpBusyEnd(tab, 'remote');
-  tab._localSeq = (tab._localSeq || 0) + 1;
-  tab._localNavSeq = 0;
-  tab._localRefreshSeq = 0;
-  tab._localRefreshAfterNav = false;
-  sftpBusyEnd(tab, 'local');
+  sftpEndOpening(tab);
   tab._entries = tab._entryMap = null;
+  tab._notOpened = false;
   if (tab._remoteList) tab._remoteList.open([], null);
+  sftpCmpAfterRefresh(tab.tabId);
+  // The local side can move on alone, and the two are not in step any more.
+  if (sftpSyncTabs.delete(tab.tabId)) {
+    sftpLog(tab.tabId, 'synchronized browsing: off');
+    tab._syncEnded = true;
+  }
 }
 
 // ─── a listing that is slow, or fails ───────────────────────────────────────
@@ -1382,11 +1495,20 @@ function sftpBusyEnd(tab, side, seq) {
 
 /// A folder could not be listed: which one and why, in a message and as a line
 /// of the activity log, worded as the line of a failed transfer. `folder` is
-/// the folder as a sentence names it; `quiet` leaves the message to the caller.
-function sftpListingFailed(tabId, folder, e, quiet) {
+/// the folder as a sentence names it.
+function sftpListingFailed(tabId, folder, e) {
   const why = errSpelled(e);
   sftpLog(tabId, `listing failed: ${folder} - ${why}`);
-  if (!quiet) toast(`Could not open ${folder}: ${why}`, 'err');
+  toast(`Could not open ${folder}: ${why}`, 'err');
+}
+
+/// The folder in which a side should begin cannot be opened, so it begins in
+/// `start`. A message says it too: what is still selected on the other side would go
+/// to another folder than the one the user has in mind.
+function sftpStartGone(tabId, folder, e, start) {
+  const text = `${folder} is not available, showing ${start} instead - ${errSpelled(e)}`;
+  sftpLog(tabId, text);
+  toast(text, 'warn');
 }
 
 /// List a remote folder and show it: the tab's current one, or `opts.path` to
@@ -1410,7 +1532,7 @@ function sftpListingFailed(tabId, folder, e, quiet) {
 /// settled; likewise a refresh a navigation overtakes runs again after it.
 async function refreshSftpPanel(tabId, opts = {}) {
   const tab = sftpTab(tabId);
-  if (!tab) return false;
+  if (!tab || !tab.sftpReady) return false;
   if (!opts.path && tab._navSeq) {
     tab._refreshAfterNav = true;
     return false;
@@ -1464,7 +1586,20 @@ async function sftpShowListing(tabId, tab, opts, seq) {
     // An overtaken request has nothing left to say about what is on screen,
     // nor has one whose tab closed.
     if (seq !== tab._listSeq || sftpTab(tabId) !== tab) return false;
+    // The first folder of a session is the one last used, which can be gone. After
+    // another error, such as a timeout, it stays, and F5 tries it again.
+    const start = tab._startPath;
+    if (!tab._entries && !opts.path && start && path !== start && /No such file|Permission denied/.test(errText(e))) {
+      sftpStartGone(tabId, sftpInText(path), e, sftpInText(start));
+      tab.sftpPath = start;
+      tab._remoteBox.show();
+      return sftpShowListing(tabId, tab, opts, seq);
+    }
     sftpListingFailed(tabId, sftpInText(path), e);
+    if (!tab._entries) {
+      tab._notOpened = true;
+      tab._remoteList.open([], null); // draws why it is empty
+    }
     // The local side waits for the first remote folder, but not when that fails.
     if (tab.dualPane && !tab._localLoaded && !opts.remoteOnly) refreshLocalPane(tabId);
     return false;
@@ -1474,7 +1609,7 @@ async function sftpShowListing(tabId, tab, opts, seq) {
   tab.sftpPath = canonicalPath;
   sftpSetEntries(tab, entries);
   tab._remoteBox.show();
-  sftpRemember(tab, 'remote', canonicalPath);
+  sftpRemember(tab, 'remote', canonicalPath, !!opts.path);
   const listed = sftpListed(tab._entries);
   // The list keeps the selection to what it shows: Delete reached a .ssh
   // folder that the dotfile toggle had hidden.
@@ -1618,8 +1753,10 @@ function sftpMakeList(tabId, side, { enter, send, entries, ...o }) {
     onFilter: () => { sftpCmpAfterRefresh(tabId); sftpPaintToolbar(tabId); },
     /// Why the folder shows no row, the filter bar aside.
     emptyText: () => {
+      if (side === 'remote' && !tab.sftpReady) return 'Not connected.';
       const is = entries();
-      return !is ? '' : is.length ? `Only hidden items in this folder: ${is.length}.` : 'This folder is empty.';
+      if (!is) return side === 'remote' && tab._notOpened ? 'This folder could not be opened. F5 tries again.' : '';
+      return is.length ? `Only hidden items in this folder: ${is.length}.` : 'This folder is empty.';
     },
     ...o,
   });
@@ -1644,7 +1781,7 @@ function sftpMakeRemoteList(tabId) {
     // The listing does not say what a link leads to: it may be a folder.
     withFolders: (e) => e.isDir || e.isLink,
     selected: tab.sftpSelected,
-    hasUp: () => sftpParent(tab.sftpPath) !== tab.sftpPath,
+    hasUp: () => !!tab._entries && sftpParent(tab.sftpPath) !== tab.sftpPath,
     entries: () => tab._entries,
     rowTitle: (e) => (sftpUnusualName(e.name) ? sftpUnusualNote(e.name) + ' ' : '') + (e.isLink
       ? 'Symlink - double-click to resolve and open'
@@ -1751,18 +1888,31 @@ function sftpShortcutTab(ev) {
 }
 
 /// The list the user works in: that of the pane used last (buildSftpPanel), which
-/// is the one with the focus if one has it, else the remote one.
+/// is the one with the focus if one has it, else the remote one. Without a connection
+/// the remote one is out of reach.
 function sftpListInUse(tab) {
-  return tab.dualPane && tab._lastPane === 'local' ? tab._localList : tab._remoteList;
+  return tab.dualPane && (tab._lastPane === 'local' || !tab.sftpReady) ? tab._localList : tab._remoteList;
+}
+
+/// Give the keyboard to the files of a tab: to the list last used, or, when that was
+/// of a server that is gone, to the line that says so, and to its button after an
+/// attempt that failed. Not to the button at once: what the user types when the
+/// connection ends would press it. Nor while the tab connects: it cannot be used then.
+function sftpFocusList(tabId) {
+  const tab = sftpTab(tabId);
+  const line = document.querySelector(`#sftpPanel-${tabId} .sftp-offline`);
+  let to = tab.endedSeq === tab.connectSeq || line.lastChild.disabled ? line : line.lastChild;
+  if (tab.sftpReady || (tab.dualPane && tab._lastPane === 'local')) to = sftpListInUse(tab).wrap;
+  to.focus();
 }
 
 /// What the keys of the panel do: a letter with Ctrl, Cmd on a Mac, or F3.
 const SFTP_PANEL_KEYS = {
-  f: (tab) => sftpListInUse(tab).openBar(),
-  o: (tab) => sftpCmpToggle(tab.tabId),
-  y: (tab) => sftpSyncToggle(tab.tabId),
+  f: (tab) => (tab.sftpReady || tab.dualPane) && sftpListInUse(tab).openBar(),
+  o: (tab) => tab.sftpReady && sftpCmpToggle(tab.tabId),
+  y: (tab) => tab.sftpReady && sftpSyncToggle(tab.tabId),
   p: () => sftpQueuePauseOrResume(),
-  F3: (tab) => openSearchBar(tab.tabId),
+  F3: (tab) => tab.sftpReady && openSearchBar(tab.tabId),
 };
 // While the panel is in front (sftpShortcutTab). A held key counts once. That
 // the webview does not act on them is app.js's part (isWebviewKey).
@@ -1775,13 +1925,14 @@ document.addEventListener('keydown', (ev) => {
   if (!ev.repeat) act(tab);
 });
 
-// Ctrl+A with no element in particular focused (the page body) selects all in the list
-// last used, and beside the list of transfers all of its open tab, if that list is not
-// closed. A list that has the focus takes the key itself (sftpSelecting).
+// Ctrl+A with no element in particular focused (the page body, or the line that stands in
+// for the server) selects all in the list last used, and beside the list of transfers all
+// of its open tab, if that list is not closed. A list that has the focus takes the key
+// itself (sftpSelecting).
 document.addEventListener('keydown', (ev) => {
   if (!(ev.ctrlKey || ev.metaKey) || ev.shiftKey || ev.altKey || ev.key.toLowerCase() !== 'a') return;
   const active = sftpShortcutTab(ev);
-  const none = [document, document.body, document.documentElement].includes(ev.target);
+  const none = [document, document.body, document.documentElement].includes(ev.target) || ev.target.closest('.sftp-offline');
   const queue = !none && ev.target.closest('#sftpQueuePanel');
   if (!active || !(none || queue)) return;
   ev.preventDefault();
@@ -1792,21 +1943,23 @@ document.addEventListener('keydown', (ev) => {
 
 // F5 lists the folders on screen again. F7 goes to the other list, or to the
 // remote one from elsewhere and when it is alone; F6 to the path boxes, the
-// remote one first. They work wherever the focus is but in the terminal, whose
-// programs use them (xterm sends them to the shell and stops them), and not
-// under a dialog or a menu. A held key counts once. That the webview does not
-// act on F5 and F7 is app.js's part (isWebviewKey).
+// remote one first. Without a connection both go to the local side. They work
+// wherever the focus is but in the terminal, whose programs use them (xterm sends
+// them to the shell and stops them), and not under a dialog or a menu. A held key
+// counts once. That the webview does not act on F5 and F7 is app.js's part
+// (isWebviewKey).
 document.addEventListener('keydown', (ev) => {
   if (!['F5', 'F6', 'F7'].includes(ev.key) || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey || ev.repeat) return;
   const tab = sftpTab(state.activeTabId);
-  if (!tab || !tab.sftpReady || !sftpPanelOnScreen(tab) || terminalMenuOpen()) return;
+  if (!tab || !sftpPanelOnScreen(tab) || terminalMenuOpen()) return;
   const within = (sel) => !!ev.target.closest && !!ev.target.closest(sel);
   if (within('#terminalBody')) return;
   ev.preventDefault();
+  const toLocal = (from) => tab.dualPane && (!tab.sftpReady || within(from));
   if (ev.key === 'F5') sftpRefreshLists(tab.tabId);
-  else if (ev.key === 'F7') (tab.dualPane && within('.sftp-remote') ? tab._localList : tab._remoteList).wrap.focus();
+  else if (ev.key === 'F7') (toLocal('.sftp-remote') ? tab._localList : tab._remoteList).wrap.focus();
   else {
-    const box = tab.dualPane && within('.sftp-remote .sftp-path') ? tab._localBox : tab._remoteBox;
+    const box = toLocal('.sftp-remote .sftp-path') ? tab._localBox : tab._remoteBox;
     box.input.focus();
   }
 });
@@ -1899,12 +2052,12 @@ async function updateFsInfo(tabId) {
   const tab = sftpTab(tabId);
   const el = document.getElementById('sftpFsInfo-' + tabId);
   if (!tab || !el) return;
-  const path = tab.sftpPath;
+  const { sftpPath: path, sessionId } = tab;
   let r = null;
   try {
-    r = await sftpCall('sftp_fs_info', { sessionId: tab.sessionId, path });
+    r = await sftpCall('sftp_fs_info', { sessionId, path });
   } catch { /* shown as not known */ }
-  if (tab.sftpPath !== path) return; // about a folder that is not shown any more
+  if (tab.sftpPath !== path || tab.sessionId !== sessionId) return; // about a folder that is not shown any more
   // What the user can fill, as df's Avail: a server keeps a part for root.
   el.textContent = r && r.supported ? `${formatSftpSize(r.availBytes || 0)} free${r.readOnly ? ' (read-only)' : ''}` : '';
   el.title = r && r.supported ? `On the server, of ${formatSftpSize(r.totalBytes || 0)}` : '';
@@ -2099,15 +2252,16 @@ function sftpPatchSizeCell(tabId, name, entry) {
 /// one may arrive while the menu is open.
 function openSftpDirMenu(x, y, tabId) {
   closeKeyConnectMenu();
-  if (!sftpTab(tabId)) return;
-  const dir = sftpTab(tabId).sftpPath;
+  const tab = sftpTab(tabId);
+  if (!tab) return;
+  const dir = tab.sftpPath;
   openMenu({ x, y }, [
     { label: 'Parent directory', icon: 'arrow-up', key: 'Backspace', onSelect: () => sftpNavigateUp(tabId) },
     { label: 'Copy current path', icon: 'copy', onSelect: () => sftpCopyPath(dir) },
-    { label: 'Upload...', icon: 'upload-cloud', onSelect: () => sftpUploadSelected(tabId, dir) },
+    { label: 'Upload...', icon: 'upload-cloud', disabled: !sftpUploadDir(tab), onSelect: () => sftpUploadSelected(tabId, dir) },
     { label: 'New folder...', icon: 'folder-plus', onSelect: () => sftpMkdirPrompt(tabId, dir) },
     { label: 'New file...', icon: 'file-text', onSelect: () => sftpTouchPrompt(tabId, dir) },
-    { label: 'Filter...', icon: 'search', key: 'Ctrl+F', onSelect: () => sftpTab(tabId)._remoteList.openBar() },
+    { label: 'Filter...', icon: 'search', key: 'Ctrl+F', onSelect: () => tab._remoteList.openBar() },
     { label: 'Refresh', icon: 'refresh-cw', key: 'F5', onSelect: () => sftpRefreshLists(tabId) },
   ], { label: 'Folder' });
 }
@@ -2242,7 +2396,7 @@ function openSftpFileMenu(x, y, tabId, entry) {
 
   // Send to → other connected SFTP tabs (download → temp → upload).
   const others = [...state.sessions.values()].filter(t =>
-    t.tabId !== tabId && window.tabSessionLive(t.tabId) && t.sftpReady);
+    t.tabId !== tabId && window.tabSessionLive(t.tabId) && sftpUploadDir(t));
   if (others.length > 0 && !multi) {
     items.push('sep');
     for (const other of others) mk('Send to ' + serverInText(other.serverName), 'send', () => sftpSendTo(tabId, fullPath, other, entry));
@@ -2721,7 +2875,7 @@ async function sftpLocalShowListing(tabId, tab, path, seq) {
   // comparison and the status line read it).
   tab._localEntries = r.entries || [];
   tab._localBox.show();
-  sftpRemember(tab, 'local', resolved);
+  sftpRemember(tab, 'local', resolved, !!path);
   // Another folder starts with nothing selected, like the remote pane: a
   // selection of names must not follow the user to files that share them.
   // Up from a folder leaves the keyboard on that folder.
@@ -2799,7 +2953,7 @@ async function sftpLocalEnter(tabId, entry, maySend) {
   // `C:\Users\u/Documents`, which Up could no longer take apart.
   const dir = tab.localPath;
   const path = joinPlatformPath(dir, entry.name);
-  const remoteDir = tab.sftpPath; // the one shown now, should a file go up
+  const remoteDir = sftpUploadDir(tab); // the one shown now, should a file go up
   // Somewhere else by now, or on the way: the newest request wins. A refresh
   // is no such request.
   const turn = tab._localEnterSeq = (tab._localEnterSeq || 0) + 1;
@@ -2823,14 +2977,24 @@ async function sftpLocalEnter(tabId, entry, maySend) {
   }
 }
 
+/// The remote folder of a tab as the place for uploads, or ''. The folder last used
+/// on the server can be gone, and an upload would make it again: not before it was
+/// listed. The start folder is the server's own answer; it takes files even if it
+/// cannot be listed.
+function sftpUploadDir(tab) {
+  return tab.sftpReady && (tab._entries || tab.sftpPath === tab._startPath) ? tab.sftpPath : '';
+}
+
 /// Upload entries of the local pane, by name, to `remoteDir` on the server, or
 /// to the folder shown there.
 function sftpLocalUpload(tabId, names, remoteDir) {
   const tab = sftpTab(tabId);
-  if (!sftpPanelVisible(tab) || !tab.sessionId) { toast('Not connected.', 'err'); return; }
+  if (!sftpPanelVisible(tab) || !tab.sftpReady) { toast('Not connected.', 'err'); return; }
+  const dir = remoteDir || sftpUploadDir(tab);
+  if (!dir) { toast('No folder of the server is open yet, so nothing was uploaded.', 'err'); return; }
   queueUploads(tabId, names.map((n) => ({
     local: joinPlatformPath(tab.localPath, n),
-    remote: sftpJoin(remoteDir || tab.sftpPath, n),
+    remote: sftpJoin(dir, n),
   })));
 }
 
@@ -2863,7 +3027,7 @@ function openSftpLocalMenu(x, y, tabId, entry) {
     // so this is the same entry for files and folders rather than two that
     // differ only in wording.
     mk(multi ? `Upload ${names.length} items` : (entry.isDir ? 'Upload folder' : 'Upload'), 'upload-cloud',
-      () => sftpLocalUpload(tabId, names), { key: 'Alt+Down' });
+      () => sftpLocalUpload(tabId, names), { key: 'Alt+Down', disabled: !sftpUploadDir(tab) });
     sep();
     mk(multi ? `Copy ${names.length} paths` : 'Copy path', 'copy',
       () => sftpCopyPath(names.map(n => joinPlatformPath(tab.localPath, n)).join('\n')));
@@ -2889,7 +3053,6 @@ function openSftpLocalMenu(x, y, tabId, entry) {
       if (!tab.localPath) { toast('Local pane has no path yet.', 'info'); return; }
       sftpCopyPath(tab.localPath);
     });
-    mk('Set as default local directory', 'star', () => sftpSetLocalDirDefault(tabId));
     mk('New folder...', 'folder-plus', () => sftpLocalMkdirPrompt(tabId));
     mk('Filter...', 'search', () => tab._localList.openBar(), { key: 'Ctrl+F' });
     sep();
@@ -2973,11 +3136,10 @@ async function sftpLocalDelete(tabId, names, entry, byKey) {
 
 /// Re-list the local pane's current folder (the pane opening, a mutation, a
 /// remote navigation in dual mode). A failure keeps the folder and says why,
-/// with one exception: the pane's FIRST load of a remembered folder (a
-/// per-server default, Task 6, or a bookmark's) can find it gone - deleted
-/// since, or remembered on another machine sharing the vault - and then opens
-/// the home folder instead, once, saying which folder was missing. When home
-/// fails too, both are named.
+/// with one exception: the pane's FIRST load of a remembered folder (the one last
+/// used on this server, or a bookmark's) can find it gone - deleted since, or
+/// remembered on another machine sharing the vault - and then opens the home folder
+/// instead, once, and says so.
 async function refreshLocalPane(tabId) {
   const tab = sftpTab(tabId);
   if (!tab) return;
@@ -2987,38 +3149,10 @@ async function refreshLocalPane(tabId) {
     await sftpUiLocalLoad(tabId);
   } catch (e) {
     const folder = sftpLocalFolderInText(wanted);
-    const fallBack = !!(firstLoad && wanted);
-    sftpListingFailed(tabId, folder, e, fallBack);
-    if (!fallBack) return;
-    try {
-      if (await sftpUiLocalLoad(tabId, '')) {
-        toast(`Local folder "${folder}" is not available - showing your home folder instead. ${errSpelled(e)}`, 'warn');
-      }
-    } catch (homeError) {
-      toast(`Could not open ${folder}: ${errSpelled(e)}`, 'err');
-      sftpListingFailed(tabId, sftpLocalFolderInText(''), homeError);
-    }
+    if (!firstLoad || !wanted) { sftpListingFailed(tabId, folder, e); return; }
+    sftpStartGone(tabId, folder, e, sftpLocalFolderInText(''));
+    await sftpLocalNavigate(tabId, '');
   }
-}
-
-/// Remember the local pane's current directory as this server's default
-/// starting point (Task 6) - see sftpLocalDirKey for the settings key shape.
-function sftpSetLocalDirDefault(tabId) {
-  const tab = sftpTab(tabId);
-  if (!tab) return;
-  if (!tab.localPath) {
-    toast('Navigate the local pane somewhere first.', 'info');
-    return;
-  }
-  const key = sftpLocalDirKey(tab.serverId);
-  const dir = tab.localPath;
-  // Toast the OUTCOME, not the intent: the old unconditional success toast
-  // fired even when the write was rejected, and the next launch reverted.
-  // state.settings follows only a write that went through (sftpSaveSetting),
-  // so a refused one is not used for the rest of the session either.
-  sftpSaveSetting(key, dir).then((saved) => {
-    if (saved) toast(`Default local directory for ${tab.serverName ? serverInText(tab.serverName) : 'this server'} set to ${sftpLocalInText(dir)}`, 'ok');
-  });
 }
 
 // A local path and a name are joined by app.js's joinPlatformPath.
@@ -3088,6 +3222,7 @@ function sftpReportQueueWarnings(tabId, r) {
 async function queueDownloads(tabId, remotePaths, into) {
   const tab = sftpTab(tabId);
   if (!tab) return;
+  if (!tab.sftpReady) { toast('Not connected.', 'err'); return; } // before any question
   // Plain "Download" lands in the local pane's current directory. If the
   // local pane isn't open, open it so the destination is always visible -
   // never a hidden temp folder. Explicit placement stays on "Download as...".
@@ -4108,6 +4243,13 @@ function sftpQueueJobResumable(j) {
   return true;
 }
 
+/// The server to connect to before a job can go on, as the user reads it. Of a "Send to"
+/// it can be either one.
+function sftpQueueMissingServer(j) {
+  const name = sftpQueueServerLive(j.serverId) ? j.targetServerName : j.serverName;
+  return name ? serverInText(name) : 'the server';
+}
+
 /// Failed jobs already mirrored into a tab's activity log. A flag on the job
 /// object did not work: every snapshot replaces the object, so each one
 /// logged every failure again and pushed real history out of the log.
@@ -4602,9 +4744,7 @@ async function sftpQueueRetry(jobs, replace) {
     if (ready.length) await call('sftp_queue_retry', { jobIds: sftpQueueIds(ready), onExists: replace ? 'overwrite' : null });
   } catch (e) { toast(errSpelled(e), 'err'); return; }
   if (jobs.length === 1 && !ready.length) {
-    const [j] = jobs;
-    const name = sftpQueueServerLive(j.serverId) ? j.targetServerName : j.serverName; // of a "Send to" the other one can be missing
-    toast(`Reconnect to "${serverInText(name || 'the server')}" to retry.`, 'info');
+    toast(`Reconnect to "${sftpQueueMissingServer(jobs[0])}" to retry.`, 'info');
   } else sftpQueueSayApart('failed', 'Retried', ready.length, jobs.length - ready.length);
 }
 const sftpQueueReplace = (jobs) => sftpQueueRetry(jobs, true);
@@ -4808,7 +4948,8 @@ function sftpQueueStatus(j, place) {
 function sftpQueueFillRow(row, j, place) {
   const q = row._q;
   if (q.place !== place) { q.place = place; q.moved = true; }
-  else if (q.job === j && !j.retryAt) return;
+  // Of a "Send to" that waits, the other server can be the one that is missing now.
+  else if (q.job === j && !j.retryAt && !(place === 4 && j.kind === 'serverCopy')) return;
   q.job = j;
   // The size of a "Send to" is not known before it starts.
   sftpSay(q.size, j.size || j.state === 'done' ? formatSftpSize(j.size || 0) : '-');
@@ -4833,7 +4974,7 @@ function sftpQueueFillRow(row, j, place) {
   // state change: queued -> active offers the same Pause/Cancel, and
   // replacing them under a pressed pointer ate the click.
   const actionsKey = j.stopping ? 'none' : j.state === 'active' || j.state === 'queued' ? 'pause'
-    : j.state === 'paused' ? (place === 4 ? `reconnect:${j.serverName || ''}` : 'resume')
+    : j.state === 'paused' ? (place === 4 ? 'reconnect:' + sftpQueueMissingServer(j) : 'resume')
       : j.state === 'failed' || j.state === 'cancelled' ? (j.exists ? 'replace' : 'retry') : 'none';
   if (q.actionsKey !== actionsKey) {
     q.swapped = q.actionsKey !== null;
@@ -4873,7 +5014,7 @@ function sftpQueueActionButtons(j, resumable) {
     } else {
       // No connected tab on the job's server - resume_jobs would leave it
       // paused anyway. Disabled, not wired.
-      resume = btn(`Reconnect to "${j.serverName ? serverInText(j.serverName) : 'the server'}" to resume`, ico('play'), null);
+      resume = btn(`Reconnect to "${sftpQueueMissingServer(j)}" to resume`, ico('play'), null);
       resume.className = 'icon-btn disabled';
       resume.disabled = true;
     }
@@ -5096,10 +5237,18 @@ function renderQueuePanel() {
   if (!focused || (!empty && focused === document.activeElement && !focused.disabled && !focused.hidden)) return;
   const same = focusedRow ? focusedRow.isConnected && focusedRow._q.actions.children[focusedAt]
     : focused === q.pauseAll ? q.resumeAll : focused === q.resumeAll ? q.pauseAll : null;
-  const next = same && !same.disabled ? same : q.list;
-  if (empty) window.sftpFocusList(state.activeTabId);
-  else next.focus({ preventScroll: true });
-  if (byKey && next === same) focusedRow.scrollIntoView({ block: 'nearest' });
+  if (!same || same.disabled) { sftpFocusQueue(); return; }
+  same.focus({ preventScroll: true });
+  if (byKey) focusedRow.scrollIntoView({ block: 'nearest' });
+}
+
+/// Give the keyboard to the transfers: to their list, or while that is closed to its
+/// open tab. When there are none it goes to the files.
+function sftpFocusQueue() {
+  const { list, tabs } = document.getElementById('sftpQueuePanel')._q;
+  if (!queueJobs.size) { window.sftpFocusList(state.activeTabId); return; }
+  const to = sftpQueueClosed ? tabs.find((b) => b.dataset.tab === queueTab) : list;
+  to.focus({ preventScroll: true });
 }
 
 // Refresh the listings a finished transfer changed: the tab on screen within
@@ -5132,8 +5281,9 @@ function wireSftpDrop(_panel, _tabId, _hint) {
     if (['enter', 'over'].includes(event.payload.type) && !sftpDialogOpen()) setServerDrawer(false);
     // Only onto a file panel the user can see: dropped while Keys/Settings or
     // a dialog was in front, a file (a private key, say) used to be uploaded
-    // to the active tab's server without a cue.
-    if (!sftpPanelOnScreen(tab)) {
+    // to the active tab's server without a cue. And only while a folder of the
+    // server is open to take it.
+    if (!sftpPanelOnScreen(tab) || !sftpUploadDir(tab)) {
       for (const h of document.querySelectorAll('.sftp-drop-hint.dragover')) h.classList.remove('dragover');
       return;
     }
@@ -5252,7 +5402,7 @@ function sftpDropTargetAt(drag, x, y) {
   if (!tab) return null;
   const side = pane.classList.contains('sftp-local') ? 'local' : 'remote';
   if (drag.side === 'local' && side === 'local') return null;
-  const base = side === 'remote' ? tab.sftpPath : tab.localPath;
+  const base = side === 'remote' ? sftpUploadDir(tab) : tab.localPath;
   if (!base) return null;
   const join = side === 'remote' ? sftpJoin : joinPlatformPath;
   const row = hit.closest('tr.sftp-entry');
@@ -5481,6 +5631,7 @@ function sftpCmpRun(tabId) {
   const remoteTbody = document.getElementById('sftpTbody-' + tabId);
   const localTbody = document.getElementById('sftpLocalTbody-' + tabId);
   if (!remoteTbody || !localTbody) return;
+  if (!tab._entries) { sftpCmpClear(tabId); return; } // no connection, or nothing listed yet
 
   const remote = tab._remoteList.shown().filter(e => !e.isDir);
   const local = tab._localList.shown().filter(e => !e.isDir);
@@ -5516,7 +5667,7 @@ function sftpCmpRun(tabId) {
 /// Remove all comparison classes from both panes (mode turned off).
 function sftpCmpClear(tabId) {
   const tab = sftpTab(tabId);
-  if (tab) tab._sftpCmpClasses = null; // stop future scroll-rebuilds re-tinting
+  if (tab) tab._sftpCmpClasses = tab._sftpCmpCounts = null; // stop future scroll-rebuilds re-tinting
   const remoteTbody = document.getElementById('sftpTbody-' + tabId);
   const localTbody = document.getElementById('sftpLocalTbody-' + tabId);
   if (remoteTbody) for (const tr of remoteTbody.querySelectorAll('.sftp-cmp-only, .sftp-cmp-diff, .sftp-cmp-same')) {
@@ -5563,7 +5714,8 @@ async function sftpSyncToggle(tabId) {
     sftpSyncTabs.delete(tabId);
     sftpLog(tabId, 'synchronized browsing: off');
   } else {
-    if (!tab.localPath || !tab.sftpPath) {
+    // Not by the paths: the folder in which a side should begin can be gone.
+    if (!tab._localLoaded || !tab._entries) {
       toast('Both panes must finish loading before enabling sync.', 'info');
       return;
     }
@@ -5627,8 +5779,8 @@ function sftpSyncLocalNav(tabId, name) {
   return true;
 }
 
-/// What a disconnect of the tab's session cuts off besides its shell, in words
-/// for the question before it, or ''.
+/// What the end of the tab's session cuts off besides its shell, in words for the
+/// question before Disconnect, Restart or the close of the tab, or ''.
 function sftpCutOff(tab) {
   const ours = (j) => j.sessionId === tab.sessionId || j.targetSessionId === tab.sessionId;
   const moving = [...queueJobs.values()].filter((j) => (j.state === 'active' || j.state === 'queued') && ours(j)).length;
@@ -5647,7 +5799,8 @@ window.showSplitForTab = showSplitForTab;
 window.setSessionMode = setSessionMode;
 window.clearSplit = clearSplit;
 window.sftpCutOff = sftpCutOff;
-window.sftpFocusList = (tabId) => sftpListInUse(sftpTab(tabId)).wrap.focus();
+window.sftpFocusList = sftpFocusList;
+window.sftpPaintConnection = sftpPaintConnection;
 window.sftpQueueDownloads = queueDownloads;
 window.renderQueuePanel = renderQueuePanel;
 window.sftpConflictDefaults = sftpConflictDefaults;

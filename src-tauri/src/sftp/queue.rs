@@ -3504,7 +3504,7 @@ fn remove_ended(j: &mut TransferJob) -> Change {
 /// stays, because it judges the file that is there then.
 fn retry_failed(j: &mut TransferJob, live: &[LiveSession], on_exists: Option<OnExists>) {
     if rebind_job(j, live) == Rebind::NeedsReconnect {
-        j.error = Some(reconnect_note(&j.server_name, "retry"));
+        j.error = Some(reconnect_note(j, live, "retry"));
         return;
     }
     j.settle(JobState::Queued);
@@ -3538,7 +3538,7 @@ fn retry_failed(j: &mut TransferJob, live: &[LiveSession], on_exists: Option<OnE
 /// note instead of being started only to fail with "Session closed.".
 fn resume_paused(j: &mut TransferJob, live: &[LiveSession]) {
     if rebind_job(j, live) == Rebind::NeedsReconnect {
-        j.error = Some(reconnect_note(&j.server_name, "resume"));
+        j.error = Some(reconnect_note(j, live, "resume"));
         return;
     }
     j.state = JobState::Queued;
@@ -3660,9 +3660,15 @@ fn rebind_job(job: &mut TransferJob, live: &[LiveSession]) -> Rebind {
 }
 
 /// The note a paused/failed job carries while it waits for its server to come
-/// back; `then` finishes the sentence ("resume", "retry").
-fn reconnect_note(server_name: &str, then: &str) -> String {
-    format!("Reconnect to \"{server_name}\" to {then}.")
+/// back; `then` finishes the sentence ("resume", "retry"). Of a ServerCopy it
+/// names the target when the source is connected.
+fn reconnect_note(job: &TransferJob, live: &[LiveSession], then: &str) -> String {
+    let source = rebind_endpoint(&job.session_id, job.server_id.as_deref(), live);
+    let name = match &job.target_server_name {
+        Some(target) if source.is_some() => target,
+        _ => &job.server_name,
+    };
+    format!("Reconnect to \"{name}\" to {then}.")
 }
 
 /// Pause jobs, or all. An Active job winds down at its next chunk boundary - only
@@ -7565,6 +7571,37 @@ mod tests {
             job.error.as_deref(),
             Some("Reconnect to \"srv\" to resume.")
         );
+    }
+
+    /// The note of a server-to-server copy names the server that is missing.
+    #[test]
+    fn the_note_of_a_server_copy_names_the_server_that_is_missing() {
+        let mut job = test_job(1, JobState::Paused);
+        job.kind = JobKind::ServerCopy;
+        job.session_id = "src-dead".into();
+        job.target_session_id = Some("tgt-dead".into());
+        job.target_server_id = Some("server-2".into());
+        job.target_server_name = Some("tgt".into());
+        let (source, target) = (live("a", "server-1", 5), live("b", "server-2", 5));
+
+        for (sessions, missing) in [
+            (vec![source], "tgt"),
+            (vec![target], "srv"),
+            (Vec::new(), "srv"),
+        ] {
+            job.state = JobState::Paused;
+            resume_paused(&mut job, &sessions);
+            assert_eq!(
+                job.error,
+                Some(format!("Reconnect to \"{missing}\" to resume."))
+            );
+            job.state = JobState::Failed;
+            retry_failed(&mut job, &sessions, None);
+            assert_eq!(
+                job.error,
+                Some(format!("Reconnect to \"{missing}\" to retry."))
+            );
+        }
     }
 
     #[test]

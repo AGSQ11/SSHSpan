@@ -188,7 +188,9 @@ separate settings file. The project manifests support Windows and Linux only.
 - The master password is not stored; only an Argon2id verifier is persisted.
 - Public keys, fingerprints, key names/comments, categories, server names/hosts/usernames,
   known-host pins, host keys proposed by PMXSpan, where a server lives in PMXSpan (its origin), the
-  PMXSpan program path you set or approved, settings, SFTP bookmarks, transfer queue metadata and local/remote paths,
+  PMXSpan program path you set or approved, settings, the local and the remote folder last used on
+  each saved server (kept without being asked for, and deleted with the server), SFTP bookmarks,
+  transfer queue metadata and local/remote paths,
   Bitwarden non-secret configuration (including the allowed sync destination: the server URL and
   account email you allowed), the AI provider, base URL and model, MCP server URLs/tool
   definitions with their header and variable names, and audit rows are readable to anyone who can
@@ -205,10 +207,10 @@ Private-key exports and backups are refused in system folders, in the places who
 login or when a program starts, in the folder settings (`user-dirs.dirs`, `user-dirs.locale`) and
 in SSHSpan's own folders (`~/.ssh` stays allowed for them; see
 [SECURITY.md](SECURITY.md)). A backup contains sealed keys, saved-server records (with their
-PMXSpan origin), MCP server records, known-host pins, categories, links, stored settings, and
-SFTP bookmarks. Host keys proposed by PMXSpan and the PMXSpan program path stay on the computer. It excludes
-Bitwarden sync configuration, the AI-provider configuration/API key, the audit log, and the
-transfer queue.
+PMXSpan origin), MCP server records, known-host pins, categories, links, stored settings (with the
+folders last used on each server), and SFTP bookmarks. Host keys proposed by PMXSpan and the
+PMXSpan program path stay on the computer. It excludes Bitwarden sync configuration, the
+AI-provider configuration/API key, the audit log, and the transfer queue.
 Restored MCP servers are inert until reconfirmed. Exported/backup files are as sensitive as the
 secrets inside them.
 

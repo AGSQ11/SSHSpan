@@ -39,10 +39,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   where there is room, and a pressed button means on. The activity log is above the lists. Rows are
   lower, so the default window shows 21 of them on each side. Keys, Settings and Shell look as
   before.
+- **Open files.** This new item in the menu of a server shows its files at once. You can work with the
+  local ones while it connects. If the server is open already, you go to that tab.
+- **The files of a saved server open where you left them**, on both sides: in the local and the
+  remote folder you last used there. If a folder is gone, that side opens in its start folder, and
+  a message says so. When you delete the server, its two folders are forgotten too.
+- **Files and Split stay when the connection ends.** The tab went back to the shell. Now a line says
+  "Disconnected", after a failed attempt also why, and has a Reconnect button. The local side goes on
+  working. Reconnect brings back Files, Split or Shell, and both folders.
 - **The same path box on both sides.** Type a path, or open the drop-down: it has the folders above
   the present one, the recent folders of this tab, and Copy path; on the local side also the home
-  folder and "Set as default local folder for this server". Down opens it from the keyboard. Escape
-  puts the path back. Of a long path the end is in view, which tells two release folders apart.
+  folder. Down opens it from the keyboard. Escape puts the path back. Of a long path the end is in
+  view, which tells two release folders apart.
 - **A status line under each list.** It says what is in the folder or selected, such as "48 files,
   11 folders and 1 link. Total size: 2.76 GB", and how many entries the Hidden button or the filter
   bar leaves out.
@@ -79,8 +87,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **One message when all transfers are over**, such as "Transfers finished: 14 files, 2 failed.". A
   file that stays paused does not hold it back.
 - **Disconnect asks first in Files and Split**, because the shell of the tab ends too and Files does
-  not show it. In Shell it asks while transfers run or files are open for editing, and says what
-  would be cut off.
+  not show it. In Shell it asks while transfers run or files are open for editing. It says what would
+  be cut off, and so do the questions before a tab is closed and before Restart session.
 - **F5 refreshes the file lists.** It lists the remote folder again, and the local one when its pane
   is open. It works in Files, and in Split when the focus is not in the terminal. The selection, the
   filter bar, the scroll position and the focused row stay. A link that was broken is checked again
@@ -133,6 +141,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keys move it.
 - **The local files are open from the start.** The Local button, which was called Dual, closes them,
   and that is remembered. If you had closed them before, they stay closed.
+- **"Set as default local directory" is gone.** The local side opens in the folder you last
+  used. A folder that you had set opens the first time. For a folder of your choice save a bookmark,
+  which opens both sides with one click.
+- **Synchronized browsing ends with the connection**, because you can still change the folder of the
+  local side. After Reconnect a message says that it is off.
 - **The path box replaces the clickable path** of the remote side. The folders above are the first
   items of its drop-down, and Backspace, Alt+Up or a double-click on ".." go up one folder.
 - **Some buttons of the file browser are under More now**: Upload, New folder, New file, Keep file
@@ -248,6 +261,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   progress.
 - **A paused transfer can be resumed right after a reconnect.** Its button stayed off until
   something else changed in the list, and stayed on when the connection closed.
+- **A paused "Send to" names the server that is missing.** When only the server that gets the file was
+  not connected, it told you to reconnect to the other one.
 - **A paused transfer stays in the list when more than 100 wait.** It could fall out of the rows that
   are drawn, and then only "Resume all" started it again.
 - **A cancelled transfer says so.** It kept the note of its last retry.
@@ -257,6 +272,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keys, and a reload drops every open tab. They are stopped in every view. So are the webview's keys
   for find, print, downloads and caret browsing. In a focused terminal they go to the shell as
   before.
+- **The list of servers shows a session that is open** when another tab of the same server has lost
+  its connection. It said "Not connected", and offered Connect.
+- **A tab shows the new address of a server** when you changed it and then reconnect.
+- **The address in the header is green only while there is a connection.** It was always green. Now it
+  is grey for a tab without one, and for a server that you have only selected.
 - **A folder that cannot be opened is named.** The message gave only the reason. It now names the
   folder too, and the activity log has a line for it.
 - **The local path box shows the folder that is listed.** A path that was typed but not entered
@@ -285,8 +305,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   goes to the local folder that was open when you chose it.
 - **A reconnected tab shows no old files.** The files of the session before stayed on screen until
   the folder of the new one was listed, and an action took the file of the same name there. The path
-  of the folder before stayed too, for good when the server refused to list the new one, while
-  uploads went to the new one.
+  of the folder before stayed too, while uploads went to another one. The tab now goes back to that
+  folder.
 - **Files is not empty when it opened behind another tab.** If you changed to another tab while it
   was opening, no folder was listed until F5.
 - **The local files do not need the first remote folder.** If the server refused to list that one,

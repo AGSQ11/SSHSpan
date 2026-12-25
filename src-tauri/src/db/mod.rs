@@ -2623,12 +2623,22 @@ impl Database {
         Ok(())
     }
 
+    /// Delete a server, and with it the folders last used on it
+    /// ([`SFTP_DIR_PREFIXES`]): they are stored without the user asking for it.
     pub fn delete_server(&self, id: &str) -> Result<()> {
         block(async {
+            let mut tx = self.pool.begin().await?;
             sqlx::query("DELETE FROM servers WHERE id = ?")
                 .bind(id)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await?;
+            for prefix in SFTP_DIR_PREFIXES {
+                sqlx::query("DELETE FROM config WHERE key = ?")
+                    .bind(format!("setting.{prefix}{id}"))
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await?;
             Ok(())
         })
     }
@@ -3705,6 +3715,10 @@ impl Database {
 /// Config-key prefix of the per-server SFTP bookmark lists (one row per
 /// server id), as `sftp_bookmarks_list` / `sftp_bookmarks_save` spell it.
 pub const SFTP_BOOKMARKS_PREFIX: &str = "sftp.bookmarks.";
+
+/// Prefixes of the settings with the folder in which each side of a server's
+/// files opens, one key per server id: `sftpLocalDir:<id>`, `sftpRemoteDir:<id>`.
+pub const SFTP_DIR_PREFIXES: &[&str] = &["sftpLocalDir:", "sftpRemoteDir:"];
 
 /// The `config` row that records that sync settings stored before
 /// destinations had to be allowed were migrated as allowed
@@ -4865,6 +4879,31 @@ mod tests {
         let links = db.all_key_categories().unwrap();
         assert_eq!(links.get("k1"), None, "the deleted key's links remain");
         assert_eq!(links.get("k2"), Some(&vec!["c1".to_string()]));
+    }
+
+    /// A deleted server takes the two folders last used on it along, and no
+    /// other server's: an id can begin like another one.
+    #[test]
+    fn delete_server_removes_the_folders_last_used_on_it() {
+        let db = test_db();
+        for id in ["s1", "s10"] {
+            db.insert_server(&server_in(id, None)).unwrap();
+            for prefix in SFTP_DIR_PREFIXES {
+                db.set_config(&format!("setting.{prefix}{id}"), "/srv")
+                    .unwrap();
+            }
+        }
+
+        db.delete_server("s1").unwrap();
+
+        assert!(db.get_server("s1").unwrap().is_none());
+        for prefix in SFTP_DIR_PREFIXES {
+            let left = db.list_config_prefix(&format!("setting.{prefix}")).unwrap();
+            assert_eq!(
+                left,
+                vec![(format!("setting.{prefix}s10"), "/srv".to_string())]
+            );
+        }
     }
 
     /// Deleting a host category moves its servers to the deleted node's

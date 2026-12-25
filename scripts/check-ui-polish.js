@@ -246,7 +246,8 @@ async function scenarioMenus(browser, server) {
     m = await menuState(page);
     check('A1-04 a server menu opened at the bottom-right corner stays on screen', m && m.inViewport, true);
     // "Test connection" joined the server menu in JU5 fix round 1 (item 12).
-    check('A2-50 it keeps its items and has the focus', m && [m.role, m.labels, m.focused], ['menu', ['Connect', 'Test connection', 'Edit', 'Delete'], 0]);
+    check('A2-50 it keeps its items and has the focus', m && [m.role, m.labels, m.focused], ['menu', ['Connect', 'Open files', 'Test connection', 'Edit', 'Delete'], 0]);
+    await page.keyboard.press('ArrowDown');
     await page.keyboard.press('ArrowDown');
     await page.keyboard.press('ArrowDown');
     await page.keyboard.press('Enter');

@@ -1781,6 +1781,18 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
   .sftp-tb-group + .sftp-tb-group::before { margin-right: 1px; }
 }
 
+/* No file connection (sftpPaintConnection): this line, and a remote side that is
+   greyed out and out of reach. */
+.sftp-offline {
+  flex: none; display: flex; align-items: center; gap: 10px; height: 32px; padding: 0 6px 0 8px;
+  background: rgba(var(--warn-rgb), 0.13); border-bottom: 1px solid var(--line); font-size: 12px; color: var(--warn);
+}
+.sftp-offline:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.sftp-offline.coming { background: var(--panel-2); color: var(--text-dim); }
+.sftp-offline-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sftp-offline .primary-btn { flex: none; height: 24px; padding: 0 10px; font-size: 12px; }
+.sftp-pane[inert] > :not(.sftp-tablewrap) { opacity: 0.5; }
+
 /* The head of a pane: which side it is, and its path box. */
 .sftp-panehead {
   flex: none; display: flex; align-items: center; gap: 8px; height: 31px; padding: 0 6px 0 8px;
@@ -2045,6 +2057,7 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
 .sftp-queuefoot {
   order: 1; flex: none; display: flex; align-items: center; min-height: 26px; padding-right: 8px;
   border-top: 1px solid var(--line-strong);
+  -webkit-user-select: none; user-select: none; /* WebKit marks the nearest text after a double-click on a grey side */
 }
 .sftp-queuepanel:is(.empty, .closed) .sftp-queuefoot { border-top: 0; }
 .sftp-queuetabs { flex: none; align-self: stretch; display: flex; }

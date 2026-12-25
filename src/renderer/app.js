@@ -636,6 +636,7 @@ function modalDidClose(node) {
   const top = modalStack[modalStack.length - 1];
   if (top && top.node.contains(document.activeElement)) return;
   if (entry.opener && document.contains(entry.opener)) entry.opener.focus();
+  focusFilesIfLost(); // the opener can be on a side whose connection ended meanwhile
 }
 
 function initModalFocusManagement() {
@@ -1207,14 +1208,17 @@ function applyFilesFrame() {
   else nav.removeAttribute('aria-expanded');
   // Which category the servers are filtered by goes along with their list.
   document.querySelector(on ? '.server-list-head' : '.topbar-head').append(el('breadcrumb'));
-  for (const type of FRAME_CLICKS) window.addEventListener(type, onFrameSecondClick, true);
+  ignoreSecondClick();
 }
 
-/// A click on Shell, Files or a tab moves the page under the mouse. The second
-/// click of a double-click would land on what is there now, such as the search
-/// button of the top bar or a column title. It does nothing; the next single
-/// click ends the watch.
+/// A click on Shell, Files or a tab moves the page under the mouse, and so does a
+/// connection that ends or comes back. The second click of a double-click would land
+/// on what is there now, such as the search button of the top bar, a column title or
+/// another file. It does nothing; the next single click ends the watch.
 const FRAME_CLICKS = ['mousedown', 'mouseup', 'click', 'dblclick'];
+function ignoreSecondClick() {
+  for (const type of FRAME_CLICKS) window.addEventListener(type, onFrameSecondClick, true);
+}
 function onFrameSecondClick(ev) {
   if (ev.detail > 1) {
     ev.preventDefault();
@@ -1246,7 +1250,9 @@ function setServerDrawer(open, o) {
   setCatDrawer(false);
   const back = serverDrawerOpener;
   serverDrawerOpener = null;
-  if (o && o.restoreFocus && back && document.contains(back)) back.focus();
+  if (!o || !o.restoreFocus) return;
+  if (back && document.contains(back)) back.focus();
+  focusFilesIfLost(); // as after a dialog
 }
 
 function onServerDrawerOutside(ev) {
@@ -2792,7 +2798,7 @@ function openTerminalContextMenu(x, y, tabId) {
     { label: 'New session', icon: 'plus', onSelect: () => { const srv = server(); if (srv) openSessionTab(srv, tab.connectOpts || {}); } },
     // Not while the tab connects (A3-14); on a live session it asks (A3-13).
     { label: 'Restart session', icon: 'refresh-cw', disabled: !!tab.connecting, onSelect: () => reconnectActiveTab() },
-    { label: mode.label, icon: mode.icon, disabled: !window.tabSessionLive(tabId),
+    { label: mode.label, icon: mode.icon, disabled: !hasSurfaces(tab),
       onSelect: () => { if (typeof window.setSessionMode === 'function') window.setSessionMode(mode.to); } },
     // A Quick connect tab that was not saved: save it now, and the tab is
     // bound to the saved server.
@@ -3234,7 +3240,10 @@ function closeKeyConnectMenu(o) {
   if (m && m.parentNode) m.parentNode.removeChild(m);
   if (menuState) {
     const back = menuState.anchor || menuState.opener;
-    if (o && o.restoreFocus && back && document.contains(back)) back.focus();
+    if (o && o.restoreFocus) {
+      if (back && document.contains(back)) back.focus();
+      focusFilesIfLost(); // as after a dialog
+    }
     if (typeof menuState.onClose === 'function') menuState.onClose();
   }
   // Host-picker flyouts are body-level elements rather than children of the
@@ -8079,8 +8088,8 @@ function renderServerList() {
     /// Whether a session is open was only visible in the tab strip; the list
     /// you pick from said nothing, so you would reconnect to a host you were
     /// already on. The dot is the same state the tab chip shows.
-    const openTab = [...state.sessions.values()].find(t => t.serverId === s.id);
-    const isLive = !!(openTab && window.tabSessionLive(openTab.tabId));
+    const openTab = [...state.sessions.values()].find(t => t.serverId === s.id && window.tabSessionLive(t.tabId));
+    const isLive = !!openTab;
     const dot = document.createElement('span');
     dot.className = 'server-dot' + (isLive ? ' live' : '');
     dot.title = isLive ? 'Session open' : 'Not connected';
@@ -8192,6 +8201,7 @@ function serverMenuItems(srv) {
     ? [pmxMenuItem('Manage in PMXSpan', () => manageInPmxspan(srv))] : [];
   return [
     { label: 'Connect', icon: 'plug-zap', onSelect: () => openSessionTab(srv) },
+    { label: 'Open files', icon: 'folder-tree', onSelect: () => openServerFiles(srv) },
     ...pmx,
     { label: 'Test connection', icon: 'server-cog', onSelect: () => testSelectedServer(srv) },
     { label: 'Edit', icon: 'pencil', onSelect: () => openServerModal({ id: srv.id }) },
@@ -8789,6 +8799,8 @@ function setTabStatus(tabId, text) {
   const tab = state.sessions.get(tabId);
   if (tab) tab.status = text;
   if (tabId === state.activeTabId) setStripText(text);
+  // Files and Split do not show the status line: it goes to their log.
+  if (tab && tab.mode !== 'ssh') window.sftpLog?.(tabId, text);
 }
 
 /// The active tab's status, or the idle text when there is no tab.
@@ -8806,7 +8818,20 @@ function connectOptsFrom(opts) {
   return o;
 }
 
+/// Open files, of a server's menu: in its open session if there is one, as the
+/// button of its row does, or in the one that connects, else in a new one. Of several
+/// the one in front stays there: another can be in another folder.
+function openServerFiles(srv) {
+  const tabs = [...state.sessions.values()].filter((t) => t.serverId === srv.id && (t.connecting || window.tabSessionLive(t.tabId)));
+  const open = tabs.find((t) => t.tabId === state.activeTabId) || tabs.find((t) => t.mode !== 'ssh') || tabs[0];
+  if (!open) { openSessionTab(srv, { files: true }); return; }
+  if (open.connecting && open.mode === 'ssh') open.mode = 'sftp'; // connectTab opens them
+  activateSessionTab(open.tabId);
+  if (open.mode === 'ssh') window.setSessionMode('sftp');
+}
+
 /// Open a NEW session tab for a server (always a new tab - never replaces).
+/// `opts.files`: on its files. They are on screen while it connects.
 async function openSessionTab(srv, opts = {}) {
   if (typeof window.terminalConnectInTab !== 'function') {
     toast('terminal.js is missing - Connect cannot run.', 'err');
@@ -8821,9 +8846,8 @@ async function openSessionTab(srv, opts = {}) {
     serverName: srv.name || srv.host,
     host: srv.host,
     port: srv.port || 22,
-    mode: 'ssh',
+    mode: opts.files ? 'sftp' : 'ssh',
     sftpReady: false,
-    sftpPath: '/',
     ended: false,
     connecting: false,
     connectOpts: connectOptsFrom(opts),
@@ -8863,7 +8887,7 @@ async function connectTab(tab, srv, { fresh, beforeConnect, oncePassword, skipPr
         // replaced is still there, and still the tab's.
         const kept = `Restart cancelled - still connected to ${target}.`;
         setTabStatus(tab.tabId, kept);
-        if (tab.mode !== 'ssh') toast(kept, 'info'); // Files and Split have no status line
+        if (tab.mode !== 'ssh') toast(kept, 'info'); // Files and Split have no status line, and Split may hide the log
       } else {
         setTabStatus(tab.tabId, 'Reconnect cancelled.');
       }
@@ -8872,6 +8896,8 @@ async function connectTab(tab, srv, { fresh, beforeConnect, oncePassword, skipPr
   }
   if (beforeConnect) beforeConnect();
   tab.connecting = true;
+  tab.connectError = null;
+  Object.assign(tab, { host: srv.host, port: srv.port || 22 }); // the server can have been edited
   tab.ended = false;
   setTabStatus(tab.tabId, `Connecting to ${target}…`);
   renderTermTabs();
@@ -8882,6 +8908,8 @@ async function connectTab(tab, srv, { fresh, beforeConnect, oncePassword, skipPr
     tab.connecting = false;
     tab.sessionId = sessionId;
     setTabStatus(tab.tabId, `Connected to ${target}`);
+    // Files or Split, asked for or left by the last session, open on this one.
+    if (tab.mode !== 'ssh') window.setSessionMode(tab.mode, tab);
   } catch (e) {
     if (!ours()) return;
     tab.connecting = false;
@@ -8889,7 +8917,7 @@ async function connectTab(tab, srv, { fresh, beforeConnect, oncePassword, skipPr
     // The backend's words, spelled out (they can quote the host): a
     // host-key mismatch, a declined key, a timeout - "Failed: " in front of
     // them added nothing.
-    const msg = errSpelled(e);
+    const msg = tab.connectError = errSpelled(e); // the line of Files and Split shows it (sftpPaintConnection)
     setTabStatus(tab.tabId, msg);
     toast(msg, 'err');
     // PMXSpan reported other host keys: the usual first-use check is offered
@@ -8898,6 +8926,7 @@ async function connectTab(tab, srv, { fresh, beforeConnect, oncePassword, skipPr
   }
   renderTermTabs();
   updateTerminalHead();
+  focusFilesIfLost(); // Reconnect is there again after a failure
   window.renderQueuePanel(); // paused transfers of this server can go on now
 }
 
@@ -8916,7 +8945,8 @@ function cancelActiveConnect() {
   renderTermTabs();
   updateTerminalHead();
   // The button pressed is gone; the focus goes to the one that took its place.
-  if (hadFocus) el('termReconnectBtn').focus();
+  if (tab.mode !== 'ssh') focusFilesIfLost();
+  else if (hadFocus) el('termReconnectBtn').focus();
 }
 
 /// The session terminal.js holds open for a tab - the one a disconnect must
@@ -8986,19 +9016,20 @@ async function reconnectActiveTab() {
   if (!srv) { toast('Server no longer exists.', 'err'); return; }
   let beforeConnect;
   if (window.tabSessionLive(tab.tabId)) {
+    const lost = window.sftpCutOff?.(tab);
     const ok = await confirmModal('Restart session?',
-      `Restart the session to ${serverInText(tab.serverName)}? Its shell ends - anything running in it stops - and a new one starts in this tab.`,
+      `Restart the session to ${serverInText(tab.serverName)}? Its shell ends - anything running in it stops - and a new one starts in this tab.${lost ? ` ${lost}.` : ''}`,
       'Restart session');
     if (!ok) return;
     // Asked, not frozen: the tab can have closed, ended or started connecting.
     if (state.sessions.get(tab.tabId) !== tab || tab.connecting) return;
-    // What the end of a session does - SFTP closed, the file browser's state
-    // dropped, back to the shell, the assistant back at Read - before the new
-    // session: a restart left the tab's SFTP pointing at the dead session, so
-    // every file action failed (A3-13). But only once the password is in hand
-    // (connectTab runs this right before the connect): ended before the
-    // prompt, a restart cancelled there left the session open with the tab
-    // calling it gone, and Disconnect sent no id.
+    // What the end of a session does - SFTP closed, the remote side's state
+    // dropped, the assistant back at Read - before the new session: a restart
+    // left the tab's SFTP pointing at the dead session, so every file action
+    // failed (A3-13). But only once the password is in hand (connectTab runs
+    // this right before the connect): ended before the prompt, a restart
+    // cancelled there left the session open with the tab calling it gone, and
+    // Disconnect sent no id.
     beforeConnect = () => {
       if (window.tabSessionLive(tab.tabId) && typeof window.onSessionClosed === 'function') window.onSessionClosed(tab.tabId);
     };
@@ -9034,12 +9065,15 @@ function activateSessionSurface(tabId) {
   focusFilesIfLost();
 }
 
-/// Files shows no terminal to take the keyboard: when what had it is no longer on
-/// screen, the list last used gets it.
+/// Files shows no terminal to take the keyboard, and that of Split is dead without
+/// a session: when what had it cannot have it any more, the files get it. Not from
+/// under a dialog or the drawer with the servers, which would close.
 function focusFilesIfLost() {
   const tab = state.sessions.get(state.activeTabId);
+  if (!tab || modalStack.length || serverDrawerOpen()) return;
+  if (tab.mode === 'ssh' || (tab.mode === 'split' && window.tabSessionLive(tab.tabId))) return;
   const had = document.activeElement;
-  if (tab && tab.mode === 'sftp' && !modalStack.length && (!had || had === document.body || !had.getClientRects().length)) window.sftpFocusList(tab.tabId);
+  if (!had || had === document.body || had.disabled || had.closest('[inert]') || !had.getClientRects().length) window.sftpFocusList(tab.tabId);
 }
 
 /// Close a tab: disconnect if live, dispose terminal, forget the session.
@@ -9050,7 +9084,8 @@ async function closeSessionTab(tabId, { skipConfirm = false } = {}) {
   // Only a live shell is worth asking about. With nothing to ask (or skipConfirm)
   // nothing is awaited, so the whole close still runs synchronously, as before.
   if (live && !skipConfirm) {
-    const ok = await confirmModal('Close session', `Close the session to ${serverInText(tab.serverName)}?`, 'Close session');
+    const lost = window.sftpCutOff?.(tab);
+    const ok = await confirmModal('Close session', `Close the session to ${serverInText(tab.serverName)}?${lost ? ` ${lost}.` : ''}`, 'Close session');
     if (!ok) return;
     // The dialog is modal, not frozen: the session can end, or the vault lock
     // and tear every tab down, while it is open. Act on what is true now.
@@ -9188,7 +9223,8 @@ function updateTerminalHead() {
     el('termDisconnectBtn').hidden = !live;
     el('termReconnectBtn').hidden = live || !!tab.connecting;
     setReconnectLabel('Reconnect');
-    setModeSeg(live, tab.mode);
+    setModeSeg(hasSurfaces(tab), tab.mode);
+    window.sftpPaintConnection?.(tab.tabId);
   } else if (srv) {
     el('termTitle').textContent = spellOut(srv.name);
     el('termBadge').replaceChildren(bdiOf(spellOut(srv.host)), ':' + srv.port);
@@ -9205,6 +9241,7 @@ function updateTerminalHead() {
     el('termReconnectBtn').hidden = true;
     setModeSeg(false);
   }
+  el('termBadge').classList.toggle('dim', !tab || !window.tabSessionLive(tab.tabId)); // else green: connected
   applyFilesFrame();
   updateNavCounts();
 }
@@ -9216,6 +9253,12 @@ function setReconnectLabel(text) {
   b.dataset.label = text;
   b.title = text === 'Connect' ? 'Connect to the selected server' : 'Reconnect this tab';
   b.innerHTML = `${ico(text === 'Connect' ? 'plug-zap' : 'refresh-cw')}<span class="btn-label">${text}</span>`;
+}
+
+/// Whether a tab has surfaces to choose from: a session, or a file browser that it
+/// left. So no surface without a session is a dead end.
+function hasSurfaces(tab) {
+  return window.tabSessionLive(tab.tabId) || !!tab._remoteList;
 }
 
 /// The surface control shows which of the three you are LOOKING AT. The button
@@ -9243,16 +9286,14 @@ function onSessionClosed(tabId) {
     call('sftp_close', { sessionId: tab.sessionId || '' }).catch(() => {});
     tab.sftpReady = false;
   }
-  // Any non-shell mode falls back to the shell. Resetting only 'sftp' left a
-  // split tab stranded: split re-activated the dead SFTP surface (every
-  // navigation then toasted a list error) while setModeSeg(false) hid the
-  // Shell/Files/Split control, so there was no visible way out.
-  if (tab.mode !== 'ssh') tab.mode = 'ssh';
+  // The tab keeps its surface: in Files and Split the local side goes on working,
+  // and a line with Reconnect takes the place of the server (sftpPaintConnection).
+  tab.endedSeq = tab.connectSeq; // until the next attempt (sftpFocusList)
   tab.sessionId = null;
   setTabStatus(tabId, 'Connection closed.');
-  if (tabId === state.activeTabId) activateSessionSurface(tabId);
   renderTermTabs();
   updateTerminalHead();
+  focusFilesIfLost();
 }
 window.onSessionClosed = onSessionClosed;
 window.activateSessionSurface = activateSessionSurface;

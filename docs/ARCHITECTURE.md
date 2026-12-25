@@ -67,7 +67,7 @@ can use normal development tooling.
 | Module | Purpose | Important dependencies |
 | --- | --- | --- |
 | `src/renderer/app.js` | boot, routing, vault gate and auto-lock, keys, categories, deploy sheet, servers and connect, Quick connect, the PMXSpan link dialogs and actions, settings (Integrations included), Bitwarden, backups, audit view, dialogs, menus, palette, updater | every renderer module; Tauri core/event APIs |
-| `src/renderer/sftp.js` | remote/local browser with its toolbar, path boxes, status lines, splitters and pointer drag and drop, names as shown, queue UI, overwrite and edit-conflict prompts, chmod, search, bookmarks | `app.js` (menus, dialogs, `beginPointerDrag`), SFTP commands/events |
+| `src/renderer/sftp.js` | remote/local browser with its toolbar, path boxes, status lines, splitters and pointer drag and drop, what it shows without a connection, the folders last used on each server, names as shown, queue UI, overwrite and edit-conflict prompts, chmod, search, bookmarks | `app.js` (menus, dialogs, `beginPointerDrag`), SFTP commands/events |
 | `src/renderer/sftp-list.js` | the rows of a file list: sorting, the filter bar, the selection, the current row, typing to a name, keys and clicks, the ".." row, and the windowed drawing of long lists. It calls no backend and knows no tab. Both panes use it, and the list of transfers uses `sftpSelecting` of it, which is what clicks and keys do to a selection; what opening, renaming or deleting an entry means, the columns and the Hidden switch are in `sftp.js` | loaded just before `sftp.js`, whose name cell and icons it uses |
 | `src/renderer/terminal.js` | xterm lifecycle, terminal input/output, links, paste, fit and tab records | vendored xterm/addons, terminal commands |
 | `src/renderer/assistant.js` | per-tab conversation, provider loop, built-in tools, approval cards | terminal state, assistant commands, `mcp.js` |
@@ -78,8 +78,9 @@ can use normal development tooling.
 | `src/renderer/vendor/` | pinned xterm 5.5.0, fit 0.10.0, web-links 0.11.0 | `VENDOR.md`, `check-vendor.js` |
 
 The top-level views are **Keys**, **Servers**, and **Settings**. Deploy is a Keys action (a sheet
-over the key list); Shell, Files, and Split are surfaces within a live server tab; the audit log is
-a Settings section. Files and Split use the frame class `files-mode` on `#app`, set by
+over the key list); Shell, Files, and Split are surfaces within a server tab, and Files and Split
+stay when its connection ends (`sftpPaintConnection()` in `sftp.js`); the audit log is a Settings
+section. Files and Split use the frame class `files-mode` on `#app`, set by
 `applyFilesFrame()` in `app.js` alone: the sidebar becomes a rail of icons, the top bar goes, and the
 servers open as a drawer.
 
@@ -571,10 +572,10 @@ and registers a `ServerRecord` named `user@host` in `EphemeralRegistry` under a 
 `quick-<32 hex>` id - never in SQLite. `resolve_for_server` (`commands/terminal.rs`) looks an id up
 in the database first (never for a `quick-` id) and in the registry otherwise, so every tab action
 that calls `terminal_connect` or `server_test` works; the record's password, when one was typed,
-is used like a saved one for its own user name only. `sftp_bookmarks_save` and an
-`sftpLocalDir:quick-...` setting are refused. `connect.quick` replaces `connect.start` in the audit
-log. The renderer calls `quick_connect_forget` when the last tab of the id closes; the vault lock
-clears the registry.
+is used like a saved one for its own user name only. `sftp_bookmarks_save` and the settings
+`sftpLocalDir:quick-...` and `sftpRemoteDir:quick-...` are refused. `connect.quick` replaces
+`connect.start` in the audit log. The renderer calls `quick_connect_forget` when the last tab of the
+id closes; the vault lock clears the registry.
 
 A link reaches `commands::handoff::receive` from the first instance's arguments, the
 single-instance callback (a second start, registered before the deep-link plugin) or the
