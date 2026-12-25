@@ -328,6 +328,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   buttons.
 - **A failed transfer is counted while others run.** The head line named failures only when nothing
   else was listed as active, queued or paused.
+- **Icons keep thin lines at a larger interface scale on Linux.** The lines grew twice as fast as
+  the icons, so at 200% Pause was a solid block.
 
 ### Security
 
