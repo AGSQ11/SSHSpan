@@ -81,6 +81,33 @@ impl JobState {
     }
 }
 
+/// One of the two lists of ended jobs that the page has. "Clear finished" empties one
+/// of them; these two words are all that it can ask for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EndedList {
+    /// With the cancelled jobs, and those held back because their destination exists.
+    Failed,
+    Done,
+}
+
+impl EndedList {
+    fn holds(self, state: JobState) -> bool {
+        match self {
+            EndedList::Failed => matches!(state, JobState::Failed | JobState::Cancelled),
+            EndedList::Done => state == JobState::Done,
+        }
+    }
+
+    /// The same jobs in the table, by `transfer_queue.state`.
+    fn saved_states(self) -> &'static [&'static str] {
+        match self {
+            EndedList::Failed => &["failed", HELD_STATE, "cancelled"],
+            EndedList::Done => &["done"],
+        }
+    }
+}
+
 /// What a transfer does with a leftover `.part` of an interrupted earlier
 /// attempt - never with an existing DESTINATION, which is [`OnExists`]:
 /// - `Overwrite` - start from byte 0;
@@ -356,7 +383,8 @@ fn target_changed_error(path: &str, rule: &str) -> String {
 const HELD_STATE: &str = "held";
 
 /// The note of a transfer that was left out because its destination exists. The
-/// notes of the rules start alike (see [`OnExists::skip_note`]).
+/// notes of the rules start alike (see [`OnExists::skip_note`]), and the page counts
+/// skipped files by that start (`sftpQueueRunSaw`).
 const SKIPPED: &str = "Skipped - it already exists.";
 
 fn is_skip_note(note: &str) -> bool {
@@ -1205,7 +1233,11 @@ pub struct TransferJob {
     /// moment a job goes Active, mirroring `cancel`.
     #[serde(skip)]
     pub pause: Option<Arc<AtomicBool>>,
+    /// When it last began to run (`dispatch`): anew after a pause and for every retry.
+    /// Not saved, like `ended_at`: after a restart both are unknown.
     pub started_at: Option<std::time::SystemTime>,
+    /// When it was done, failed or cancelled; `None` in every other state (`settle`).
+    pub ended_at: Option<std::time::SystemTime>,
     /// ServerCopy only: target session (job's `session_id` is the SOURCE).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_session_id: Option<String>,
@@ -1281,6 +1313,16 @@ impl TransferJob {
         }
     }
 
+    /// Put the job in a state, with the time if that state ends it.
+    fn settle(&mut self, state: JobState) {
+        self.state = state;
+        let ended = matches!(
+            state,
+            JobState::Done | JobState::Failed | JobState::Cancelled
+        );
+        self.ended_at = ended.then(std::time::SystemTime::now);
+    }
+
     fn snapshot(&self, speed: Option<f64>) -> serde_json::Value {
         serde_json::json!({
             "id": self.id,
@@ -1308,6 +1350,8 @@ impl TransferJob {
             // fail to serialize the way a pre-epoch SystemTime subtraction
             // could.
             "retryAt": self.retry_at.and_then(system_time_to_millis),
+            "startedAt": self.started_at.and_then(system_time_to_millis),
+            "endedAt": self.ended_at.and_then(system_time_to_millis),
             "verify": self.verify.unwrap_or(false),
         })
     }
@@ -1374,8 +1418,8 @@ impl TransferJob {
 }
 
 /// Milliseconds since the Unix epoch, or `None` for a `SystemTime` that
-/// somehow predates it (never happens in practice - `retry_at` is always
-/// `SystemTime::now() + a few seconds` - but `duration_since` is fallible and
+/// somehow predates it (never happens in practice - they are all made from
+/// `SystemTime::now()` - but `duration_since` is fallible and
 /// this file avoids `unwrap()` on anything not statically known-infallible).
 fn system_time_to_millis(t: std::time::SystemTime) -> Option<u64> {
     t.duration_since(std::time::UNIX_EPOCH)
@@ -1464,11 +1508,15 @@ impl TransferQueue {
 
     /// The event about `jobs`, which the caller borrows from the locked list: a
     /// higher number is then never an older state.
-    fn event(&self, jobs: &[TransferJob], speed: Option<f64>) -> QueueEvent {
+    fn event<'a>(
+        &self,
+        jobs: impl IntoIterator<Item = &'a TransferJob>,
+        speed: Option<f64>,
+    ) -> QueueEvent {
         QueueEvent {
             seq: self.next_event.fetch_add(1, Ordering::SeqCst),
             all: false,
-            jobs: jobs.iter().map(|j| j.snapshot(speed)).collect(),
+            jobs: jobs.into_iter().map(|j| j.snapshot(speed)).collect(),
         }
     }
 
@@ -1476,7 +1524,7 @@ impl TransferQueue {
     fn list_event(&self) -> QueueEvent {
         QueueEvent {
             all: true,
-            ..self.event(&self.jobs.lock().unwrap(), None)
+            ..self.event(self.jobs.lock().unwrap().iter(), None)
         }
     }
 
@@ -1530,16 +1578,11 @@ impl TransferQueue {
         });
     }
 
-    /// Take the ended jobs out of the list, and with `delete` out of the table. A job
-    /// that ends meanwhile stays in both: it is saved after this.
-    fn clear(&self, delete: impl FnOnce()) {
+    /// Take the jobs of `ended` out of the list, and with `delete` out of the table. A
+    /// job that ends meanwhile stays in both: it is saved after this.
+    fn clear(&self, ended: EndedList, delete: impl FnOnce()) {
         self.alone(|| {
-            self.jobs.lock().unwrap().retain(|j| {
-                !matches!(
-                    j.state,
-                    JobState::Done | JobState::Failed | JobState::Cancelled
-                )
-            });
+            self.jobs.lock().unwrap().retain(|j| !ended.holds(j.state));
             delete();
         });
     }
@@ -1672,13 +1715,12 @@ fn answer_used_up<R: tauri::Runtime>(app: &tauri::AppHandle<R>, job_id: u64) {
     }
 }
 
-/// Mirror `clear_finished`'s in-memory retain: drop every persisted
-/// Done/Failed/Cancelled row.
-fn persist_clear_finished<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+/// Mirror `clear_finished`'s in-memory retain: drop the persisted rows of that list.
+fn persist_clear_finished<R: tauri::Runtime>(app: &tauri::AppHandle<R>, ended: EndedList) {
     if let Err(e) = app
         .state::<crate::AppState>()
         .db
-        .delete_finished_queue_jobs()
+        .delete_queue_jobs_in(ended.saved_states())
     {
         log::warn!("[sshspan-sftp] queue persistence: clear finished failed: {e}");
     }
@@ -1877,6 +1919,7 @@ fn new_job(
         cancel: None,
         pause: None,
         started_at: None,
+        ended_at: None,
         target_session_id: item.target.as_ref().map(|t| t.session_id.clone()),
         target_server_name: item.target.as_ref().map(|t| t.server_name.clone()),
         target_remote_path: item.target.as_ref().map(|t| t.remote_path.clone()),
@@ -1937,6 +1980,7 @@ pub fn dispatch<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     let q = app.state::<TransferQueue>();
     let limit = parallel_limit(app);
 
+    let event;
     let to_start: Vec<(
         u64,
         String,
@@ -1951,8 +1995,9 @@ pub fn dispatch<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
         bool,
     )> = {
         let mut guard = q.jobs.lock().unwrap();
+        let next = next_jobs(&guard, limit, std::time::SystemTime::now());
         let mut started = Vec::new();
-        for i in next_jobs(&guard, limit, std::time::SystemTime::now()) {
+        for &i in &next {
             let j = &mut guard[i];
             j.state = JobState::Active;
             j.cancel = Some(Arc::new(AtomicBool::new(false)));
@@ -1984,6 +2029,7 @@ pub fn dispatch<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
                 j.verify.unwrap_or(false),
             ));
         }
+        event = q.event(next.iter().map(|&i| &guard[i]), None);
         started
     };
 
@@ -1993,6 +2039,8 @@ pub fn dispatch<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     let gen = q.generation.load(Ordering::SeqCst);
     drop(q);
 
+    // Without it the page had them waiting until their first progress.
+    let _ = app.emit("sftp-queue", event);
     for job in &to_start {
         persist_job(app, job.0);
     }
@@ -2103,8 +2151,9 @@ where
 /// closures so the loop itself - clamping, pause/cancel, short-copy detection -
 /// can be unit-tested against in-memory readers and writers.
 ///
-/// `on_progress(position, bytes_per_sec)` fires about every 200 ms with the
-/// job-relative position (`progress_offset` + bytes copied here);
+/// `on_progress(position, bytes_per_sec)` fires about every 200 ms, and once more at
+/// the end when there was a report before, with the job-relative position
+/// (`progress_offset` + bytes copied here);
 /// `throttle(bytes)` is awaited after every chunk.
 #[allow(clippy::too_many_arguments)]
 async fn copy_chunks<R, W, P, T, TF>(
@@ -2190,6 +2239,11 @@ where
             last_bytes = done;
         }
     }
+    // The bytes since the last report: a page that has them all can say that the copy
+    // is checked now. One that was too quick for any report needs none.
+    if last_bytes > 0 && done > last_bytes {
+        on_progress(progress_offset.saturating_add(done), speed);
+    }
     writer.flush().await.map_err(|e| e.to_string())?;
     // Not shut down here: for a russh-sftp File that sends the CLOSE, and an
     // upload first sets its `.part`'s attributes through the handle
@@ -2267,7 +2321,7 @@ fn finish_job<RT: tauri::Runtime>(
         let mut guard = q.jobs.lock().unwrap();
         match guard.iter_mut().find(|j| j.id == job_id) {
             Some(j) => {
-                j.state = state;
+                j.settle(state);
                 j.error = error;
                 if state == JobState::Done {
                     // Completed bytes = the job's full progress total. For a
@@ -3196,7 +3250,8 @@ fn handle_job_failure<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, job_id: u6
         let cancelled = j.cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst));
         let paused = j.pause.as_ref().is_some_and(|p| p.load(Ordering::SeqCst));
         if cancelled {
-            j.state = JobState::Cancelled;
+            j.settle(JobState::Cancelled);
+            j.error = None;
         } else if paused {
             j.state = JobState::Paused;
         } else {
@@ -3226,7 +3281,7 @@ fn handle_job_failure<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, job_id: u6
                     dispatch(&app2);
                 });
             } else {
-                j.state = JobState::Failed;
+                j.settle(JobState::Failed);
                 j.exists = error.starts_with(NOT_REPLACED);
                 j.error = Some(error);
             }
@@ -3259,7 +3314,8 @@ pub fn cancel_job<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, job_id: u64) {
                 // gone: resume cannot start it, so without this it could
                 // never leave the queue at all.
                 if matches!(j.state, JobState::Queued | JobState::Paused) {
-                    j.state = JobState::Cancelled;
+                    j.settle(JobState::Cancelled);
+                    j.error = None; // the note of its retry or its pause
                 }
                 true
             }
@@ -3291,7 +3347,8 @@ fn retry_failed(j: &mut TransferJob, live: &[LiveSession], on_exists: Option<OnE
         j.error = Some(reconnect_note(&j.server_name, "retry"));
         return;
     }
-    j.state = JobState::Queued;
+    j.settle(JobState::Queued);
+    j.started_at = None;
     j.error = None;
     let had = if j.exists && j.on_exists.rule().is_none() {
         j.on_exists.once_used()
@@ -3355,11 +3412,11 @@ pub fn retry_job<RT: tauri::Runtime>(
     dispatch(app);
 }
 
-/// Remove Done/Failed/Cancelled jobs from the list (and their persisted
-/// rows, so a restart's `restore_pending` doesn't resurrect them).
-pub fn clear_finished<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>) {
+/// Remove the jobs of one list (and their persisted rows, so a restart's
+/// `restore_pending` doesn't resurrect them). The other list stays.
+pub fn clear_finished<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, ended: EndedList) {
     app.state::<TransferQueue>()
-        .clear(|| persist_clear_finished(app));
+        .clear(ended, || persist_clear_finished(app, ended));
     emit_queue(app);
 }
 
@@ -3606,6 +3663,7 @@ fn job_from_row(row: crate::db::QueueJobRow) -> Result<TransferJob, String> {
         cancel: None,
         pause: None,
         started_at: None,
+        ended_at: None,
         target_session_id: row.target_session_id,
         target_server_name: row.target_server_name,
         target_server_id: row.target_server_id,
@@ -3916,12 +3974,16 @@ mod tests {
         let count = |text: &str| code.matches(text).count();
         assert_eq!(
             count("\"sftp-queue\""),
-            4,
-            "list, progress, end and failure of a job"
+            5,
+            "list, start, progress, end and failure of a job"
         );
-        assert_eq!(count(".emit(\"sftp-queue\", event)"), 4);
+        assert_eq!(count(".emit(\"sftp-queue\", event)"), 5);
         assert_eq!(count("q.event(std::slice::from_ref(j), "), 3);
         assert_eq!(count("= q.list_event();"), 1);
+        // The start is told as it was made too, before the list is free again.
+        let start = code.split("pub fn dispatch<").nth(1).unwrap();
+        let start = start.split("if to_start.is_empty()").next().unwrap();
+        assert!(start.contains("event = q.event(next.iter().map(|&i| &guard[i]), None);"));
         for end in ["fn finish_job", "fn handle_job_failure"] {
             let body = code.split(end).nth(1).unwrap();
             let body = body.split("\n}\n").next().unwrap();
@@ -4110,11 +4172,12 @@ mod tests {
             assert_eq!(q.jobs.lock().unwrap().len(), 2);
             held_back(2);
             assert!(q.saving.try_lock().is_err(), "job 2 could be saved now");
-            db.delete_finished_queue_jobs().unwrap();
+            db.delete_queue_jobs_in(EndedList::Failed.saved_states())
+                .unwrap();
         };
         std::thread::scope(|s| {
             let _jobs = q.jobs.lock().unwrap();
-            s.spawn(|| q.clear(delete));
+            s.spawn(|| q.clear(EndedList::Failed, delete));
             wait_for_a_turn(&q);
         });
         for id in [1, 2] {
@@ -4124,8 +4187,8 @@ mod tests {
         let source = include_str!("queue.rs");
         let code = source.split("\nmod tests {").next().unwrap();
         for text in [
-            ".clear(|| persist_clear_finished(app));",
-            ".delete_finished_queue_jobs()",
+            ".clear(ended, || persist_clear_finished(app, ended));",
+            ".delete_queue_jobs_in(ended.saved_states())",
         ] {
             assert_eq!(code.matches(text).count(), 1, "{text}");
         }
@@ -4133,6 +4196,123 @@ mod tests {
         assert_eq!(code.matches("self.alone(").count(), 2, "save and clear");
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// "Clear finished" empties one list, in memory and in the table, and leaves the
+    /// other. A held-back job is a failed one, and so is a cancelled one.
+    #[test]
+    fn clearing_one_list_leaves_the_other() {
+        use JobState::*;
+        let states = [Queued, Active, Paused, Done, Failed, Cancelled, Failed];
+        let saved = [
+            "queued",
+            "active",
+            "paused",
+            "done",
+            "failed",
+            "cancelled",
+            "held",
+        ];
+        for (list, left) in [
+            (EndedList::Done, [1, 1, 1, 0, 1, 1, 1]),
+            (EndedList::Failed, [1, 1, 1, 1, 0, 0, 0]),
+        ] {
+            let (q, db, dir) = saved_queue(states.len() as u64);
+            for (job, state) in q.jobs.lock().unwrap().iter_mut().zip(states) {
+                job.settle(state);
+                job.exists = job.id == 7;
+            }
+            for id in 1..=7 {
+                q.save(id, |row| write_row(&db, id, row));
+            }
+            q.clear(list, || {
+                db.delete_queue_jobs_in(list.saved_states()).unwrap()
+            });
+            let listed = |id| q.jobs.lock().unwrap().iter().filter(|j| j.id == id).count();
+            assert_eq!([1, 2, 3, 4, 5, 6, 7].map(listed), left, "{list:?}");
+            let rows = saved.map(|state| db.count_queue_jobs_in(state) as usize);
+            assert_eq!(rows, left, "{list:?} in the table");
+            drop(db);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// The page asks for a list by one of two words. Any other is refused before the
+    /// command runs.
+    #[test]
+    fn only_two_lists_can_be_cleared() {
+        let list = |word: &str| serde_json::from_value::<EndedList>(word.into()).ok();
+        assert_eq!(list("done"), Some(EndedList::Done));
+        assert_eq!(list("failed"), Some(EndedList::Failed));
+        for word in [
+            "",
+            "Done",
+            "queued",
+            "active",
+            "paused",
+            "cancelled",
+            "held",
+            "all",
+        ] {
+            assert_eq!(list(word), None, "{word}");
+        }
+    }
+
+    /// A job has the time of its end only while it is over: a Retry takes it away.
+    #[test]
+    fn a_job_has_an_end_only_while_it_is_over() {
+        use JobState::*;
+        let mut job = test_job(1, Active);
+        job.started_at = Some(std::time::SystemTime::now());
+        for (state, ended) in [
+            (Done, true),
+            (Paused, false),
+            (Failed, true),
+            (Cancelled, true),
+        ] {
+            job.settle(state);
+            let shown = job.snapshot(None);
+            assert_eq!(shown["endedAt"].is_u64(), ended, "{state:?}");
+            assert!(shown["startedAt"].is_u64(), "{state:?}");
+        }
+        retry_failed(&mut job, &[live("s1", "server-1", 0)], None);
+        let shown = job.snapshot(None);
+        assert_eq!(
+            (&shown["state"], &shown["startedAt"], &shown["endedAt"]),
+            (
+                &"queued".into(),
+                &serde_json::Value::Null,
+                &serde_json::Value::Null
+            )
+        );
+        // Every change to an end goes through `settle`. Here the state is an argument.
+        let source = include_str!("queue.rs");
+        let code = source.split("\nmod tests {").next().unwrap();
+        for state in ["Done", "Failed", "Cancelled"] {
+            assert!(
+                !code.contains(&format!("state = JobState::{state};")),
+                "{state}"
+            );
+        }
+        let body = |name: &str| {
+            let rest = code.split(name).nth(1).unwrap();
+            rest.split("\n}\n").next().unwrap()
+        };
+        assert!(body("fn finish_job").contains("j.settle(state);"));
+        // Every run begins with a time of its own.
+        let start = "j.started_at = Some(std::time::SystemTime::now());";
+        assert!(body("pub fn dispatch<").contains(start));
+    }
+
+    /// A cancelled job does not keep the note of its last retry or of its pause: the
+    /// page shows the note as the reason why it ended.
+    #[test]
+    fn a_cancelled_job_has_no_old_note() {
+        let source = include_str!("queue.rs");
+        let code = source.split("\nmod tests {").next().unwrap();
+        let after = code.split("j.settle(JobState::Cancelled);").skip(1);
+        let left = after.map(|rest| rest.trim_start().starts_with("j.error = None;"));
+        assert_eq!(left.collect::<Vec<_>>(), [true, true]);
     }
 
     /// A save that waits for another one keeps no worker thread from its tasks. With
@@ -5278,7 +5458,11 @@ mod tests {
         assert_eq!(job.error, Some(reason));
         assert_eq!(job.on_exists, OnExists::Ask);
 
-        db.delete_finished_queue_jobs().unwrap();
+        db.delete_queue_jobs_in(EndedList::Done.saved_states())
+            .unwrap();
+        assert_eq!(db.list_pending_queue_jobs().unwrap().len(), 1);
+        db.delete_queue_jobs_in(EndedList::Failed.saved_states())
+            .unwrap();
         assert!(db.list_pending_queue_jobs().unwrap().is_empty());
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
@@ -6454,6 +6638,37 @@ mod tests {
         assert_eq!(sink, data);
     }
 
+    /// The bytes after the last report used to go unsaid: a file that was checked
+    /// afterwards looked as if it was still copied. Now the last report has them all.
+    #[tokio::test]
+    async fn the_last_report_of_a_copy_is_the_whole_file() {
+        let size = 600 * 1024_u64; // three reads
+        let first = AtomicBool::new(true);
+        let mut reports = Vec::new();
+        let copied = copy_chunks(
+            &mut std::io::Cursor::new(vec![7u8; size as usize]),
+            &mut Vec::new(),
+            &AtomicBool::new(false),
+            &AtomicBool::new(false),
+            Some(size),
+            1000,
+            |position, _| reports.push(position),
+            // Slow until the first report is due, then too quick for another one.
+            |_| {
+                let wait = if first.swap(false, Ordering::SeqCst) {
+                    210
+                } else {
+                    0
+                };
+                tokio::time::sleep(std::time::Duration::from_millis(wait))
+            },
+        )
+        .await;
+        assert_eq!(copied, Ok(size));
+        assert_eq!(reports.first(), Some(&(1000 + 256 * 1024)));
+        assert_eq!(reports.last(), Some(&(1000 + size)));
+    }
+
     /// Reads are clamped to the expected size (the EOF-crossing-read defence):
     /// a source LONGER than expected is not an error, the surplus is simply not
     /// requested.
@@ -6553,6 +6768,7 @@ mod tests {
             cancel: None,
             pause: None,
             started_at: None,
+            ended_at: None,
             target_session_id: None,
             target_server_name: None,
             target_server_id: None,

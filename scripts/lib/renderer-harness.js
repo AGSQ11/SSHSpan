@@ -274,6 +274,9 @@ const CATEGORY = { id: 'c1', name: 'Prod', parent_id: null, scope: 'key', sort_i
 /// How long the app may take to load and boot (openApp) - not a step's wait.
 const BOOT_TIMEOUT_MS = 20000;
 
+/// The pages whose clock is paused (pauseClockAhead).
+const clockStands = new WeakSet();
+
 /// Pause the fake clock `lead` ms ahead of the page's own time. Installed, the
 /// clock runs at real speed until it is paused, so on a loaded machine the
 /// page's time can pass the target between reading it and pausing there:
@@ -282,6 +285,7 @@ const BOOT_TIMEOUT_MS = 20000;
 /// first, then fast-forwards), so the next try, from the page's now frozen
 /// time, lands - the clock still stops `lead` ms past where the page is.
 async function pauseClockAhead(page, lead) {
+  clockStands.add(page);
   for (let tries = 1; ; tries++) {
     const now = await page.evaluate(() => Date.now());
     try {
@@ -291,6 +295,13 @@ async function pauseClockAhead(page, lead) {
       if (tries >= 3 || !/fast-forward to the past/i.test(String((e && e.message) || e))) throw e;
     }
   }
+}
+
+/// Wait until the page has drawn what changed before its next picture. With a paused
+/// clock that picture only comes when the clock goes on, for one of them.
+async function nextPicture(page) {
+  if (clockStands.has(page)) await page.clock.runFor(17);
+  else await page.evaluate(() => new Promise((done) => requestAnimationFrame(done)));
 }
 
 /// Open the real app against the stub. `clock: true` installs Playwright's fake
@@ -525,7 +536,7 @@ module.exports = {
   DEFAULT_RENDERER_DIR, rendererDir, serve,
   delay, firstLine, part,
   openPage,
-  stubInit, PASSWORD, T0, KEY, SERVER, CATEGORY, pauseClockAhead,
+  stubInit, PASSWORD, T0, KEY, SERVER, CATEGORY, pauseClockAhead, nextPicture,
   openApp, withApp, settled, waitVisible, focusIs, answerConfirm, openLiveTab, afterScheduledTimers, bytesOf, sends,
   toasts, hold, letGo, emulateWindowsDragDrop, mouseDrag, centreOf, hitAt, axOf, contrast,
 };

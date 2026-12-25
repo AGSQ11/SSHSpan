@@ -168,19 +168,20 @@ browser checks
 and say so; `test:assistant` refuses to run.
 
 - `npm run test:ui` (`check-renderer-ui.js`): the key list's grouped view, the connect host
-  picker, the SFTP local pane and queue grouping, the UX refactor and the session surface;
+  picker, the SFTP local pane and the table of transfers, the UX refactor and the session surface;
 - `npm run test:safety` (`check-audit-safety.js`): confirmations (a static scan fails on a native
   `confirm(`, and the second click of a double-click is no yes), the idle auto-lock on a fake
   clock, vault dialogs and secret hygiene, native paste review, backups through Rust, settings
   and lock gates, the audit export's busy state;
-- `npm run test:sftp` (`check-sftp-ui.js`): the file browser - navigation, selection, both
-  file lists (keyboard, typing to a name, the filter bar, hidden files, "..", sorting, sending the
-  selection, links, 20,000 files), the panel's keys and where they are named, the transfer
-  queue, conflicts, chmod, shortcuts, drops, edit conflicts (one question per file, vault locks
-  and closed tabs), the layout at 880x560, 1100x720 and 1600x1000 (the More menu, the transfer
+- `npm run test:sftp` (`check-sftp-ui.js`): the file browser - navigation, selection, both file
+  lists (keyboard, typing to a name, the filter bar, hidden files, "..", sorting, sending the
+  selection, links, 20,000 files), the panel's keys and where they are named, the transfers (their
+  order, what an event changes, clicks and focus while rows move, counts, the message at the end,
+  long paths), conflicts, chmod, shortcuts, drops, edit conflicts (one question per file, vault
+  locks and closed tabs), the layout at 880x560, 1100x720 and 1600x1000 (the More menu, the transfer
   panel's height, the splitters, table cells), spelled-out names, pointer-based drag and drop with
-  its menu alternatives, one `sftp_open` per tab, settings that revert, listings refreshed after
-  a change, "Stop editing" and the backend's guard (an Edit of a file whose stop is deciding is
+  its menu alternatives, one `sftp_open` per tab, settings that revert, listings refreshed after a
+  change, "Stop editing" and the backend's guard (an Edit of a file whose stop is deciding is
   refused), the backend's texts in the edit flow shown spelled out, the SFTP menus from the
   keyboard, search caps and "Send to";
 - `npm run test:polish` (`check-ui-polish.js`): keyboard behavior, ARIA roles and names, menus, the

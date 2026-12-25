@@ -3235,17 +3235,29 @@ impl Database {
         })
     }
 
-    /// Delete every Done/Failed/Cancelled row (mirrors `clear_finished`'s
-    /// in-memory retain). "held" is a failed job too.
-    pub fn delete_finished_queue_jobs(&self) -> Result<()> {
+    /// Delete the rows in one of `states` (`clear_finished` in `sftp::queue`).
+    pub fn delete_queue_jobs_in(&self, states: &[&str]) -> Result<()> {
         block(async {
-            sqlx::query(
-                "DELETE FROM transfer_queue WHERE state IN ('done', 'failed', 'held', 'cancelled')",
-            )
-            .execute(&self.pool)
-            .await?;
+            for state in states {
+                sqlx::query("DELETE FROM transfer_queue WHERE state = ?")
+                    .bind(*state)
+                    .execute(&self.pool)
+                    .await?;
+            }
             Ok(())
         })
+    }
+
+    /// How many saved transfers have this state.
+    #[cfg(test)]
+    pub(crate) fn count_queue_jobs_in(&self, state: &str) -> i64 {
+        block(
+            sqlx::query("SELECT COUNT(*) AS n FROM transfer_queue WHERE state = ?")
+                .bind(state)
+                .fetch_one(&self.pool),
+        )
+        .expect("count")
+        .get("n")
     }
 
     /// Delete one row, whatever its state.
@@ -4331,30 +4343,20 @@ mod tests {
         assert_eq!(pending_ids, vec![1, 2, 3, 7]);
     }
 
-    /// `delete_finished_queue_jobs` removes only Done/Failed/Cancelled rows -
-    /// what `clear_finished` calls so a restart's `restore_pending` never
-    /// resurrects a job the user already cleared.
+    /// `delete_queue_jobs_in` removes the rows of the states it is given and no other.
     #[test]
-    fn delete_finished_queue_jobs_only_removes_terminal_states() {
+    fn delete_queue_jobs_in_removes_only_those_states() {
         let db = test_db();
-        for (id, state) in [
-            (1, "queued"),
-            (2, "done"),
-            (3, "failed"),
-            (4, "cancelled"),
-            (5, "held"),
-        ] {
+        let states = ["queued", "done", "failed", "cancelled", "held"];
+        for (id, state) in (1..).zip(states) {
             db.upsert_queue_job(&sample_row(id, state)).unwrap();
         }
-        db.delete_finished_queue_jobs().expect("delete finished");
-
-        let remaining_ids: Vec<i64> = db
-            .list_pending_queue_jobs()
-            .expect("list pending")
-            .into_iter()
-            .map(|r| r.id)
-            .collect();
-        assert_eq!(remaining_ids, vec![1]);
+        let left = || states.map(|state| db.count_queue_jobs_in(state));
+        db.delete_queue_jobs_in(&["done"]).expect("delete done");
+        assert_eq!(left(), [1, 0, 1, 1, 1]);
+        db.delete_queue_jobs_in(&["failed", "held", "cancelled"])
+            .expect("delete failed");
+        assert_eq!(left(), [1, 0, 0, 0, 0]);
     }
 
     /// A round trip through the DB must preserve every field a restored job

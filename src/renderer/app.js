@@ -7395,7 +7395,7 @@ function queueJobGone(id) {
 }
 
 /// Transfer states as the queue reports them, by job id (sftp-queue events
-/// carry every job or just one), for the lock and quit questions. sftp.js
+/// carry every job or some), for the lock and quit questions. sftp.js
 /// keeps its own copy for its panel, which exists only once a file browser
 /// was opened.
 const transferStates = new Map();
@@ -8892,6 +8892,7 @@ async function connectTab(tab, srv, { fresh, beforeConnect, oncePassword, skipPr
   }
   renderTermTabs();
   updateTerminalHead();
+  window.renderQueuePanel(); // paused transfers of this server can go on now
 }
 
 /// Cancel, in the header while the active tab connects (A5-10): the tab is
@@ -9081,6 +9082,7 @@ async function closeSessionTab(tabId, { skipConfirm = false } = {}) {
   } else {
     renderTermTabs();
     updateTerminalHead();
+    window.renderQueuePanel(); // paused transfers of this server cannot go on now
   }
 }
 

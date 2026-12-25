@@ -47,9 +47,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   11 folders and 1 link. Total size: 2.76 GB", and how many entries the Hidden button or the filter
   bar leaves out.
 - **Queue and Filter buttons.** Queue closes the list of transfers and opens it again. Closed, its
-  head line stays and still says how many failed, run and wait. Filter opens the filter bar of the
-  list used last, whose title is blue. There is a Pause button too, which becomes Resume when
+  line with the tabs stays and still says how many failed, run and wait. Filter opens the filter bar
+  of the list used last, whose title is blue. There is a Pause button too, which becomes Resume when
   transfers are only paused.
+- **One list of transfers that you can read.** Each file is one row: the local path, an arrow, the
+  remote path, size, speed and time left, a bar with the percent, and its buttons. Running files are
+  on top. Then come the waiting ones in the order in which they will run, and the paused ones last.
+  Of a long path the folders are cut first, so you can read the name of the file. With more than one
+  server there is a column for it. In a narrow window you see only the remote path, and the tooltip
+  of the arrow has the other one. The default window shows five whole transfers, and three in Split.
+- **What failed, and why.** The line under the transfers has three tabs with their counts: Queued
+  files, Failed transfers and Successful transfers. Failed is red when a file failed, and its rows
+  show the reason and the time. The successful ones show the time and how long the transfer took, or
+  in amber what the server did not keep of a replaced file.
+- **How much is left.** The same line says how many files run, how fast, how much is left of all of
+  them and for how long, such as "4 active, 27.9 MB/s, 716.3 MB left, under 1 min".
+- **One message when all transfers are over**, such as "Transfers finished: 14 files, 2 failed.". A
+  file that stays paused does not hold it back.
 - **Disconnect asks first in Files and Split**, because the shell of the tab ends too and Files does
   not show it. In Shell it asks while transfers run or files are open for editing, and says what
   would be cut off.
@@ -111,6 +125,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   times (it was "Keep times"), and the permission and owner columns. More also leads to the speed
   limit and to the command palette. The parent folder and Copy current path are in the menu of the
   remote folder, as in the local one.
+- **The transfers are not grouped by server and folder any more.** The path is in each row. There is
+  no line about paused files of a server that is not connected: their rows say it, and the tooltip
+  says what to do.
+- **"Clear finished" clears only the tab that is open.** Clearing the successful transfers leaves
+  the failed, cancelled and held-back ones, which have their own "Clear failed". The transfer that
+  ended last is on top, where the first one was.
+- **A click on a transfer does nothing for half a second after another row has moved to its place**,
+  so that you do not cancel the wrong file. The buttons are dim until then. When your own click has
+  moved the row there, it takes a quarter of a second. A list that you have scrolled stays where it
+  is while files end.
 - **Dates in the file lists are short**, such as 2026-12-20 09:14. The tooltip has the seconds.
   Sizes are right aligned. A link shows no size, because it is only the length of a name.
 - **Permissions and owner show where there is room.** In a narrow list the owner goes first, then
@@ -202,6 +226,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   saved one, for example when it ended while many others were added or resumed. Resume then sent it
   again, with "Overwrite" also over a file that was changed since. What "Clear finished" removed
   could come back in the same way.
+- **A transfer that starts is shown as running at once.** It was listed as queued until its first
+  progress.
+- **A paused transfer can be resumed right after a reconnect.** Its button stayed off until
+  something else changed in the list, and stayed on when the connection closed.
+- **A paused transfer stays in the list when more than 100 wait.** It could fall out of the rows that
+  are drawn, and then only "Resume all" started it again.
+- **A cancelled transfer says so.** It kept the note of its last retry.
 - **No key reloads the window.** F5 and Ctrl+R, also with Shift or Ctrl, are the webview's reload
   keys, and a reload drops every open tab. They are stopped in every view. So are the webview's keys
   for find, print, downloads and caret browsing. In a focused terminal they go to the shell as

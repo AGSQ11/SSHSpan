@@ -5527,9 +5527,13 @@ pub fn sftp_queue_set_rate_limit(
     Ok(serde_json::json!({ "ok": true }))
 }
 
+/// Clear one list of ended transfers: `list` is "failed" or "done".
 #[tauri::command]
-pub fn sftp_queue_clear_finished(app: AppHandle) -> CmdResult<serde_json::Value> {
-    q_clear(&app);
+pub fn sftp_queue_clear_finished(
+    app: AppHandle,
+    list: tfq::EndedList,
+) -> CmdResult<serde_json::Value> {
+    q_clear(&app, list);
     Ok(serde_json::json!({ "ok": true }))
 }
 

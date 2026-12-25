@@ -579,9 +579,13 @@ never registered.
 ### SFTP - embedded file transfer
 Runs over the same live SSH connection as the terminal - no second login, no extra port:
 - **Background transfer queue** - uploads and downloads run on dedicated SFTP channels, so
-  browsing stays responsive while transfers stream progress, speed, cancel/retry, and
-  Queued/Failed/Done tabs. Directories expand recursively in both directions; four transfers
-  run in parallel by default (1-4 configurable).
+  browsing stays responsive while files are transferred. Directories expand recursively in both
+  directions; four transfers run in parallel by default (1-4 configurable).
+- **One list of transfers** - one row per file, with its local and its remote path, size, speed,
+  time left and percent. Running files are on top, then the waiting ones in the order in which they
+  will run. Each row has buttons to pause, resume, cancel or retry. The line below has three tabs
+  with their counts: queued files, failed transfers with the reason, and successful transfers. It
+  also says how much is left and for how long. One message tells you when all transfers are over.
 - **Local and remote files side by side** - the local files are on the left and the remote files on
   the right from the start; the Local button closes the local side, and SSHSpan remembers it. Drag or
   double-click a local file to upload, double-click folders to navigate, drop files from your OS onto
@@ -601,10 +605,10 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   size of the files, and how many entries the Hidden button or the filter bar leaves out.
 - **Room for the files** - with the queue empty each side shows 15 whole rows in the smallest window
   (880x560) and 21 at the default size (1100x720), with transfers listed 9 and 15. In Split it is 7
-  and 11, with transfers 3 and 5. The transfer panel is only its header until the first job, then
-  takes at most 35% of the file area by default. Its top edge resizes it, by pointer or with the
-  arrow keys, up to 70%, and the Queue button closes it; the file list always keeps its minimum
-  height. In Split at these two sizes you scroll the panel to see a whole transfer. Both splitters
+  and 11, with transfers 3 and 5. Of the transfers themselves you then see 5 whole rows, and in
+  Split 2 or 3. The transfer panel is only one line until the first job, then takes at most 35% of
+  the file area by default. Its top edge resizes it, by pointer or with the arrow keys, up to 70%,
+  and the Queue button closes it; the file list always keeps its minimum height. Both splitters
   (between the two sides, and between files and terminal in Split) are separators the arrow keys
   move.
 - **Both lists from the keyboard** - Enter or a double-click opens a folder, and sends everything

@@ -387,7 +387,7 @@ event. These events go to the renderer:
 
 | Event | Emitted by | Payload | Renderer reaction |
 | --- | --- | --- | --- |
-| `sftp-queue` | `sftp/queue.rs` | `{ seq, all, jobs: [...] }` (one job, or the whole list: `all`) | patches queue rows in place, drops those that a whole list is without; ignores what is older than the state it has |
+| `sftp-queue` | `sftp/queue.rs` | `{ seq, all, jobs: [...] }` (the jobs that changed, or the whole list: `all`) | patches queue rows in place, once per picture however many events came, and drops those that a whole list is without; ignores what is older than the state it has |
 | `sftp-search` | `sftp_search` walk | one result or a final summary, each with a `searchId` | ignores events whose `searchId` is not the current one |
 | `sftp-edit-sync` | edit watcher, periodic check, `sftp_edit_resolve` | `{ sessionId, editId, remote }` plus `{ ok: true }`, `{ ok: false, error }`, a conflict, or `{ ok: true, reloaded: true }` | toast, or the conflict prompt |
 | `vault-locked-by-watchdog` | idle watchdog in `commands/mod.rs` | none | shows the locked state and disposes tabs |
@@ -688,7 +688,9 @@ up between its look at the jobs and the send, and Tauri runs an event of the mai
 queues one of a worker. `TransferQueue::event` therefore numbers them (`seq`) while the job list is
 locked, and `queueEventJobs` in `app.js` skips a job whose newer state the page already has. A whole
 list says so (`all`): the page drops the rows that it is without ("Clear finished"), also when an
-older event brings one back. A job that ends sends an event of its own, made with the change.
+older event brings one back. A job that starts or ends sends an event of its own, made with the
+change. `sftp_queue_clear_finished` empties one of the page's two lists of ended jobs (`EndedList`):
+`failed`, with the cancelled and the held-back ones, or `done`.
 
 In the table `transfer_queue` no older state replaces a newer one either: a save does not get a row,
 but reads the job itself (`TransferQueue::save`), one save at a time, and removes the row of a job

@@ -997,26 +997,29 @@ async function scenarioSpelledNames(browser, server) {
     yes('"Send to" names the target server spelled out and kept to itself', (await liveToasts(page)).includes(`Queued ${kept('notes.txt')} for sending to ${kept(RLO_NAME_SHOWN)} - see Transfers.`),
       JSON.stringify(await liveToasts(page)));
     check('the transfer queue names the servers spelled out, each in a <bdi>, the tooltips keeping each to itself', await page.evaluate(({ a, b }) => {
-      const route = sftpQueueBuildRow({ id: 'j1', kind: 'serverCopy', serverName: a, targetServerName: b, remotePath: '/srv/notes.txt', state: 'queued', size: 10, bytesDone: 0 })
-        .querySelector('.q-route');
-      const group = sftpQueueGroupEl('server', a, 'group-key', 0, 1).querySelector('.q-grouplabel');
-      const [resume] = sftpQueueActionButtons({ id: 'j2', kind: 'download', serverName: a, remotePath: '/srv/notes.txt', state: 'paused' }, null);
-      return { route: route.textContent, bdi: [...route.querySelectorAll('bdi')].map((x) => x.textContent), title: route.title, group: group.textContent, resume: resume.title };
+      const copy = sftpQueueBuildRow({ id: 'j1', kind: 'serverCopy', serverName: a, targetServerName: b, remotePath: '/srv/notes.txt', targetRemotePath: '/data/notes.txt', state: 'queued', size: 10, bytesDone: 0 });
+      const download = sftpQueueBuildRow({ id: 'j2', kind: 'download', serverName: a, localPath: '/tmp/notes.txt', remotePath: '/srv/notes.txt', state: 'paused' });
+      const [resume] = sftpQueueActionButtons({ id: 'j2', kind: 'download', serverName: a, remotePath: '/srv/notes.txt', state: 'paused' }, false);
+      const bdi = (row, sel) => row.querySelector(sel + ' > bdi').textContent;
+      return {
+        copy: ['.q-from .q-on', '.q-to .q-on', '.q-server'].map((s) => bdi(copy, s)), copyTitles: ['.q-from', '.q-to'].map((s) => copy.querySelector(s).title),
+        download: bdi(download, '.q-server'), downloadTitle: download.querySelector('.q-to').title, resume: resume.title,
+      };
     }, { a: RLO_NAME, b: ZW_NAME }), {
-      route: `${RLO_NAME_SHOWN} → ${ZW_NAME_SHOWN}`, bdi: [RLO_NAME_SHOWN, ZW_NAME_SHOWN], title: `${kept(RLO_NAME_SHOWN)} → ${kept(ZW_NAME_SHOWN)}`,
-      group: RLO_NAME_SHOWN, resume: `Reconnect to "${kept(RLO_NAME_SHOWN)}" to resume`,
+      copy: [`${RLO_NAME_SHOWN}:`, `${ZW_NAME_SHOWN}:`, ZW_NAME_SHOWN], copyTitles: [`/srv/notes.txt on ${kept(RLO_NAME_SHOWN)}`, `/data/notes.txt on ${kept(ZW_NAME_SHOWN)}`],
+      download: RLO_NAME_SHOWN, downloadTitle: `/srv/notes.txt on ${kept(RLO_NAME_SHOWN)}`, resume: `Reconnect to "${kept(RLO_NAME_SHOWN)}" to resume`,
     });
     // The note the backend gives a job restored after a restart quotes the
     // server's name (src-tauri/src/sftp/queue.rs).
-    check('a queued job\'s note that quotes the server is spelled out, in its cell and its tooltip', await page.evaluate((a) => {
+    check('a paused job\'s note that quotes the server is spelled out, in the tooltip of its status', await page.evaluate((a) => {
       const j = { id: 'j3', kind: 'download', serverName: a, remotePath: '/srv/notes.txt', state: 'paused', size: 10, bytesDone: 2,
         error: `Session closed before restart - reconnect to "${a}" and resume.` };
       const row = sftpQueueBuildRow(j);
-      sftpQueueFillRow(row, j, 0);
-      const cell = row.querySelector('.q-err');
+      sftpQueueFillRow(row, j, 3);
+      const cell = row.querySelector('.q-status');
       return [cell.textContent, cell.title];
     }, RLO_NAME), [
-      `Session closed before restart - reconnect to "${RLO_NAME_SHOWN}" and resume.`,
+      'Paused, not connected',
       `Session closed before restart - reconnect to "${RLO_NAME_SHOWN}" and resume.`,
     ]);
     await page.evaluate(() => sftpShowEditConflict({

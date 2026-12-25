@@ -371,20 +371,22 @@ async function checkSftpLocalPane(browser, server) {
   await page.close();
 }
 
-// ─── transfer queue: grouped by server, then by remote directory ───────────
+// ─── transfer queue: one flat table ─────────────────────────────────────────
 
-async function checkQueueGrouping(browser, server) {
-  console.log('transfer queue grouping');
+async function checkQueueTable(browser, server) {
+  console.log('transfer queue table');
   const { page, errors } = await openPage(browser, server, {
     vault_status: { hasVault: true, unlocked: true },
     key_list: { keys: [KEY('k1', 'a-key', [])] },
     category_list: { categories: [], allKeyCategories: {}, orphans: false, hostOrphans: false },
     server_list: { servers: [] },
     settings_get: { sftpDualPane: '0' },
+    sftp_list_dir: { entries: [], path: '/' },
+    sftp_bookmarks_list: { bookmarks: [] },
     sftp_queue_list: { jobs: [] },
   });
 
-  // Oldest first, the order queueJobs itself holds.
+  // The order of the queue, which is the order in which they will run.
   const JOB = (id, server, remotePath, state, extra) => Object.assign({
     id, kind: 'upload', serverName: server, remotePath,
     localPath: '/tmp/' + id, size: 1000, bytesDone: 0, state,
@@ -393,83 +395,49 @@ async function checkQueueGrouping(browser, server) {
     JOB('1', 'us-slc', '/root/dump.sql', 'done', { kind: 'download', bytesDone: 1000 }),
     JOB('2', 'eu-da-mx', '/var/www/html/index.php', 'queued'),
     JOB('3', 'eu-da-mx', '/var/www/html/app.js', 'active', { bytesDone: 500 }),
-    JOB('4', 'eu-da-mx', '/var/www/html/css/site.css', 'queued'),
+    JOB('4', 'eu-da-mx', '/var/www/html/css/site.css', 'paused'),
     JOB('5', 'eu-da-mx', '/var/www/html/css/img/logo.png', 'queued'),
     JOB('6', 'eu-da-mx', '/var/www/README.md', 'queued'),
-    JOB('7', 'eu-da-mx', '/top-level.txt', 'queued'),
+    JOB('7', 'eu-da-mx', '/top-level.txt', 'active'),
   ];
 
-  const draw = () => page.evaluate(() =>
-    Array.from(document.getElementById('sftpQueueList').children).map((el) => {
-      const depth = Number(getComputedStyle(el).getPropertyValue('--q-depth')) || 0;
-      if (el.classList.contains('sftp-queuegroup')) {
-        return { depth, kind: el.classList.contains('q-group-server') ? 'server' : 'dir',
-                 label: el.querySelector('.q-grouplabel').textContent,
-                 count: Number(el.querySelector('.q-groupcount').textContent),
-                 collapsed: el.classList.contains('collapsed') };
-      }
-      return { depth, kind: 'job', label: el.querySelector('.q-name').textContent.trim() };
-    }));
-
-  await page.evaluate((jobs) => {
-    queueJobs.clear();
-    for (const j of jobs) queueJobs.set(j.id, j);
-    const panel = buildQueuePanel();
-    document.getElementById('sftpBody').appendChild(panel);
-    panel.style.display = 'flex';
-    document.getElementById('sftpBody').classList.add('visible');
-    queueTab = 'queued';
+  /// The rows of a tab, each with its remote path and its status.
+  const rows = (tab) => page.evaluate(async (t) => {
+    queueTab = t;
     renderQueuePanel();
+    await new Promise((r) => setTimeout(r, 40));
+    return [...document.querySelectorAll('#sftpQueueList tbody tr')].map((row) => ['.q-to', '.q-status'].map((s) => row.querySelector(s).textContent));
+  }, tab);
+
+  await page.evaluate(async (jobs) => {
+    state.sessions.set('t1', {
+      tabId: 't1', sessionId: 'sess', serverId: 'srv', serverName: 'host',
+      host: '10.0.0.1', port: 22, mode: 'sftp', sftpReady: true, sftpPath: '/', ended: false,
+    });
+    await switchView('connect');
+    activateSessionSurface('t1');
+    for (const j of jobs) queueJobs.set(j.id, j);
   }, jobs);
 
-  check('the queue nests server > folder > file', await draw(), [
-    { depth: 0, kind: 'server', label: 'eu-da-mx', count: 6, collapsed: false },
-    // A run of folders holding nothing but one subfolder collapses to one row.
-    { depth: 1, kind: 'dir', label: 'var/www', count: 5, collapsed: false },
-    { depth: 2, kind: 'dir', label: 'html', count: 4, collapsed: false },
-    { depth: 3, kind: 'dir', label: 'css', count: 2, collapsed: false },
-    { depth: 4, kind: 'dir', label: 'img', count: 1, collapsed: false },
-    { depth: 5, kind: 'job', label: 'logo.png' },
-    // Files sit beside the subfolders at their own level, not after all of them.
-    { depth: 4, kind: 'job', label: 'site.css' },
-    { depth: 3, kind: 'job', label: 'app.js' },
-    { depth: 3, kind: 'job', label: 'index.php' },
-    { depth: 2, kind: 'job', label: 'README.md' },
-    { depth: 1, kind: 'job', label: 'top-level.txt' },
+  check('the queue has one row per file: running, waiting, paused', await rows('queued'), [
+    ['/var/www/html/app.js', 'Starting'],
+    ['/top-level.txt', 'Starting'],
+    ['/var/www/html/index.php', 'Queued'],
+    ['/var/www/html/css/img/logo.png', 'Queued'],
+    ['/var/www/README.md', 'Queued'],
+    ['/var/www/html/css/site.css', 'Paused, not connected'],
   ]);
 
-  // Only the filename indents; the progress columns stay in one line.
-  check('indentation does not move the progress column', await page.evaluate(() => {
-    const lefts = Array.from(document.querySelectorAll('#sftpQueueList .sftp-queueitem .q-prog'))
-      .map(c => Math.round(c.getBoundingClientRect().left));
-    return new Set(lefts).size;
-  }), 1);
+  check('every column has one left edge, that of its title', await page.evaluate(() => {
+    const table = document.querySelector('#sftpQueueList table');
+    return [...table.querySelectorAll('th')].filter((th) => th.getClientRects().length).map((th) => {
+      const lefts = [th, ...table.querySelectorAll(`tbody td:nth-child(${th.cellIndex + 1})`)].map((n) => n.getBoundingClientRect().left);
+      return new Set(lefts).size;
+    });
+  }), [1, 1, 1, 1, 1, 1, 1]);
 
-  const collapsed = await page.evaluate(async () => {
-    Array.from(document.querySelectorAll('.sftp-queuegroup'))
-      .find(r => r.querySelector('.q-grouplabel').textContent === 'css').click();
-    await new Promise(r => setTimeout(r, 40));
-    return Array.from(document.getElementById('sftpQueueList').children).length;
-  });
-  check('collapsing a folder hides its whole branch', collapsed, 8); // 11 - css's 3 rows
-
-  check('the collapse survives a progress redraw', await page.evaluate(async () => {
-    renderQueuePanel();
-    await new Promise(r => setTimeout(r, 40));
-    return Array.from(document.querySelectorAll('.sftp-queuegroup.collapsed'))
-      .map(r => r.querySelector('.q-grouplabel').textContent);
-  }), ['css']);
-
-  // The Done tab is a different job set; the same grouping has to apply.
-  check('the other tabs group too', await page.evaluate(async () => {
-    queueTab = 'done';
-    renderQueuePanel();
-    await new Promise(r => setTimeout(r, 40));
-    return Array.from(document.getElementById('sftpQueueList').children).map(el =>
-      el.classList.contains('sftp-queuegroup')
-        ? el.querySelector('.q-grouplabel').textContent
-        : el.querySelector('.q-name').textContent.trim());
-  }), ['us-slc', 'root', 'dump.sql']);
+  check('the tab of the finished ones has the same table', await rows('done'), [['/root/dump.sql', '']]);
+  check('and that of the failed ones, which is empty', await rows('failed'), []);
 
   check('no page errors', errors, []);
   await page.close();
@@ -708,7 +676,7 @@ async function checkSessionSurface(browser, server) {
     await checkKeyListGrouping(browser, server);
     await checkConnectPicker(browser, server);
     await checkSftpLocalPane(browser, server);
-    await checkQueueGrouping(browser, server);
+    await checkQueueTable(browser, server);
     await checkUxRefactor(browser, server);
     await checkSessionSurface(browser, server);
   } finally {

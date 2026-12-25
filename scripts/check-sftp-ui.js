@@ -37,7 +37,10 @@
  * and the screen of Files and Split ("files screen: ..."), mostly with real
  * sessions: its frame, the servers as a drawer, the rail, the toolbar, the path
  * boxes with their folders, the status lines, how much of the lists is on screen,
- * and that every control can be reached, from 440x280 to 1600x1000.
+ * and that every control can be reached, from 440x280 to 1600x1000;
+ * and the table of transfers ("transfers: ..."): its order, what an event changes,
+ * clicks and focus while rows move, the counts, the message at the end, long paths,
+ * and that it fits in every window.
  *
  * Run with `npm run test:sftp`. Needs playwright (see check-renderer-ui.js);
  * without it this skips with exit 0. `--only <text>` runs the scenarios whose
@@ -48,7 +51,7 @@
 'use strict';
 
 const {
-  failures, check, yes, loadChromium, rendererDir, serve, part, delay, PASSWORD, SERVER, pauseClockAhead,
+  failures, check, yes, loadChromium, rendererDir, serve, part, delay, PASSWORD, SERVER, pauseClockAhead, nextPicture,
   withApp, waitVisible, focusIs, answerConfirm, openLiveTab, afterScheduledTimers, toasts, hold, letGo,
   emulateWindowsDragDrop, mouseDrag, centreOf, hitAt,
 } = require('./lib/renderer-harness');
@@ -782,11 +785,14 @@ const JOB = (id, name, state, extra) => Object.assign({
   id, kind: 'download', sessionId: 'sess-t1', serverId: 'srv-t1', serverName: 'host-t1',
   localPath: '/home/me/' + name, remotePath: '/home/u/' + name, size: 1000, bytesDone: 0,
   state, error: null, speed: null, targetSessionId: null, targetServerName: null,
-  targetServerId: null, attempts: 0, retryAt: null, verify: false,
+  targetServerId: null, attempts: 0, retryAt: null, startedAt: null, endedAt: null, verify: false,
 }, extra || {});
-const emitJobs = (page, jobs) => page.evaluate((j) => window.__emit('sftp-queue', { jobs: j }), jobs);
+const emitJobs = async (page, jobs) => {
+  await page.evaluate((j) => window.__emit('sftp-queue', { jobs: j }), jobs);
+  await nextPicture(page);
+};
 const queueRowNames = (page) => page.evaluate(() =>
-  [...document.querySelectorAll('#sftpQueueList .sftp-queueitem .q-name')].map((n) => n.textContent.trim()));
+  [...document.querySelectorAll('#sftpQueueList .sftp-queueitem .q-to .q-file')].map((n) => n.textContent.trim()));
 const showQueueTab = async (page, t) => { await page.click(`.sftp-queuetab[data-tab="${t}"]`); await settle(page, 80); };
 
 /// A3-02 / A3-03 / A3-12 / A3-33 / A3-21 / A3-34: the transfer queue panel.
@@ -798,22 +804,20 @@ async function scenarioQueue(browser, server) {
     await openFilesTab(page);
     await settle(page, 200);
     check('A3-02 the queue snapshot is asked for once when the queue is wired', await app.count('sftp_queue_list'), 1);
-    // An empty queue shows the panel's header alone (JU6b, A1-01), so the tabs
-    // and "Clear finished" are not on screen: their handlers are run directly,
-    // which is what the loop came from.
-    const clickHidden = (sel) => page.evaluate((s) => document.querySelector(s).click(), sel);
-    check('(JU6b) an empty queue is collapsed to its header', await page.evaluate(() =>
+    check('an empty queue is only the last line of its panel', await page.evaluate(() =>
       document.getElementById('sftpQueuePanel').classList.contains('empty')), true);
     const before = await app.count('sftp_queue_list');
-    await clickHidden('.sftp-queuetab[data-tab="done"]');
+    await page.evaluate(() => { for (let i = 0; i < 5; i++) renderQueuePanel(); });
     await settle(page, 600);
-    const afterTab = (await app.count('sftp_queue_list')) - before;
-    yes('A3-02 showing the Done tab of an empty queue asks at most once', afterTab <= 1, `${afterTab} sftp_queue_list calls`);
-    const before2 = await app.count('sftp_queue_list');
-    await clickHidden('#sftpQueuePanel .sftp-queueactions-head button:last-child');
+    check('A3-02 drawing an empty queue again does not ask for it', (await app.count('sftp_queue_list')) - before, 0);
+    await emitJobs(page, [JOB(1, 'a.txt', 'done')]);
+    await showQueueTab(page, 'done');
+    await page.evaluate(() => {
+      window.__replies.sftp_queue_clear_finished = () => { window.__emit('sftp-queue', { seq: 1, all: true, jobs: [] }); return { ok: true }; };
+    });
+    await page.click('#sftpQueuePanel .sftp-queueall button:has-text("Clear finished")');
     await settle(page, 600);
-    const afterClear = (await app.count('sftp_queue_list')) - before2;
-    yes('A3-02 Clear finished on an empty queue does not start a loop either', afterClear <= 1, `${afterClear} sftp_queue_list calls`);
+    check('A3-02 nor does Clear finished, which empties it', [await page.evaluate(() => queueJobs.size), (await app.count('sftp_queue_list')) - before], [0, 0]);
     check('no page errors', app.errors, []);
   });
 
@@ -827,7 +831,10 @@ async function scenarioQueue(browser, server) {
     await settle(page, 60);
     check('A3-03 a progress event updates the row in place (same element)',
       await page.evaluate(() => document.querySelector('#sftpQueueList .sftp-queueitem') === window.__row), true);
-    yes('A3-03 with the new numbers', /300 B \/ 1000 B/.test(await page.textContent('#sftpQueueList .sftp-queueitem')));
+    check('A3-03 with the new numbers', await page.evaluate(() => {
+      const cell = document.querySelector('#sftpQueueList .sftp-queueitem .q-prog');
+      return [cell.textContent, cell.title];
+    }), ['30%', '300 B of 1000 B']);
     const box = await page.locator('#sftpQueueList .sftp-queueitem button[title="Cancel"]').boundingBox();
     await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
     await page.mouse.down();
@@ -860,7 +867,7 @@ async function scenarioQueue(browser, server) {
     // form (scenario A3-21 covers a connected server).
     check('a paused row offers Resume and Cancel',
       await page.evaluate(() => [...document.querySelectorAll('#sftpQueueList .sftp-queueitem')]
-        .filter((r) => r.querySelector('.q-name').textContent.trim() === 'big.iso')
+        .filter((r) => r.querySelector('.q-to .q-file').textContent.trim() === 'big.iso')
         .flatMap((r) => [...r.querySelectorAll('button')])
         .map((b) => (/^(Resume$|Reconnect)/.test(b.title) ? 'resume' : b.title))),
       ['resume', 'Cancel']);
@@ -871,16 +878,25 @@ async function scenarioQueue(browser, server) {
     check('and shows under Failed', await queueRowNames(page), ['big.iso']);
     await emitJobs(page, [JOB(8, 'small.txt', 'done', { bytesDone: 1000 })]);
     await showQueueTab(page, 'done');
-    check('a finished job shows under Done', await queueRowNames(page), ['small.txt']);
+    check('a finished job shows under Successful', await queueRowNames(page), ['small.txt']);
     // The backend answers with an event: the list that is left.
+    const late = JOB(70, 'zz-late.bin', 'queued');
     await page.evaluate((left) => {
-      window.__replies.sftp_queue_clear_finished = () => { window.__emit('sftp-queue', left); return { ok: true }; };
-    }, { seq: 1, all: true, jobs: [JOB(70, 'zz-late.bin', 'queued')] });
-    await page.click('#sftpQueuePanel .sftp-queueactions-head button:has-text("Clear finished")');
+      window.__replies.sftp_queue_clear_finished = ({ list }) => { window.__emit('sftp-queue', left[list]); return { ok: true }; };
+    }, { done: { seq: 1, all: true, jobs: [late, JOB(7, 'big.iso', 'failed')] }, failed: { seq: 2, all: true, jobs: [late] } });
+    await page.click('#sftpQueuePanel .sftp-queueall button:has-text("Clear finished")');
     await settle(page);
-    check('Clear finished empties Done', await queueRowNames(page), []);
+    check('Clear finished empties Successful', await queueRowNames(page), []);
     await showQueueTab(page, 'failed');
-    check('and Failed', await queueRowNames(page), []);
+    check('and leaves Failed as it is', await queueRowNames(page), ['big.iso']);
+    await page.click('#sftpQueuePanel .sftp-queueall button:has-text("Clear failed")');
+    await settle(page);
+    check('Clear failed empties that one', await queueRowNames(page), []);
+    check('each names its list to the backend', (await app.calls('sftp_queue_clear_finished')).map((c) => c.args), [{ list: 'done' }, { list: 'failed' }]);
+    await showQueueTab(page, 'queued');
+    check('what waits is still there, and is not offered to be cleared', [await queueRowNames(page), await page.evaluate(() =>
+      [...document.querySelectorAll('#sftpQueuePanel .sftp-queueall button')].filter((b) => b.getClientRects().length).map((b) => b.textContent))],
+      [['zz-late.bin'], ['Pause all', 'Resume all']]);
     check('no page errors', app.errors, []);
   });
 
@@ -896,23 +912,25 @@ async function scenarioQueue(browser, server) {
       for (const t of ['queued', 'failed', 'done']) { await showQueueTab(page, t); rows[t] = await queueRowNames(page); }
       return rows;
     };
-    const [a, b, c, d, e] = ['a.txt', 'b.txt', 'c.txt', 'd.txt', 'e.txt'].map((name, i) => (state) => JOB(i + 1, name, state));
+    // endedAt: the last one to end is on top.
+    const [a, b, c, d, e] = ['a.txt', 'b.txt', 'c.txt', 'd.txt', 'e.txt'].map((name, i) => (state) => JOB(i + 1, name, state, { endedAt: i }));
     await emitAll(1, a('queued'), b('queued'), c('paused'));
     await emit(4, a('done'));
     await emitAll(3, a('active'), b('failed'), c('paused'), d('active'));
     check('a late list does not undo a finished file, and brings what is new of the others',
-      await shown(), { queued: ['c.txt', 'd.txt'], failed: ['b.txt'], done: ['a.txt'] });
-    // d.txt fails after the backend has cleared the list, and before its answer is here.
+      await shown(), { queued: ['d.txt', 'c.txt'], failed: ['b.txt'], done: ['a.txt'] });
+    // d.txt fails after the backend has cleared the finished ones, and before its
+    // answer is here.
     await page.evaluate((events) => {
       window.__replies.sftp_queue_clear_finished = () => {
         for (const ev of events) window.__emit('sftp-queue', ev);
         return { ok: true };
       };
-    }, [{ seq: 6, all: true, jobs: [c('paused'), d('active')] }, { seq: 7, all: false, jobs: [d('failed')] }]);
-    await page.click('#sftpQueuePanel .sftp-queueactions-head button:has-text("Clear finished")');
+    }, [{ seq: 6, all: true, jobs: [b('failed'), c('paused'), d('active')] }, { seq: 7, all: false, jobs: [d('failed')] }]);
+    await page.click('#sftpQueuePanel .sftp-queueall button:has-text("Clear finished")');
     await settle(page);
-    const cleared = { queued: ['c.txt'], failed: ['d.txt'], done: [] };
-    check('Clear finished leaves a file that failed after it', await shown(), cleared);
+    const cleared = { queued: ['c.txt'], failed: ['d.txt', 'b.txt'], done: [] };
+    check('Clear finished leaves the failed files, also one that failed after it', await shown(), cleared);
     await emitAll(5, a('done'), b('failed'), c('paused'), d('active'));
     await emit(2, b('active'));
     check('an event from before does not bring a cleared file back', await shown(), cleared);
@@ -938,9 +956,7 @@ async function scenarioQueue(browser, server) {
     yes('A3-12 the running jobs are listed however long the queue is', names.includes('ACTIVE-ONE.bin') && names.includes('ACTIVE-TWO.bin'));
     yes('A3-12 so are the next ones to run', names.includes('queued-000.bin'));
     yes('A3-12 the list stays bounded', names.length <= 100, `${names.length} rows`);
-    const moreText = () => page.evaluate(() =>
-      [...document.querySelectorAll('#sftpQueueList > :not(.sftp-queueitem):not(.sftp-queuegroup)')].map((n) => n.textContent).join(' | '));
-    yes('A3-12 and says how many it left out', /\+ 52 more\b/.test(await moreText()), await moreText());
+    check('A3-12 and says how many it left out', await page.textContent('#sftpQueueList .sftp-queuenote'), '+ 52 more paused or queued transfers not shown.');
     check('no page errors', app.errors, []);
   });
 
@@ -954,8 +970,7 @@ async function scenarioQueue(browser, server) {
     const names = await queueRowNames(page);
     yes('A3-12 the running job is listed beside hundreds of paused ones', names.includes('ACTIVE-ONE.bin'));
     yes('A3-12 paused jobs count against the row cap too (Pause all, a restart)', names.length <= 100, `${names.length} rows`);
-    yes('A3-12 and the ones left out are counted', /\+ 201 more\b/.test(await page.textContent('#sftpQueueList')),
-      await page.evaluate(() => [...document.querySelectorAll('#sftpQueueList .sftp-queuemore')].map((n) => n.textContent).join(' | ')));
+    check('A3-12 and the ones left out are counted', await page.textContent('#sftpQueueList .sftp-queuenote'), '+ 201 more paused or queued transfers not shown.');
     check('no page errors', app.errors, []);
   });
 
@@ -982,7 +997,7 @@ async function scenarioQueue(browser, server) {
     await openFilesTab(page);
     const cancelButton = () => page.evaluate(() => {
       const row = [...document.querySelectorAll('#sftpQueueList .sftp-queueitem')]
-        .find((r) => r.querySelector('.q-name').textContent.trim() === 'later.bin');
+        .find((r) => r.querySelector('.q-to .q-file').textContent.trim() === 'later.bin');
       const b = row && row.querySelector('button[title="Cancel"]');
       if (!window.__cancelBtn) window.__cancelBtn = b;
       return !!b && b === window.__cancelBtn;
@@ -1026,22 +1041,26 @@ async function scenarioQueue(browser, server) {
     })]);
     await settle(page);
     const resume = '#sftpQueueList .sftp-queueitem button[title="Resume"]';
+    /// What each row says of its transfer, with the tooltip, and the summary.
+    const says = () => page.evaluate(() => [[...document.querySelectorAll('#sftpQueueList .q-status:not(th)')].map((n) => [n.textContent, n.title]),
+      document.getElementById('sftpQueueSummary').textContent]);
     yes('A3-21 a paused job of a connected server can be resumed although its old session is gone',
       await page.evaluate((s) => { const b = document.querySelector(s); return !!b && !b.disabled; }, resume));
-    yes('A3-21 the reconnect banner stays hidden', await page.evaluate(() => document.getElementById('sftpQueueRestoredBanner').hidden));
+    const restored = ['Paused', 'Restored from a previous session'];
+    check('A3-21 it is only paused, and its tooltip says why', await says(), [[restored], '1 paused']);
     await page.click(resume);
     await settle(page);
     check('A3-21 Resume goes to the backend, which rebinds the session', (await app.calls('sftp_queue_resume')).map((c) => c.args), [{ jobId: 31 }]);
-    await page.click('#sftpQueuePanel .sftp-queueactions-head button:has-text("Resume all")');
+    await page.click('#sftpQueuePanel .sftp-queueall button:has-text("Resume all")');
     await settle(page);
     check('Resume all is one sftp_queue_resume_all call', await app.count('sftp_queue_resume_all'), 1);
-    await emitJobs(page, [JOB(32, 'elsewhere.iso', 'paused', { sessionId: 'OLD-2', serverId: 'srv-gone', serverName: 'gone-1' })]);
+    await emitJobs(page, [JOB(32, 'elsewhere.iso', 'paused', { sessionId: 'OLD-2', serverId: 'srv-gone', serverName: 'gone-1', error: 'Reconnect to "gone-1" to resume.' })]);
     await settle(page);
     check('A3-21 a job whose server is not connected waits for a reconnect',
       await page.evaluate(() => [...document.querySelectorAll('#sftpQueueList .sftp-queueitem')]
         .filter((r) => r.textContent.includes('elsewhere.iso'))
         .map((r) => { const b = r.querySelector('button[title^="Reconnect"]'); return !!b && b.disabled; })), [true]);
-    yes('and the banner says so', await page.evaluate(() => !document.getElementById('sftpQueueRestoredBanner').hidden));
+    check('and its row and the summary say so', await says(), [[restored, ['Paused, not connected', 'Reconnect to "gone-1" to resume.']], '1 not connected \u00B7 1 paused']);
     check('no page errors', app.errors, []);
   });
 
@@ -1058,8 +1077,23 @@ async function scenarioQueue(browser, server) {
     await showQueueTab(page, 'queued');
     check('A3-34 a fast transfer shows its speed in MB/s',
       await page.evaluate(() => [...document.querySelectorAll('#sftpQueueList .sftp-queueitem')]
-        .filter((r) => r.textContent.includes('fast.bin')).map((r) => r.querySelector('.q-speed').textContent.trim())), ['10.0 MB/s']);
+        .filter((r) => r.textContent.includes('fast.bin')).map((r) => r.querySelector('.q-status').textContent)), ['10.0 MB/s, 1:36 left']);
     yes('A3-34 so does the summary', /10\.0 MB\/s/.test(await page.textContent('#sftpQueueSummary')), await page.textContent('#sftpQueueSummary'));
+    check('no page errors', app.errors, []);
+  });
+
+  // A finished file can have a note without being skipped.
+  await withFiles(browser, server, spec, 'the message when all transfers are over', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    const names = ['sent.txt', 'there.txt', 'owner.txt', 'refused.txt'];
+    await emitJobs(page, names.map((name, i) => JOB(i + 1, name, 'queued')));
+    const done = (await toasts(page)).length;
+    await emitJobs(page, [JOB(1, names[0], 'done'), JOB(2, names[1], 'done', { error: 'Skipped - it already exists.' }),
+      JOB(3, names[2], 'done', { error: 'Replaced, but the server did not keep the old file\'s owner (0:0).' })]);
+    check('nothing is said while one still waits', (await toasts(page)).length, done);
+    await emitJobs(page, [JOB(4, names[3], 'failed', { error: 'Permission denied' })]);
+    check('only a file that was skipped counts as skipped', (await toasts(page)).slice(done), ['Transfers finished: 4 files, 1 skipped, 1 failed.']);
     check('no page errors', app.errors, []);
   });
 }
@@ -1068,11 +1102,10 @@ async function scenarioQueue(browser, server) {
 //
 // A job's remote path is named by the server's owner, like any name in the
 // listing, and the queue shows it the way the listing does (sftpSpell): the
-// file in its row and the row's tooltip, the folders in their group rows, the
+// folders and the file in its row and the row's tooltips, on both sides, and the
 // path in the activity log when a transfer fails. sftp_queue_add's notes
 // quote the paths they are about (what it skipped or renamed), so they are
-// spelled out in their toast and log lines (spellOut). The queue still sorts
-// and groups by the names as they are.
+// spelled out in their toast and log lines (spellOut).
 
 async function scenarioQueueNames(browser, server) {
   const RLO = 'invoice\u202Etxt.exe'; // reads as "invoiceexe.txt"
@@ -1081,39 +1114,38 @@ async function scenarioQueueNames(browser, server) {
   const LISU = '\uA4F8\uA4F8'; // LISU LETTER TONE MYA TI, twice: reads as ".."
   const GAPS = 'two  spaces';
   const spec = { remote: { '/home/u': ['a.txt'] }, local: HOME_ONLY };
-  /// The list from the top: a group row as [its label], a job row as [its
-  /// name, the name's tooltip].
-  const listed = (page) => page.evaluate(() => [...document.getElementById('sftpQueueList').children].map((el) => {
-    if (el.classList.contains('sftp-queuegroup')) return [el.querySelector('.q-grouplabel').textContent];
-    const name = el.querySelector('.q-name');
-    return [name.textContent, name.title];
-  }));
+  /// The rows from the top: of the local and of the remote path the folders, the
+  /// name and the tooltip.
+  const listed = (page) => page.evaluate(() => [...document.querySelectorAll('#sftpQueueList .sftp-queueitem')].map((row) =>
+    [...row.querySelectorAll('.q-path')].map((cell) => [cell.querySelector(':is(.q-folder, .q-root)').textContent, cell.querySelector('.q-file').textContent, cell.title])));
 
   await withFiles(browser, server, spec, 'queue names spelled out', async (app) => {
     const { page } = app;
     await openFilesTab(page);
-    await emitJobs(page, [
-      JOB(1, RLO, 'active', { bytesDone: 10 }),
-      JOB(2, ZWSP, 'queued'),
-      JOB(3, PADDED, 'queued', { verify: true }),
-      JOB(4, 'notes.txt', 'queued'),
-      JOB(5, 'app.conf', 'queued', { remotePath: `/home/u/${LISU}/app.conf` }),
-      JOB(6, 'x.txt', 'queued', { remotePath: `/srv/${GAPS}/x.txt` }),
-    ]);
+    // A path, and its folders and its name as they are shown: spelled out one by one.
+    const PATHS = [
+      ['/home/u/' + RLO, '/home/u/', 'invoice<U+202E>txt.exe'],
+      ['/home/u/' + ZWSP, '/home/u/', 'a<U+200B>b.txt'],
+      ['/home/u/' + PADDED, '/home/u/', '<U+0020>padded.txt<U+0020>'],
+      ['/home/u/notes.txt', '/home/u/', 'notes.txt'],
+      [`/home/u/${LISU}/app.conf`, '/home/u/<U+A4F8><U+A4F8>/', 'app.conf'],
+      [`/srv/${GAPS}/x.txt`, '/srv/two<U+0020><U+0020>spaces/', 'x.txt'],
+      ['/data/docs /sub/y.txt', '/data/docs<U+0020>/sub/', 'y.txt'],
+      [`/var/${LISU}/www/z.txt`, '/var/<U+A4F8><U+A4F8>/www/', 'z.txt'],
+      // These two folders read the same.
+      ['/home/u/\u202Eabc/f2.txt', '/home/u/<U+202E>abc/', 'f2.txt'],
+      ['/home/u/<U+202E>abc/f1.txt', '/home/u/<U+202E>abc/', 'f1.txt'],
+      ['/<img src=x onerror=alert(1)>', '/', '<img src=x onerror=alert(1)>'],
+      // A "\" is a letter like any other in a path with "/", and parts the folders of a
+      // Windows path.
+      ['/home/u/a\\b.txt', '/home/u/', 'a\\b.txt'],
+      [`C:\\Users\\me\\${LISU}\\w.txt`, 'C:\\Users\\me\\<U+A4F8><U+A4F8>\\', 'w.txt', '/home/u/w.txt'],
+    ];
+    await emitJobs(page, PATHS.map(([path, , , remotePath = path], i) => JOB(i + 1, '', i ? 'queued' : 'active', { localPath: path, remotePath })));
     await settle(page);
-    check('a file\'s name is spelled out in its row and its tooltip, a folder\'s in its row', await listed(page), [
-      ['host-t1'],
-      ['home/u'],
-      ['<U+A4F8><U+A4F8>'],
-      ['app.conf', 'app.conf'],
-      ['<U+0020>padded.txt<U+0020>', '<U+0020>padded.txt<U+0020>'],
-      ['a<U+200B>b.txt', 'a<U+200B>b.txt'],
-      ['invoice<U+202E>txt.exe', 'invoice<U+202E>txt.exe'],
-      ['notes.txt', 'notes.txt'],
-      // A run of folders is one row, spelled out name by name.
-      ['srv/two<U+0020><U+0020>spaces'],
-      ['x.txt', 'x.txt'],
-    ]);
+    check('the folders and the name of a file are spelled out in both paths and in their tooltips, in the order of the queue', await listed(page),
+      PATHS.map(([, folder, name, remote]) => [[folder, name, folder + name],
+        remote ? ['/home/u/', 'w.txt', `${remote} on ${inText('host-t1')}`] : [folder, name, `${folder}${name} on ${inText('host-t1')}`]]));
     await emitJobs(page, [JOB(1, RLO, 'failed', { bytesDone: 10, error: `write failed: /home/u/${RLO}` })]);
     await settle(page);
     check('a failed transfer\'s path is spelled out in the activity log, and so is the backend\'s reason',
@@ -1122,87 +1154,30 @@ async function scenarioQueueNames(browser, server) {
     check('no page errors', app.errors, []);
   });
 
-  // A folder row can name a run of folders ("var/www/html"). Its label is
-  // spelled out name by name, as a path is (sftpSpell takes it apart at "/"),
-  // so a folder with a space at its end, or named with look-alike dots, is
-  // spelled out inside a run too.
-  await withFiles(browser, server, spec, 'queue folder runs spelled out name by name', async (app) => {
-    const { page } = app;
-    await openFilesTab(page);
-    await emitJobs(page, [
-      JOB(1, 'y.txt', 'queued', { remotePath: '/data/docs /sub/y.txt' }),
-      JOB(2, 'z.txt', 'queued', { remotePath: `/var/${LISU}/www/z.txt` }),
-    ]);
-    await settle(page);
-    check('each folder in a run is spelled out on its own: one with a space at its end, one of look-alike dots', await listed(page), [
-      ['host-t1'],
-      ['data/docs<U+0020>/sub'],
-      ['y.txt', 'y.txt'],
-      ['var/<U+A4F8><U+A4F8>/www'],
-      ['z.txt', 'z.txt'],
-    ]);
-    check('no page errors', app.errors, []);
-  });
-
   // A job without a note (null from the backend while it runs, or none at
-  // all) or without a server name has those cells empty - spellOut (app.js)
-  // gives "" for null and undefined - and a cancelled one without a note says
-  // "Cancelled".
+  // all), a server name or a local path: spellOut (app.js) gives "" for null and
+  // undefined.
   await withFiles(browser, server, spec, 'queue fields a job does not have', async (app) => {
     const { page } = app;
     await openFilesTab(page);
-    check('a job without a server name or a note shows neither, never "null" or "undefined"', await page.evaluate(() => {
+    check('a job without a server name, a note or a local path shows none, never "null" or "undefined"', await page.evaluate(() => {
       const bare = (id, state, extra) => Object.assign({ id, kind: 'download', sessionId: 'sess-t1', remotePath: `/home/u/${id}.txt`, size: 10, bytesDone: 0, state }, extra);
       return [
         bare('q', 'queued', { serverName: null, error: null }),
         bare('a', 'active'),
         bare('c', 'cancelled'),
-        bare('s', 'queued', { kind: 'serverCopy', targetServerName: 'host-b' }),
+        bare('s', 'queued', { kind: 'serverCopy', targetServerName: 'host-b', targetRemotePath: '/srv/s.txt' }),
       ].map((j) => {
         const row = sftpQueueBuildRow(j);
-        sftpQueueFillRow(row, j, 0);
-        const route = row.querySelector('.q-route');
-        const note = row.querySelector('.q-err');
-        return [route.textContent, route.title, note.textContent, note.title];
+        sftpQueueFillRow(row, j, 1);
+        return ['.q-from', '.q-to', '.q-server', '.q-status'].flatMap((s) => { const n = row.querySelector(s); return [n.textContent, n.title]; });
       });
     }), [
-      ['', '', '', ''],
-      ['', '', '', ''],
-      ['', '', 'Cancelled', ''],
-      [' → host-b', inText('') + ' → ' + inText('host-b'), '', ''],
+      ['', '', '/home/u/q.txt', '/home/u/q.txt', '', '', 'Queued', 'Queued'],
+      ['', '', '/home/u/a.txt', '/home/u/a.txt', '', '', 'Starting', 'Starting'],
+      ['', '', '/home/u/c.txt', '/home/u/c.txt', '', '', 'Cancelled', 'Cancelled'],
+      [':/home/u/s.txt', '/home/u/s.txt', 'host-b:/srv/s.txt', `/srv/s.txt on ${inText('host-b')}`, 'host-b', 'host-b', 'Queued', 'Queued'],
     ]);
-    check('no page errors', app.errors, []);
-  });
-
-  // A literal "<U+202E>abc" and a real U+202E before "abc" read the same once
-  // spelled out, but they are two folders. In the order a U+202E counts for
-  // nothing (Intl collation), where a spelled-out "<U+202E>" sorts first. The
-  // real one's job comes first, where an order by the spelled-out names (a
-  // tie) would keep it.
-  await withFiles(browser, server, spec, 'queue grouped and sorted by the names as they are', async (app) => {
-    const { page } = app;
-    await openFilesTab(page);
-    await emitJobs(page, [
-      JOB(1, 'aa.txt', 'queued'),
-      JOB(2, '\u202Ezz.txt', 'queued'),
-      JOB(4, 'f2.txt', 'queued', { remotePath: '/home/u/\u202Eabc/f2.txt' }),
-      JOB(3, 'f1.txt', 'queued', { remotePath: '/home/u/<U+202E>abc/f1.txt' }),
-    ]);
-    await settle(page);
-    check('two folders that read the same are two rows, and files sort by their names as they are', await listed(page), [
-      ['host-t1'],
-      ['home/u'],
-      ['<U+202E>abc'],
-      ['f1.txt', 'f1.txt'],
-      ['<U+202E>abc'],
-      ['f2.txt', 'f2.txt'],
-      ['aa.txt', 'aa.txt'],
-      ['<U+202E>zz.txt', '<U+202E>zz.txt'],
-    ]);
-    await page.evaluate(() => document.querySelectorAll('#sftpQueueList .q-group-dir')[1].click());
-    await settle(page);
-    check('and each folds on its own', (await listed(page)).filter((r) => r.length === 2).map((r) => r[0]),
-      ['f2.txt', 'aa.txt', '<U+202E>zz.txt']);
     check('no page errors', app.errors, []);
   });
 
@@ -2130,30 +2105,10 @@ const layoutOf = (page, tabId) => page.evaluate((t) => {
   const lr = R(list);
   const acts = [...document.querySelectorAll('#sftpQueueList .sftp-queueitem .q-act')];
   const firstBtn = acts.length ? acts[0].querySelector('button') : null;
-  // The list scrolls vertically - in a small window the first job can sit
-  // below its fold (under the server and folder rows and a reconnect note).
-  // What A1-02 is about is that, once scrolled to, nothing covers its buttons
-  // and they are not off to the side - so the list is scrolled down only,
-  // never sideways.
-  if (firstBtn && list) {
-    const below = firstBtn.getBoundingClientRect().bottom - list.getBoundingClientRect().bottom;
-    if (below > 0) list.scrollTop += Math.ceil(below);
-  }
   const fb = R(firstBtn);
   const topAt = fb ? document.elementFromPoint(fb.left + fb.width / 2, fb.top + fb.height / 2) : null;
-  // A whole job row is its box, and never less than its min-height (28px):
-  // the list squeezes rows down to it when they do not all fit.
-  const jobRow = list ? list.querySelector('.sftp-queueitem') : null;
-  const jobRowH = jobRow ? Math.max(R(jobRow).height, parseFloat(getComputedStyle(jobRow).minHeight) || 0) : null;
-  // The restored-transfer note: on screen and on top, inside the panel, and
-  // on one line - counted from its text's line boxes, whatever the font.
-  const note = document.getElementById('sftpQueueRestoredBanner');
-  const nr = R(note);
-  const qr = R(q);
-  const hr = q ? R(q.querySelector('.sftp-queuehead')) : null;
-  const noteAt = nr && nr.height > 0 ? document.elementFromPoint(nr.left + Math.min(20, nr.width / 2), nr.top + nr.height / 2) : null;
-  const noteText = document.createRange();
-  if (note) noteText.selectNodeContents(note);
+  // The least the list needs: its column titles and one job.
+  const [titles, jobRow] = ['thead', '.sftp-queueitem'].map((s) => list && list.querySelector(s));
   const surface = document.getElementById('sessionSurface');
   const col = document.querySelector('.terminal-col');
   const panes = panel.querySelector('.sftp-panes');
@@ -2180,16 +2135,7 @@ const layoutOf = (page, tabId) => page.evaluate((t) => {
     }),
     firstActOnTop: !!(firstBtn && topAt && firstBtn.contains(topAt)),
     listH: lr ? Math.round(lr.height * 10) / 10 : null,
-    jobRowH: jobRowH === null ? null : Math.round(jobRowH * 10) / 10,
-    note: note ? {
-      shown: !note.hidden && !!nr && nr.width > 0 && nr.height > 0,
-      onTop: !!(noteAt && note.contains(noteAt)),
-      inside: !!(nr && qr) && nr.top >= qr.top - 1 && nr.bottom <= qr.bottom + 1 && nr.left >= 0 && nr.right <= innerWidth,
-      lines: new Set([...noteText.getClientRects()].map((x) => Math.round(x.top))).size,
-      whole: note.textContent.length > 0 && note.title === note.textContent,
-      // A line of the head to itself: as wide as the head.
-      ownLine: !!(nr && hr) && Math.abs(nr.width - hr.width) <= 1,
-    } : null,
+    titlesAndRowH: jobRow ? Math.round((R(titles).height + R(jobRow).height) * 10) / 10 : null,
     // For a failure note: where the button is, the list's box, what is on top.
     firstAct: fb ? [Math.round(fb.top), Math.round(fb.bottom)] : null,
     list: lr ? [Math.round(lr.top), Math.round(lr.bottom)] : null,
@@ -2209,22 +2155,15 @@ const toSplit = (page, tabId) => page.evaluate((t) => {
   activateSessionSurface(t);
 }, tabId || 't1');
 
-/// A1-02 with the restored-transfer note showing (LAYOUT_JOBS has a paused
-/// job whose server is not connected): the job list keeps room for a whole
-/// job, so the first one's Pause/Cancel/Retry can be scrolled to and used,
-/// and the note stays on screen - one line, the whole of it in its tooltip.
-/// CI on Linux: the head wrapped to a second line there, the note took the
-/// rest and the list was 0px high.
+/// A1-02: the job list keeps room for its titles and a whole job, so the first
+/// one's Pause, Cancel and Retry can be used without scrolling. In CI on Linux,
+/// where fonts are wider, it was once 0px high.
 function jobListKeepsARow(at, how, m) {
-  yes(`A1-02 ${at}: ${how}the job list keeps room for one whole job row`, m.jobRowH !== null && m.listH + 0.5 >= m.jobRowH, JSON.stringify(m));
-  yes(`A1-02 ${at}: ${how}the reconnect note stays on screen, on one line, whole in its tooltip`,
-    !!m.note && m.note.shown && m.note.onTop && m.note.inside && m.note.lines === 1 && m.note.whole, JSON.stringify(m.note));
+  yes(`A1-02 ${at}: ${how}the job list keeps room for its titles and one whole job row`, m.titlesAndRowH !== null && m.listH + 0.5 >= m.titlesAndRowH, JSON.stringify(m));
 }
 
-/// Wider and taller text than the fonts of any platform give: the letter
-/// spacing wraps the transfer panel's head the way Linux fonts (DejaVu Sans)
-/// do, and every line is taller - so the layout is checked past what CI
-/// found, on whatever fonts the machine has.
+/// Wider and taller text than the fonts of any platform give, so the layout is
+/// checked past what CI found, on whatever fonts the machine has.
 const LARGER_TEXT = '#sftpQueuePanel * { letter-spacing: 1px !important; line-height: calc(1em + 8px) !important; }';
 
 async function scenarioLayout(browser, server) {
@@ -2236,7 +2175,7 @@ async function scenarioLayout(browser, server) {
       await openFilesTab(page);
       await settle(page, 250);
       let m = await layoutOf(page);
-      yes(`A1-01 ${at}: the empty transfer panel is collapsed to its header`, m.queueH !== null && m.queueH <= 48, JSON.stringify(m));
+      yes(`A1-01 ${at}: the empty transfer panel is only its last line`, m.queueH !== null && m.queueH <= 48, JSON.stringify(m));
       yes(`A1-02 ${at}: the SFTP body does not scroll sideways`, m.bodyOverflowX <= 0, JSON.stringify(m));
 
       await emitJobs(page, LAYOUT_JOBS);
@@ -2247,9 +2186,6 @@ async function scenarioLayout(browser, server) {
       yes(`A1-02 ${at}: every job's Pause/Cancel/Retry sits inside the window and the list`, m.actsInside, JSON.stringify(m));
       yes(`A1-02 ${at}: the first job's buttons are not covered`, m.firstActOnTop, JSON.stringify(m));
       jobListKeepsARow(at, '', m);
-      // Only a short file surface makes the note share a line (styles.css):
-      // with room, it reads as it did, whole on a line of its own.
-      if (w !== 880) yes(`A1-02 ${at}: with room for it the reconnect note keeps a line of its own`, m.note && m.note.ownLine, JSON.stringify(m.note));
       yes(`A1-02 ${at}: the job list does not scroll sideways`, m.queueOverflowX <= 0, JSON.stringify(m));
       check(`A1-02 ${at}: the summary stays on one line`, m.summaryLines, 1);
       yes(`A1-02 ${at}: still no sideways scroll of the SFTP body`, m.bodyOverflowX <= 0, JSON.stringify(m));
@@ -2270,8 +2206,6 @@ async function scenarioLayout(browser, server) {
       // Review L4: in Split the summary was squeezed to about one character.
       yes(`L4 ${at}: in Split the transfer summary keeps a readable width (6em or more)`, m.summaryW !== null && m.summaryW >= 66, JSON.stringify(m));
       check(`L4 ${at}: and stays on one line`, m.summaryLines, 1);
-      // Split's head takes two lines on any fonts: at 880x560 the note left
-      // the list a few pixels there, with the first job's buttons under it.
       yes(`A1-02 ${at}: in Split the first job's buttons are not covered`, m.firstActOnTop, JSON.stringify(m));
       jobListKeepsARow(at, 'in Split ', m);
       check('no page errors', app.errors, []);
@@ -7669,11 +7603,11 @@ async function scenarioKeysShown(browser, server) {
     await openDual(page);
     await emitJobs(page, [JOB(1, 'x.bin', 'active')]);
     const titles = () => page.evaluate(() => Object.fromEntries([
-      ...document.querySelectorAll('#sftpPanel-t1 .sftp-toolbar button, #sftpPanel-t1 .sftp-panehead button, .sftp-queueactions-head button'),
+      ...document.querySelectorAll('#sftpPanel-t1 .sftp-toolbar button, #sftpPanel-t1 .sftp-panehead button, .sftp-queueall button'),
     ].map((b) => [b.textContent.trim(), (/\(((?:Ctrl\+|Alt\+)?\w+)\)/.exec(b.title) || [])[1]]).filter(([, k]) => k)));
     const NAMED = { Refresh: 'F5', Pause: 'Ctrl+P', Filter: 'Ctrl+F', Compare: 'Ctrl+O', Sync: 'Ctrl+Y', Search: 'F3', 'Pause all': 'Ctrl+P' };
     check('the buttons name them', await titles(), NAMED);
-    const resume = page.locator('.sftp-queueactions-head button', { hasText: 'Resume all' });
+    const resume = page.locator('.sftp-queueall button', { hasText: 'Resume all' });
     check('Resume all says when the key is for it', [/\(Ctrl\+P when none runs or waits\)$/.test(await resume.getAttribute('title')), await resume.getAttribute('aria-keyshortcuts')], [true, null]);
     await page.focus(REMOTE.list);
     await press(page, 'Control+o', 'Control+y');
@@ -9111,20 +9045,19 @@ const isOn = async (page, name) => pressed(page, name, await page.evaluate(() =>
 
 /// The controls on screen, outside the rows of the transfers: the names of all,
 /// and what is wrong with one that is not whole in the window, on top at its
-/// middle, 24 x 24 px or more, or has no name. The splitters and the head of the
-/// transfers may be smaller.
+/// middle, 24 x 24 px or more, or has no name. The splitters may be smaller.
 const controlsOf = (page) => page.evaluate(() => {
   const seen = [];
   const bad = [];
   for (const n of document.querySelectorAll('#app :is(button, input, select, textarea, [tabindex="0"])')) {
     if (!n.getClientRects().length || n.closest('#sftpQueueList, .xterm')) continue;
     const r = n.getBoundingClientRect();
-    const name = (n.getAttribute('aria-label') || n.textContent || n.title).trim();
+    const name = (n.getAttribute('aria-label') || n.innerText || n.title).trim();
     const at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
     const why = [
       (r.left < -0.5 || r.top < -0.5 || r.right > innerWidth + 0.5 || r.bottom > innerHeight + 0.5) && 'out of the window',
       !n.contains(at) && 'under ' + (at ? at.id || at.className || at.tagName : 'nothing'),
-      (r.width < 24 || r.height < 24) && !n.closest('[role="separator"], .sftp-queuehead') && `${r.width} x ${r.height} px`,
+      (r.width < 24 || r.height < 24) && !n.matches('[role="separator"]') && `${r.width} x ${r.height} px`,
       !name && 'no name',
     ].filter(Boolean);
     seen.push(name);
@@ -9167,8 +9100,12 @@ async function scenarioInReach(browser, server) {
       await page.evaluate((m) => setSessionMode(m), mode);
       for (const [w, h] of WINDOWS) {
         await resize(page, w, h);
-        await fine(`${mode === 'sftp' ? 'Files' : 'Split'} with transfers at ${w}x${h}`,
-          ['Queued', 'Failed', 'Done', 'Clear finished', 'Resize the transfer panel', mode === 'sftp' ? 'Activity log' : 'Resize the terminal and the file browser']);
+        const tabs = w < 1000 ? ['Queued (3)', 'Failed', 'Successful'] : ['Queued files (3)', 'Failed transfers', 'Successful transfers'];
+        for (const [tab, buttons] of [['failed', ['Clear failed']], ['done', ['Clear finished']], ['queued', ['Pause all', 'Resume all']]]) {
+          await page.click(`.sftp-queuetab[data-tab="${tab}"]`);
+          await fine(`${mode === 'sftp' ? 'Files' : 'Split'} at ${w}x${h}, the ${tab} transfers`,
+            [...tabs, ...buttons, 'Resize the transfer panel', mode === 'sftp' ? 'Activity log' : 'Resize the terminal and the file browser']);
+        }
       }
     }
   });
@@ -10033,7 +9970,7 @@ async function scenarioLogAndTransfers(browser, server) {
     const web = await connect(page);
     const now = async () => [await page.evaluate(() => [
       document.getElementById('sftpQueueList').getClientRects().length > 0,
-      document.querySelector('.sftp-queuehead').getClientRects().length > 0,
+      document.querySelector('.sftp-queuefoot').getClientRects().length > 0,
       document.getElementById('sftpQueueSummary').textContent.split(' · ')[0],
       document.querySelector('.sftp-queuetab.active').dataset.tab,
     ]), await isOn(page, 'queue')];
@@ -10410,7 +10347,7 @@ async function scenarioFailureShown(browser, server) {
       const r = start.getBoundingClientRect();
       return [n.textContent, n.title, r.right <= n.getBoundingClientRect().right && n.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)), document.getElementById('sftpQueueList').getClientRects().length > 0];
     });
-    const RUN = '4 active \u00B7 28.0 MB/s';
+    const RUN = '4 active \u00B7 28.0 MB/s \u00B7 4.00 GB left \u00B7 about 2 min';
     await soon('(set-up) four run, and the list is closed', head, [RUN, RUN, true, false]);
     await emitJobs(page, [JOB(5, 'refused.conf', 'failed', { error: 'Permission denied' })]);
     const text = '1 failed \u00B7 ' + RUN;
@@ -10433,7 +10370,7 @@ async function scenarioMessages(browser, server) {
     /// How far the messages are from the bottom of the window, and what they lie on.
     const over = () => page.evaluate(() => {
       const items = [...document.querySelectorAll('.toast-item')].map((n) => n.getBoundingClientRect());
-      const lines = [...document.querySelectorAll('.sftp-queuehead, .sftp-status, .sftp-filterbar')].filter((n) => n.getClientRects().length);
+      const lines = [...document.querySelectorAll('.sftp-queuefoot, .sftp-status, .sftp-filterbar')].filter((n) => n.getClientRects().length);
       return {
         items: items.length, bottom: Math.round(innerHeight - Math.max(...items.map((r) => r.bottom))), lines: lines.length,
         covered: lines.filter((n) => { const q = n.getBoundingClientRect(); return items.some((r) => r.bottom > q.top && r.top < q.bottom && r.right > q.left && r.left < q.right); }).map((n) => n.className),
@@ -10500,6 +10437,1026 @@ async function scenarioStateLooks(browser, server) {
       const [is, other] = [s, s.replace('05', '06')].map((x) => document.querySelector(x));
       return [/sftp-cmp-/.test(is.className), getComputedStyle(is).backgroundColor, /sftp-cmp-/.test(other.className), getComputedStyle(other).backgroundColor === getComputedStyle(is).backgroundColor];
     }, row), [true, plain, true, false]);
+  });
+}
+
+// ─── the table of transfers ─────────────────────────────────────────────────
+
+/// Servers of a transfer: WEB, DB, and one that is not connected.
+const [ON_WEB, ON_DB, ON_OLD] = [['s1', 'web-1'], ['s2', 'db-1'], ['s9', 'old-1']].map(([serverId, serverName]) => ({ serverId, serverName }));
+/// The transfer of file "f<n>", of 1,000,000 bytes on WEB; and those of f<from> to f<to>.
+const FILE = (n, state, extra) => JOB(n, 'f' + n, state, Object.assign({ size: 1e6 }, ON_WEB, extra));
+const FILES = (from, to, state, extra) => Array.from({ length: to - from + 1 }, (_, i) => FILE(from + i, state, typeof extra === 'function' ? extra(from + i) : extra));
+/// A "Send to" from one server to another.
+const COPY = (n, name, from, to, extra) => JOB(n, name, 'active', Object.assign({
+  kind: 'serverCopy', localPath: '', serverId: from, serverName: from, remotePath: '/var/www/shop/' + name,
+  targetServerId: to, targetServerName: to, targetRemotePath: '/srv/backup/shop/' + name,
+}, extra));
+
+/// What the backend sends, numbered: the transfers that changed, or the list of all.
+/// The page draws it before its next picture.
+const tellJobs = async (page, all, jobs) => {
+  await page.evaluate((e) => {
+    window.__queueSeq = (window.__queueSeq || 0) + 1;
+    window.__emit('sftp-queue', { seq: window.__queueSeq, ...e });
+  }, { all, jobs });
+  await nextPicture(page);
+};
+const tell = (page, ...jobs) => tellJobs(page, false, jobs);
+const tellAll = (page, ...jobs) => tellJobs(page, true, jobs);
+/// The list of all, with other files under numbers that were used before.
+const tellAnew = async (page, ...jobs) => { await tellAll(page); await tellAll(page, ...jobs); };
+const jobsOf = async (app, cmd) => (await app.calls(cmd)).map((c) => c.args.jobId);
+
+const transferButton = (page, name, title) => page.locator('#sftpQueueList .sftp-queueitem')
+  .filter({ has: page.locator(`.q-to .q-file bdi:text-is("${name}")`) }).locator(`button[title="${title}"]`);
+/// Put the pointer on a button of a file's row. The function that it returns names the
+/// file that is there later.
+const aimAt = async (page, name, title) => {
+  const r = await transferButton(page, name, title).boundingBox();
+  const at = [r.x + r.width / 2, r.y + r.height / 2];
+  await page.mouse.move(...at);
+  return () => page.evaluate(([x, y]) => document.elementFromPoint(x, y).closest('.sftp-queueitem').querySelector('.q-to .q-file').textContent, at);
+};
+const pressMouse = async (page) => { await page.mouse.down(); await page.mouse.up(); };
+/// The files whose rows are whole in the list of transfers, below its titles.
+const transfersInView = (page) => page.evaluate(() => {
+  const list = document.getElementById('sftpQueueList');
+  const top = list.querySelector('th').getBoundingClientRect().bottom;
+  const bottom = Math.min(list.getBoundingClientRect().bottom, innerHeight);
+  return [...list.querySelectorAll('.sftp-queueitem')].filter((row) => {
+    const r = row.getBoundingClientRect();
+    return r.height > 0 && r.top >= top - 0.5 && r.bottom <= bottom + 0.5;
+  }).map((row) => row.querySelector('.q-to .q-file').textContent);
+});
+/// Scroll the list of transfers; where it is then.
+const scrollTransfers = (page, to) => page.evaluate((y) => new Promise((done) => {
+  const list = document.getElementById('sftpQueueList');
+  const was = list.scrollTop;
+  list.scrollTop = y;
+  if (list.scrollTop === was) done(was);
+  else list.addEventListener('scroll', () => done(list.scrollTop), { once: true });
+}), to);
+/// The three tabs as they read; "!" is a red one.
+const transferTabs = (page) => page.evaluate(() => {
+  const probe = document.body.appendChild(document.createElement('i'));
+  probe.style.color = 'var(--danger)';
+  const red = getComputedStyle(probe).color;
+  probe.remove();
+  return [...document.querySelectorAll('.sftp-queuetab')].map((b) => b.innerText.trim() + (getComputedStyle(b).color === red ? '!' : ''));
+});
+/// "Clear failed" and "Clear finished" as the backend does them: `jobs` without those
+/// of one list.
+const clearReplies = (page, jobs) => page.evaluate((all) => {
+  let left = all;
+  window.__replies.sftp_queue_clear_finished = ({ list }) => {
+    const states = { done: ['done'], failed: ['failed', 'cancelled'] }[list];
+    left = left.filter((j) => !states.includes(j.state));
+    window.__emit('sftp-queue', { seq: ++window.__queueSeq, all: true, jobs: left });
+    return { ok: true };
+  };
+}, jobs);
+
+/// Which transfer stands where, and how many of them can be seen.
+async function scenarioTransferOrder(browser, server) {
+  await withSessions(browser, server, 'the order of the transfers', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page);
+    const running = [61, 121, 151, 204];
+    await tellAll(page, FILE(1, 'paused', ON_OLD), FILE(2, 'paused'), ...FILES(3, 204, 'queued').map((j) => (running.includes(j.id) ? FILE(j.id, 'active') : j)));
+    const top = ['f61', 'f121', 'f151', 'f204', 'f3', 'f4'];
+    const names = await queueRowNames(page);
+    check('the four that run are on top of 200 others, then those that wait, in the order of the queue', [names.length, names.slice(0, 6)], [100, top]);
+    for (const [w, h, files, split] of [[704, 448, 4, 1], [880, 560, 5, 2], [1100, 720, 5, 3], [1600, 1000, 5, 5]]) {
+      await resize(page, w, h);
+      for (const [mode, least] of [['sftp', files], ['split', split]]) {
+        await page.evaluate((m) => setSessionMode(m), mode);
+        await drawn(page);
+        check(`${mode === 'sftp' ? 'Files' : 'Split'} at ${w}x${h}: ${least} whole transfer${least > 1 ? 's' : ''} or more, from the top`, (await transfersInView(page)).slice(0, least), top.slice(0, least));
+      }
+    }
+    await tellAll(page, FILE(1, 'paused', ON_OLD), FILE(2, 'paused'), FILE(3, 'queued'), FILE(4, 'active'), FILE(5, 'a-new-state'), FILE(6, 'queued'));
+    check('running, waiting, paused, not connected; a state that the page does not know waits', await queueRowNames(page), ['f4', 'f3', 'f5', 'f6', 'f2', 'f1']);
+    const rows = async () => { const list = await queueRowNames(page); return [list.length, list[0], list.slice(-3), await page.textContent('#sftpQueueList .sftp-queuenote')]; };
+    await tellAll(page, FILE(1, 'active'), FILE(2, 'paused'), FILE(3, 'paused'), ...FILES(4, 200, 'queued'));
+    check('in a queue with more files than rows, a paused file has one: it can go on by itself', await rows(), [100, 'f1', ['f100', 'f2', 'f3'], '+ 100 more paused or queued transfers not shown.']);
+    await tellAll(page, FILE(1, 'active'), ...FILES(2, 90, 'paused'), ...FILES(91, 200, 'queued'));
+    check('with many of them half of the rows are for the others', await rows(), [100, 'f1', ['f49', 'f50', 'f51'], '+ 100 more paused or queued transfers not shown.']);
+
+    const ended = (n) => ({ startedAt: 1, endedAt: 1000 + n });
+    await tellAll(page, ...FILES(1, 3, 'done', ended), ...FILES(4, 5, 'failed', ended), ...FILES(6, 135, 'cancelled', ended));
+    await showQueueTab(page, 'done');
+    check('Successful: the last one first', await queueRowNames(page), ['f3', 'f2', 'f1']);
+    await showQueueTab(page, 'failed');
+    const failed = await queueRowNames(page);
+    check('Failed: so too, and what the user cancelled is after what failed', failed.slice(0, 4), ['f5', 'f4', 'f135', 'f134']);
+    check('the rows left out are the oldest', [failed.length, failed[99], await page.textContent('#sftpQueueList .sftp-queuenote')], [100, 'f38', '+ 32 earlier transfers not shown.']);
+  });
+}
+
+/// Watch the panel of the transfers. took() gives what has changed since the last time:
+/// the rows that were put in or taken out ("+f1", "-f1"), the files whose rows are not
+/// the same as before, and the other parts; and the number of all writes, those of a
+/// value that was there already too.
+async function watchTransfers(page) {
+  await page.evaluate(() => {
+    const seen = [];
+    const watch = new MutationObserver((list) => seen.push(...list));
+    watch.observe(document.getElementById('sftpQueuePanel'), { subtree: true, childList: true, characterData: true, attributes: true, attributeOldValue: true });
+    const fileOf = (row) => row.querySelector('.q-to .q-file').textContent;
+    window.__took = () => {
+      const list = [...seen.splice(0), ...watch.takeRecords()];
+      const [moved, rows, rest] = [[], new Set(), new Set()];
+      for (const m of list) {
+        if (m.type === 'attributes' && m.oldValue === m.target.getAttribute(m.attributeName)) continue;
+        const at = m.target.nodeType === 1 ? m.target : m.target.parentElement;
+        const row = at.closest('.sftp-queueitem');
+        const button = at.closest('button');
+        if (at.tagName === 'TBODY') moved.push(...[...m.removedNodes].map((n) => '-' + fileOf(n)), ...[...m.addedNodes].map((n) => '+' + fileOf(n)));
+        else if (row) rows.add(fileOf(row));
+        else rest.add(button ? button.dataset.tab || button.textContent : at.id || at.className || at.tagName);
+      }
+      return { moved, rows: [...rows].sort(), rest: [...rest].sort(), writes: list.length };
+    };
+  });
+  return () => page.evaluate(() => window.__took());
+}
+
+/// An event changes what it is about, and nothing else.
+async function scenarioTransferEvents(browser, server) {
+  await withSessions(browser, server, 'what an event changes', async (app) => {
+    const { page } = app;
+    await connect(page);
+    await tellAll(page, ...FILES(1, 3, 'active', { speed: 1000 }), ...FILES(4, 8, 'queued'));
+    const took = await watchTransfers(page);
+    /// What changed after `jobs` were sent.
+    const changed = async (...jobs) => { await tell(page, ...jobs); const { moved, rows, rest } = await took(); return { moved, rows, rest }; };
+    const statusOfFile = (name) => page.evaluate((n) => [...document.querySelectorAll('#sftpQueueList .sftp-queueitem')]
+      .find((r) => r.querySelector('.q-to .q-file').textContent === n).querySelector('.q-status').innerText.trim(), name);
+
+    check('progress: the row of that file and the summary', await changed(FILE(2, 'active', { bytesDone: 500000, speed: 2000 })), { moved: [], rows: ['f2'], rest: ['sftpQueueSummary'] });
+    check('the same once more: nothing', await changed(FILE(2, 'active', { bytesDone: 500000, speed: 2000 })), { moved: [], rows: [], rest: [] });
+    check('a file ends: its row goes, no other is touched', await changed(FILE(1, 'done', { startedAt: 1, endedAt: 2 })), { moved: ['-f1'], rows: [], rest: ['done', 'queued', 'sftpQueueSummary'] });
+    check('(set-up) the next one waits', await statusOfFile('f4'), 'Queued');
+    check('it starts: its row stays where it is', await changed(FILE(4, 'active')), { moved: [], rows: ['f4'], rest: ['sftpQueueSummary'] });
+    check('and says so before there is any progress', await statusOfFile('f4'), 'Starting');
+    check('a file is paused: only its own row is moved', await changed(FILE(5, 'paused')), { moved: ['-f5', '+f5'], rows: ['f5'], rest: ['Resume all', 'sftpQueueSummary'] });
+    check('to its new place', await queueRowNames(page), ['f2', 'f3', 'f4', 'f6', 'f7', 'f8', 'f5']);
+    check('one that overtakes goes up behind those that run', [(await changed(FILE(8, 'active'))).moved, await queueRowNames(page)], [['-f8', '+f8'], ['f2', 'f3', 'f4', 'f8', 'f6', 'f7', 'f5']]);
+
+    // Only an event of its own progress has the speed of a file.
+    const all = (f2) => [f2, FILE(3, 'active'), FILE(4, 'active'), FILE(6, 'queued')];
+    const before = await statusOfFile('f2');
+    await tellAll(page, ...all(FILE(2, 'active', { bytesDone: 500000 })));
+    check('a list of all, which has no speeds, leaves them as they are', [before, await statusOfFile('f2'), (await page.textContent('#sftpQueueSummary')).includes(' 2.9 KB/s ')], ['2.0 KB/s, 4:10 left', '2.0 KB/s, 4:10 left', true]);
+    await tellAll(page, ...all(FILE(2, 'paused', { bytesDone: 500000 })));
+    await tell(page, FILE(2, 'active', { bytesDone: 500000 }));
+    check('but after a pause a file has none until it goes on', await statusOfFile('f2'), 'Starting');
+  });
+
+  // Not timed: the writes are counted, so it is the same on any machine.
+  await withSessions(browser, server, 'an event with 5,000 transfers', async (app) => {
+    const { page } = app;
+    await connect(page);
+    const cost = async (jobs) => {
+      await tellAll(page, FILE(1, 'active', { speed: 1000 }), ...jobs);
+      const took = await watchTransfers(page);
+      await tell(page, FILE(1, 'active', { bytesDone: 500000, speed: 2000 }));
+      return took();
+    };
+    for (const [what, state, extra] of [['that wait', 'queued'], ['that are paused', 'paused'], ['of a server that is not connected', 'paused', ON_OLD]]) {
+      const few = await cost(FILES(2, 8, state, extra));
+      yes(`with 8 files ${what} progress takes a few writes`, few.writes > 3 && few.writes < 50, JSON.stringify(few));
+      check('with 5,000 it takes no more', await cost(FILES(2, 5000, state, extra)), few);
+    }
+    check('of which 100 are drawn', (await queueRowNames(page)).length, 100);
+  });
+}
+
+/// A click is for the file that the user aimed at. The clock stands still here, but for
+/// app.tick.
+async function scenarioTransferClicks(browser, server) {
+  const spec = { remote: { '/home/u': ['a.txt'] }, local: HOME_ONLY, app: { clock: true } };
+  await withFiles(browser, server, spec, 'a click held while other transfers change', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    await app.tick(1000);
+    await tellAll(page, ...FILES(1, 3, 'active'), ...FILES(4, 8, 'queued'));
+    await aimAt(page, 'f3', 'Cancel');
+    await page.mouse.down();
+    await tell(page, FILE(5, 'done', { startedAt: 1, endedAt: 2 }));
+    await tell(page, FILE(6, 'paused'));
+    await tell(page, FILE(9, 'queued'));
+    await tell(page, FILE(4, 'active'));
+    await tell(page, FILE(4, 'active', { bytesDone: 300000, speed: 1000 }));
+    await page.mouse.up();
+    check('Cancel counts though others ended, were paused, came and went on', await jobsOf(app, 'sftp_queue_cancel'), [3]);
+    await app.tick(1000);
+    await aimAt(page, 'f7', 'Pause');
+    await page.mouse.down();
+    await tell(page, FILE(7, 'active'));
+    await page.mouse.up();
+    check('so does Pause of a file that starts just then', await jobsOf(app, 'sftp_queue_pause'), [7]);
+    check('no page errors', app.errors, []);
+  });
+
+  await withFiles(browser, server, spec, 'a click on a transfer that has just come under the pointer', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    const cancelled = () => jobsOf(app, 'sftp_queue_cancel');
+    const paused = () => jobsOf(app, 'sftp_queue_pause');
+    /// The files whose buttons look as if they take no click.
+    const dim = () => page.evaluate(() => [...document.querySelectorAll('#sftpQueueList .sftp-queueitem')]
+      .filter((r) => [...r.querySelectorAll('button')].some((b) => Number(getComputedStyle(b).opacity) < 1)).map((r) => r.querySelector('.q-to .q-file').textContent));
+    await app.tick(1000);
+    await tellAll(page, ...FILES(1, 4, 'active'), ...FILES(5, 9, 'queued'));
+    const there = await aimAt(page, 'f2', 'Cancel');
+    await tell(page, FILE(1, 'done', { startedAt: 1, endedAt: 2 }));
+    check('(set-up) the next file is where the pointer is', await there(), 'f3');
+    await pressMouse(page);
+    await app.tick(450);
+    await pressMouse(page);
+    check('a click on it does nothing', await cancelled(), []);
+    await soon('and its buttons, and no others, look so', dim, ['f3']);
+    await app.tick(100);
+    check('half a second later they look as before', await dim(), []);
+    await pressMouse(page);
+    check('and the click counts', await cancelled(), [3]);
+    await tell(page, FILE(3, 'cancelled', { endedAt: 3 }));
+    check('(set-up) this click has brought the next file there', await there(), 'f4');
+    await app.tick(150);
+    await pressMouse(page);
+    check('a double-click on Cancel does not cancel that one too', await cancelled(), [3]);
+    await app.tick(100);
+    await pressMouse(page);
+    check('but the user, who sees it coming, need not wait for half a second', await cancelled(), [3, 4]);
+
+    await aimAt(page, 'f2', 'Pause');
+    await tell(page, FILE(4, 'cancelled', { endedAt: 4 }));
+    await pressMouse(page);
+    check('a row that did not move takes a click at once', await paused(), [2]);
+    await transferButton(page, 'f5', 'Cancel').focus();
+    await page.keyboard.press('Enter');
+    check('so does one that did, from the keyboard', await cancelled(), [3, 4, 5]);
+
+    // The backend answers a pause at once.
+    const HERE = { serverId: null, sessionId: 'sess-t1' }; // its session is open
+    await app.tick(1000);
+    await page.evaluate((job) => {
+      window.__replies.sftp_queue_pause = () => { window.__emit('sftp-queue', { seq: ++window.__queueSeq, all: false, jobs: [job] }); return { ok: true }; };
+    }, FILE(5, 'paused', HERE));
+    const twice = async (name, title) => {
+      await aimAt(page, name, title);
+      await pressMouse(page);
+      await app.tick(150);
+      await page.mouse.down({ clickCount: 2 });
+      await page.mouse.up({ clickCount: 2 });
+    };
+    await twice('f5', 'Pause');
+    check('(set-up) the paused file made room for the next one', await queueRowNames(page), ['f2', 'f6', 'f7', 'f8', 'f9', 'f5']);
+    check('a double-click on Pause does not pause the next file too', await paused(), [2, 5]);
+
+    await tellAll(page, FILE(5, 'active', HERE));
+    await app.tick(1000);
+    await twice('f5', 'Pause');
+    check('(set-up) the only file is paused: Resume is where Pause was', await page.evaluate(() => document.querySelector('#sftpQueueList button').title), 'Resume');
+    check('a double-click on Pause does not resume it', [await paused(), await jobsOf(app, 'sftp_queue_resume')], [[2, 5, 5], []]);
+    await app.tick(150);
+    await pressMouse(page);
+    check('a click after that does', await jobsOf(app, 'sftp_queue_resume'), [5]);
+    check('no page errors', app.errors, []);
+  });
+
+  await withFiles(browser, server, spec, 'rows that a click can be meant for', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    const cancelled = () => jobsOf(app, 'sftp_queue_cancel');
+    await app.tick(1000);
+    await tellAll(page, FILE(1, 'active'));
+    await tell(page, FILE(2, 'queued'));
+    await aimAt(page, 'f2', 'Cancel');
+    await pressMouse(page);
+    check('a new one below the others takes a click at once', await cancelled(), [2]);
+    await tell(page, FILE(3, 'failed', { endedAt: 3 }));
+    await showQueueTab(page, 'failed');
+    await aimAt(page, 'f3', 'Retry');
+    await pressMouse(page);
+    check('so do the rows of another tab', await jobsOf(app, 'sftp_queue_retry'), [3]);
+
+    await showQueueTab(page, 'queued');
+    await tellAll(page, ...FILES(11, 70, 'queued'));
+    await app.tick(1000);
+    await scrollTransfers(page, 230);
+    const [, , seen] = await transfersInView(page);
+    await aimAt(page, seen, 'Cancel');
+    await tell(page, FILE(11, 'done', { startedAt: 1, endedAt: 2 }));
+    await pressMouse(page);
+    check('so do the rows of a scrolled list, which stay in view while files end above', (await cancelled()).slice(1), [Number(seen.slice(1))]);
+
+    await scrollTransfers(page, 1e6);
+    const there = await aimAt(page, 'f70', 'Cancel');
+    await pressMouse(page);
+    await tell(page, FILE(70, 'cancelled', { endedAt: 4 }));
+    check('(set-up) at the end of the list the row above the last one takes its place', await there(), 'f69');
+    await pressMouse(page);
+    check('there a second click does nothing', (await cancelled()).slice(2), [70]);
+    check('no page errors', app.errors, []);
+  });
+}
+
+/// The focus stays with its file or its button, and never goes to another file.
+async function scenarioTransferFocus(browser, server) {
+  await withSessions(browser, server, 'the focus among the transfers', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page);
+    /// Where the focus is: the file and the button of a row, or the text of another
+    /// button, or what focusOf says.
+    const focused = async () => await page.evaluate(() => {
+      const a = document.activeElement;
+      const row = a.closest('.sftp-queueitem');
+      return row ? `${row.querySelector('.q-to .q-file').textContent} ${a.title}` : a.matches('button') ? a.textContent : null;
+    }) || focusOf(page);
+    /// The same, and whether it is in view, below the titles of the list.
+    const focusedInView = async () => [await focused(), await page.evaluate(() => {
+      const [a, list, titles] = [document.activeElement, ...['#sftpQueueList', '#sftpQueueList th'].map((s) => document.querySelector(s))].map((n) => n.getBoundingClientRect());
+      return a.top >= titles.bottom - 0.5 && a.bottom <= list.bottom + 0.5;
+    })];
+    await tellAll(page, ...FILES(1, 4, 'active'), ...FILES(5, 14, 'queued'));
+    await transferButton(page, 'f1', 'Pause').focus();
+    await press(page, 'Enter');
+    await tell(page, FILE(1, 'paused'));
+    await tell(page, FILE(5, 'active'));
+    check('Pause from the keyboard: the focus goes with the file to its new place, on Resume, in view', await focusedInView(), ['f1 Resume', true]);
+    await press(page, 'Enter');
+    await tell(page, FILE(1, 'queued'));
+    check('Resume: the same, on Pause', await focusedInView(), ['f1 Pause', true]);
+    await transferButton(page, 'f6', 'Cancel').focus();
+    await tell(page, FILE(6, 'active'));
+    check('a file that starts keeps the focus on its Cancel', await focused(), 'f6 Cancel');
+    await tell(page, FILE(6, 'paused'));
+    check('also when it is paused', await focused(), 'f6 Cancel');
+    await transferButton(page, 'f3', 'Cancel').focus();
+    await tell(page, FILE(2, 'done', { startedAt: 1, endedAt: 2 }));
+    check('and while another file ends', await focused(), 'f3 Cancel');
+    await tell(page, FILE(3, 'cancelled', { endedAt: 3 }));
+    check('a file that leaves the list: the focus is on the list, not on the next file', await focused(), 'sftpQueueList');
+
+    await scrollTransfers(page, 0);
+    await settle(page, 600); // rows that have just moved take no click
+    await aimAt(page, 'f4', 'Pause');
+    await pressMouse(page);
+    await tell(page, FILE(4, 'paused'));
+    check('after a mouse click the focus goes along too, but the list does not scroll', [await focused(), await page.evaluate(() => document.getElementById('sftpQueueList').scrollTop)], ['f4 Resume', 0]);
+
+    await tellAll(page, FILE(1, 'active'), FILE(2, 'paused'));
+    await transferButton(page, 'f2', 'Resume').focus();
+    await tell(page, FILE(2, 'paused', ON_OLD));
+    check('Resume cannot be used any more: the focus is on the list, not on Cancel', [await focused(), await transferButton(page, 'f2', 'Cancel').isEnabled()], ['sftpQueueList', true]);
+
+    await page.focus('#sftpQueuePanel .sftp-queueall button:has-text("Pause all")');
+    await tellAll(page, FILE(1, 'active'), FILE(2, 'paused'));
+    check('Pause all keeps the focus while a file still runs', await focused(), 'Pause all');
+    await tell(page, FILE(1, 'paused'));
+    check('when all are paused it is on Resume all', await focused(), 'Resume all');
+    await tellAll(page, FILE(1, 'queued'), FILE(2, 'queued'));
+    check('and back', await focused(), 'Pause all');
+
+    const jobs = [FILE(1, 'queued'), FILE(2, 'done', { startedAt: 1, endedAt: 2 })];
+    await tellAll(page, ...jobs);
+    await showQueueTab(page, 'done');
+    await clearReplies(page, jobs);
+    await page.focus('#sftpQueuePanel .sftp-queueall button:has-text("Clear finished")');
+    await press(page, 'Enter');
+    await soon('Clear: the focus is on the list, which is empty', async () => [await focused(), await queueRowNames(page)], ['sftpQueueList', []]);
+
+    await page.focus('.sftp-local .sftp-tablewrap');
+    await showQueueTab(page, 'queued');
+    await transferButton(page, 'f1', 'Cancel').focus();
+    await tellAll(page);
+    check('nothing is listed any more: the focus is in the file list used last', await focused(), 'local list');
+    await page.focus('.sftp-remote .sftp-tablewrap');
+    await tell(page, FILE(20, 'active'));
+    await tell(page, FILE(20, 'done', { startedAt: 1, endedAt: 2 }));
+    await tellAll(page);
+    check('a focus that is not in the panel is left alone', await focused(), 'remote list');
+
+    await tellAll(page, ...FILES(1, 5, 'queued'));
+    await transferButton(page, 'f1', 'Pause').focus();
+    await press(page, 'Tab');
+    check('(set-up) the keyboard is on a button of a row', await focused(), 'f1 Cancel');
+    check('the ring of the focus is not cut by its cell', await page.evaluate(() => {
+      const [a, style] = [document.activeElement, getComputedStyle(document.activeElement)];
+      const [ring, cell] = [a, a.closest('td')].map((n) => n.getBoundingClientRect());
+      const out = parseFloat(style.outlineOffset) + parseFloat(style.outlineWidth);
+      return [style.outlineStyle, ring.top - out >= cell.top, ring.bottom + out <= cell.bottom, ring.right + out <= cell.right];
+    }), ['solid', true, true, true]);
+    await aimAt(page, 'f2', 'Cancel');
+    await pressMouse(page);
+    await tell(page, FILE(2, 'cancelled', { endedAt: 2 }));
+    check('(set-up) after a click on Cancel the focus is in the transfers', await focused(), 'sftpQueueList');
+    await press(page, 'Control+a');
+    check('Ctrl+A there selects the files of the list used last, and not the text of the window', await page.evaluate(() => {
+      const list = document.querySelector('.sftp-remote .sftp-tablewrap');
+      return [list.querySelectorAll('tr.selected').length === list.querySelectorAll('tr.sftp-entry').length, String(getSelection())];
+    }), [true, '']);
+  });
+}
+
+/// The counts in the tabs, and Clear, which empties one list.
+async function scenarioTransferCounts(browser, server) {
+  await withSessions(browser, server, 'the counts of the transfers', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page);
+    const summary = () => page.textContent('#sftpQueueSummary');
+    const counts = async () => [...await transferTabs(page), await summary()];
+    check('nothing yet', await counts(), ['Queued files', 'Failed transfers', 'Successful transfers', 'None yet - uploads and downloads show here']);
+    await tellAll(page, ...FILES(1, 3, 'queued', { size: 1024 }));
+    for (const [what, job, want] of [
+      ['(set-up) three wait', FILE(3, 'queued', { size: 1024 }), ['Queued files (3)', 'Failed transfers', 'Successful transfers', '3 queued \u00B7 3.0 KB left']],
+      ['one starts', FILE(1, 'active', { size: 1024 }), ['Queued files (3)', 'Failed transfers', 'Successful transfers', '1 active \u00B7 3.0 KB left']],
+      ['it ends', FILE(1, 'done', { startedAt: 1, endedAt: 2 }), ['Queued files (2)', 'Failed transfers', 'Successful transfers (1)', '2 queued \u00B7 2.0 KB left']],
+      ['one fails: Failed is red', FILE(2, 'failed', { endedAt: 3, error: 'Permission denied' }), ['Queued files (1)', 'Failed transfers (1)!', 'Successful transfers (1)', '1 failed \u00B7 1 queued \u00B7 1.0 KB left']],
+      ['it is tried again', FILE(2, 'queued', { size: 1024 }), ['Queued files (2)', 'Failed transfers', 'Successful transfers (1)', '2 queued \u00B7 2.0 KB left']],
+      ['it is cancelled: Failed counts it, and is not red', FILE(2, 'cancelled', { endedAt: 4 }), ['Queued files (1)', 'Failed transfers (1)', 'Successful transfers (1)', '1 queued \u00B7 1.0 KB left']],
+      ['the last one is paused', FILE(3, 'paused', { size: 1024 }), ['Queued files (1)', 'Failed transfers (1)', 'Successful transfers (1)', '1 paused \u00B7 1 cancelled']],
+      ['and fails', FILE(3, 'failed', { endedAt: 5, error: 'Permission denied' }), ['Queued files', 'Failed transfers (2)!', 'Successful transfers (1)', '1 failed \u00B7 1 cancelled']],
+    ]) {
+      await tell(page, job);
+      check(what, await counts(), want);
+    }
+    for (const [w, h] of WINDOWS) {
+      await resize(page, w, h);
+      const at = [];
+      for (const t of ['queued', 'failed', 'done']) {
+        await showQueueTab(page, t);
+        at.push(await page.evaluate(() => [...document.querySelectorAll('#sftpQueuePanel .sftp-queueall button')].filter((b) => b.getClientRects().length)
+          .map((b) => [b.textContent, Math.round(b.getBoundingClientRect().left - document.querySelector('.sftp-queueall').getBoundingClientRect().left)])));
+      }
+      const [queued, failed, done] = at.map((list) => list.map(([name]) => name));
+      check(`${w}x${h}: Pause all and Resume all are on every tab, and Clear is after them`, [queued, failed, done],
+        [['Pause all', 'Resume all'], ['Pause all', 'Resume all', 'Clear failed'], ['Pause all', 'Resume all', 'Clear finished']]);
+      check('each in one place', [at[1].slice(0, 2), at[2].slice(0, 2)], [at[0], at[0]]);
+    }
+    await resize(page, 880, 560);
+    check('in a small window the tabs have one word each', await transferTabs(page), ['Queued', 'Failed (2)!', 'Successful (1)']);
+  });
+
+  for (const [first, word, kept] of [
+    ['failed', 'Clear failed', { queued: ['f1', 'f2', 'f3'], failed: [], done: ['f7'] }],
+    ['done', 'Clear finished', { queued: ['f1', 'f2', 'f3'], failed: ['f4', 'f6', 'f5'], done: [] }],
+  ]) {
+    await withSessions(browser, server, `${word} empties that list only`, async (app) => {
+      const { page } = app;
+      await connect(page);
+      const jobs = [FILE(1, 'active'), FILE(2, 'queued'), FILE(3, 'paused'), FILE(4, 'failed', { endedAt: 9, error: 'Permission denied' }), FILE(5, 'cancelled', { endedAt: 8 }),
+        FILE(6, 'failed', { endedAt: 7, exists: true, error: 'Not replaced: /home/me/f6 already exists.' }), FILE(7, 'done', { startedAt: 1, endedAt: 6 })];
+      await tellAll(page, ...jobs);
+      await clearReplies(page, jobs);
+      const shown = async () => {
+        const rows = {};
+        for (const t of ['queued', 'failed', 'done']) { await showQueueTab(page, t); rows[t] = await queueRowNames(page); }
+        return rows;
+      };
+      check('(set-up) three wait or run, one failed, one is held back, one was cancelled, one is done', await shown(), { queued: ['f1', 'f2', 'f3'], failed: ['f4', 'f6', 'f5'], done: ['f7'] });
+      await showQueueTab(page, first);
+      await page.click(`#sftpQueuePanel .sftp-queueall button:has-text("${word}")`);
+      check('the backend is asked for that list', (await app.calls('sftp_queue_clear_finished')).map((c) => c.args), [{ list: first }]);
+      check('every other transfer is still listed', await shown(), kept);
+    });
+  }
+}
+
+/// One message when no transfer runs or waits any more.
+async function scenarioTransferRuns(browser, server) {
+  const OVER = (text, kind = 'ok') => [[kind, `Transfers finished: ${text}.`]];
+  await withSessions(browser, server, 'the message at the end of a run', async (app) => {
+    const { page } = app;
+    await connect(page);
+    const said = async (what, want) => {
+      check(what, await page.evaluate(() => [...document.querySelectorAll('#toast .toast-item')].map((n) => [n.classList.contains('err') ? 'err' : 'ok', n.querySelector('.toast-text').textContent])), want);
+      await clearToasts(page);
+    };
+    await clearToasts(page);
+    const old = [FILE(1, 'paused'), FILE(2, 'done'), FILE(3, 'failed')];
+    await tellAll(page, ...old);
+    await said('what was there before says nothing', []);
+    await tellAll(page, ...old, ...FILES(4, 6, 'queued'));
+    await tell(page, ...FILES(4, 5, 'active'));
+    await tell(page, FILE(4, 'done'));
+    await tell(page, FILE(5, 'failed', { error: 'Permission denied' }));
+    await said('two of three have ended: nothing', []);
+    await tell(page, FILE(6, 'active'));
+    await tell(page, FILE(6, 'done'));
+    await said('the last one ends: one message, though a file is still paused', OVER('3 files, 1 failed', 'err'));
+    await tell(page, FILE(6, 'done'));
+    await tellAll(page, FILE(1, 'paused'), FILE(4, 'done'), FILE(5, 'failed'), FILE(6, 'done'));
+    await said('the same news again: nothing', []);
+    await tell(page, FILE(5, 'queued'));
+    await tell(page, FILE(5, 'active'));
+    await tell(page, FILE(5, 'done'));
+    await said('Retry is a run of its own', OVER('1 file'));
+
+    await tell(page, FILE(11, 'active'), FILE(12, 'active'), FILE(13, 'queued'));
+    await tell(page, FILE(12, 'paused'));
+    await tell(page, FILE(11, 'done'));
+    await tell(page, FILE(13, 'active'));
+    await tell(page, FILE(13, 'done'));
+    await said('one of three is paused: the message is for the other two', OVER('2 files'));
+    await tell(page, FILE(14, 'active'));
+    await tell(page, FILE(14, 'done'));
+    await said('and the next run has its own', OVER('1 file'));
+    await tell(page, FILE(12, 'cancelled'));
+    await said('the paused file is cancelled: nothing', []);
+
+    await tell(page, FILE(21, 'active'), FILE(22, 'active'), FILE(23, 'queued'));
+    await tell(page, FILE(21, 'done'));
+    await tellAll(page, FILE(21, 'done'), FILE(22, 'active'), FILE(23, 'paused'));
+    await tell(page, FILE(22, 'paused'));
+    await said('Pause all: nothing', []);
+    await tellAll(page, FILE(21, 'done'), FILE(22, 'queued'), FILE(23, 'queued'));
+    await tell(page, FILE(22, 'done'));
+    await tell(page, FILE(23, 'done'));
+    await said('Resume all: the end counts the file from before the pause too', OVER('3 files'));
+
+    await tell(page, FILE(31, 'active'), FILE(32, 'queued'));
+    await tell(page, FILE(31, 'failed', { error: 'connection reset' }));
+    await tell(page, FILE(31, 'queued'));
+    await tell(page, FILE(31, 'done'));
+    await tell(page, FILE(32, 'done', { error: 'Skipped - it already exists.' }));
+    await said('a failure that was tried again in time counts as sent', OVER('2 files, 1 skipped'));
+    await tell(page, FILE(41, 'active'), FILE(42, 'queued'));
+    await tell(page, FILE(41, 'cancelled'));
+    await tell(page, FILE(42, 'cancelled'));
+    await said('all were cancelled: nothing', []);
+    await tell(page, FILE(51, 'active'), FILE(52, 'a-new-state'));
+    await tell(page, FILE(51, 'done'));
+    await said('a state that the page does not know waits', []);
+    await tell(page, FILE(52, 'done'));
+    await said('and ends like any other', OVER('2 files'));
+    await tell(page, FILE(61, 'active'), FILE(62, 'queued'));
+    await tellAll(page, FILE(61, 'active'));
+    await tell(page, FILE(61, 'done'));
+    await said('a file that was cleared before its end was heard of holds nothing back', OVER('1 file'));
+  });
+
+  await withFiles(browser, server, { remote: { '/home/u': ['a.txt'] }, local: HOME_ONLY, app: { clock: true } }, 'the message while the window is hidden', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    const left = async (hidden) => {
+      await page.evaluate((is) => Object.defineProperty(document, 'hidden', { configurable: true, get: () => is }), hidden);
+      await tell(page, FILE(hidden ? 2 : 1, 'active'));
+      await tell(page, FILE(hidden ? 2 : 1, 'done'));
+      const now = await toasts(page);
+      await app.tick(60000);
+      return [now, await toasts(page)];
+    };
+    const [text] = OVER('1 file').map((t) => t[1]);
+    check('it goes by itself', await left(false), [[text], []]);
+    check('and stays when nobody can have seen it', await left(true), [[text], [text]]);
+    check('no page errors', app.errors, []);
+  });
+}
+
+/// A long path: its folders are cut, and the name of the file stays.
+async function scenarioTransferPaths(browser, server) {
+  const heights = (page) => page.evaluate(() => [...document.querySelectorAll('#sftpQueueList .sftp-queueitem')].map((r) => r.getBoundingClientRect().height));
+  await withSessions(browser, server, 'long paths of a transfer', async (app) => {
+    const { page } = app;
+    await connect(page);
+    /// Of both paths of each row: what is seen of the folders and of the name.
+    const seen = () => page.evaluate(() => [...document.querySelectorAll('#sftpQueueList .sftp-queueitem')].map((row) => ['.q-from', '.q-to'].map((sel) => {
+      const cell = row.querySelector(sel).getBoundingClientRect();
+      const [folder, file] = [':is(.q-folder, .q-root)', '.q-file'].map((s) => row.querySelector(`${sel} ${s}`));
+      const [a, b] = [folder, file].map((n) => n.getBoundingClientRect());
+      const inCell = (r) => r.top >= cell.top - 1 && r.bottom <= cell.bottom + 1 && r.left >= cell.left && r.right <= cell.right;
+      const letter = (node, i) => { const r = document.createRange(); r.setStart(node, i); r.setEnd(node, i + 1); return r.getBoundingClientRect(); };
+      const path = folder.querySelector('bdi').firstChild;
+      const [first, last] = [letter(path, 0), letter(path, path.length - 1)];
+      return [
+        !inCell(a) ? 'out of view' : first.left >= a.left - 1 && last.right <= a.right + 1 ? 'whole' : last.right <= a.right + 1 && Math.abs(last.right - b.left) < 2 ? 'cut at the start' : 'cut at the end',
+        !inCell(b) ? 'out of view' : file.scrollWidth > file.clientWidth ? 'cut' : 'whole',
+      ];
+    })));
+    const deep = '/srv/customers/example-shop/releases/2026-12-24/public/assets/images/products/large/';
+    const windows = 'C:\\Users\\alex\\Documents\\customers\\example-shop\\releases\\2026-12-24\\public\\assets\\';
+    for (const [w, h] of WINDOWS) {
+      await resize(page, w, h);
+      await tellAll(page, FILE(1, 'queued'));
+      // The longest name that still has room in the column, without an ellipsis beside it.
+      const widest = await page.evaluate(() => {
+        const [file, text] = ['.q-file', '.q-file bdi'].map((s) => document.querySelector('#sftpQueueList .q-to ' + s));
+        const room = file.parentElement.clientWidth;
+        const was = text.textContent;
+        let n = 1;
+        for (; ; n++) { text.textContent = 'x'.repeat(n) + '.gz'; if (text.getBoundingClientRect().width > room - 1) break; }
+        text.textContent = was;
+        return 'x'.repeat(n - 1) + '.gz';
+      });
+      const long = 'x'.repeat(160) + '.gz';
+      await tellAnew(page, ...[[deep, 'report.pdf', windows], [deep, widest, '/tmp/'], [deep, long, deep], ['/etc/', 'hosts', '/']].map(([folder, name, local], i) =>
+        FILE(i + 1, 'queued', { remotePath: folder + name, localPath: local + (i === 1 ? 'a.gz' : name) })));
+      check(`${w}x${h}: the folders are cut, and at their start; the name only when it is wider than the column`, await seen(), [
+        [['cut at the start', 'whole'], ['cut at the start', 'whole']],
+        [['whole', 'whole'], ['out of view', 'whole']],
+        [['out of view', 'cut'], ['out of view', 'cut']],
+        [['whole', 'whole'], ['whole', 'whole']],
+      ]);
+      check(`${w}x${h}: their rows are as high as the others`, await heights(page), [23, 23, 23, 23]);
+      check(`${w}x${h}: the tooltip has the whole path`, await page.evaluate(() => [...document.querySelectorAll('#sftpQueueList .q-to[title]')].slice(0, 3).map((n) => n.title)), ['report.pdf', widest, long].map((name) => `${deep}${name} on ${inText('web-1')}`));
+    }
+  });
+
+  await withSessions(browser, server, 'names that differ only at their end', async (app) => {
+    const { page } = app;
+    await connect(page);
+    const names = ['db-backup-2026-12-01.sql.gz', 'db-backup-2026-12-08.sql.gz'];
+    const of = (state, ...more) => names.map((name, i) => FILE(10 * more.length + i + 1, state, { remotePath: '/srv/backup/' + name, localPath: '/home/me/backup/' + name, endedAt: 9, error: state === 'failed' ? 'Permission denied' : null, ...more[0] }));
+    // The usual window sizes at an interface scale of 125, 150, 175 and 200%.
+    for (const [w, h] of [[704, 448], [733, 480], [628, 411], [550, 360], ...WINDOWS]) {
+      await resize(page, w, h);
+      for (const [servers, more] of [['one server', []], ['two servers', [ON_DB]]]) {
+        await tellAnew(page, ...['active', 'failed', 'done'].flatMap((state, i) => [...of(state), ...(more.length ? of(state, ...more) : [])].map((j) => ({ ...j, id: j.id + 100 * i }))));
+        const cut = [];
+        for (const t of ['queued', 'failed', 'done']) {
+          await showQueueTab(page, t);
+          // Two paths side by side can be cut where it does not matter: one of them must be whole up to where the names differ.
+          cut.push(...await page.evaluate((tab) => [...document.querySelectorAll('#sftpQueueList .sftp-queueitem')].filter((row) => ![...row.querySelectorAll('.q-file bdi')].some((n) => {
+            if (!n.getClientRects().length) return false;
+            const box = n.parentElement;
+            const r = document.createRange();
+            r.setStart(n.firstChild, 0);
+            r.setEnd(n.firstChild, 'db-backup-2026-12-01'.length);
+            const dots = box.scrollWidth > box.clientWidth ? parseFloat(getComputedStyle(box).fontSize) : 0;
+            return r.getBoundingClientRect().right <= box.getBoundingClientRect().right - dots + 0.5;
+          })).map((row) => `${tab}: ${row.querySelector('.q-to .q-file').textContent}`), t));
+        }
+        check(`${w}x${h}, ${servers}: they can be told apart in every tab`, cut, []);
+      }
+    }
+    await resize(page, 704, 448);
+    const [name] = names;
+    await tellAnew(page, ...of('active').slice(0, 1), FILE(2, 'active', { kind: 'upload', localPath: 'C:\\up\\a.txt' }), COPY(3, 'c.txt', 'web-1', 'nas'));
+    check('where the local path has no room, the tooltip of the arrow has it, and the source of a "Send to"',
+      await page.evaluate(() => [document.querySelector('#sftpQueueList .q-from').getClientRects().length, ...[...document.querySelectorAll('#sftpQueueList .q-arrow')].map((n) => n.title)]),
+      [0, `Download to /home/me/backup/${name}`, 'Upload from C:\\up\\a.txt', `Server to server from /var/www/shop/c.txt on ${inText('web-1')}`]);
+  });
+
+  const longName = 'production-eu-central-1-web-frontend-loadbalancer-primary';
+  await withSessions(browser, server, 'both servers of a "Send to"', async (app) => {
+    const { page } = app;
+    await connect(page);
+    for (const [w, h] of WINDOWS) {
+      await resize(page, w, h);
+      await tellAnew(page, COPY(1, 'archive-2024.tar.xz', 'shop-prod', 'nas'), COPY(2, 'index.html', longName, longName + '-2'), COPY(3, 'x'.repeat(160), longName, 'nas'));
+      const bad = await page.evaluate(() => [...document.querySelectorAll('#sftpQueueList .sftp-queueitem')].flatMap((row, i) => ['.q-from', '.q-to'].flatMap((sel) => {
+        const at = (s) => row.querySelector(s).getBoundingClientRect();
+        const [cell, server, end, file] = [sel, sel + ' .q-on', sel + ' .q-on span:last-child', sel + ' .q-file'].map(at);
+        return [
+          !(server.width > 15 && server.left >= cell.left && server.top >= cell.top - 1 && server.bottom <= cell.bottom + 1) && 'the server is out of view',
+          server.width > cell.width * 0.4 && 'the server takes too much',
+          end.right > server.right + 0.5 && 'the end of the server\'s name is out of view',
+          !(file.left >= server.right && file.width > 20 && file.right <= cell.right && Math.abs(file.top - server.top) < 4) && 'the file is not beside it',
+        ].filter(Boolean).map((why) => `${i + 1} ${sel}: ${why}`);
+      })));
+      check(`${w}x${h}: both servers are in view, each beside its path`, bad, []);
+      // What is left of a name that is cut in its middle.
+      const names = ['web01.example.com', 'web02.example.com', 'shop-production-1', 'shop-production-2'];
+      await tellAnew(page, ...names.map((name, i) => COPY(i + 1, 'a.txt', 'n', name)));
+      const shown = await page.evaluate(() => ['.q-to .q-on bdi', '.q-server bdi'].map((sel) => [...document.querySelectorAll('#sftpQueueList .sftp-queueitem')].map((row) => {
+        const [start, end] = row.querySelector(sel).children;
+        const text = start.firstChild;
+        const room = start.getBoundingClientRect().right - (start.scrollWidth > start.clientWidth ? parseFloat(getComputedStyle(start).fontSize) : 0);
+        let n = 0;
+        for (const r = document.createRange(); n < text.length; n++) {
+          r.setStart(text, n);
+          r.setEnd(text, n + 1);
+          if (r.getBoundingClientRect().right > room + 0.5) break;
+        }
+        return text.data.slice(0, n) + (n < text.length ? '...' : '') + end.textContent;
+      })));
+      yes(`${w}x${h}: servers whose names differ only at the start or at the end can be told apart`, shown.every((list) => new Set(list).size === 4), JSON.stringify(shown));
+      await tellAnew(page, COPY(1, 'a.txt', 'n', ''), FILE(2, 'queued', { serverId: 'x', serverName: 'nas' }), FILE(3, 'queued', { serverId: 'y', serverName: '\u05E9\u05E8\u05EA-2' }));
+      check(`${w}x${h}: a short, a missing and a Hebrew name leave the rows at one height`, await heights(page), [23, 23, 23]);
+    }
+
+    const row = () => page.evaluate(() => {
+      const [arrow, size, percent] = ['.q-arrow', '.q-size', '.q-pct'].map((s) => document.querySelector('#sftpQueueList .sftp-queueitem ' + s));
+      const probe = document.body.appendChild(document.createElement('i'));
+      probe.style.color = 'var(--warn)';
+      const amber = getComputedStyle(arrow).color === getComputedStyle(probe).color;
+      probe.remove();
+      return [arrow.getAttribute('aria-label'), amber, size.textContent, percent.getClientRects().length ? percent.textContent : null];
+    });
+    await tellAnew(page, COPY(1, 'big.iso', 'web-1', 'nas', { state: 'queued', size: 0 }));
+    check('its size is not known before it starts', await row(), ['Server to server', true, '-', null]);
+    await tell(page, COPY(1, 'big.iso', 'web-1', 'nas', { size: 1048576, bytesDone: 1048576, speed: 1024 }));
+    check('and comes with the first progress; at 50% the file is on this computer', await row(), ['Server to server', true, '1.0 MB', '50%']);
+  });
+}
+
+/// The column Server.
+async function scenarioTransferServers(browser, server) {
+  await withSessions(browser, server, 'the column Server', async (app) => {
+    const { page } = app;
+    await connect(page);
+    /// The servers in the column, or null when there is none.
+    const servers = () => page.evaluate(() => {
+      const [title, ...cells] = [...document.querySelectorAll('#sftpQueueList .q-server')].map((n) => (n.getClientRects().length ? n.textContent : null));
+      return title === null && cells.every((c) => c === null) ? null : [title, ...cells];
+    });
+    await tellAll(page, FILE(1, 'active'), FILE(2, 'queued', { kind: 'upload' }), FILE(3, 'done', { ...ON_DB, endedAt: 2 }));
+    check('with one server in the tab there is none, whatever has finished', await servers(), null);
+    await tell(page, FILE(4, 'queued', ON_DB));
+    check('with two there is', await servers(), ['Server', 'web-1', 'web-1', 'db-1']);
+    await showQueueTab(page, 'done');
+    check('in another tab the files of that one count', await servers(), null);
+    await tell(page, FILE(5, 'done', { endedAt: 3 }));
+    check('there too it comes with the second one', await servers(), ['Server', 'web-1', 'db-1']);
+    await showQueueTab(page, 'queued');
+    const copy = (n, target) => COPY(n, 'f' + n, 's1', 's2', { serverName: 'web-1', targetServerId: target.serverId, targetServerName: target.serverName });
+    await tellAnew(page, copy(1, ON_DB), FILE(2, 'queued'));
+    check('of a "Send to" it has the server that gets the file', await servers(), ['Server', 'db-1', 'web-1']);
+    await tellAnew(page, copy(1, ON_DB), FILE(2, 'queued', ON_DB));
+    check('and that is the one that counts', await servers(), null);
+  });
+}
+
+/// The table and the line below it have room in every window.
+async function scenarioTransferFit(browser, server) {
+  await withSessions(browser, server, 'the transfers fit', async (app) => {
+    const { page } = app;
+    await connect(page);
+    const [MB, now] = [1048576, Date.parse('2026-12-24T18:30:00Z')];
+    const run = { bytesDone: 5, startedAt: now - 9e6 };
+    const one = [
+      FILE(1, 'active', { ...run, size: 450 * MB, speed: 1023.9 * 1024 }), FILE(2, 'active', { ...run, size: 3.825e9, speed: 988.8 * 1024, kind: 'upload' }), FILE(3, 'active', { ...run, size: 1238.4 * 1024 * MB, speed: 900 * MB, verify: true }),
+      FILE(4, 'queued', { retryAt: Date.now() + 99000, attempts: 1, error: 'connection reset - retrying (1/3)' }), FILE(5, 'paused', { size: 1023.9 * MB, bytesDone: MB }), FILE(6, 'paused', { serverId: null, sessionId: 'gone' }), FILE(15, 'active', { bytesDone: 1e6 }),
+      FILE(7, 'failed', { endedAt: now, exists: true, error: 'Not replaced: /home/me/f7 already exists.' }), FILE(8, 'cancelled', { endedAt: now }), FILE(9, 'done', { endedAt: now, startedAt: now - 9e6 }), FILE(10, 'done', { endedAt: now, startedAt: now - 36e5, resume: 'resume' }),
+    ];
+    const two = [...one, FILE(11, 'queued', ON_DB), FILE(12, 'failed', { ...ON_DB, endedAt: now, error: 'Permission denied' }), FILE(13, 'done', { ...ON_DB, endedAt: now, startedAt: now - 1000 }),
+      COPY(14, 'copy.iso', 'web-1', '', { size: 450 * MB })]; // its servers can be hidden or have no name
+    /// What is wrong with the open tab.
+    const wrong = (larger) => page.evaluate((big) => {
+      const list = document.getElementById('sftpQueueList');
+      const foot = document.querySelector('.sftp-queuefoot');
+      const drawn = (n) => n.getClientRects().length > 0;
+      const at = (n) => n.getBoundingClientRect();
+      const titles = [...list.querySelectorAll('th')].filter(drawn);
+      const rows = [...list.querySelectorAll('.sftp-queueitem')];
+      const lines = rows.map((row) => [...row.children].filter(drawn));
+      // A text is cut when it has no room in the fonts that the columns were made for. In
+      // a wider font it counts as if it were in those. The reason of a failure can be cut.
+      const probe = list.appendChild(document.createElement('span'));
+      probe.style.cssText = 'font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums';
+      probe.textContent = '988.8 KB/s, 1:02:58 left';
+      const wide = Math.max(1, at(probe).width / 137);
+      probe.remove();
+      const text = document.createRange();
+      const cut = (cell) => {
+        const style = getComputedStyle(cell);
+        text.selectNodeContents(cell);
+        return at(text).width / wide > cell.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) + 0.5;
+      };
+      // The base line of each text of a row, by a mark of no height before it.
+      const marks = big ? [] : lines.map((cells) => cells.filter((c) => c.innerText.trim() && !c.matches('.q-dir, .q-act')).map((cell) => {
+        const mark = document.createElement('span');
+        mark.style.cssText = 'display: inline-block; width: 0; height: 0';
+        const to = cell.querySelector('.q-file, .q-pct') || cell;
+        to.insertBefore(mark, to.firstChild);
+        return mark;
+      }));
+      const bases = marks.map((row) => row.map((mark) => at(mark).bottom));
+      for (const mark of marks.flat()) mark.remove();
+      const off = (a, b) => Math.abs(a - b) > 0.5;
+      const columns = lines.every((cells) => cells.length === titles.length && cells.every((c, i) => !off(at(c).left, at(titles[i]).left) && !off(at(c).right, at(titles[i]).right)));
+      return [
+        !rows.length && 'no rows',
+        !columns && 'a cell is not under its title',
+        !big && rows.some((r) => at(r).height !== 23) && 'a row is not 23 px high',
+        bases.some((all) => Math.max(...all) - Math.min(...all) > 1) && 'the texts of a row are not on one line',
+        list.scrollWidth > list.clientWidth && 'the table scrolls sideways',
+        foot.scrollWidth > foot.clientWidth && 'the last line is too narrow',
+        rows.some((r) => [...r.querySelectorAll('button')].some((b) => at(b).right > at(list).right)) && 'a button is out of the list',
+        at(titles.find((t) => t.matches('.q-to'))).width < 90 && 'no room for a path',
+        ...(big || innerWidth < 700 ? [] : [...list.querySelectorAll('td:is(.q-status:not(.bad), .q-time, .q-size), .q-pct')].filter((c) => drawn(c) && cut(c)).map((c) => `cut: ${c.innerText.trim()}`)),
+      ].filter(Boolean);
+    }, larger);
+    for (const larger of [false, true]) {
+      if (larger) await page.addStyleTag({ content: LARGER_TEXT });
+      // Where the columns change: a panel of 640, 700, 1000 and 1199 px, beside a rail of 48.
+      for (const [w, h] of [[440, 280], [688, 448], [689, 448], [704, 448], [748, 560], [749, 560], [880, 560], [1048, 700], [1049, 700], [1100, 720], [1247, 800], [1248, 800], [1600, 1000]]) {
+        await resize(page, w, h);
+        const bad = [];
+        for (const [servers, jobs] of [['one server', one], ['two servers', two]]) {
+          await tellAll(page, ...jobs);
+          for (const mode of ['sftp', 'split']) {
+            await page.evaluate((m) => setSessionMode(m), mode);
+            for (const tab of ['queued', 'failed', 'done']) {
+              await page.evaluate((t) => document.querySelector(`.sftp-queuetab[data-tab="${t}"]`).click(), tab);
+              bad.push(...(await wrong(larger)).map((why) => `${mode}, ${tab}, ${servers}: ${why}`));
+            }
+          }
+        }
+        check(`${w}x${h}${larger ? ' with larger text' : ''}: every cell is under its title and has room, in Files and Split, all three tabs, one and two servers`, bad, []);
+      }
+    }
+  });
+}
+
+/// What the rows and the summary say.
+async function scenarioTransferTexts(browser, server) {
+  await withFiles(browser, server, { remote: { '/home/u': ['a.txt'] }, local: HOME_ONLY, app: { clock: true } }, 'the texts of a transfer', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    const now = await page.evaluate(() => Date.now());
+    const row = () => page.evaluate(() => {
+      const [status, size, percent] = ['.q-status', '.q-size', '.q-pct'].map((s) => document.querySelector('#sftpQueueList .sftp-queueitem ' + s));
+      return [status.innerText.trim(), status.title, size.textContent, percent.getClientRects().length ? percent.textContent : null, ...['warn', 'bad'].filter((c) => status.classList.contains(c))];
+    });
+    const shown = async (state, extra) => {
+      await tellAll(page, FILE(1, state, { size: 1000, ...extra }));
+      const tab = state === 'done' ? 'done' : ['failed', 'cancelled'].includes(state) ? 'failed' : 'queued';
+      await page.click(`.sftp-queuetab[data-tab="${tab}"]`);
+      return row();
+    };
+    const note = 'connection reset - retrying (1/3)';
+    const exists = 'Not replaced: /home/me/f1 already exists and is a link to /etc.';
+    const skipped = 'Skipped - it already exists.';
+    const lost = 'Replaced, but the server did not keep the old file\'s owner (0:0).';
+    const [here, there] = [{ localPath: '/home/me/f1' }, { remotePath: '/srv/www/f1' }];
+    for (const [what, state, extra, want] of [
+      ['it has begun', 'active', {}, ['Starting', 'Starting', '1000 B', '0%']],
+      ['it runs', 'active', { bytesDone: 299, speed: 100 }, ['100 B/s, 0:08 left', '100 B/s, 0:08 left', '1000 B', '29%']],
+      ['for more than an hour', 'active', { size: 3725000, speed: 1000 }, ['1000 B/s, 1:02:05 left', '1000 B/s, 1:02:05 left', '3.6 MB', '0%']],
+      ['the server did not tell its size', 'active', { size: 0, bytesDone: 5000, speed: 2048 }, ['2.0 KB/s', '2.0 KB/s', '-', null]],
+      ['all its bytes are there', 'active', { bytesDone: 1000, speed: 100 }, ['Finishing', 'Finishing', '1000 B', '100%']],
+      ['and are checked', 'active', { bytesDone: 1000, speed: 100, verify: true }, ['Checking the copy', 'Checking the copy', '1000 B', '100%']],
+      ['it waits', 'queued', {}, ['Queued', 'Queued', '1000 B', null]],
+      ['it waits for its next try', 'queued', { attempts: 1, retryAt: now + 9000, error: note, bytesDone: 299 }, ['Retry in 9 s (1 of 3)', note, '1000 B', '29%', 'warn']],
+      ['that time has come, and it waits for its turn', 'queued', { attempts: 1, retryAt: now - 9000, error: note }, ['Queued', note, '1000 B', null]],
+      ['it is paused, and its server is not connected', 'paused', { bytesDone: 299, error: 'Session closed before restart' }, ['Paused, not connected', 'Session closed before restart', '1000 B', '29%']],
+      ['it failed', 'failed', { endedAt: now, error: 'Permission denied' }, ['Permission denied', 'Permission denied', '1000 B', null, 'bad']],
+      ['it is held back: the row has the path already', 'failed', { endedAt: now, exists: true, error: exists }, ['Not replaced: it already exists and is a link to /etc.', exists, '1000 B', null, 'bad']],
+      ['a folder is in its place', 'failed', { kind: 'upload', ...there, error: '/srv/www/f1 is a folder on the server, so a file cannot replace it.' },
+        ['It is a folder on the server, so a file cannot replace it.', '/srv/www/f1 is a folder on the server, so a file cannot replace it.', '1000 B', null, 'bad']],
+      ['what is to be downloaded is no file', 'failed', { ...here, ...there, error: '/srv/www/f1 is not a regular file (a pipe, socket or device), so it cannot be downloaded.' },
+        ['It is not a regular file (a pipe, socket or device), so it cannot be downloaded.', '/srv/www/f1 is not a regular file (a pipe, socket or device), so it cannot be downloaded.', '1000 B', null, 'bad']],
+      ['the reason comes after the path', 'failed', { ...here, error: '/home/me/f1: the local path could not be checked (os error 5)' },
+        ['the local path could not be checked (os error 5)', '/home/me/f1: the local path could not be checked (os error 5)', '1000 B', null, 'bad']],
+      ['the reason names a path that only begins or ends like it', 'failed', { ...here, remotePath: '/f1', error: '/home/me/f1.sshspan-part and /data/f1 differ' },
+        ['/home/me/f1.sshspan-part and /data/f1 differ', '/home/me/f1.sshspan-part and /data/f1 differ', '1000 B', null, 'bad']],
+      ['it was cancelled', 'cancelled', { endedAt: now }, ['Cancelled', 'Cancelled', '1000 B', null]],
+      ['it is done', 'done', { bytesDone: 1000, startedAt: now - 96000, endedAt: now }, ['Took 1:36', 'Took 1:36', '1000 B', null]],
+      ['it is done after a pause, whose time is not known', 'done', { startedAt: now - 39000, endedAt: now, resume: 'resume' }, ['0:39 after a pause', '0:39 after a pause', '1000 B', null]],
+      ['it was replaced, but not everything was kept', 'done', { startedAt: now - 9000, endedAt: now, error: lost }, [lost, lost, '1000 B', null, 'warn']],
+      ['it was skipped', 'done', { startedAt: now, endedAt: now, error: skipped }, [skipped, skipped, '1000 B', null]],
+      ['an empty file', 'done', { size: 0, startedAt: now - 200, endedAt: now }, ['Took 0:01', 'Took 0:01', '0 B', null]],
+    ]) check(what, await shown(state, extra), want);
+
+    await shown('queued', { attempts: 1, retryAt: now + 9000, error: note });
+    await app.tick(3000);
+    const [goesDown] = await row();
+    yes('the time to the next try goes down without an event', /^Retry in [67] s \(1 of 3\)$/.test(goesDown), goesDown);
+    await app.tick(8000);
+    check('and at its end the file waits like the others', (await row())[0], 'Queued');
+
+    const ended = () => page.evaluate(() => { const n = document.querySelector('#sftpQueueList .sftp-queueitem .q-time'); return [n.textContent, n.title]; });
+    const [short, long] = await page.evaluate((t) => {
+      const two = (n) => String(n).padStart(2, '0');
+      const [a, b] = [t - 96000, t].map((ms) => new Date(ms));
+      return [`${b.getFullYear()}-${two(b.getMonth() + 1)}-${two(b.getDate())} ${two(b.getHours())}:${two(b.getMinutes())}`, [a, b].map((d) => `${two(d.getMinutes())}:${two(d.getSeconds())}`)];
+    }, now);
+    await shown('failed', { startedAt: now - 96000, endedAt: now, error: 'Permission denied' });
+    const [text, title] = await ended();
+    check('Ended is short; its tooltip has the start and the end, with seconds', [text, title.split('\n').map((l, i) => [l.split(':')[0], l.includes(long[i])])], [short, [['Started', true], ['Ended', true]]]);
+    await shown('failed', { exists: true, error: exists });
+    check('one that was held back before the app started has no times', await ended(), ['-', 'Started: unknown\nEnded: unknown']);
+
+    const summary = async (...jobs) => { await tellAll(page, ...jobs); return page.textContent('#sftpQueueSummary'); };
+    const [KB, MB] = [1024, 1048576];
+    check('the summary: a file that is checked has no speed any more', await summary(FILE(1, 'active', { bytesDone: 1e6, speed: 5e6, verify: true }), FILE(2, 'active', { size: 1000 * KB, bytesDone: 500 * KB, speed: KB })), '2 active \u00B7 1.0 KB/s \u00B7 500.0 KB left \u00B7 about 8 min');
+    check('what waits counts, what is paused does not', await summary(FILE(1, 'active', { size: MB, speed: MB }), FILE(2, 'queued', { size: 2 * MB }), FILE(3, 'paused', { size: 700 * MB })), '1 not connected \u00B7 1 active \u00B7 1.0 MB/s \u00B7 3.0 MB left \u00B7 under 1 min');
+    check('a "Send to" moves its bytes twice', await summary(COPY(9, 'a.iso', 'web-1', 'db-1', { size: 4 * MB, bytesDone: MB, speed: KB })), '1 active \u00B7 1.0 KB/s \u00B7 7.0 MB left \u00B7 about 1 h 59 min');
+    check('without a size there is no time left', await summary(FILE(1, 'active', { size: 0, bytesDone: 5000, speed: 2048 })), '1 active \u00B7 2.0 KB/s');
+    check('no page errors', app.errors, []);
+  });
+}
+
+/// A paused transfer can go on when its server is connected. No event says so.
+async function scenarioTransferReconnect(browser, server) {
+  await withSessions(browser, server, 'paused transfers and their servers', async (app) => {
+    const { page } = app;
+    const rows = () => page.evaluate(() => [...document.querySelectorAll('#sftpQueueList .sftp-queueitem')].map((r) => [r.querySelector('.q-to .q-file').textContent, r.querySelector('.q-status').textContent, !r.querySelector('button').disabled]));
+    const [off, on] = [(name) => [name, 'Paused, not connected', false], (name) => [name, 'Paused', true]];
+    const web = await connect(page);
+    await tellAll(page, FILE(1, 'paused', ON_DB), FILE(2, 'paused'));
+    check('one server is connected', await rows(), [on('f2'), off('f1')]);
+    const db = await connect(page, DB);
+    check('the other one too, in a tab of its own', await rows(), [on('f1'), on('f2')]);
+    await page.click(chip(web) + ' .term-tab-name');
+    await page.evaluate((t) => window.onSessionClosed(t), db);
+    check('that connection closes in the background', [await page.evaluate(() => state.activeTabId), await rows(), await page.textContent('#sftpQueueSummary')], [web, [on('f2'), off('f1')], '1 not connected \u00B7 1 paused']);
+    await page.evaluate(([t, s]) => connectTab(state.sessions.get(t), s, {}), [db, DB]);
+    await soon('and is made again there', rows, [on('f1'), on('f2')]);
+    await page.evaluate((t) => window.onSessionClosed(t), web);
+    check('the connection of the tab on screen closes', await rows(), [on('f1'), off('f2')]);
+    await page.evaluate(([t, s]) => connectTab(state.sessions.get(t), s, {}), [web, WEB]);
+    await soon('(set-up) both are connected', rows, [on('f1'), on('f2')]);
+    await page.evaluate((t) => closeSessionTab(t, { skipConfirm: true }), db);
+    check('the tab in the background is closed', [await rows(), await page.textContent('#sftpQueueSummary')], [[on('f2'), off('f1')], '1 not connected \u00B7 1 paused']);
+  });
+}
+
+/// A list keeps its place while transfers come and go, and another tab has its own.
+async function scenarioTransferScroll(browser, server) {
+  await withSessions(browser, server, 'a scrolled list of transfers', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page);
+    const done = (n) => ({ startedAt: 1, endedAt: 1000 + n });
+    const position = () => page.evaluate(() => document.getElementById('sftpQueueList').scrollTop);
+    const top = async () => [(await transfersInView(page))[0], await position()];
+    await tellAll(page, ...FILES(1, 60, 'queued'), ...FILES(101, 160, 'done', done));
+    await scrollTransfers(page, 500);
+    const [first] = await top();
+    for (let n = 1; n <= 5; n++) await tell(page, FILE(n, 'done', done(n + 100)));
+    check('five files above the view end: the same row is at its top', await top(), [first, 500 - 5 * 23]);
+    check('this is not left to the engine, for not every one does it', await page.evaluate(() => getComputedStyle(document.getElementById('sftpQueueList')).overflowAnchor), 'none');
+    await showQueueTab(page, 'done');
+    check('another tab begins at its top', await position(), 0);
+    await scrollTransfers(page, 300);
+    const [second] = await top();
+    for (let n = 7; n <= 9; n++) await tell(page, FILE(n, 'done', done(n + 200)));
+    check('three files end, and come above the view: the same row is at its top', await top(), [second, 300 + 3 * 23]);
+    await scrollTransfers(page, 0);
+    await tell(page, FILE(10, 'done', done(300)));
+    check('at the top of the list the newest one is in view', await top(), ['f10', 0]);
+
+    // Not on screen, the list cannot be scrolled.
+    await showQueueTab(page, 'queued');
+    let next = 11;
+    for (const [what, hide, show] of [
+      ['closed', () => page.click(tool('queue')), () => page.click(tool('queue'))],
+      ['not on screen, for Shell is', () => page.evaluate(() => setSessionMode('ssh')), () => page.evaluate(() => setSessionMode('sftp'))],
+    ]) {
+      await scrollTransfers(page, 460);
+      const [row] = await top();
+      await hide();
+      for (let n = 0; n < 5; n++) await tell(page, FILE(next++, 'done', done(400 + next)));
+      check(`the list is ${what}: the tabs count the files that end`, (await transferTabs(page))[0], `Queued files (${62 - next})`);
+      await show();
+      await drawn(page);
+      check('and when it is back the same row is at its top', await top(), [row, 460 - 5 * 23]);
+    }
+    await tellAnew(page, ...FILES(301, 360, 'queued'));
+    await drawn(page);
+    check('other files begin at the top', await top(), ['f301', 0]);
+
+    // At an interface scale under 100% WebKit gives back 1 px less than was set.
+    await scrollTransfers(page, 500);
+    await page.evaluate(() => {
+      const [list, own] = [document.getElementById('sftpQueueList'), Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop')];
+      let less = 0;
+      Object.defineProperty(list, 'scrollTop', { configurable: true, get() { return own.get.call(this) - less; }, set(y) { own.set.call(this, y); less = 1; } });
+    });
+    for (let n = 0; n < 10; n++) { await tell(page, FILE(301, 'paused')); await tell(page, FILE(301, 'queued')); }
+    check('a list that reads its position too low does not creep', await page.evaluate(() => { const list = document.getElementById('sftpQueueList'); delete list.scrollTop; return list.scrollTop; }), 500);
+
+    await showQueueTab(page, 'done');
+    await tellAll(page);
+    await tell(page, FILE(201, 'active'), FILE(202, 'queued'));
+    check('after all were cleared on Successful the next files are in view', [await transfersInView(page), await page.evaluate(() => document.querySelector('.sftp-queuetab.active').dataset.tab)], [['f201', 'f202'], 'queued']);
+  });
+}
+
+/// Small files end one after another. Not timed: how often the page is laid out is counted.
+async function scenarioTransferBurst(browser, server) {
+  await withSessions(browser, server, 'many files that end at once', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page);
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send('Performance.enable');
+    const layouts = async () => (await cdp.send('Performance.getMetrics')).metrics.find((m) => m.name === 'LayoutCount').value;
+    for (const [what, to] of [['at its top', 0], ['scrolled', 1000]]) {
+      await tellAnew(page, ...FILES(1, 4, 'active'), ...FILES(5, 90, 'queued'));
+      await scrollTransfers(page, to);
+      await drawn(page);
+      const ends = async (from, count) => {
+        const before = await layouts();
+        await page.evaluate((jobs) => { for (const j of jobs) window.__emit('sftp-queue', { seq: ++window.__queueSeq, all: false, jobs: [j] }); },
+          FILES(from, from + count - 1, 'done', { startedAt: 1, endedAt: 2 }));
+        await drawn(page);
+        return (await layouts()) - before;
+      };
+      const one = await ends(1, 1);
+      const eight = await ends(2, 8);
+      yes(`the list is ${what}: eight files that end one after another are laid out once, as one is`, one > 0 && eight <= one + 2, JSON.stringify({ one, eight }));
+      check('and all of them are gone from it', [(await queueRowNames(page)).length, (await queueRowNames(page))[0]], [81, 'f10']);
+    }
   });
 }
 
@@ -10612,6 +11569,19 @@ const SCENARIOS = [
   ['files screen: messages cover no line of controls', scenarioMessages],
   ['files screen: the tooltip of a status line', scenarioStatusTooltip],
   ['files screen: looks that follow a state', scenarioStateLooks],
+  ['transfers: their order, and how many are in view', scenarioTransferOrder],
+  ['transfers: what an event changes', scenarioTransferEvents],
+  ['transfers: a click on a row that moves', scenarioTransferClicks],
+  ['transfers: the focus', scenarioTransferFocus],
+  ['transfers: the counts, and Clear', scenarioTransferCounts],
+  ['transfers: the message at the end', scenarioTransferRuns],
+  ['transfers: long paths, and both servers of a "Send to"', scenarioTransferPaths],
+  ['transfers: the column Server', scenarioTransferServers],
+  ['transfers: every window has room for them', withScrollBars(scenarioTransferFit)],
+  ['transfers: what a row says', scenarioTransferTexts],
+  ['transfers: a server that is connected again', scenarioTransferReconnect],
+  ['transfers: a scrolled list', scenarioTransferScroll],
+  ['transfers: many that end at once', scenarioTransferBurst],
 ];
 
 (async () => {
