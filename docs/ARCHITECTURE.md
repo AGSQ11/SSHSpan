@@ -67,7 +67,7 @@ can use normal development tooling.
 | Module | Purpose | Important dependencies |
 | --- | --- | --- |
 | `src/renderer/app.js` | boot, routing, vault gate and auto-lock, keys, categories, deploy sheet, servers and connect, Quick connect, the PMXSpan link dialogs and actions, settings (Integrations included), Bitwarden, backups, audit view, dialogs, menus, palette, updater | every renderer module; Tauri core/event APIs |
-| `src/renderer/sftp.js` | remote/local browser with its toolbar, path boxes, status lines, splitters and pointer drag and drop, what it shows without a connection, the folders last used on each server, names as shown, queue UI, overwrite and edit-conflict prompts, chmod, search, bookmarks | `app.js` (menus, dialogs, `beginPointerDrag`), SFTP commands/events |
+| `src/renderer/sftp.js` | remote/local browser with its toolbar, path boxes, status lines, splitters and pointer drag and drop, what it shows without a connection, the folders last used on each server, names as shown, the activity log, queue UI, overwrite and edit-conflict prompts, chmod, search, bookmarks | `app.js` (menus, dialogs, `beginPointerDrag`), SFTP commands/events |
 | `src/renderer/sftp-list.js` | the rows of a file list: sorting, the filter bar, the selection, the current row, typing to a name, keys and clicks, the ".." row, and the windowed drawing of long lists. It calls no backend and knows no tab. Both panes use it, and the list of transfers uses `sftpSelecting` of it, which is what clicks and keys do to a selection; what opening, renaming or deleting an entry means, the columns and the Hidden switch are in `sftp.js` | loaded just before `sftp.js`, whose name cell and icons it uses |
 | `src/renderer/terminal.js` | xterm lifecycle, terminal input/output, links, paste, fit and tab records | vendored xterm/addons, terminal commands |
 | `src/renderer/assistant.js` | per-tab conversation, provider loop, built-in tools, approval cards | terminal state, assistant commands, `mcp.js` |
@@ -83,6 +83,11 @@ stay when its connection ends (`sftpPaintConnection()` in `sftp.js`); the audit 
 section. Files and Split use the frame class `files-mode` on `#app`, set by
 `applyFilesFrame()` in `app.js` alone: the sidebar becomes a rail of icons, the top bar goes, and the
 servers open as a drawer.
+
+A batch of small files changes the page many times a second, so two things keep the layout cheap.
+The activity log (`sftpPaintLog()` in `sftp.js`) and the queue are drawn once per picture, however
+many events came. And `.sftp-body` must not be a size container: each text that changes in it would
+then lay out all of it again.
 
 The renderer uses classic scripts in one global scope. `scripts/check-renderer-globals.js` checks
 all of them for undefined project calls and duplicate globals. Dynamic text goes through
@@ -703,8 +708,10 @@ thread. `change_jobs` makes the change for all of them under one lock, then send
 once, in this order: the page shows the change at once, and the exit waits for a save that runs
 (`exit_teardown`). `sftp_queue_cancel` takes jobs that are not over. They are listed as cancelled, or
 with `remove` they leave the list; `sftp_queue_remove` takes those that are over. A running job stops
-at its next chunk. Until then its snapshot has `stopping: true` and its row says cancelled, and a
-removed one leaves with its end (`remove_stopped`). `sftp_queue_cancel_all` also raises a counter.
+at its next chunk. Until then its snapshot has `stopping: true` and its row says cancelled. A removed
+one leaves with its end (`remove_stopped`); its snapshots have `removed: true`, so the activity log
+has no line for that end, but one for all that the user removed. `sftp_queue_cancel_all` also raises a
+counter.
 `sftp_queue_add` and `sftp_server_copy` read folders before or while they queue their files, and add
 files only while that counter is what it was at the start (`enqueue_more`); otherwise they end with an
 error that says so. Retry and Resume change nothing after a `pause_all` that ran since they looked for

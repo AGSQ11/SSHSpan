@@ -45,8 +45,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   remote folder you last used there. If a folder is gone, that side opens in its start folder, and
   a message says so. When you delete the server, its two folders are forgotten too.
 - **Files and Split stay when the connection ends.** The tab went back to the shell. Now a line says
-  "Disconnected", after a failed attempt also why, and has a Reconnect button. The local side goes on
-  working. Reconnect brings back Files, Split or Shell, and both folders.
+  "Disconnected" and why, and has a Reconnect button. The local side goes on working. Reconnect
+  brings back Files, Split or Shell, and both folders.
+- **The activity log says what happens.** It has the connection and why it ended, each folder of the
+  server that you open, and the start and the end of each transfer with its size and time, such as
+  "Upload finished: /home/alex/index.php, 41.2 KB in 0:03". Files that you take off the queue have one
+  line for all of them, such as "Removed 12 transfers from the queue". A failure is red, with the path
+  and the reason; an action on the server that failed was only a message before. You can scroll up,
+  select and copy while lines come. Right-click has Copy, Copy all and Clear log. The status line of
+  the terminal says why a connection ended too.
 - **The same path box on both sides.** Type a path, or open the drop-down: it has the folders above
   the present one, the recent folders of this tab, and Copy path; on the local side also the home
   folder. Down opens it from the keyboard. Escape puts the path back. Of a long path the end is in
@@ -166,6 +173,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is while files end.
 - **Thousands of transfers are saved in one step.** Each file was saved on its own, so adding,
   pausing or resuming 5,000 of them, or locking the vault meanwhile, took seconds.
+- **The activity log has no "queued" lines any more.** Each file has a line when it starts. The
+  message after you queue files still says how many there are.
+- **Files does less work while transfers run.** Each number that changed laid out the whole screen
+  again. A batch of many small files is quicker, also with the log open.
 - **Dates in the file lists are short**, such as 2026-12-20 09:14. The tooltip has the seconds.
   Sizes are right aligned. A link shows no size, because it is only the length of a name.
 - **Permissions and owner show where there is room.** In a narrow list the owner goes first, then
@@ -272,11 +283,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keys, and a reload drops every open tab. They are stopped in every view. So are the webview's keys
   for find, print, downloads and caret browsing. In a focused terminal they go to the shell as
   before.
+- **A file that fails when its connection ends is in the activity log.** It was in no log.
+- **A file that is open in your editor when the connection ends is named.** What you save after that
+  does not go to the server, and nothing said so. A message and the activity log say it now.
 - **The list of servers shows a session that is open** when another tab of the same server has lost
   its connection. It said "Not connected", and offered Connect.
 - **A tab shows the new address of a server** when you changed it and then reconnect.
 - **The address in the header is green only while there is a connection.** It was always green. Now it
   is grey for a tab without one, and for a server that you have only selected.
+- **The terminal says each time with which status the shell ended.** Many servers send the status
+  after the end of the output, and the session did not wait for it. So "[process exited with status
+  0]" was often missing after `exit`.
+- **Text in the activity log can be selected while files run.** Each new line took the selection away
+  and scrolled to the end.
 - **A folder that cannot be opened is named.** The message gave only the reason. It now names the
   folder too, and the activity log has a line for it.
 - **The local path box shows the folder that is listed.** A path that was typed but not entered

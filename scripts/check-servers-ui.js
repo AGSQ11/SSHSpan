@@ -2979,8 +2979,9 @@ async function scenarioUpload(browser, server) {
       [['/home/me/a.txt', '/srv/a.txt'], ['C:\\Users\\me\\b.log', '/srv/b.log']]);
     const t = await liveToasts(page);
     yes('A5-40 the result says what was queued and what was not', t.some((x) => /1 of 2/.test(x) && x.includes('could not be read')), JSON.stringify(t));
-    const log = await page.evaluate(() => state.sessions.get('tu').log.join('\n'));
-    yes('A5-40 the activity log has a line per picked file', log.includes('/home/me/a.txt') && log.includes('C:\\Users\\me\\b.log'), log);
+    const log = await page.evaluate(() => state.sessions.get('tu').log.map((l) => l.textContent).join('\n'));
+    yes('A5-40 the activity log names the file that was not queued, and why; the other one has no line until it starts',
+      log.includes('Not queued: C:\\Users\\me\\b.log: could not be read (gone).') && !log.includes('/home/me/a.txt'), log);
     check('no page errors', app.errors, []);
   });
   await withApp(browser, server, { replies: { ...replies, system_pick_files: { canceled: true, paths: [] } } }, 'A5-40 a cancelled pick', async (app) => {
@@ -3406,8 +3407,8 @@ async function scenarioUploadSkipped(browser, server) {
     const t = await liveToasts(page);
     yes('fix1 #11 a pick answered "queued" with nothing added counts as not queued', t.some((x) => /1 of 2/.test(x) && x.includes('/home/me/fifo: it is not a regular file')), JSON.stringify(t));
     yes('fix1 #11 no toast claims both were queued', !t.some((x) => /^2 files queued/.test(x)), JSON.stringify(t));
-    const log = await page.evaluate(() => state.sessions.get('tu').log.join('\n'));
-    yes('fix1 #11 the activity log says the skipped one was not queued, and why', /not queued[^\n]*\/home\/me\/fifo: it is not a regular file/.test(log), log);
+    const log = await page.evaluate(() => state.sessions.get('tu').log.map((l) => l.textContent).join('\n'));
+    yes('fix1 #11 the activity log says the skipped one was not queued, and why', /Not queued: skipped \/home\/me\/fifo: it is not a regular file/.test(log), log);
     yes('fix1 #11 and keeps what was left out of the queued folder, under it', log.includes('/home/me/proj/.ssh/id_ed25519: a private key is never uploaded'), log);
     check('no page errors', app.errors, []);
   });

@@ -37,6 +37,9 @@ let activeTabId = null;
 /// of its own: every ended session used to say "[connection closed]" twice
 /// (A3-34 #5).
 const BACKEND_CLOSED_LINE = '\r\n\x1b[1;33m[connection closed]\x1b[0m\r\n';
+/// The line before it when the shell ended by itself: its status is the reason that
+/// the activity log gives (onSessionClosed, app.js).
+const BACKEND_EXIT_LINE = /^\r\n\x1b\[1;31m\[process exited with status (\d+)\]\x1b\[0m\r\n$/;
 
 /// Why an attempt's late result is thrown away: its tab closed, it was
 /// cancelled, or a newer connect on the same tab replaced it.
@@ -721,6 +724,7 @@ function terminalConnectInTab(tabId, server, opts) {
     rec.connecting = true;
     rec.closedLineSeen = false;
     rec.closedLineWritten = false;
+    rec.exitStatus = null;
     rec.sentCols = undefined;
     rec.sentRows = undefined;
 
@@ -749,6 +753,9 @@ function terminalConnectInTab(tabId, server, opts) {
       if (text === BACKEND_CLOSED_LINE) {
         if (rec.closedLineWritten) return;
         rec.closedLineSeen = true;
+      } else {
+        // The last words count: a program can print such a line too, and run on.
+        rec.exitStatus = BACKEND_EXIT_LINE.exec(text)?.[1] ?? null;
       }
       trackMouseReporting(rec, text);
       try { t.write(text); } catch (e) {}

@@ -430,6 +430,8 @@ async function scenarioFilesContrast(browser, server) {
     await openLiveTab(app);
     await page.evaluate(() => setSessionMode('sftp'));
     await page.waitForSelector('.sftp-local tr[data-name="a.txt"]');
+    await page.evaluate(() => sftpLog(state.activeTabId, 'Could not open x: gone', 'error'));
+    await page.waitForSelector('.sftp-log .log-error');
     const row = (name) => `.sftp-remote tr[data-name="${name}"]`;
     const reaches = async (what, sel, least = 4.5) => {
       const [text, ground] = await painted(page, sel);
@@ -453,6 +455,7 @@ async function scenarioFilesContrast(browser, server) {
     await cells('of a selected file', 'a.txt');
     for (const [what, sel] of [['a column title', '.sftp-remote th[data-sort="size"]'], ['the title of the sorted column', '.sftp-remote th.sorted'], ['the status line', '.sftp-remote .sftp-status-text'], ['the free space', '.sftp-remote .sftp-fsinfo'],
       ['the path', '.sftp-remote .sftp-path'], ['the title of the side used last', '.sftp-remote .sftp-panetitle'], ['the title of the other side', '.sftp-local .sftp-panetitle'], ['the activity log', '.sftp-log'],
+      ['its line of a success', '.sftp-log .log-ok'], ['its line of a failure', '.sftp-log .log-error'],
       ['a button that is off', '.sftp-tb-compare'], ['a button that is on', '.sftp-tb-hidden']]) await reaches(what, sel);
     await page.click('.sftp-tb-compare');
     for (const [name, kind] of [['a.txt', 'diff'], ['b.txt', 'diff'], ['c.txt', 'same'], ['d.txt', 'only']]) {

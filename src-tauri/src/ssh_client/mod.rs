@@ -1918,6 +1918,31 @@ pub struct ResolvedConnection {
     pub host_keys: HostKeyPolicy,
 }
 
+/// How long a session waits for the exit status of its shell after the end of the
+/// output.
+const AFTER_OUTPUT: Duration = Duration::from_secs(2);
+
+/// The next message of a shell, or None when its session is over. Many servers send
+/// the exit status after the end of the output, so that does not end the session at
+/// once. But a program can close its output and run on, and then nothing follows:
+/// `status_by` keeps from one call to the next until when to wait.
+async fn next_message(
+    channel: &mut russh::Channel<client::Msg>,
+    status_by: &mut Option<tokio::time::Instant>,
+) -> Option<ChannelMsg> {
+    loop {
+        let msg = match *status_by {
+            Some(by) => tokio::time::timeout_at(by, channel.wait()).await.ok()?,
+            None => channel.wait().await,
+        };
+        match msg? {
+            ChannelMsg::Eof => *status_by = Some(tokio::time::Instant::now() + AFTER_OUTPUT),
+            ChannelMsg::Close => return None,
+            other => return Some(other),
+        }
+    }
+}
+
 /// Connect, authenticate, request a PTY shell, register the session and stream
 /// remote output to `on_data` until the channel closes or `disconnect` is called.
 /// Returns the new session id.
@@ -2075,9 +2100,10 @@ pub async fn start_interactive(
         // unfinished character (A7-08).
         let mut stdout_text = Utf8Stream::default();
         let mut stderr_text = Utf8Stream::default();
+        let mut status_by = None;
         loop {
             tokio::select! {
-                msg = channel.wait() => {
+                msg = next_message(&mut channel, &mut status_by) => {
                     match msg {
                         Some(ChannelMsg::Data { data }) => {
                             let text = stdout_text.push(&data);
@@ -2112,7 +2138,7 @@ pub async fn start_interactive(
                             ));
                             break;
                         }
-                        Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
+                        None => break,
                         _ => {}
                     }
                 }
@@ -3203,6 +3229,24 @@ mod ru4_tests {
             Ok(())
         }
 
+        /// The command is what the server sends, in this order: "eof", "close" or
+        /// the number of an exit status.
+        async fn exec_request(
+            &mut self,
+            channel: ChannelId,
+            data: &[u8],
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            for word in String::from_utf8_lossy(data).split_whitespace() {
+                match word {
+                    "eof" => session.eof(channel)?,
+                    "close" => session.close(channel)?,
+                    status => session.exit_status_request(channel, status.parse().unwrap())?,
+                }
+            }
+            Ok(())
+        }
+
         async fn auth_succeeded(
             &mut self,
             session: &mut russh::server::Session,
@@ -3432,6 +3476,51 @@ mod ru4_tests {
         assert!(db
             .add_known_host(&known_host_key("127.0.0.1", port), blob_b64, &fp)
             .unwrap());
+    }
+
+    // ── the end of a shell ───────────────────────────────────────────────────
+
+    /// The exit status that a session learns from a server that sends `says` (see
+    /// `exec_request`), and how long it took until the session went on or was over.
+    async fn exit_status_of(says: &str) -> (Option<u32>, Duration) {
+        let server = start_server(Behaviour::default()).await;
+        let t = test_db();
+        let (prompt, _) = prompt(true, Duration::ZERO);
+        let session = open(&t.db, params(server.port, "password"), prompt)
+            .await
+            .unwrap();
+        let mut channel = session.channel_open_session().await.unwrap();
+        channel.exec(false, says).await.unwrap();
+        let started = Instant::now();
+        let mut status_by = None;
+        let status = loop {
+            let next = next_message(&mut channel, &mut status_by);
+            match tokio::time::timeout(GUARD, next).await.unwrap() {
+                Some(ChannelMsg::ExitStatus { exit_status }) => break Some(exit_status),
+                Some(_) => {}
+                None => break None,
+            }
+        };
+        (status, started.elapsed())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_exit_status_is_read_before_and_after_the_end_of_the_output() {
+        for says in ["7 eof close", "eof 7 close"] {
+            assert_eq!(exit_status_of(says).await.0, Some(7), "{says}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_session_without_an_exit_status_ends_all_the_same() {
+        let (status, took) = exit_status_of("eof close").await;
+        assert_eq!(status, None);
+        assert!(took < AFTER_OUTPUT, "closed, there is nothing to wait for");
+
+        // A program that closed its output and runs on.
+        let (status, took) = exit_status_of("eof").await;
+        assert_eq!(status, None);
+        assert!(took >= AFTER_OUTPUT, "{took:?}");
     }
 
     // ── A7-15: deadlines ─────────────────────────────────────────────────────

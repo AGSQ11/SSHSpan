@@ -8799,8 +8799,6 @@ function setTabStatus(tabId, text) {
   const tab = state.sessions.get(tabId);
   if (tab) tab.status = text;
   if (tabId === state.activeTabId) setStripText(text);
-  // Files and Split do not show the status line: it goes to their log.
-  if (tab && tab.mode !== 'ssh') window.sftpLog?.(tabId, text);
 }
 
 /// The active tab's status, or the idle text when there is no tab.
@@ -8887,7 +8885,7 @@ async function connectTab(tab, srv, { fresh, beforeConnect, oncePassword, skipPr
         // replaced is still there, and still the tab's.
         const kept = `Restart cancelled - still connected to ${target}.`;
         setTabStatus(tab.tabId, kept);
-        if (tab.mode !== 'ssh') toast(kept, 'info'); // Files and Split have no status line, and Split may hide the log
+        if (tab.mode !== 'ssh') toast(kept, 'info'); // Files and Split have no status line
       } else {
         setTabStatus(tab.tabId, 'Reconnect cancelled.');
       }
@@ -8896,10 +8894,11 @@ async function connectTab(tab, srv, { fresh, beforeConnect, oncePassword, skipPr
   }
   if (beforeConnect) beforeConnect();
   tab.connecting = true;
-  tab.connectError = null;
+  tab.offReason = '';
   Object.assign(tab, { host: srv.host, port: srv.port || 22 }); // the server can have been edited
-  tab.ended = false;
+  tab.ended = tab.leaving = false;
   setTabStatus(tab.tabId, `Connecting to ${target}…`);
+  window.sftpLog?.(tab.tabId, `Connecting to ${target}...`);
   renderTermTabs();
   updateTerminalHead();
   try {
@@ -8908,6 +8907,7 @@ async function connectTab(tab, srv, { fresh, beforeConnect, oncePassword, skipPr
     tab.connecting = false;
     tab.sessionId = sessionId;
     setTabStatus(tab.tabId, `Connected to ${target}`);
+    window.sftpLog?.(tab.tabId, `Connected to ${target}`, 'ok');
     // Files or Split, asked for or left by the last session, open on this one.
     if (tab.mode !== 'ssh') window.setSessionMode(tab.mode, tab);
   } catch (e) {
@@ -8917,8 +8917,9 @@ async function connectTab(tab, srv, { fresh, beforeConnect, oncePassword, skipPr
     // The backend's words, spelled out (they can quote the host): a
     // host-key mismatch, a declined key, a timeout - "Failed: " in front of
     // them added nothing.
-    const msg = tab.connectError = errSpelled(e); // the line of Files and Split shows it (sftpPaintConnection)
+    const msg = tab.offReason = errSpelled(e); // the line of Files and Split shows it (sftpPaintConnection)
     setTabStatus(tab.tabId, msg);
+    window.sftpLog?.(tab.tabId, `Could not connect to ${target}: ${msg}`, 'error');
     toast(msg, 'err');
     // PMXSpan reported other host keys: the usual first-use check is offered
     // as a separate, explicit step.
@@ -8942,6 +8943,7 @@ function cancelActiveConnect() {
   tab.connecting = false;
   tab.ended = true;
   setTabStatus(tab.tabId, 'Connection cancelled.');
+  window.sftpLog?.(tab.tabId, 'Connecting was cancelled');
   renderTermTabs();
   updateTerminalHead();
   // The button pressed is gone; the focus goes to the one that took its place.
@@ -8969,7 +8971,8 @@ async function disconnectActiveTab() {
   if (!sessionId) return;
   const lost = [tab.mode !== 'ssh' && 'The shell of this tab ends too', window.sftpCutOff && window.sftpCutOff(tab)].filter(Boolean);
   if (lost.length && !(await confirmModal('Disconnect', `Disconnect from ${serverInText(tab.serverName)}? ${lost.join('. ')}.`, 'Disconnect'))) return;
-  try { await call('terminal_disconnect', { sessionId }); } catch (e) {}
+  tab.leaving = true;
+  try { await call('terminal_disconnect', { sessionId }); } catch (e) { tab.leaving = false; }
   // The close-detection poll fires onSessionClosed, which finalizes tab state.
 }
 
@@ -9031,6 +9034,7 @@ async function reconnectActiveTab() {
     // cancelled there left the session open with the tab calling it gone, and
     // Disconnect sent no id.
     beforeConnect = () => {
+      tab.leaving = true;
       if (window.tabSessionLive(tab.tabId) && typeof window.onSessionClosed === 'function') window.onSessionClosed(tab.tabId);
     };
   }
@@ -9288,9 +9292,16 @@ function onSessionClosed(tabId) {
   }
   // The tab keeps its surface: in Files and Split the local side goes on working,
   // and a line with Reconnect takes the place of the server (sftpPaintConnection).
+  tab.lastSessionId = tab.sessionId; // its transfers can still fail (sftpTabThatHad)
   tab.endedSeq = tab.connectSeq; // until the next attempt (sftpFocusList)
   tab.sessionId = null;
-  setTabStatus(tabId, 'Connection closed.');
+  // Why: the user ended it (tab.leaving), or the shell did. A shell that a signal
+  // ended has no status, so it looks the same as a lost connection.
+  const exit = window.tabRecord?.(tabId)?.exitStatus;
+  tab.offReason = tab.leaving ? '' : exit != null ? `the shell ended with status ${exit}` : 'the session ended, or the connection was lost';
+  const why = tab.offReason && ': ' + tab.offReason;
+  setTabStatus(tabId, `Disconnected${why}`);
+  window.sftpLog?.(tabId, `Disconnected from ${serverInText(tab.host)}:${tab.port}${why}`, why && exit == null ? 'error' : '');
   renderTermTabs();
   updateTerminalHead();
   focusFilesIfLost();

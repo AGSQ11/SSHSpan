@@ -596,8 +596,8 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   can work with the local ones while it connects. If the server is open already, you go to that tab.
   The files of a saved server open in the local and the remote folder you last used there. If a
   folder is gone, that side opens in its start folder, and a message says so. When the connection
-  ends, Files and Split stay: a line says "Disconnected", after a failed attempt also why, and has a
-  Reconnect button. The local side goes on working, and Reconnect opens both folders again.
+  ends, Files and Split stay: a line says "Disconnected" and why, and has a Reconnect button. The
+  local side goes on working, and Reconnect opens both folders again.
 - **Local and remote files side by side** - the local files are on the left and the remote files on
   the right from the start; the Local button closes the local side, and SSHSpan remembers it. Drag or
   double-click a local file to upload, double-click folders to navigate, drop files from your OS onto
@@ -723,15 +723,21 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   editor has just been handed: the page says
   `<name> is being closed - try again when it has stopped.`
   and sends nothing, and the backend refuses it too. Once "Stop editing" has asked, the file opens
-  again.
+  again. When the connection ends, the edit ends too: a message and the activity log say that what
+  you save now does not go to the server.
 - **Remote disk usage** - the free space via `statvfs@openssh.com`, under the remote list. It is what
   your account can use, as `df` shows it; the tooltip has the total. Hidden automatically when the
   server lacks support.
 - **Keep-alive** - a 30-second round-trip keeps idle sessions alive through NATs and
   firewalls; stopped on close, disconnect, or vault lock.
-- **Per-tab activity log** - timestamped connect/transfer/chmod/search/delete events and folders
-  that could not be opened, in a few lines above the lists. The Log button opens and closes it; in
-  Split it is closed at first.
+- **Per-tab activity log** - what happens on the connection, with the time, in a few lines above the
+  lists: connecting, and why a connection ended; each remote folder you open; the start and the end
+  of each transfer, with its size and how long it took; how many transfers you took off the queue; and
+  what you change on the server. A success is green and a failure is red, with the path and the
+  reason. The newest line stays in view unless you scroll up or select text. Right-click to copy or
+  to clear it. A tab keeps its last 200 lines, failures the longest. They are not saved, and no
+  password or key is in them. The Log button opens and closes the log; in Split it is closed at
+  first.
 - **Local path protection** - transfer and local-pane paths come from the renderer. Every path built
   from a remote name is confined to the folder you chose (`..`, absolute, drive- or UNC-prefixed,
   NUL and reserved Windows names are refused). Nothing may read or write SSHSpan's data directory

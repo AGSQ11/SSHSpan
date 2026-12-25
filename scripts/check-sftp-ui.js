@@ -45,7 +45,10 @@
  * and the files of a server whose connection ends, comes back or is only being made
  * ("connection: ..."): "Open files", the line with Reconnect, that nothing goes to the
  * server without a session, the local side, the focus, and the last folders of a
- * server, which are stored, and can be gone.
+ * server, which are stored, and can be gone;
+ * and the message log ("message log: ..."): what is said of a connection, a folder, a
+ * transfer and an action that fails, and reading, selecting and copying it while lines
+ * come.
  *
  * Run with `npm run test:sftp`. Needs playwright (see check-renderer-ui.js);
  * without it this skips with exit 0. `--only <text>` runs the scenarios whose
@@ -208,7 +211,7 @@ const rowEvent = (page, type, name, o) => page.evaluate(({ type: ty, name: n, o:
 }, { type, name, o: o || {} });
 const queueAdds = async (app) => (await app.calls('sftp_queue_add')).map((c) => c.args);
 /// The activity log's lines (of tab t1 unless named), without their times.
-const logOf = (page, tabId) => page.evaluate((t) => state.sessions.get(t).log.map((l) => l.replace(/^\[[^\]]*\] /, '')), tabId || 't1');
+const logOf = (page, tabId) => page.evaluate((t) => (state.sessions.get(t).log || []).map((l) => l.textContent.replace(/^\S+ /, '')), tabId || 't1');
 /// A name the way a sentence quotes it: spelled out, between U+2068 and U+2069.
 const inText = (shown) => '\u2068' + shown + '\u2069';
 const settle = (page, ms) => page.waitForTimeout(ms || 120);
@@ -1076,11 +1079,11 @@ async function scenarioQueue(browser, server) {
     const { page } = app;
     await openFilesTab(page);
     for (let i = 0; i < 4; i++) {
-      await emitJobs(page, [JOB(50, 'broken.bin', 'failed', { error: 'disk full' })]);
+      await emitJobs(page, [JOB(50, 'broken.bin', 'failed', { error: 'disk full', endedAt: 1 })]);
       await settle(page, 40);
     }
     check('A3-34 a failed job is logged once, not once per snapshot',
-      await page.evaluate(() => state.sessions.get('t1').log.filter((l) => /transfer failed/.test(l)).length), 1);
+      await page.evaluate(() => state.sessions.get('t1').log.filter((l) => / failed: /.test(l.textContent)).length), 1);
     await emitJobs(page, [JOB(51, 'fast.bin', 'active', { bytesDone: 10, size: 1e9, speed: 10 * 1024 * 1024 })]);
     await showQueueTab(page, 'queued');
     check('A3-34 a fast transfer shows its speed in MB/s',
@@ -1154,11 +1157,11 @@ async function scenarioQueueNames(browser, server) {
     check('the folders and the name of a file are spelled out in both paths and in their tooltips, in the order of the queue', await listed(page),
       PATHS.map(([, folder, name, remote]) => [[folder, name, folder + name],
         remote ? ['/home/u/', 'w.txt', `${remote} on ${inText('host-t1')}`] : [folder, name, `${folder}${name} on ${inText('host-t1')}`]]));
-    await emitJobs(page, [JOB(1, RLO, 'failed', { bytesDone: 10, error: `write failed: /home/u/${RLO}` })]);
+    await emitJobs(page, [JOB(1, RLO, 'failed', { bytesDone: 10, endedAt: 1, error: `write failed: /home/u/${RLO}` })]);
     await settle(page);
     check('a failed transfer\'s path is spelled out in the activity log, and so is the backend\'s reason',
-      (await logOf(page)).filter((l) => l.startsWith('transfer failed')),
-      [`transfer failed: ${inText('/home/u/invoice<U+202E>txt.exe')} - write failed: /home/u/invoice<U+202E>txt.exe`]);
+      (await logOf(page)).filter((l) => l.startsWith('Download failed')),
+      [`Download failed: ${inText('/home/u/invoice<U+202E>txt.exe')} - write failed: /home/u/invoice<U+202E>txt.exe`]);
     check('no page errors', app.errors, []);
   });
 
@@ -1205,8 +1208,8 @@ async function scenarioQueueNames(browser, server) {
     const renamed = 'a<U+200B>b.txt was saved as a<U+200B>b (2).txt: another download of this batch has the same local name';
     yes('a download\'s notes are spelled out in the toast', (await toasts(page)).includes(`${unusable} (and 1 more - see the activity log)`),
       JSON.stringify(await toasts(page)));
-    check('and in the activity log, every one', (await logOf(page)).filter((l) => l.startsWith('queue: ')),
-      [`queue: ${unusable}`, `queue: ${renamed}`]);
+    check('and in the activity log, every one', (await logOf(page)).filter((l) => l.startsWith('Note: ')),
+      [`Note: ${unusable}`, `Note: ${renamed}`]);
     // The files Upload... picked (sftpReportPickedUploads): a folder queued
     // with a note, and a file that was not queued, with why.
     const LINK = 'skipped /home/me/proj/\u202Eknil: it is a link to a folder';
@@ -1222,10 +1225,9 @@ async function scenarioQueueNames(browser, server) {
     await settle(page);
     yes('an upload pick\'s notes are spelled out in the toast',
       (await toasts(page)).includes('1 of 2 files queued - skipped /home/me/fi<U+200B>fo: it is not a regular file'), JSON.stringify(await toasts(page)));
-    check('and in the activity log', (await logOf(page)).filter((l) => /^(upload | {2})/.test(l)), [
-      `upload queued: ${inText('/home/me/proj')} (2 transfers)`,
-      '  skipped /home/me/proj/<U+202E>knil: it is a link to a folder',
-      'upload not queued: skipped /home/me/fi<U+200B>fo: it is not a regular file',
+    check('and in the activity log', (await logOf(page)).slice(-2), [
+      'Note: skipped /home/me/proj/<U+202E>knil: it is a link to a folder',
+      'Not queued: skipped /home/me/fi<U+200B>fo: it is not a regular file',
     ]);
     yes('no toast or log line holds the override or the zero-width space as they are',
       ![...await toasts(page), ...await logOf(page)].some((t) => /[\u202E\u200B]/.test(t)));
@@ -1263,10 +1265,10 @@ async function scenarioQueueNames(browser, server) {
 // ─── the activity log: names a server chooses ───────────────────────────────
 //
 // The activity log shows a remote name the way the listing does (sftpSpell),
-// and keeps each name in a line to itself (sftpInText): the folder SFTP
-// opened at, what New folder and New file made, a rename, the size of a
+// and keeps each name in a line to itself (sftpInText): the folder that
+// opened, what New folder and New file made, a rename, the size of a
 // folder, a search and the folder it looked in, a bookmark, the two folders
-// synchronized browsing is anchored at - the local one as well, as a
+// synchronized browsing starts in - the local one as well, as a
 // download keeps the name the server gave it - and the edit flow. The
 // Upload... picker names its folder the same way in its title. The names the
 // backend acts on are still sent as they are, and a bookmark keeps its name
@@ -1293,16 +1295,14 @@ async function scenarioLogNames(browser, server) {
   const drawnAt = (page, start, parts) => page.evaluate(({ s, ps }) => {
     const log = document.getElementById('sftpLog-t1');
     log.hidden = false;
-    const text = log.firstChild;
-    const from = text ? text.data.indexOf('] ' + s) : -1;
-    if (from < 0) return null;
-    const end = text.data.indexOf('\n', from);
-    const to = end < 0 ? text.data.length : end;
+    const line = [...log.children].find((l) => l.textContent.replace(/^\S+ /, '').startsWith(s));
+    if (!line) return null;
+    const text = line.firstChild;
     const lefts = [];
-    let at = from;
+    let at = 0;
     for (const p of ps) {
       at = text.data.indexOf(p, at);
-      if (at < 0 || at >= to) return null;
+      if (at < 0) return null;
       const r = document.createRange();
       r.setStart(text, at);
       r.setEnd(text, at + 1);
@@ -1324,14 +1324,14 @@ async function scenarioLogNames(browser, server) {
     await settle(page, 250);
   };
 
-  await withFiles(browser, server, spec, 'the folder SFTP opens at, spelled out', async (app) => {
+  await withFiles(browser, server, spec, 'the first folder, spelled out', async (app) => {
     const { page } = app;
     await page.evaluate(() => switchView('connect'));
     const tabId = await openLiveTab(app);
     await page.evaluate((cwd) => { window.__replies.sftp_open = { ok: true, cwd }; }, HERE);
     await page.click('#termModeSeg .seg-btn[data-mode="sftp"]');
     await settle(page, 400);
-    check('the folder SFTP opened at is spelled out in the activity log and kept to itself', await lines(page, 'SFTP opened', tabId), [`SFTP opened at ${inText(SHOWN)}`]);
+    check('the first folder is spelled out in the activity log and kept to itself', await lines(page, 'Opened ', tabId), [`Opened ${inText(SHOWN)}: 2 files and 2 folders. Total size: 20 B`]);
     check('no page errors', app.errors, []);
   });
 
@@ -1342,8 +1342,8 @@ async function scenarioLogNames(browser, server) {
     await answer(page, 'new\u200Bdir');
     await page.evaluate(() => sftpTouchPrompt('t1'));
     await answer(page, 'x\u202Etxt.exe');
-    check('New folder and New file: the path is spelled out in the log and kept to itself', (await logOf(page)).filter((l) => /^(mkdir|touch) /.test(l)),
-      [`mkdir ${inText(SHOWN + '/new<U+200B>dir')}`, `touch ${inText(SHOWN + '/x<U+202E>txt.exe')}`]);
+    check('New folder and New file: the path is spelled out in the log and kept to itself', (await logOf(page)).filter((l) => l.startsWith('Created ')),
+      [`Created folder ${inText(SHOWN + '/new<U+200B>dir')}`, `Created file ${inText(SHOWN + '/x<U+202E>txt.exe')}`]);
     check('and made as it is', [...await app.calls('sftp_mkdir'), ...await app.calls('sftp_touch')].map((c) => c.args.path),
       [HERE + '/new\u200Bdir', HERE + '/x\u202Etxt.exe']);
 
@@ -1351,19 +1351,19 @@ async function scenarioLogNames(browser, server) {
     // was asked to rename.
     await page.evaluate((n) => sftpRenamePrompt('t1', state.sessions.get('t1')._entryMap.get(n)), PADDED);
     await answer(page, 'up\u200B');
-    check('a rename: the old name and the new, spelled out, each kept to itself', await lines(page, 'rename '),
-      [`rename ${inText('<U+0020>padded.txt<U+0020>')} \u2192 ${inText('up<U+200B>')}`]);
+    check('a rename: the old name and the new, spelled out, each kept to itself', await lines(page, 'Renamed '),
+      [`Renamed ${inText(SHOWN + '/<U+0020>padded.txt<U+0020>')} to ${inText('up<U+200B>')}`]);
     check('and renamed as they are', (await app.calls('sftp_rename')).map((c) => [c.args.from, c.args.to]), [[HERE + '/' + PADDED, HERE + '/up\u200B']]);
 
     await page.evaluate(() => { window.__replies.sftp_dir_size = { ok: true, bytes: 2048, files: 2, dirs: 1, truncated: false }; });
     await page.evaluate((n) => sftpCalcDirSize('t1', n), GAPS);
-    check('the size of a folder: its name spelled out and kept to itself', await lines(page, 'size '),
-      [`size ${inText('two<U+0020><U+0020>spaces')}: 2.0 KB (2 files, 1 dirs)`]);
+    check('the size of a folder: its name spelled out and kept to itself', await lines(page, 'Size of '),
+      [`Size of ${inText(SHOWN + '/two<U+0020><U+0020>spaces')}: 2.0 KB in 2 files and 1 folder`]);
 
     const QUERY = 'in\u202Evoice';
     await page.evaluate((q) => runSearch('t1', q), QUERY);
-    check('a search: what it looks for and the folder it looks in, each spelled out and kept to itself', await lines(page, 'search '),
-      [`search "${inText('in<U+202E>voice')}" under ${inText(SHOWN)}`]);
+    check('a search: what it looks for and the folder it looks in, each spelled out and kept to itself', await lines(page, 'Searching '),
+      [`Searching for "${inText('in<U+202E>voice')}" in ${inText(SHOWN)}`]);
     check('and it looks for the text as it is, in the folder as it is', (await app.calls('sftp_search')).map((c) => [c.args.query, c.args.rootPath]), [[QUERY, HERE]]);
 
     // A bookmark is offered the folder's own name.
@@ -1371,8 +1371,8 @@ async function scenarioLogNames(browser, server) {
     await settle(page, 80);
     await clickMenuItem(page, 'Bookmark this directory...');
     await answer(page);
-    check('a bookmark: its name and its folder, each spelled out and kept to itself', await lines(page, 'bookmark '),
-      [`bookmark "${inText('reports<U+202E>fdp.exe')}" \u2192 ${inText(SHOWN)}`]);
+    check('a bookmark: its name and its folder, each spelled out and kept to itself', await lines(page, 'Bookmark '),
+      [`Bookmark "${inText('reports<U+202E>fdp.exe')}" saved for ${inText(SHOWN)}`]);
     check('and saved as they are', (await app.calls('sftp_bookmarks_save')).map((c) => c.args.bookmarks.map((b) => [b.name, b.remotePath])), [[[RLO, HERE]]]);
 
     await page.evaluate(() => { window.__replies.system_pick_files = { canceled: true, paths: [] }; });
@@ -1381,21 +1381,21 @@ async function scenarioLogNames(browser, server) {
 
     await openDual(page);
     await page.evaluate(() => sftpSyncToggle('t1'));
-    check('synchronized browsing: the two folders it is anchored at, spelled out - the Windows one name by name - each kept to itself',
-      await lines(page, 'synchronized browsing: on'),
-      [`synchronized browsing: on (anchored at ${inText('C:\\Users\\me\\<U+202E>dl\\<U+A4F8><U+A4F8>')} \u21C4 ${inText(SHOWN)})`]);
+    check('synchronized browsing: the two folders it starts in, spelled out - the Windows one name by name - each kept to itself',
+      await lines(page, 'Synchronized browsing on'),
+      [`Synchronized browsing on: ${inText('C:\\Users\\me\\<U+202E>dl\\<U+A4F8><U+A4F8>')} with ${inText(SHOWN)}`]);
     // A folder with no mirror on this computer: the remote side goes in, and
     // synchronized browsing stops.
     yes('(set-up) the folder is listed, to double-click', await rowEvent(page, 'dblclick', LISU));
     await settle(page, 250);
-    check('and when it stops, the folder with no mirror kept to itself', await lines(page, 'synchronized browsing suspended'),
-      [`synchronized browsing suspended: local "${inText('<U+A4F8><U+A4F8>')}" has no mirror`]);
+    check('and when it stops, the folder with no mirror kept to itself', await lines(page, 'Synchronized browsing off'),
+      [`Synchronized browsing off: there is no local folder "${inText('<U+A4F8><U+A4F8>')}"`]);
     // A failed transfer with no remote path is named by its local one, spelled
     // out name by name as well.
-    await emitJobs(page, [JOB(1, 'f.txt', 'failed', { remotePath: '', localPath: LOCAL + '\\f.txt', error: 'gone' })]);
+    await emitJobs(page, [JOB(1, 'f.txt', 'failed', { remotePath: '', localPath: LOCAL + '\\f.txt', error: 'gone', endedAt: 1 })]);
     await settle(page);
-    check('a failed transfer named by its local path: spelled out name by name and kept to itself', await lines(page, 'transfer failed'),
-      [`transfer failed: ${inText('C:\\Users\\me\\<U+202E>dl\\<U+A4F8><U+A4F8>\\f.txt')} - gone`]);
+    check('a failed transfer named by its local path: spelled out name by name and kept to itself', await lines(page, 'Download failed'),
+      [`Download failed: ${inText('C:\\Users\\me\\<U+202E>dl\\<U+A4F8><U+A4F8>\\f.txt')} - gone`]);
     check('a drive root and a UNC path are left as they are', await page.evaluate(() => [sftpSpellLocal('C:\\'), sftpSpellLocal('\\\\srv\\share')]),
       ['C:\\', '\\\\srv\\share']);
     yes('no line of the log holds an override, a zero-width space or a look-alike dot as it is',
@@ -1420,23 +1420,23 @@ async function scenarioLogNames(browser, server) {
     await page.evaluate((p) => sftpStopEdit('t1', p), HERE);
     await settle(page);
     check('editing, the same copy again, a save, a reload, a failed save and Stop editing: the file kept to itself',
-      (await logOf(page)).filter((l) => /editing|saved|reloaded|save of|stopped/.test(l)), [
-        `editing ${inText('reports<U+202E>fdp.exe')} (auto-sync on save)`,
-        `${inText('reports<U+202E>fdp.exe')} is already open for editing - opened the same copy again`,
-        `saved ${inText(SHOWN)} to the server`,
-        `reloaded ${inText(SHOWN)} from the server`,
-        `save of ${inText(SHOWN)} FAILED: write failed: disk full`,
-        `stopped syncing ${inText(SHOWN)}`,
+      (await logOf(page)).slice(1), [
+        `Editing ${inText(SHOWN)}: each save goes to the server`,
+        `Opened the same copy of ${inText(SHOWN)} again: it is open for editing already`,
+        `Saved ${inText(SHOWN)} to the server`,
+        `Reloaded ${inText(SHOWN)} from the server`,
+        `Could not save ${inText(SHOWN)} to the server: write failed: disk full`,
+        `Stopped editing ${inText(SHOWN)}`,
       ]);
     await sync({ ok: false, conflict: true, conflictId: 'c1', reason: 'changed', error: 'It changed on the server.', remoteSize: 9, remoteModifiedMs: 1700000000000 });
     await settle(page);
-    check('and a change on the server meanwhile', await lines(page, inText(SHOWN)), [`${inText(SHOWN)}: changed on the server since it was opened - asking`]);
+    check('and a change on the server meanwhile', await lines(page, 'Not saved yet'), [`Not saved yet: ${inText(SHOWN)} was changed on the server since you opened it`]);
     check('no page errors', app.errors, []);
   });
 
-  // Two right-to-left names on either side of an arrow. Loose, the bidi
-  // algorithm took the arrow into one right-to-left run with them: a rename
-  // was drawn as a rename the other way round, and so was a move into a
+  // Two right-to-left names with a word between them. Loose, the bidi
+  // algorithm can take what stands between into one right-to-left run with
+  // them, as it did when that was an arrow: a rename was drawn as a rename the other way round, and so was a move into a
   // right-to-left folder. A number after such a name was drawn in front of
   // it. Each name kept to itself, a line keeps its own order.
   const SHALOM = '\u05E9\u05DC\u05D5\u05DD';
@@ -1447,18 +1447,18 @@ async function scenarioLogNames(browser, server) {
     await openFilesTab(page);
     await page.evaluate((n) => sftpRenamePrompt('t1', state.sessions.get('t1')._entryMap.get(n)), SHALOM);
     await answer(page, OLAM);
-    const renamed = await drawnAt(page, 'rename ', [SHALOM, '\u2192', OLAM]);
-    yes('a rename between two right-to-left names is drawn in order: the old name, the arrow, the new one',
+    const renamed = await drawnAt(page, 'Renamed ', [SHALOM, ' to ', OLAM]);
+    yes('a rename between two right-to-left names is drawn in order: the old name, "to", the new one',
       leftToRight(renamed), JSON.stringify(renamed));
     await page.evaluate(({ n, to }) => sftpMoveRemote('t1', [{ name: n, path: '/home/u/' + n, isDir: true }], to), { n: SHALOM, to: '/' + OLAM });
     await settle(page, 250);
-    const moved = await drawnAt(page, 'move ', [SHALOM, '\u2192', OLAM]);
-    yes('so is a move into a right-to-left folder: what moved, the arrow, where it went',
+    const moved = await drawnAt(page, 'Moved ', [SHALOM, ' to ', OLAM]);
+    yes('so is a move into a right-to-left folder: what moved, "to", where it went',
       leftToRight(moved), JSON.stringify(moved));
     await page.evaluate(() => { window.__replies.sftp_dir_size = { ok: true, bytes: 2048, files: 2, dirs: 1, truncated: false }; });
     await page.evaluate((n) => sftpCalcDirSize('t1', n), SHALOM);
     await settle(page);
-    const sized = await drawnAt(page, 'size ', [SHALOM, '2.0 KB']);
+    const sized = await drawnAt(page, 'Size of ', [SHALOM, '2.0 KB']);
     yes('and the size of a right-to-left folder is drawn after its name, not in front of it', leftToRight(sized), JSON.stringify(sized));
     check('no page errors', app.errors, []);
   });
@@ -1670,7 +1670,7 @@ async function scenarioShownNames(browser, server) {
     check('a search that fails says why, spelled out', await page.textContent('#sftpSearchStatus-t1'), `Search failed: walk failed: Permission denied (${SHOWN})`);
     await page.evaluate(() => { window.__replies.system_pick_save_path = { canceled: false, path: '/home/me/x.txt' }; });
     await refuse('sftp_download', `open failed: No such file (${HERE})`);
-    await page.evaluate((p) => sftpDownloadTo('t1', p, 'x.txt'), HERE);
+    await page.evaluate((p) => sftpDownloadTo('t1', p, { name: 'x.txt', size: 1 }), HERE);
     await settle(page);
     await says('a download that fails', `open failed: No such file (${SHOWN})`);
 
@@ -1716,16 +1716,17 @@ async function scenarioShownNames(browser, server) {
     await openDual(page);
     await page.evaluate(() => queueDownloads('t1', ['/home/u/x.txt']));
     await settle(page);
-    check('a download: the folder it goes to, spelled out and kept to itself in the log', (await logOf(page)).filter((l) => l.startsWith('queued ')),
-      [`queued 1 download(s) \u2192 ${inText(DL_SHOWN)}`]);
-    yes('and in its toast', await toasted(page, `1 download(s) \u2192 ${inText(DL_SHOWN)}`), JSON.stringify(await toasts(page)));
+    check('a download that was queued has no line in the log until it starts', (await logOf(page)).filter((l) => !l.startsWith('Opened ')), []);
+    yes('the folder it goes to, spelled out and kept to itself in its toast', await toasted(page, `1 download(s) \u2192 ${inText(DL_SHOWN)}`), JSON.stringify(await toasts(page)));
     await page.evaluate((p) => {
       window.__replies.system_pick_save_path = { canceled: false, path: p };
       window.__replies.sftp_download = { ok: true };
     }, DL + '\\x.txt');
-    await page.evaluate(() => sftpDownloadTo('t1', '/home/u/x.txt', 'x.txt'));
+    await page.evaluate(() => sftpDownloadTo('t1', '/home/u/x.txt', { name: 'x.txt', size: 1 }));
     await settle(page);
     yes('Download as...: where the file went', await toasted(page, `Downloaded to ${inText(DL_SHOWN + '\\x.txt')}`), JSON.stringify(await toasts(page)));
+    check('and in the log, where it is said with its end', (await logOf(page)).slice(1),
+      [`Download started: ${inText('/home/u/x.txt')}`, `Download finished: ${inText('/home/u/x.txt')}, 1 B in 0:01, saved as ${inText(DL_SHOWN + '\\x.txt')}`]);
     // A picked file the backend walked and left out without a word: the
     // reason written here names its path.
     await page.evaluate((p) => {
@@ -1735,7 +1736,7 @@ async function scenarioShownNames(browser, server) {
     await page.evaluate(() => sftpUploadSelected('t1'));
     await settle(page);
     check('an upload that queued nothing: the reason names the path name by name, kept to itself',
-      (await logOf(page)).filter((l) => l.startsWith('upload not queued')), [`upload not queued: ${inText(DL_SHOWN + '\\fifo')}: nothing to upload`]);
+      (await logOf(page)).filter((l) => l.startsWith('Not queued')), [`Not queued: ${inText(DL_SHOWN + '\\fifo')}: nothing to upload`]);
     yes('and so does its toast', await toasted(page, `0 of 1 files queued - ${inText(DL_SHOWN + '\\fifo')}: nothing to upload`),
       JSON.stringify(await toasts(page)));
     await noOverride(page);
@@ -1749,7 +1750,7 @@ async function scenarioShownNames(browser, server) {
       await openFilesTab(page);
       await openDual(page);
       const text = `${inText(DL_SHOWN)} is not available, showing your home folder instead - ${GONE}`;
-      check('a remembered local folder that is gone: the log and a message say which one, spelled out and kept to itself, and why', [await logOf(page), await toasts(page)], [[text], [text]]);
+      check('a remembered local folder that is gone: the log and a message say which one, spelled out and kept to itself, and why', [(await logOf(page)).slice(1), await toasts(page)], [[text], [text]]);
       check('no page errors', app.errors, []);
     });
 }
@@ -1988,7 +1989,7 @@ async function scenarioListDetails(browser, server) {
     yes('what the queue skipped or renamed is shown', (await toasts(page)).some((t) => /Skipped symbolic link/.test(t)),
       JSON.stringify(await toasts(page)));
     check('and every warning is logged', await page.evaluate(() =>
-      state.sessions.get('t1').log.filter((l) => /Skipped symbolic link|Renamed alps/.test(l)).length), 2);
+      state.sessions.get('t1').log.filter((l) => /Skipped symbolic link|Renamed alps/.test(l.textContent)).length), 2);
     check('no page errors', app.errors, []);
   });
 }
@@ -3468,8 +3469,8 @@ async function scenarioExistsRules(browser, server) {
         await settle(page, 250);
         check(`${direction}: "${words}" is applied without a question, to a folder too`,
           [await app.open('conflictModal'), (await lastItems(app)).slice(1).map((i) => i[1])], [false, [word, word]]);
-        const log = (await logOf(page)).filter((l) => l.includes('(setting)')).pop();
-        check('and the log says which rule in words', log, `2 target(s) exist already: ${words} (setting)`);
+        const log = (await logOf(page)).filter((l) => l.includes('as set in Settings')).pop();
+        check('and the log says which rule in words', log, `2 items already on the other side: ${words}, as set in Settings`);
       }
     }
     check('the settings say when a rule holds a file back',
@@ -4438,7 +4439,7 @@ async function scenarioEditSpelled(browser, server) {
     await settle(page, 100);
     check('J7 a failed save-back: the backend\'s reason spelled out',
       [(await toasts(page)).some((t) => t.includes(`to the server: ${spelled(DENIED)}. The edit is only on this computer.`)), await turned(page)], [true, []]);
-    const log = await page.evaluate(() => sftpTab('t1').log.join('\n'));
+    const log = await page.evaluate(() => sftpTab('t1').log.map((l) => l.textContent).join('\n'));
     check('J7 and in the activity log', [log.includes(spelled(DENIED)), log.includes(RLO)], [true, false]);
     // Settling a conflict: the backend's refusal in the prompt.
     const UNCHECKED = `Could not check evil${RLO}fnoc.ppa on the server; nothing was uploaded.`;
@@ -5327,7 +5328,7 @@ async function scenarioFailedListing(browser, server) {
   };
   const DENIED = 'List failed: Permission denied';
   const LOCAL_DENIED = 'read_dir failed: Permission denied (os error 13)';
-  const listFailures = async (page) => (await logOf(page)).filter((l) => /^listing failed/.test(l));
+  const listFailures = async (page) => (await logOf(page)).filter((l) => l.startsWith('Could not open '));
 
   await withFiles(browser, server, spec, 'a remote folder that cannot be listed', async (app) => {
     const { page } = app;
@@ -5336,8 +5337,8 @@ async function scenarioFailedListing(browser, server) {
     await rowEvent(page, 'dblclick', 'secret');
     await settle(page, 200);
     check('the message names the folder and the reason', await toasts(page), [`Could not open ${inText('/home/u/secret')}: ${DENIED}`]);
-    check('the activity log has it, worded as a failed transfer is', await listFailures(page), [`listing failed: ${inText('/home/u/secret')} - ${DENIED}`]);
-    yes('on screen too', (await page.textContent('#sftpLog-t1')).includes('listing failed: '));
+    check('the activity log has it, in the same words', await listFailures(page), [`Could not open ${inText('/home/u/secret')}: ${DENIED}`]);
+    yes('on screen too', (await page.textContent('#sftpLog-t1')).includes('Could not open '));
     check('the old list and path stay', [await rowNames(page), await tabField(page, 'sftpPath'), await pathOf(page)], [['fast', 'secret', 'a.txt'], '/home/u', '/home/u']);
     await typePath(page, '/home/u/secret');
     await settle(page, 200);
@@ -5367,7 +5368,7 @@ async function scenarioFailedListing(browser, server) {
     await rowEvent(page, 'dblclick', 'locked', { local: true });
     await settle(page, 200);
     check('its message names the folder and the reason', await toasts(page), [`Could not open ${inText('/home/me/locked')}: ${LOCAL_DENIED}`]);
-    check('and so does the log', await listFailures(page), [`listing failed: ${inText('/home/me/locked')} - ${LOCAL_DENIED}`]);
+    check('and so does the log', await listFailures(page), [`Could not open ${inText('/home/me/locked')}: ${LOCAL_DENIED}`]);
     check('the old list and path stay', [await localRowNames(page), await tabField(page, 'localPath'), await page.inputValue('#sftpLocalPath-t1')],
       [['locked', 'l.txt'], '/home/me', '/home/me']);
     const box = '#sftpLocalPath-t1';
@@ -5389,7 +5390,7 @@ async function scenarioFailedListing(browser, server) {
     await settle(page, 200);
     const gone = 'read_dir failed: The system cannot find the path specified. (os error 3)';
     check('a refresh that fails is said the same way', [(await toasts(page)).pop(), (await listFailures(page)).pop()],
-      [`Could not open ${inText('/home/me/sub')}: ${gone}`, `listing failed: ${inText('/home/me/sub')} - ${gone}`]);
+      Array(2).fill(`Could not open ${inText('/home/me/sub')}: ${gone}`));
     await page.evaluate((m) => { window.__fs.errors['/home/me'] = m; }, LOCAL_DENIED);
     await page.click(LOCAL.before);
     yes('(set-up) the drop-down of the local path box has the home folder', await clickMenuItem(page, 'Home folder'));
@@ -5418,8 +5419,8 @@ async function scenarioFailedListing(browser, server) {
     await openFilesTab(page);
     await page.evaluate((m) => { window.__fs.errors['/home/me'] = m; }, LOCAL_DENIED);
     await openDual(page);
-    check('the messages name both, with the reason', await toasts(page), [MISSING, `Could not open your home folder: ${LOCAL_DENIED}`]);
-    check('and so does the log', await logOf(page), [MISSING, `listing failed: your home folder - ${LOCAL_DENIED}`]);
+    const both = [MISSING, `Could not open your home folder: ${LOCAL_DENIED}`];
+    check('the log and the messages name both, with the reason', [(await logOf(page)).slice(1), await toasts(page)], [both, both]);
     check('no page errors', app.errors, []);
   });
 
@@ -7346,7 +7347,7 @@ async function scenarioCompareShown(browser, server) {
   };
   const marks = (page) => page.evaluate(() => Object.fromEntries(['sftpLocalTbody-t1', 'sftpTbody-t1'].map((id) => [id === 'sftpTbody-t1' ? 'remote' : 'local',
     Object.fromEntries([...document.querySelectorAll(`#${id} tr.sftp-file`)].map((r) => [r.dataset.name, (/sftp-cmp-(\w+)/.exec(r.className) || [])[1] || null]))])));
-  const counted = async (page) => (await logOf(page)).filter((l) => l.includes('only-local'));
+  const counted = async (page) => (await logOf(page)).filter((l) => l.startsWith('Comparing '));
   await withFiles(browser, server, spec, 'comparing what is shown', async (app) => {
     const { page } = app;
     await openFilesTab(page);
@@ -7354,7 +7355,7 @@ async function scenarioCompareShown(browser, server) {
     await page.focus(REMOTE.list);
     await press(page, 'Control+o');
     await settle(page);
-    check('switched on, it counts both lists, once', await counted(page), ['compare (by size): 1 only-local, 2 only-remote, 2 differ, 1 identical']);
+    check('switched on, it counts both lists, once', await counted(page), ['Comparing the two lists by size: 1 only local, 2 only remote, 2 different, 1 the same']);
     for (let i = 0; i < 3; i++) { await press(page, 'F5'); await settle(page, 200); }
     check('a refresh writes no more lines', (await counted(page)).length, 1);
     check('and keeps the marks', (await marks(page)).remote, { '.env': 'diff', '.only': 'only', 'app.css': 'diff', 'app.js': 'same', 'new.js': 'only' });
@@ -7367,7 +7368,7 @@ async function scenarioCompareShown(browser, server) {
     await page.focus(REMOTE.list);
     await press(page, 'Control+o');
     await settle(page);
-    check('another mode counts what is shown', (await counted(page)).slice(1), ['compare (by mtime): 1 only-local, 1 only-remote, 0 differ, 1 identical']);
+    check('another mode counts what is shown', (await counted(page)).slice(1), ['Comparing the two lists by time: 1 only local, 1 only remote, 0 different, 1 the same']);
     await press(page, 'Escape');
     check('a filter that is closed brings its rows back marked', (await marks(page)).remote, { 'app.css': 'only', 'app.js': 'same', 'new.js': 'only' });
     await press(page, 'Control+o');
@@ -9509,7 +9510,7 @@ async function scenarioPathBox(browser, server, P) {
     await page.keyboard.type('/no/such');
     await press(page, 'Enter');
     const failed = /^Could not open \u2068\/no\/such\u2069: /;
-    await soon('a folder that is not there changes nothing: the path, the rows, the selection', async () => [(await toasts(page)).filter((t) => failed.test(t)).length, (await logOf(page)).filter((l) => /^listing failed: \u2068\/no\/such\u2069 - /.test(l)).length, await now(), await P.folder(page), await P.names(page), await P.selected(page)],
+    await soon('a folder that is not there changes nothing: the path, the rows, the selection', async () => [(await toasts(page)).filter((t) => failed.test(t)).length, (await logOf(page)).filter((l) => failed.test(l)).length, await now(), await P.folder(page), await P.names(page), await P.selected(page)],
       [1, 1, ['/srv/api', 'list', ['/no/such']], '/srv/api', ['in-api.txt'], ['in-api.txt']]);
 
     from = await askedFor(app, P);
@@ -9958,10 +9959,13 @@ async function scenarioLogAndTransfers(browser, server) {
     const log = () => page.evaluate(() => {
       const n = document.getElementById('sftpLog-' + state.activeTabId);
       if (!n.getClientRects().length) return null;
-      return [n.getBoundingClientRect().height, n.textContent.split('\n')[0].replace(/^\[[^\]]*\] /, ''), Math.abs(n.scrollTop + n.clientHeight - n.scrollHeight) <= 1];
+      return [n.getBoundingClientRect().height, n.firstChild.textContent.replace(/^\S+ /, ''), Math.abs(n.scrollTop + n.clientHeight - n.scrollHeight) <= 1];
     });
-    const FIRST = `SFTP opened at ${inText('/home/u')}`;
-    const say = (n) => page.evaluate((k) => { for (let i = 1; i <= k; i++) sftpLog(state.activeTabId, 'example ' + i); }, n);
+    const FIRST = `Connecting to ${inText('10.0.0.1')}:22...`;
+    const say = async (n) => {
+      await page.evaluate((k) => { for (let i = 1; i <= k; i++) sftpLog(state.activeTabId, 'example ' + i); }, n);
+      await drawn(page);
+    };
     await soon('in Files it is open, three lines high, with what was written before the panel was there', log, [58, FIRST, true]);
     await say(9);
     check('its newest line is in view', [await log(), await page.evaluate(() => { const n = document.getElementById('sftpLog-' + state.activeTabId); return n.scrollHeight > n.clientHeight + 50; })], [[58, FIRST, true], true]);
@@ -10376,6 +10380,752 @@ async function scenarioFailureShown(browser, server) {
         check(`${mode === 'sftp' ? 'Files' : 'Split'} at ${w} px: the line begins with the failure, in view`, await head(), [text, text, true, false]);
       }
     }
+  });
+}
+
+// ─── the message log ────────────────────────────────────────────────────────
+
+/// The lines in the log of a tab, the active one unless named: each text, without its
+/// time and the marks that keep a name to itself, and its kind: '', 'ok' or 'error'.
+const logLines = (page, tabId) => page.evaluate((t) => (state.sessions.get(t || state.activeTabId).log || [])
+  .map((l) => [l.textContent.replace(/^\d\d:\d\d:\d\d /, '').replace(/[\u2068\u2069]/g, ''), l.className.replace('log-', '')]), tabId);
+/// `act` adds the lines `want` to the log, and no other one.
+async function logs(page, name, act, want) {
+  const n = (await logLines(page)).length;
+  await act();
+  const since = async () => (await logLines(page)).slice(n);
+  for (const end = Date.now() + 5000; (await since()).length < want.length && Date.now() < end;) await delay(25);
+  await settle(page, want.length ? 60 : 250);
+  check(name, await since(), want);
+}
+/// The log on screen has the lines of its tab, one element with nothing in it for each.
+const logOnScreen = (page) => page.evaluate(() => {
+  const view = document.getElementById('sftpLog-' + state.activeTabId);
+  const { log } = state.sessions.get(state.activeTabId);
+  return view.childElementCount === log.length && log.every((l, i) => view.children[i] === l && !l.childElementCount);
+});
+/// Write `n` lines: "<text>0", "<text>1" and so on.
+const logSay = async (page, n, text, kind) => {
+  await page.evaluate(([k, t, how]) => { for (let i = 0; i < k; i++) sftpLog(state.activeTabId, t + i, how); }, [n, text, kind]);
+  await drawn(page);
+};
+/// Whether the log is at its end, and the lines that are whole in view, without their times.
+const logView = (page) => page.evaluate(() => {
+  const view = document.getElementById('sftpLog-' + state.activeTabId);
+  const box = view.getBoundingClientRect();
+  return [view.scrollTop + view.clientHeight >= view.scrollHeight - 1, [...view.children].filter((l) => {
+    const r = l.getBoundingClientRect();
+    return r.top >= box.top && r.bottom <= box.bottom;
+  }).map((l) => l.textContent.slice(9))];
+});
+const LOG_HOST = '10.0.0.1:22';
+const LOG_LOST = 'the session ended, or the connection was lost';
+const LOG_CONNECT = [[`Connecting to ${LOG_HOST}...`, ''], [`Connected to ${LOG_HOST}`, 'ok']];
+/// SCREEN_SPEC: what the first folder has.
+const LOG_FIRST = ['Opened /home/u: 46 files and 2 folders. Total size: 460 B', ''];
+/// A transfer of the first session of withSessions.
+const LOGGED = (id, name, state, extra) => JOB(id, name, state, Object.assign({ kind: 'upload', sessionId: 'conn-1', serverId: 's1', serverName: 'web-1', size: 42189 }, extra));
+
+/// A connection from its start to its end: each step is said once, with the reason.
+async function scenarioLogConnection(browser, server) {
+  /// Sessions with a shell. __end(...said) ends the one on screen, after the last words
+  /// that the backend writes to its terminal.
+  const withShells = (title, fn, o) => withSessions(browser, server, title, async (app) => {
+    await app.page.evaluate(() => {
+      const shells = {};
+      let n = 0;
+      window.__connects = (a) => {
+        const sessionId = 'shell-' + ++n;
+        window.__backend.sessions.push(sessionId);
+        shells[sessionId] = a.onData;
+        return { ok: true, sessionId };
+      };
+      window.__replies.terminal_connect = window.__connects;
+      window.__end = (...said) => {
+        const id = state.sessions.get(state.activeTabId).sessionId;
+        for (const text of said) shells[id].onmessage(text);
+        window.__backend.sessions = window.__backend.sessions.filter((s) => s !== id);
+      };
+    });
+    await fn(app);
+  }, o);
+  /// The last words of the backend to a terminal, as its source has them.
+  const RUST = require('fs').readFileSync(require('path').join(__dirname, '..', 'src-tauri', 'src', 'ssh_client', 'mod.rs'), 'utf8');
+  const words = (part) => JSON.parse(`"${RUST.match(new RegExp(`"([^"\\n]*\\[${part}[^"\\n]*)"`))[1].replace(/\\x1b/g, '\\u001b')}"`);
+  const STATUS = (n) => words('process exited').replace('{exit_status}', n);
+  const CLOSED = words('connection closed');
+  const end = (page, ...said) => page.evaluate((s) => window.__end(...s), said);
+  const LOST = [`Disconnected from ${LOG_HOST}: ${LOG_LOST}`, 'error'];
+
+  await withShells('the log of a connection, in Files', async (app) => {
+    const { page } = app;
+    const again = async (name = '(set-up) connected again') => logs(page, name, () => page.click('.sftp-offline:visible button'), [...LOG_CONNECT, LOG_FIRST]);
+    await page.evaluate((s) => openServerFiles(s), WEB);
+    await soon('Open files: three lines tell all of it', () => logLines(page), [...LOG_CONNECT, LOG_FIRST]);
+    yes('and they are on screen, one element for each', await logOnScreen(page));
+    const disconnect = async () => { await page.click(tool('disconnect')); await answerConfirm(page, 'ok'); };
+    const line = () => page.textContent('.sftp-offline-text:visible');
+    await logs(page, 'the user ends it: no reason is needed', disconnect, [[`Disconnected from ${LOG_HOST}`, '']]);
+    check('nor in the line in place of the server', await line(), 'Disconnected');
+    await again('Reconnect goes on in the same log');
+    await logs(page, 'the shell ends', () => end(page, STATUS(0), CLOSED), [[`Disconnected from ${LOG_HOST}: the shell ended with status 0`, '']]);
+    check('the line says it too: the log can be closed', await line(), 'Disconnected: the shell ended with status 0');
+    await again();
+    await logs(page, 'a program printed the same words, and ran on', () => end(page, STATUS(0), '$ ls\r\n', CLOSED), [LOST]);
+    await again();
+    await logs(page, 'so too with another status', () => end(page, STATUS(130), CLOSED), [[`Disconnected from ${LOG_HOST}: the shell ended with status 130`, '']]);
+    await again();
+    await logs(page, 'the server closes it and gives no status: that can be a lost connection', () => end(page, CLOSED), [LOST]);
+    await again();
+    await logs(page, 'the session is gone', () => end(page), [LOST]);
+    await again();
+    await page.evaluate(() => { window.__replies.terminal_disconnect = { $reject: 'The vault is locked.' }; });
+    await logs(page, 'a Disconnect that is refused...', disconnect, []);
+    await logs(page, '...is not the reason of a later end', () => end(page), [LOST]);
+    await page.evaluate(() => { delete window.__replies.terminal_disconnect; });
+    await again();
+    await logs(page, 'a restart ends one session and begins another', async () => {
+      await page.evaluate(() => { reconnectActiveTab(); });
+      await answerConfirm(page, 'ok');
+    }, [[`Disconnected from ${LOG_HOST}`, ''], ...LOG_CONNECT, LOG_FIRST]);
+    await logs(page, 'which can be lost like any other', () => end(page), [LOST]);
+
+    await page.evaluate(() => { window.__replies.terminal_connect = { $reject: 'connect to we\u202Eb timed out' }; });
+    await logs(page, 'a connection that fails: the reason, spelled out', () => page.click('.sftp-offline:visible button'),
+      [LOG_CONNECT[0], [`Could not connect to ${LOG_HOST}: connect to we<U+202E>b timed out`, 'error']]);
+    await page.evaluate(() => { window.__replies.terminal_connect = () => new Promise(() => {}); });
+    await logs(page, 'one that the user cancels', async () => {
+      await page.click('.sftp-offline:visible button');
+      await page.click('#termCancelBtn');
+    }, [LOG_CONNECT[0], ['Connecting was cancelled', '']]);
+    await page.evaluate(() => { window.__replies.terminal_connect = window.__connects; window.__replies.sftp_open = { $reject: 'sftp subsystem failed: no such subsystem' }; });
+    await logs(page, 'a server without a file browser', () => page.click('.sftp-offline:visible button'),
+      [...LOG_CONNECT, ['Could not open the file browser: sftp subsystem failed: no such subsystem', 'error']]);
+  });
+
+  await withShells('the log of a connection, in Shell', async (app) => {
+    const { page } = app;
+    const strip = async () => page.evaluate(() => { const n = document.getElementById('termStrip'); return [n.textContent, n.scrollWidth <= n.clientWidth]; });
+    await connect(page, WEB, 'ssh');
+    check('the log begins with the connection, before Files was open', await logLines(page), LOG_CONNECT);
+    await end(page, STATUS(0), CLOSED);
+    await soon('the status line has the reason too', strip, ['Disconnected: the shell ended with status 0', true]);
+    await page.evaluate(() => reconnectActiveTab());
+    await soon('(set-up) connected again', async () => (await logLines(page)).slice(3), LOG_CONNECT);
+    await end(page);
+    for (const [w, h] of [[1100, 720], [880, 560]]) {
+      await resize(page, w, h);
+      await soon(`and a lost connection, whole in a window of ${w} px`, strip, [`Disconnected: ${LOG_LOST}`, true]);
+    }
+    check('each end is in the log once', (await logLines(page)).slice(2), [[`Disconnected from ${LOG_HOST}: the shell ended with status 0`, ''], ...LOG_CONNECT, LOST]);
+  });
+
+  const SECRET = Object.assign({}, WEB, { authMethod: 'password', hasSavedPassword: false });
+  await withShells('nothing secret is in the log', async (app) => {
+    const { page } = app;
+    await page.evaluate((s) => { openServerFiles(s); }, SECRET);
+    await waitVisible(page, '#connectPwModal');
+    await page.fill('#connectPwInput', 'hunter2-secret');
+    await page.press('#connectPwInput', 'Enter');
+    await soon('a connection with a typed password has the usual lines', () => logLines(page), [...LOG_CONNECT, LOG_FIRST]);
+    await logs(page, 'a restart that is given up at the password says nothing: the session goes on', async () => {
+      await page.evaluate(() => { reconnectActiveTab(); });
+      await answerConfirm(page, 'ok');
+      await waitVisible(page, '#connectPwModal');
+      await page.keyboard.press('Escape');
+    }, []);
+    check('the password is nowhere on the page', await page.evaluate(() => [document.documentElement.outerHTML, ...[...state.sessions.values()].flatMap((t) => t.log.map((l) => l.textContent))].some((t) => t.includes('hunter2'))), false);
+    await page.evaluate(() => { window.__backend.unlocked = false; window.__emit('vault-locked-by-watchdog', {}); });
+    await soon('a lock takes the log with the tab', () => page.evaluate(() => [document.querySelectorAll('.sftp-log').length, state.sessions.size, document.documentElement.outerHTML.includes('Connected to')]), [0, 0, false]);
+  }, { servers: [SECRET, DB] });
+}
+
+/// One line for each folder of the server that the user opens, and none for a refresh.
+async function scenarioLogFolders(browser, server) {
+  const LINKED = (name) => ({ name, isDir: false, isLink: true, size: 0, modifiedMs: 1700000000000, permissions: 0o120777, uid: 1000, gid: 1000 });
+  const spec = { remote: { ...SCREEN_SPEC.remote, '/home/u': [...SCREEN_SPEC.remote['/home/u'], 'empty/', LINKED('gone')], '/home/u/empty': [] }, local: SCREEN_SPEC.local };
+  const HOME = ['Opened /home/u: 46 files, 3 folders and 1 link. Total size: 460 B', ''];
+  const DOCS = ['Opened /home/u/docs: 1 file. Total size: 10 B', ''];
+  const UP = ['Opened /home: 1 folder', ''];
+  await withSessions(browser, server, 'the log of the folders', async (app) => {
+    const { page } = app;
+    const tabId = await connect(page);
+    const box = '#sftpPath-' + tabId;
+    const row = (name) => page.dblclick(`.sftp-remote tr[data-name="${name}"]`);
+    await soon('(set-up) the first folder', async () => (await logLines(page)).slice(2), [HOME]);
+    await logs(page, 'a double-click', () => row('docs'), [DOCS]);
+    await logs(page, 'and back, from the cache', () => page.keyboard.press('Backspace'), [HOME]);
+    await logs(page, 'an empty folder', () => row('empty'), [['Opened /home/u/empty: empty folder', '']]);
+    await logs(page, 'a path that is typed', async () => { await page.fill(box, '/home/u/docs'); await page.press(box, 'Enter'); }, [DOCS]);
+    await logs(page, 'the drop-down of the path box', async () => { await page.click(REMOTE.before.replace('t1', tabId)); await clickMenuItem(page, '/home'); }, [UP]);
+    await page.evaluate(() => { window.__replies.sftp_bookmarks_list = { ok: true, bookmarks: [{ name: 'work', remotePath: '/home/u', localPath: '/home/me/Documents' }] }; });
+    await logs(page, 'a bookmark', async () => {
+      await page.click('.sftp-tb:visible[title="Bookmarks"]');
+      await page.click('#keyConnectMenu .ctx-item:has-text("work")');
+    }, [HOME]);
+
+    await logs(page, 'F5 writes nothing', () => page.keyboard.press('F5'), []);
+    await logs(page, 'a change of the mode neither', async () => { for (const m of ['split', 'ssh', 'sftp']) await page.evaluate((x) => setSessionMode(x), m); }, []);
+    await logs(page, 'nor another tab and back', async () => {
+      await page.evaluate(async ([s, t]) => { await openSessionTab(s); await setSessionMode('sftp'); activateSessionTab(t); }, [DB, tabId]);
+    }, []);
+    await logs(page, 'nor a folder of this computer', () => page.evaluate((t) => sftpLocalNavigate(t, '/home/me'), tabId), []);
+    const lists = await app.count('sftp_list_dir');
+    await logs(page, 'nor the refresh after a transfer', async () => {
+      for (const how of ['active', 'done']) await emitJobs(page, [LOGGED(1, 'x.txt', how)]); // without its times it has no lines
+      await soon('(set-up) the folder was listed again', async () => (await app.count('sftp_list_dir')) > lists, true, 4000);
+    }, []);
+    await logs(page, 'a change of our own has its line, and its refresh none', async () => {
+      await page.evaluate((t) => { sftpRenamePrompt(t, state.sessions.get(t)._entryMap.get('docs')); }, tabId);
+      await waitVisible(page, '#promptModal');
+      await page.fill('#promptInput', 'papers');
+      await page.click('#promptOkBtn');
+    }, [['Renamed /home/u/docs to papers', 'ok']]);
+
+    await holdPath(page, '/home');
+    await logs(page, 'a folder that another one overtook', async () => {
+      await page.evaluate((t) => { refreshSftpPanel(t, { path: '/home' }); refreshSftpPanel(t, { path: '/home/u/docs' }); }, tabId);
+      await letPath(page, '/home');
+    }, [DOCS]);
+    await logs(page, 'one that cannot be opened', async () => { await page.fill(box, '/root'); await page.press(box, 'Enter'); }, [['Could not open /root: List failed: No such file (/root)', 'error']]);
+    await logs(page, '(set-up) back', () => page.evaluate((t) => { refreshSftpPanel(t, { path: '/home/u' }); }, tabId), [HOME]);
+    const link = (reply) => async () => {
+      await page.evaluate(([t, r]) => { window.__replies.sftp_resolve_link = r; state.sessions.get(t)._linkCache?.clear(); }, [tabId, reply]);
+      await row('gone');
+    };
+    await logs(page, 'a link to nothing', link({ ok: true, broken: true }), [['Could not open /home/u/gone: its target does not exist', 'error']]);
+    await logs(page, 'and one that cannot be read', link({ $reject: 'Permission denied' }), [['Could not open /home/u/gone: Permission denied', 'error']]);
+    yes('all of them are on screen, one element for each', await logOnScreen(page));
+  }, { spec });
+
+  await withSessions(browser, server, 'the folder last used is gone', async (app) => {
+    const { page } = app;
+    await connect(page);
+    await soon('the log says where it began instead', () => logLines(page), [...LOG_CONNECT, ['/srv/gone is not available, showing /home/u instead - List failed: No such file (/srv/gone)', ''], LOG_FIRST]);
+  }, { settings: { 'sftpRemoteDir:s1': '/srv/gone' } });
+}
+
+/// Two lines for each transfer, and one for what comes between them.
+async function scenarioLogTransfers(browser, server) {
+  await withSessions(browser, server, 'the log of the transfers', async (app) => {
+    const { page } = app;
+    await connect(page);
+    await soon('(set-up) the first folder', async () => (await logLines(page)).length, 3);
+    const T = 1766650000000;
+    const tell = (...jobs) => async () => { for (const j of jobs) await emitJobs(page, [j]); };
+    // The first job of a new installation has the number 0.
+    const a = (state, extra) => LOGGED(0, 'a.txt', state, extra);
+    const ran = { startedAt: T, endedAt: T + 2400, bytesDone: 42189 };
+    await logs(page, 'one upload: its start, and its end with size and time, however often they are told',
+      tell(a('queued'), a('active', { startedAt: T }), ...[1, 2, 3].map((n) => a('active', { startedAt: T, bytesDone: n * 1000, speed: 5000 })), a('done', ran), a('done', ran)),
+      [['Upload started: /home/me/a.txt', ''], ['Upload finished: /home/me/a.txt, 41.2 KB in 0:03', 'ok']]);
+    const failed = (at) => LOGGED(1, 'b.txt', 'failed', { startedAt: at, endedAt: at + 9, error: 'Permission denied' });
+    const B = [['Upload started: /home/me/b.txt', ''], ['Upload failed: /home/u/b.txt - Permission denied', 'error']];
+    await logs(page, 'a failure: the file on the server, and why', tell(LOGGED(1, 'b.txt', 'active', { startedAt: T }), failed(T), failed(T), failed(T)), B);
+    await logs(page, 'and again when a Retry fails', tell(LOGGED(1, 'b.txt', 'queued'), LOGGED(1, 'b.txt', 'active', { startedAt: T + 20 }), failed(T + 20)), B);
+    const c = (state, extra) => LOGGED(2, 'c.iso', state, Object.assign({ kind: 'download', startedAt: T }, extra));
+    await logs(page, 'an automatic retry is no failure; after a pause it goes on; the time is that of the last run', tell(
+      c('active'), c('queued', { attempts: 1, retryAt: T + 5000, error: 'connection reset - retrying (1/3)' }), c('active', { startedAt: T + 5000, retryAt: T + 5000, attempts: 1 }),
+      c('paused', { startedAt: T + 5000, retryAt: T + 5000 }), c('active', { startedAt: T + 9000, resume: 'resume' }), c('done', { startedAt: T + 9000, endedAt: T + 48000, resume: 'resume' })), [
+      ['Download started: /home/u/c.iso', ''], ['Download interrupted: /home/u/c.iso - connection reset - retrying (1/3)', ''], ['Download started again: /home/u/c.iso', ''],
+      ['Download resumed: /home/u/c.iso', ''], ['Download finished: /home/u/c.iso, 41.2 KB in 0:39 after a pause', 'ok']]);
+    const end = { startedAt: T, endedAt: T + 1000 };
+    const copy = { kind: 'serverCopy', targetServerName: 'n\u202Eas', targetServerId: 's4', targetRemotePath: '/srv/d.bin' };
+    await logs(page, '"Send to", a cancel, and a file that is there already', tell(
+      LOGGED(3, 'd.bin', 'active', { ...copy, startedAt: T }), LOGGED(3, 'd.bin', 'done', { ...copy, ...end }),
+      LOGGED(4, 'e.bin', 'cancelled', end), LOGGED(5, 'f.bin', 'done', { ...end, error: 'Skipped - it already exists.' })), [
+      ['Send to n<U+202E>as started: /home/u/d.bin', ''], ['Send to n<U+202E>as finished: /home/u/d.bin, 41.2 KB in 0:01', 'ok'],
+      ['Upload cancelled: /home/me/e.bin', ''], ['Upload skipped: /home/me/f.bin - it already exists.', '']]);
+    const note = "Replaced, but the server did not keep the old file's owner (33:33).";
+    await logs(page, 'a file that was replaced but lost its owner was sent, not skipped', tell(LOGGED(6, 'g.php', 'done', { ...end, error: note })), [[`Upload finished: /home/me/g.php, 41.2 KB in 0:01 - ${note}`, 'ok']]);
+    await logs(page, 'files of an earlier run are not news', () => page.evaluate((jobs) => window.__emit('sftp-queue', { all: true, jobs }),
+      ['paused', 'failed'].map((state, i) => LOGGED(20 + i, 'old', state, { sessionId: 'old', error: 'Not replaced: /home/u/old already exists.' }))), []);
+    await logs(page, 'a name is text: markup, a direction override, look-alike dots, a line break', tell(LOGGED(30, '\uA4F8\uA4F8/<img src=x>\u202E\n.txt', 'active', { startedAt: T })), [['Upload started: /home/me/<U+A4F8><U+A4F8>/<img src=x><U+202E>\\n.txt', '']]);
+
+    const saveAs = (reply) => () => page.evaluate((r) => {
+      window.__replies.system_pick_save_path = { canceled: false, path: '/data/x.bin' };
+      window.__replies.sftp_download = r;
+      return sftpDownloadTo(state.activeTabId, '/home/u/x.bin', { name: 'x.bin', size: 2048 });
+    }, reply);
+    const X = ['Download started: /home/u/x.bin', ''];
+    await logs(page, 'Download as... has the same lines, and says where the file went', saveAs({ ok: true }), [X, ['Download finished: /home/u/x.bin, 2.0 KB in 0:01, saved as /data/x.bin', 'ok']]);
+    await logs(page, 'and a red one when it fails', saveAs({ $reject: 'open failed: No such file' }), [X, ['Download failed: /home/u/x.bin - open failed: No such file', 'error']]);
+    yes('all of them are on screen, one element for each', await logOnScreen(page));
+
+    await page.click(modeBtn('split'));
+    await tell(LOGGED(40, 'last.txt', 'failed', { ...end, error: 'disk full' }))();
+    check('with the log closed in Split a failure is in the line of the transfers', [await isOn(page, 'log'), /^\d failed/.test(await page.textContent('#sftpQueueSummary'))], [false, true]);
+    await page.click(tool('log'));
+    await soon('opened, the log has it in view', () => logView(page), [true, ['Upload failed: \u2068/home/u/last.txt\u2069 - disk full']]);
+  });
+}
+
+/// Files that the user takes off the queue have one line for all of them.
+async function scenarioLogRemove(browser, server) {
+  await withSessions(browser, server, 'the log of what the user removes', async (app) => {
+    const { page } = app;
+    const other = await connect(page);
+    await connect(page);
+    await manyRowsInView(page);
+    await soon('(set-up) the first folder', async () => (await logLines(page)).length, 3);
+    // The files are those of the first tab; the user is in the second one.
+    const files = (from, to, state) => FILES(from, to, state, { sessionId: 'conn-1', kind: 'upload', startedAt: state === 'active' ? 5 : null });
+    await serveTransfers(page, ...files(1, 4, 'active'), ...files(5, 12, 'queued'));
+    const REMOVED = (n) => [`Removed ${n} transfer${n === 1 ? '' : 's'} from the queue`, ''];
+    const inOther = async () => (await logLines(page, other)).slice(7).map((l) => l[0]);
+    const STOPPED = { state: 'cancelled', endedAt: 9 };
+    /// The X of a row, once rows that moved take a click again.
+    const cross = async (name) => {
+      await page.waitForFunction(() => [...document.querySelectorAll('#sftpQueueList .sftp-queueitem')].every((row) => row._q.free < performance.now()));
+      await transferButton(page, name, 'Cancel').click();
+    };
+    const remove = async (...names) => {
+      for (const name of names) await transferClick(page, name, { modifiers: name === names[0] ? [] : ['Control'] });
+      await keys(page, 'Delete');
+      if (await asks(page)) await answer(page);
+    };
+    await logs(page, 'one that waits', () => remove('f12'), [REMOVED(1)]);
+    await logs(page, 'three, and one of them runs', () => remove('f1', 'f10', 'f11'), [REMOVED(3)]);
+    await transferIs(page, 1, STOPPED);
+    check('that one has no line of its own when it has stopped', [await queueRowNames(page).then((all) => all.includes('f1')), await inOther()], [false, []]);
+    await logs(page, 'the X of a row: nothing here', () => cross('f9'), []);
+    check('but the line that it had before, in the log of its own tab', await inOther(), ['Upload cancelled: /home/me/f9']);
+
+    await cross('f2');
+    await remove('f3');
+    await transferClick(page, 'f4', { button: 'right' });
+    await clickMenuItem(page, 'Remove');
+    await drawn(page);
+    check('(set-up) the question for f4', (await asks(page))[1].startsWith('Remove the transfer to /home/u/f4'), true);
+    await transferIs(page, 4, { state: 'done', bytesDone: 1e6, endedAt: 65 });
+    await logs(page, 'it ends while the question stands: nothing was removed', () => answer(page), []);
+    check('and it has its own line', (await inOther()).slice(1), ['Upload finished: /home/me/f4, 976.6 KB in 0:01']);
+    await logs(page, 'Cancel all: f3, which is still stopping, counts once', async () => { await transferButtonAll(page, 'Cancel all'); await answer(page); }, [REMOVED(5)]);
+    for (const id of [2, 3]) await transferIs(page, id, STOPPED);
+    check('two that ran have stopped: no line, also for the one with the X before', [await queueRowNames(page), (await inOther()).slice(2)], [[], []]);
+
+    await page.evaluate((all) => window.__transfers.add(all), [...files(21, 22, 'active'), ...files(23, 24, 'queued')]);
+    await drawn(page);
+    await replies(page, 'sftp_queue_cancel_all', { $reject: 'the queue is locked' });
+    await logs(page, 'Cancel all that fails: nothing was removed', async () => { await transferButtonAll(page, 'Cancel all'); await answer(page); }, []);
+    await remove('f21');
+    await transferIs(page, 21, { state: 'done', bytesDone: 1e6, endedAt: 65 });
+    check('one that was finished before it could stop says so', (await inOther()).slice(-1), ['Upload finished: /home/me/f21, 976.6 KB in 0:01']);
+    await showQueueTab(page, 'done');
+    await logs(page, 'what is over has had its line', async () => { await transferClick(page, 'f21'); await keys(page, 'Delete'); await transferButtonAll(page, 'Clear finished'); }, []);
+  });
+}
+
+/// The lines of a transfer are in the log of its tab, also when the connection ended first.
+async function scenarioLogWhose(browser, server) {
+  await withSessions(browser, server, 'two tabs on one server', async (app) => {
+    const { page } = app;
+    const [one, two] = [await connect(page), await connect(page)];
+    await soon('(set-up) both have their folder', async () => [(await logLines(page, one)).length, (await logLines(page, two)).length], [3, 3]);
+    await page.evaluate(() => { window.__backend.sessions = ['conn-1']; });
+    await soon('(set-up) the second one is lost', async () => (await logLines(page, two)).length, 4, 5000);
+    const fail = (from, to) => page.evaluate(([j, a, b]) => {
+      for (let i = a; i <= b; i++) for (const x of [{ state: 'active' }, { state: 'failed', endedAt: 9000, error: 'Session closed.' }]) window.__emit('sftp-queue', { jobs: [Object.assign({}, j, { id: i, remotePath: '/home/u/f' + i }, x)] });
+    }, [LOGGED(0, 'f', 'active', { sessionId: 'conn-2', startedAt: 8000 }), from, to]);
+    const failures = async (tabId) => (await logLines(page, tabId)).filter((l) => l[0].startsWith('Upload failed') && l[1] === 'error').length;
+    await fail(1, 90);
+    check('90 files that fail after it are in its log, and none in the other one', [await failures(two), (await logLines(page, one)).length], [90, 3]);
+    await page.evaluate((t) => closeSessionTab(t, { skipConfirm: true }), two);
+    await fail(91, 91);
+    check('with that tab closed they are in the log of the other one: no failure is lost', (await logLines(page, one)).slice(3), [['Upload started: /home/me/f', ''], ['Upload failed: /home/u/f91 - Session closed.', 'error']]);
+    await page.evaluate((t) => closeSessionTab(t, { skipConfirm: true }), one);
+    await fail(92, 92);
+    check('with no tab at all nothing breaks', await page.evaluate(() => state.sessions.size), 0);
+  });
+}
+
+/// A batch of many files: one drawing for all, and the failures stay. Counted, not timed.
+async function scenarioLogMany(browser, server) {
+  await withSessions(browser, server, 'many lines at once', async (app) => {
+    const { page } = app;
+    await connect(page);
+    await soon('(set-up) the first folder', async () => (await logLines(page)).length, 3);
+    const seen = await page.evaluate(async (j) => {
+      const view = document.getElementById('sftpLog-' + state.activeTabId);
+      let changes = 0;
+      new MutationObserver((all) => { changes += all.filter((m) => m.addedNodes.length).length; }).observe(view, { childList: true });
+      for (let i = 1; i <= 500; i++) {
+        const says = (x) => window.__emit('sftp-queue', { jobs: [Object.assign({}, j, { id: i, localPath: '/l/f' + i, remotePath: '/r/f' + i, startedAt: 1 }, x)] });
+        says({ state: 'active' });
+        says(i === 7 ? { state: 'failed', endedAt: 2, error: 'disk full' } : { state: 'done', endedAt: 2 });
+      }
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      return [changes, view.childElementCount, view.scrollTop + view.clientHeight >= view.scrollHeight - 1];
+    }, LOGGED(0, 'x', 'active'));
+    check('500 files in one go: the log is drawn once, keeps 200 lines and is at its end', seen, [1, 200, true]);
+    const all = await logLines(page);
+    check('the failure of file 7 is still there, and the last line is that of the last file', [all[0], all[199]], [['Upload failed: /r/f7 - disk full', 'error'], ['Upload finished: /l/f500, 41.2 KB in 0:01', 'ok']]);
+    await logSay(page, 300, 'Upload failed: g', 'error');
+    await logSay(page, 5, 'ordinary ');
+    const mix = await logLines(page);
+    check('of 300 failures 100 stay, the newest, and there is room for what comes next',
+      [mix.length, mix.filter((l) => l[1] === 'error').length, mix.some((l) => l[0] === 'Upload failed: g299'), mix[199][0]], [200, 100, true, 'ordinary 4']);
+    yes('and they are on screen', await logOnScreen(page));
+  });
+}
+
+/// How much room the log takes, and what it does with a long line.
+async function scenarioLogRoom(browser, server) {
+  await withSessions(browser, server, 'the height of the log', async (app) => {
+    const { page } = app;
+    await connect(page);
+    const LONG = 'Upload failed: /home/u/' + 'folder/'.repeat(40) + 'x - disk full';
+    await page.evaluate((t) => { sftpLog(state.activeTabId, t); sftpLog(state.activeTabId, t, 'error'); }, LONG);
+    await drawn(page);
+    /// The height of the log, and of its last two lines: a long ordinary one and a long failure.
+    const heights = () => page.evaluate(() => {
+      const view = document.getElementById('sftpLog-' + state.activeTabId);
+      return [view, ...[...view.children].slice(-2)].map((n) => n.getBoundingClientRect().height);
+    });
+    for (const [w, h] of [[1100, 720], [1600, 1000], [1100, 641]]) {
+      await resize(page, w, h);
+      const [log, plain, failure] = await heights();
+      check(`Files at ${w}x${h}: three lines; a long line is cut, and a failure is whole, for its reason is at the end`, [log, plain, failure >= 34], [58, 17, true]);
+    }
+    for (const [w, h] of [[1100, 640], [880, 560]]) {
+      await resize(page, w, h);
+      check(`Files at ${w}x${h}: one line, and each long one is cut`, await heights(), [24, 17, 17]);
+    }
+    check('what is cut is in the tooltip', await page.evaluate(() => [...document.getElementById('sftpLog-' + state.activeTabId).children].slice(-2).map((l) => l.title.slice(9))), [LONG, LONG]);
+    await page.click(modeBtn('split'));
+    await page.click(tool('log'));
+    for (const [w, h] of WINDOWS) {
+      await resize(page, w, h);
+      await soon(`Split at ${w}x${h}: one line`, heights, [24, 17, 17]);
+    }
+
+    await page.click(tool('search'));
+    /// The results of a search, when there are many, and the part of the files that they take.
+    const found = () => page.evaluate(() => {
+      const list = [...document.querySelectorAll('.sftp-searchresults')].find((n) => n.getClientRects().length);
+      list.replaceChildren(...Array.from({ length: 40 }, (_, i) => Object.assign(document.createElement('div'), { className: 'sftp-searchitem', textContent: 'x' + i })));
+      const px = list.getBoundingClientRect().height;
+      return [px >= 60 && px <= 160, px <= document.getElementById('sftpBody').getBoundingClientRect().height * 0.31];
+    });
+    for (const mode of ['split', 'sftp']) {
+      await page.click(modeBtn(mode));
+      for (const [w, h] of WINDOWS) { await resize(page, w, h); check(`${mode === 'sftp' ? 'Files' : 'Split'} at ${w}x${h}: the results of a search leave the lists their room`, await found(), [true, true]); }
+    }
+    check('the file surface is no size container: each text that changes in it would lay out all of it', await page.evaluate(() => getComputedStyle(document.getElementById('sftpBody')).containerType), 'normal');
+  });
+}
+
+/// The newest line is in view, unless the user reads older ones.
+async function scenarioLogScroll(browser, server) {
+  await withSessions(browser, server, 'the log while the user reads it', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    const tabId = await connect(page);
+    const middle = await centreOf(page, '#sftpLog-' + tabId);
+    const wheel = async (dy) => { await page.mouse.move(middle.x, middle.y); await page.mouse.wheel(0, dy); await settle(page, 200); };
+    await logSay(page, 250, 'line ');
+    check('the newest lines are in view', await logView(page), [true, ['line 247', 'line 248', 'line 249']]);
+    await wheel(-510);
+    const [end, lines] = await logView(page);
+    check('(set-up) scrolled up', [end, lines.length], [false, 3]);
+    for (const n of [1, 60]) {
+      await logSay(page, n, 'more ');
+      check(`${n} new, the oldest gone: the same lines are in view`, await logView(page), [false, lines]);
+    }
+    await logSay(page, 400, 'flood ');
+    check('when those lines are gone too, it does not jump to the end', (await logView(page))[0], false);
+    await wheel(9000);
+    await logSay(page, 1, 'next ');
+    check('back at the end it follows again', await logView(page), [true, ['flood 398', 'flood 399', 'next 0']]);
+    await wheel(-300);
+    await page.evaluate(async ([s, t]) => { await openSessionTab(s); await setSessionMode('sftp'); for (let i = 0; i < 3; i++) sftpLog(t, 'elsewhere ' + i); activateSessionTab(t); }, [DB, tabId]);
+    await drawn(page);
+    check('after another tab it is still where the user left it', (await logView(page))[0], false);
+    const there = await logView(page);
+    for (const [where, go, back] of [['Shell', modeBtn('ssh'), modeBtn('sftp')], ['Split, where the log is closed', modeBtn('split'), modeBtn('sftp')], ['another view', navBtn('keys'), navBtn('connect')]]) {
+      await page.click(go);
+      await logSay(page, 5, 'meanwhile ');
+      await page.click(back);
+      await drawn(page);
+      check(`five lines come while the user is in ${where}: after it the same lines are in view`, await logView(page), there);
+    }
+    await page.click(tool('log'));
+    await page.click(tool('log'));
+    await drawn(page);
+    check('closed and opened again it is at the newest line', await logView(page), [true, ['meanwhile 2', 'meanwhile 3', 'meanwhile 4']]);
+    await logSay(page, 30, 'read ');
+    await wheel(-100);
+    check('a step of the wheel shows the three lines before', await logView(page), [false, ['read 24', 'read 25', 'read 26']]);
+    await wheel(100);
+    await resize(page, 880, 560);
+    check('and still when a low window leaves it one line', await logView(page), [true, ['read 29']]);
+    const seen = async (act) => { const all = []; for (let i = 0; i < 3; i++) { await act(); all.push(...(await logView(page))[1]); } return all; };
+    const low = await centreOf(page, '#sftpLog-' + tabId);
+    const step = (dy) => async () => { await page.mouse.move(low.x, low.y); await page.mouse.wheel(0, dy); await settle(page, 100); };
+    check('there each step of the wheel shows the line before', await seen(step(-100)), ['read 28', 'read 27', 'read 26']);
+    await page.focus('#sftpLog-' + tabId);
+    check('and so does the arrow key', await seen(() => press(page, 'ArrowUp')), ['read 25', 'read 24', 'read 23']);
+    check('down too', await seen(() => press(page, 'ArrowDown')), ['read 24', 'read 25', 'read 26']);
+    const place = () => page.evaluate((t) => document.getElementById('sftpLog-' + t).scrollTop, tabId);
+    const was = await place();
+    await step(-10)();
+    check('a touchpad moves it by what it says', (await place()) - was, -10);
+
+    await resize(page, 1100, 720);
+    await page.click(modeBtn('split'));
+    await page.click(tool('log'));
+    await press(page, 'End');
+    for (let i = 0; i < 3; i++) {
+      await page.click(navBtn('keys'));
+      await logSay(page, 3, 'away ');
+      await page.click(navBtn('connect'));
+      await drawn(page);
+      await logSay(page, 1, 'back ');
+    }
+    check('in Split, after another view and back, it still follows', await logView(page), [true, ['back 0']]);
+    // The tab in front can be shown once more. Split may not be laid out as Files meanwhile.
+    const again = [['its own tab', () => page.click(chip(tabId))], ['Split', () => page.click(modeBtn('split'))], ['"Open files" of its server', () => openFiles(page)]];
+    for (const [what, act] of again) {
+      await act();
+      await drawn(page);
+      check(`after a click on ${what} the newest line is in view`, await logView(page), [true, ['back 0']]);
+    }
+    await page.focus('#sftpLog-' + tabId);
+    await press(page, 'ArrowUp');
+    await press(page, 'ArrowUp');
+    const older = await logView(page);
+    check('(set-up) scrolled up in Split', older[0], false);
+    for (const [what, act] of again) {
+      await act();
+      await drawn(page);
+      check(`after a click on ${what} the line that the user reads is`, await logView(page), older);
+    }
+  });
+}
+
+/// Text in the log can be selected with the mouse while lines come.
+async function scenarioLogSelect(browser, server) {
+  await withSessions(browser, server, 'selecting in the log', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    const tabId = await connect(page);
+    const log = '#sftpLog-' + tabId;
+    const selected = () => page.evaluate(() => String(getSelection()));
+    const atEnd = async () => (await logView(page))[0];
+    /// The selection is whole in the part of the log that is in view.
+    const inView = () => page.evaluate((s) => {
+      const [r, v] = [getSelection().getRangeAt(0), document.querySelector(s)].map((n) => n.getBoundingClientRect());
+      return r.top >= v.top && r.bottom <= v.bottom;
+    }, log);
+    for (const [full, n] of [['', 3], [', with the log full', 250]]) {
+      await logSay(page, n, 'line number ');
+      const last = await page.locator(log + ' > div').last().boundingBox();
+      const y = last.y + 8;
+      await page.mouse.move(last.x + 60, y);
+      await page.mouse.down();
+      await logSay(page, 3, 'before ');
+      await page.mouse.move(last.x + 100, y, { steps: 3 });
+      const text = await selected();
+      await logSay(page, 20, 'while ');
+      await page.mouse.up();
+      check('lines that come while the button is down leave the selection' + full, [text.length > 2 && !text.includes('\n'), await selected() === text, await inView()], [true, true, true]);
+      await logSay(page, 20, 'after ');
+      check('and so do those that come after it' + full, [await selected() === text, await inView(), await atEnd()], [true, true, false]);
+      if (full) await page.click('.sftp-remote:visible tr.sftp-file'); else await page.mouse.click(last.x + 60, y);
+      await logSay(page, 1, 'next ');
+      check(full ? 'the user goes on in a list: the next line is in view' : 'the selection is gone: the next line is in view', await atEnd(), true);
+    }
+
+    await page.click(log + ' > div >> nth=-1', { clickCount: 3 });
+    for (let i = 0; i < 3; i++) await logSay(page, 90, 'flood ');
+    await page.click('.sftp-remote:visible tr.sftp-file');
+    await logSay(page, 1, 'next ');
+    check('nor does it stop for good when the selected line is one of those that went', await atEnd(), true);
+
+    const middle = await centreOf(page, log);
+    await page.mouse.move(middle.x, middle.y);
+    await page.mouse.wheel(0, -510);
+    await settle(page, 200);
+    await mouseDrag(page, middle, { x: middle.x + 40, y: middle.y });
+    await logSay(page, 5, 'new ');
+    await page.mouse.click(middle.x, middle.y);
+    await logSay(page, 1, 'new ');
+    check('scrolled up before the selection, it stays there', await atEnd(), false);
+
+    const top = () => page.evaluate((s) => document.querySelector(s).scrollTop, log);
+    /// Drag a little to the right at `y` in the log: does it stay, and is something selected in one line?
+    const drag = async (y) => {
+      await page.evaluate((s) => { getSelection().removeAllRanges(); document.querySelector(s).scrollTop = 170; }, log);
+      await drawn(page);
+      const box = await page.locator(log).boundingBox();
+      await page.mouse.move(box.x + 60, box.y + y);
+      await page.mouse.down();
+      await page.mouse.move(box.x + 75, box.y + y);
+      await settle(page, 200);
+      const got = [await top(), /^[^\n]{1,5}$/.test(await selected())];
+      await page.mouse.up();
+      return got;
+    };
+    check('a drag in any of three lines selects there, and nothing scrolls', [await drag(12), await drag(30), await drag(48)], [[170, true], [170, true], [170, true]]);
+    await resize(page, 880, 560);
+    check('nor in a log of one line', await drag(12), [170, true]);
+    const box = await page.locator(log).boundingBox();
+    await page.evaluate(() => getSelection().removeAllRanges());
+    await page.mouse.move(box.x + 60, box.y + 12);
+    await page.mouse.down();
+    await page.mouse.move(box.x + 70, box.y - 4, { steps: 3 });
+    await settle(page, 400);
+    yes('pulled out of the log it scrolls', (await top()) < 170, await top());
+    await page.mouse.up();
+    for (const [where, dy] of [['over', -14], ['under', box.height + 14]]) {
+      await page.focus(log);
+      await press(page, 'End');
+      await soon('(set-up) the log is at its end', atEnd, true);
+      await page.mouse.move(box.x + 60, box.y + 12);
+      await page.mouse.down();
+      await page.mouse.move(box.x + 120, box.y + dy, { steps: 5 });
+      await settle(page, 300);
+      await page.mouse.up();
+      await press(page, 'Control+c');
+      const copied = (await page.evaluate(() => navigator.clipboard.readText())).trim().split('\n');
+      check(`a selection that ends ${where} the log has no other part of the page`, [copied.length > (dy < 0 ? 1 : 0), copied.slice(1).filter((l) => !/^\d\d:\d\d:\d\d/.test(l))], [true, []]);
+      await page.click('.sftp-remote:visible tr.sftp-file');
+      await logSay(page, 1, 'next ');
+      check('and when it is gone, the next line is in view', await atEnd(), true);
+    }
+    await page.mouse.click(box.x + 60, box.y + 12);
+    await press(page, 'ArrowUp');
+    await logSay(page, 1, 'next ');
+    check('who clicks in it and then scrolls up with a key reads on there', await atEnd(), false);
+
+    await page.evaluate((s) => { const l = state.sessions.get(state.activeTabId).log; l.splice(0, l.length - 40); sftpPaintLog(state.activeTabId); document.querySelector(s).scrollTop = 170; }, log);
+    await drawn(page);
+    const bar = await page.evaluate((s) => { const v = document.querySelector(s); const r = v.getBoundingClientRect(); return { x: r.right - (v.offsetWidth - v.clientWidth) / 2, y: r.top + 182 * v.clientHeight / v.scrollHeight, wide: v.offsetWidth - v.clientWidth }; }, log);
+    yes('(set-up) the log has a scroll bar', bar.wide > 5, bar.wide);
+    await page.mouse.move(bar.x, bar.y);
+    await page.mouse.down();
+    await page.mouse.move(bar.x, bar.y + 5, { steps: 3 });
+    await settle(page, 100);
+    yes('the scroll bar scrolls it', (await top()) > 170, await top());
+    await page.mouse.up();
+  });
+}
+
+/// Copy, Copy all and Clear, with the mouse and with keys.
+async function scenarioLogCopy(browser, server) {
+  await withSessions(browser, server, 'copying from the log', async (app) => {
+    const { page } = app;
+    const tabId = await connect(page);
+    const log = '#sftpLog-' + tabId;
+    await soon('(set-up) three lines', () => logLines(page), [...LOG_CONNECT, LOG_FIRST]);
+    // The time is not the same twice.
+    const clip = async () => (await page.evaluate(() => navigator.clipboard.readText())).replace(/\d\d:\d\d:\d\d/g, 'T').trim();
+    const menu = async (line = 1) => { await page.click(`${log} > div >> nth=${line}`, { button: 'right' }); await settle(page, 60); return menuItems(page); };
+    const all = [...LOG_CONNECT, LOG_FIRST].map((l) => 'T ' + l[0]);
+    check('the menu of the log', await menu(), ['Copy line', 'Copy all', 'Clear log']);
+    await clickMenuItem(page, 'Copy line');
+    await soon('Copy line: the one under the pointer, without the marks that keep a name to itself', clip, all[1]);
+    check('it is said', (await toasts(page)).pop(), 'Copied.');
+    await page.focus(log);
+    await page.keyboard.press('Control+c');
+    await settle(page);
+    check('Ctrl+C with nothing selected leaves the clipboard as it was', await clip(), all[1]);
+    await menu();
+    await clickMenuItem(page, 'Copy all');
+    await soon('Copy all', clip, all.join('\n'));
+    await page.click(log + ' > div >> nth=0', { clickCount: 3 });
+    await page.keyboard.press('Control+c');
+    await soon('a selected line and Ctrl+C', clip, all[0]);
+    await logSay(page, 1, 'new ');
+    await page.evaluate(() => navigator.clipboard.writeText(''));
+    check('the selection stays when another line comes, and the menu copies it', await menu(0), ['Copy', 'Copy all', 'Clear log']);
+    await clickMenuItem(page, 'Copy');
+    await soon('it has only that', clip, all[0]);
+    await page.focus(log);
+    await page.keyboard.press('Control+a');
+    check('Ctrl+A selects the log alone', await page.evaluate(() => String(getSelection()).trim().split('\n').filter(Boolean).length), 4);
+    await menu();
+    await clickMenuItem(page, 'Clear log');
+    await soon('Clear log empties it, and the focus stays on it', async () => [await logLines(page), await page.evaluate((s) => [document.querySelector(s).childElementCount, document.activeElement.matches(s)], log)], [[], [0, true]]);
+    await page.click(log, { button: 'right' });
+    await settle(page, 60);
+    check('with nothing in it the menu does nothing', await page.evaluate(() => [...document.querySelectorAll('#keyConnectMenu .ctx-item')].map((n) => n.disabled)), [true, true, true]);
+    await page.keyboard.press('Escape');
+    await logSay(page, 1, 'after ');
+    check('and it goes on', [await logLines(page), await logOnScreen(page)], [[['after 0', '']], true]);
+  });
+}
+
+/// An action that fails is in the log, with its path and the reason, beside its message.
+async function scenarioLogActions(browser, server) {
+  await withSessions(browser, server, 'actions in the log', async (app) => {
+    const { page } = app;
+    const tabId = await connect(page);
+    await soon('(set-up) the first folder', async () => (await logLines(page)).length, 3);
+    const reply = (cmd, r) => page.evaluate(([c, x]) => { window.__replies[c] = x; }, [cmd, r]);
+    const NO = 'Permission denied';
+    const refuse = (cmd) => reply(cmd, { $reject: NO });
+    const run = (fn) => () => page.evaluate(`(${fn})('${tabId}')`);
+    const answered = (fn, value) => async () => {
+      await run(fn)();
+      await waitVisible(page, '#promptModal');
+      await page.fill('#promptInput', value);
+      await page.click('#promptOkBtn');
+    };
+    const LOCAL_FILE = '/home/me/file-01.txt';
+    /// Each failure: what is done, its line without "Could not ", and its message.
+    const failing = [
+      ['sftp_mkdir', answered((t) => { sftpMkdirPrompt(t); }, 'new'), 'create folder /home/u/new', NO],
+      ['sftp_touch', answered((t) => { sftpTouchPrompt(t); }, 'new.txt'), 'create file /home/u/new.txt', NO],
+      ['sftp_rename', answered((t) => { sftpRenamePrompt(t, state.sessions.get(t)._entryMap.get('src')); }, 'lib'), 'rename /home/u/src', NO],
+      ['sftp_rename', run((t) => sftpMoveRemote(t, [{ name: 'src', path: '/home/u/src', isDir: true }], '/home/u/docs')), 'move /home/u/src', `0 moved, 1 failed: ${NO}`],
+      ['sftp_dir_size', run((t) => { sftpCalcDirSize(t, 'docs'); }), 'get the size of /home/u/docs', `Size failed for "${inText('docs')}": ${NO}`],
+      ['sftp_open_for_edit', run((t) => { sftpOpenForEdit(t, '/home/u/file-01.txt', 'file-01.txt'); }), 'open /home/u/file-01.txt for editing', NO],
+      ['sftp_close_edit', run((t) => { sftpStopEdit(t, '/home/u/file-01.txt'); }), 'stop editing /home/u/file-01.txt', NO],
+    ];
+    for (const [cmd, act, line, message] of failing) {
+      await refuse(cmd);
+      await clearToasts(page);
+      await logs(page, `${cmd} fails: ${line}`, act, [[`Could not ${line}: ${NO}`, 'error']]);
+      check('and its message is as before', await toasts(page), [message]);
+      await reply(cmd, { ok: true });
+    }
+    await reply('sftp_queue_add', { $reject: `${LOCAL_FILE}: could not be read (gone).` });
+    await logs(page, 'an upload that is refused', run((t) => { queueUploads(t, [{ local: '/home/me/file-01.txt', remote: '/home/u/docs/file-01.txt' }]); }), [[`Not queued: ${LOCAL_FILE}: could not be read (gone).`, 'error']]);
+    await reply('sftp_queue_add', { ok: true, added: 1, warnings: [`${LOCAL_FILE}: could not be read (gone).`, 'Skipped symbolic link /home/me/l'], items: [{ path: LOCAL_FILE, status: 'error', error: `${LOCAL_FILE}: could not be read (gone).` }] });
+    await logs(page, 'one of which a part is: what failed in red, and the note', run((t) => { queueUploads(t, [{ local: '/home/me/file-01.txt', remote: '/home/u/docs/file-01.txt' }]); }),
+      [[`Not queued: ${LOCAL_FILE}: could not be read (gone).`, 'error'], ['Note: Skipped symbolic link /home/me/l', '']]);
+    await page.evaluate(() => {
+      let n = 0;
+      window.__replies.sftp_remove = () => { if (++n === 2) throw 'Permission denied'; return { ok: true }; };
+    });
+    await logs(page, 'of three files one cannot be deleted', async () => {
+      await page.evaluate((t) => { const tab = state.sessions.get(t); sftpRemoteDelete(sftpPick(t, 'remote', ['file-01.txt', 'file-02.txt', 'file-03.txt'].map((n) => tab._entryMap.get(n)))); }, tabId);
+      await waitVisible(page, '#deleteModal');
+      await page.click('#deleteYesBtn');
+    }, [[`Could not delete /home/u/file-02.txt: ${NO}`, 'error'], ['Deleted 2 items in /home/u', 'ok']]);
+    await logs(page, 'permissions that cannot be read', run((t) => { openChmodDialog(t, ['/home/u/file-01.txt']); }), [['Could not read the current permissions of /home/u/file-01.txt: stat failed: Permission denied (/home/u/file-01.txt)', 'error']]);
+    await page.keyboard.press('Escape');
+    await reply('sftp_get_permissions', { ok: true, mode: 0o100644 });
+    await refuse('sftp_chmod');
+    await logs(page, 'permissions that cannot be set', async () => {
+      await run((t) => { openChmodDialog(t, ['/home/u/file-01.txt']); })();
+      await soon('(set-up) they are read', () => page.inputValue('#chmodOctal'), '644');
+      await page.fill('#chmodOctal', '755');
+      await page.click('#chmodApplyBtn');
+    }, [[`Could not set permissions: /home/u/file-01.txt: ${NO}`, 'error'], ['Permissions 755 on /home/u/file-01.txt: 0 changed, 1 failed', 'error']]);
+    await refuse('sftp_search');
+    await logs(page, 'a search', run((t) => { runSearch(t, 'x'); }), [['Searching for "x" in /home/u', ''], [`Search failed: ${NO}`, 'error']]);
+    await refuse('settings_set');
+    await logs(page, 'a folder that cannot be remembered', () => page.dblclick('.sftp-remote tr[data-name="docs"]'), [['Opened /home/u/docs: 1 file. Total size: 10 B', ''], [`Could not remember the folder: ${NO}`, 'error']]);
+    await logs(page, 'a comparison that cannot be saved goes off again', () => page.click(tool('compare')),
+      [['Comparing the two lists by size: 45 only local, 1 only remote, 0 different, 0 the same', ''], ['Could not save the comparison setting. Comparison off again', 'error']]);
+    await refuse('sftp_server_copy');
+    await connect(page, DB);
+    await page.evaluate((t) => activateSessionTab(t), tabId);
+    await logs(page, '"Send to" another server', run((t) => { sftpSendTo(t, '/home/u/docs/in-docs.txt', [...state.sessions.values()].find((x) => x.tabId !== t)); }), [[`Could not send /home/u/docs/in-docs.txt to db-1: ${NO}`, 'error']]);
+    const red = (await logLines(page)).filter((l) => l[1] === 'error').map((l) => l[0]);
+    check('every red line says in words that something failed', [red.length, red.filter((l) => !/failed|^Could not|^Not queued|was lost/.test(l))], [17, []]);
   });
 }
 
@@ -11566,6 +12316,19 @@ async function scenarioTransferScroll(browser, server) {
     await tellAll(page);
     await tell(page, FILE(201, 'active'), FILE(202, 'queued'));
     check('after all were cleared on Successful the next files are in view', [await transfersInView(page), await page.evaluate(() => document.querySelector('.sftp-queuetab.active').dataset.tab)], [['f201', 'f202'], 'queued']);
+
+    // Split shows less of a list than Files. When its tab is shown once more, it may not be
+    // laid out as Files meanwhile.
+    await tellAnew(page, ...FILES(401, 440, 'queued'));
+    await page.click(modeBtn('split'));
+    await scrollTransfers(page, 1e4);
+    const [last, end] = await top();
+    yes('(set-up) in Split, at the end of the list', end > 300, String(end));
+    for (const [what, act] of [['its own tab', () => page.click('.term-tab.active .term-tab-name')], ['Split', () => page.click(modeBtn('split'))]]) {
+      await act();
+      await drawn(page);
+      check(`after a click on ${what} it is still there`, await top(), [last, end]);
+    }
   });
 }
 
@@ -11604,7 +12367,7 @@ async function scenarioTransferBurst(browser, server) {
 /// what became of it.
 const serveTransfers = async (page, ...jobs) => {
   await page.evaluate((all) => {
-    const queue = window.__transfers = { jobs: all, removed: new Set() };
+    const queue = window.__transfers = { jobs: all };
     const tell = (whole, list) => {
       window.__queueSeq = (window.__queueSeq || 0) + 1;
       window.__emit('sftp-queue', { seq: window.__queueSeq, all: whole, jobs: JSON.parse(JSON.stringify(list)) });
@@ -11626,14 +12389,13 @@ const serveTransfers = async (page, ...jobs) => {
     queue.set = (id, now) => {
       const j = Object.assign(queue.jobs.find((x) => x.id === id), { stopping: false }, now);
       tell(false, [j]);
-      if (j.state === 'cancelled' && queue.removed.has(id)) change([id], () => 'gone');
+      if (j.state === 'cancelled' && j.removed) change([id], () => 'gone');
     };
     const R = window.__replies;
     R.sftp_queue_cancel = ({ jobIds, remove }) => change(jobIds, (j) => {
       if (over(j)) return false;
       if (j.state !== 'active') return remove ? 'gone' : to(j, 'cancelled');
-      if (remove) queue.removed.add(j.id);
-      j.stopping = true;
+      Object.assign(j, { stopping: true, removed: j.removed || remove });
       return true;
     });
     R.sftp_queue_cancel_all = () => R.sftp_queue_cancel({ jobIds: null, remove: true });
@@ -12586,7 +13348,8 @@ const cutOff = ([path]) => [path, 'Not connected.'];
 /// The two folders last used on WEB, as they are stored.
 const KEPT = { 'sftpRemoteDir:s1': '/home/u/docs', 'sftpLocalDir:s1': '/home/me/Documents' };
 const RECONNECT = '.sftp-offline button:visible';
-const OFFLINE = 'Disconnected [Reconnect]';
+const OFFLINE = `Disconnected: ${LOG_LOST} [Reconnect]`;
+const GIVEN_UP = 'Disconnected [Reconnect]'; // after Cancel
 const NOT_OPENED = 'This folder could not be opened. F5 tries again.';
 const ON_THE_WAY = `Connecting to ${inText('10.0.0.1')}:22\u2026`;
 
@@ -12971,7 +13734,7 @@ async function scenarioLine(browser, server) {
     check('and green with a connection', await address(), 'green');
     await page.focus(listOf('remote'));
     await cut(page);
-    await soon('the connection ended: the line has the keyboard', line, [OFFLINE, onLine]);
+    await soon('the connection ended: the line says why, and has the keyboard', line, [OFFLINE, onLine]);
     check('the address is grey', await address(), 'grey');
     await press(page, 'a', 'Space', 'Enter');
     await afterScheduledTimers(page, 100);
@@ -12998,16 +13761,16 @@ async function scenarioLine(browser, server) {
     await press(page, 'Tab', 'Enter');
     await soon('(set-up) it connects', async () => (await line())[0], ON_THE_WAY);
     await page.click('#termCancelBtn');
-    await soon('Cancel in the header', line, [OFFLINE, reconnect]);
+    await soon('Cancel in the header', line, [GIVEN_UP, reconnect]);
     await letGo(page, 'terminal_connect');
     await afterScheduledTimers(page, 100);
-    check('the session that was given up changes nothing when it comes', await line(), [OFFLINE, reconnect]);
+    check('the session that was given up changes nothing when it comes', await line(), [GIVEN_UP, reconnect]);
 
     await page.evaluate(() => { Object.assign(state.servers.find((s) => s.id === 's1'), { authMethod: 'password', hasSavedPassword: false }); });
     await press(page, 'Enter');
     yes('(set-up) it asks for the password', await focusIs(page, 'connectPwInput'));
     await press(page, 'Escape');
-    await soon('a password that is not given', line, [OFFLINE, reconnect]);
+    await soon('a password that is not given', line, [GIVEN_UP, reconnect]);
     await press(page, 'Enter');
     yes('(set-up) it asks again', await focusIs(page, 'connectPwInput'));
     await page.fill('#connectPwInput', 'x');
@@ -13519,6 +14282,34 @@ async function scenarioCutMeanwhile(browser, server) {
   }
 }
 
+/// A file that is open in an editor when the connection ends is not saved any more.
+async function scenarioEditsEnd(browser, server) {
+  await withCuts(browser, server, 'files open for editing', async (app) => {
+    const { page } = app;
+    const edit = (name) => page.evaluate((n) => sftpOpenForEdit(state.activeTabId, '/home/u/' + n, n), name);
+    const again = async () => { await page.click(RECONNECT); await showsPlace(page, '(set-up) connected again', ['sftp', null, HOME_L, HOME_R]); };
+    const STOPPED = (shown) => [`Stopped editing /home/u/${shown}: what you save now does not go to the server`, 'error'];
+    const LOST = [`Disconnected from ${LOG_HOST}: ${LOG_LOST}`, 'error'];
+    await replies(page, 'sftp_open_for_edit', { ok: true, editId: 'e1', localPath: '/tmp/x/a.txt' });
+    await connect(page);
+    await edit('a.txt');
+    await clearToasts(page);
+    await logs(page, 'the log names it, before the reason of the end', () => cut(page), [STOPPED('a.txt'), LOST]);
+    check('and a message says it', await toasts(page), [`The connection ended, so ${inText('a.txt')} is no longer saved to the server. Open it for editing again after Reconnect.`]);
+    await logs(page, 'a save that was under way fails after that: it is in the log of its tab', () => page.evaluate(() => window.__emit('sftp-edit-sync', { sessionId: 'conn-1', editId: 'e1', remote: '/home/u/a.txt', ok: false, error: 'Session closed.' })),
+      [['Could not save /home/u/a.txt to the server: Session closed.', 'error']]);
+    await again();
+    for (const name of ['a.txt', 'b\u202Ec.txt']) await edit(name);
+    await clearToasts(page);
+    await logs(page, 'two files, one with an odd name', () => cut(page), [STOPPED('a.txt'), STOPPED('b<U+202E>c.txt'), LOST]);
+    check('are one message', await toasts(page), ['The connection ended, so 2 files are no longer saved to the server. Open them for editing again after Reconnect.']);
+    await again();
+    await clearToasts(page);
+    await logs(page, 'with none open the end says nothing of them', () => cut(page), [LOST]);
+    check('and there is no message', await toasts(page), []);
+  });
+}
+
 /// Until the last folder of a server is listed nothing is uploaded to it: it can be
 /// gone, and an upload would make it again.
 async function scenarioUploadWaits(browser, server) {
@@ -13629,6 +14420,8 @@ async function scenarioOutOfSight(browser, server) {
     check('the tab in front keeps the focus and its files', [await page.evaluate(() => window.__took), await placeOf(page)], [0, ['sftp', null, HOME_L, HOME_R]]);
     await page.click(chip(web) + ' .term-tab-name');
     await showsPlace(page, 'brought to the front, it has its files', ['sftp', null, DOCS_L, DOCS_R]);
+    await soon('and its log has what happened behind the other tab, at the newest line', async () => [await logOnScreen(page), (await logView(page))[0], (await logLines(page)).slice(-3).map(([t]) => t)],
+      [true, true, [...LOG_CONNECT.map(([t]) => t), 'Opened /home/u/docs: 1 file and 1 folder. Total size: 10 B']]);
     check('without a message', await toasts(page), []);
   });
 
@@ -13654,6 +14447,203 @@ async function scenarioOutOfSight(browser, server) {
       check('and shows nothing', [await left(page), await frameOf(page), (await toasts(page)).filter((t) => !/^Vault /.test(t))], [...NOTHING, []]);
     });
   }
+}
+
+/// What the log says of a connection whose files are on screen: each text once, in the
+/// order in which it happens, and the reason of an end last, for a low window shows
+/// only the last line.
+async function scenarioLineInLog(browser, server) {
+  const OPENED = (path) => [`Opened ${path}: 1 file and 1 folder. Total size: 10 B`, ''];
+  const GONE = (path, start, why) => [`${path} is not available, showing ${start} instead - ${why}`, ''];
+  const LOST = [`Disconnected from ${LOG_HOST}: ${LOG_LOST}`, 'error'];
+  const LEFT = [`Disconnected from ${LOG_HOST}`, ''];
+  const IN_STEP = ['Synchronized browsing on: /home/me with /home/u', ''];
+  const NOT_IN_STEP = ['Synchronized browsing off', ''];
+  const NO_FOLDER = 'List failed: No such file';
+  const failsFor = (page, path, words) => page.evaluate(([p, w]) => { if (w) window.__fs.errors[p] = w; else delete window.__fs.errors[p]; }, [path, words]);
+  const restart = async (page) => { await page.evaluate(() => { reconnectActiveTab(); }); await answerConfirm(page, 'ok'); };
+  const reconnect = (page) => () => page.click(RECONNECT);
+  const inView = async (page) => (await logView(page))[1].map((l) => l.replace(/[\u2068\u2069]/g, ''));
+
+  await withCuts(browser, server, 'the log of a tab that keeps its files', async (app) => {
+    const { page } = app;
+    await resize(page, 880, 560);
+    await failsFor(page, '/home/u/docs', NO_FOLDER);
+    await failsFor(page, '/home/me/Documents', 'read_dir failed: gone');
+    await page.click(navBtn('connect'));
+    await hold(page, 'terminal_connect');
+    await openFiles(page);
+    const LOCAL_GONE = GONE('/home/me/Documents', 'your home folder', 'read_dir failed: gone');
+    await soon('"Open files": the local side begins while the tab connects', () => logLines(page), [LOG_CONNECT[0], LOCAL_GONE]);
+    await letGo(page, 'terminal_connect');
+    await soon('a remote folder that is gone, and then the one that is shown', () => logLines(page), [LOG_CONNECT[0], LOCAL_GONE, LOG_CONNECT[1], GONE('/home/u/docs', '/home/u', NO_FOLDER), OPENED('/home/u')]);
+    await failsFor(page, '/home/u/docs');
+
+    await logs(page, '(set-up) both sides move together', () => page.click(tool('sync')), [IN_STEP]);
+    await logs(page, 'the connection is lost', () => cut(page), [NOT_IN_STEP, LOST]);
+    check('the log of one line shows why', await inView(page), [LOST[0]]);
+    await logs(page, 'Reconnect', reconnect(page), [...LOG_CONNECT, OPENED('/home/u')]);
+    await logs(page, '(set-up) another folder', () => page.dblclick(inRow('remote', 'docs')), [OPENED('/home/u/docs')]);
+    await cut(page);
+    await failsFor(page, '/home/u/docs', NO_FOLDER);
+    await logs(page, 'Reconnect, and the folder is gone meanwhile', reconnect(page), [...LOG_CONNECT, GONE('/home/u/docs', '/home/u', NO_FOLDER), OPENED('/home/u')]);
+
+    await logs(page, '(set-up) both sides move together again', () => page.click(tool('sync')), [IN_STEP]);
+    await logs(page, 'a restart', () => restart(page), [NOT_IN_STEP, LEFT, ...LOG_CONNECT, OPENED('/home/u')]);
+    await hold(page, 'terminal_connect');
+    await logs(page, 'one that is cancelled while it connects', async () => {
+      await restart(page);
+      await soon('(set-up) it connects', async () => (await placeOf(page))[1], ON_THE_WAY);
+      await page.click('#termCancelBtn');
+    }, [LEFT, LOG_CONNECT[0], ['Connecting was cancelled', '']]);
+    await logs(page, 'whose session comes later: nothing', () => letGo(page, 'terminal_connect'), []);
+    await showsPlace(page, 'the files are still there', ['sftp', GIVEN_UP, HOME_L, cutOff(HOME_R)]);
+
+    await refuses(page, 'terminal_connect', 'Connection refused (os error 111)');
+    await logs(page, 'a connection that is refused', reconnect(page), [LOG_CONNECT[0], [`Could not connect to ${LOG_HOST}: Connection refused (os error 111)`, 'error']]);
+    await answers(page, 'terminal_connect');
+    await hold(page, 'sftp_open');
+    await logs(page, 'one that ends while SFTP opens', async () => { await page.click(RECONNECT); await soon('(set-up) SFTP is asked for', async () => (await logLines(page)).pop(), LOG_CONNECT[1]); await cut(page); }, [...LOG_CONNECT, LOST]);
+    await refuses(page, 'sftp_open', 'Session closed.');
+    await logs(page, 'and the late failure of SFTP: nothing', () => letGo(page, 'sftp_open'), []);
+    await answers(page, 'sftp_open');
+    await holdPath(page, '/home/u');
+    await logs(page, 'one that ends while the first folder is listed', async () => { await page.click(RECONNECT); await soon('(set-up) the folder is slow', () => page.isVisible('.sftp-remote .sftp-busy'), true); await cut(page); }, [...LOG_CONNECT, LOST]);
+    await failsFor(page, '/home/u', 'Session closed.');
+    await logs(page, 'and the late failure of the folder: nothing', () => letPath(page, '/home/u'), []);
+    await failsFor(page, '/home/u');
+    yes('all of it is on screen, one element for each line', await logOnScreen(page));
+
+    await reconnect(page)();
+    await showsPlace(page, '(set-up) connected', ['sftp', null, HOME_L, HOME_R]);
+    await failsFor(page, '/home/u/docs');
+    await refuses(page, 'settings_set', 'disk full');
+    await logs(page, 'a folder that cannot be remembered', async () => { await page.dblclick(inRow('remote', 'docs')); await afterScheduledTimers(page, FOLDER_WAIT_MS); }, [OPENED('/home/u/docs'), ['Could not remember the folder: disk full', 'error']]);
+    await cut(page);
+    await page.evaluate(() => { sftpLog(state.activeTabId, 'one more line'); window.__backend.unlocked = false; window.__emit('vault-locked-by-watchdog', {}); });
+    await soon('a lock without a connection takes the log with the tab, also a line that is not drawn yet', () => page.evaluate(() => [state.sessions.size, document.querySelectorAll('.sftp-log').length, document.documentElement.outerHTML.includes('one more line')]), [0, 0, false]);
+  }, { settings: KEPT });
+
+  await withCuts(browser, server, 'a server that is edited while its tab has no connection', async (app) => {
+    const { page } = app;
+    await connect(page);
+    await soon('(set-up) the first folder', async () => (await logLines(page)).length, 3);
+    await cut(page);
+    await page.evaluate(() => { Object.assign(state.servers.find((s) => s.id === 's1'), { host: '10.0.0.99', port: 2222 }); });
+    const HOST = '10.0.0.99:2222';
+    await logs(page, 'Reconnect goes to its new address', reconnect(page), [...LOG_CONNECT.map(([t, k]) => [t.replace(LOG_HOST, HOST), k]), OPENED('/home/u')]);
+    check('which the header has', await page.textContent('#termBadge'), HOST);
+    await logs(page, 'and so has the end', () => cut(page), [[`Disconnected from ${HOST}: ${LOG_LOST}`, 'error']]);
+  });
+
+  await withCuts(browser, server, 'the log after "Open files"', async (app) => {
+    const { page } = app;
+    await page.click(navBtn('connect'));
+    await hold(page, 'terminal_connect');
+    await page.evaluate((s) => { openSessionTab(s); }, WEB);
+    await soon('(set-up) Connect, which has not finished', () => logLines(page), [LOG_CONNECT[0]]);
+    await logs(page, 'of a tab that connects: the connection is there once', async () => { await openFiles(page); await letGo(page, 'terminal_connect'); }, [LOG_CONNECT[1], OPENED('/home/u')]);
+    check('for it is the same tab and the same session', await spent(app), [1, 1, 1]);
+    await page.click(modeBtn('ssh'));
+    await logs(page, 'of a tab that is connected: nothing', () => openFiles(page), []);
+
+    const NO_SFTP = ['Could not open the file browser: no such subsystem', 'error'];
+    await replies(page, 'sftp_open', { $reject: 'no such subsystem' });
+    await openFiles(page, 's2');
+    await soon('of a server without SFTP: the reason comes last', async () => [await placeOf(page), await logLines(page)], [['ssh'], [...LOG_CONNECT.map(([t, k]) => [t.replace('10.0.0.1', '10.0.0.2'), k]), NO_SFTP]]);
+    await logs(page, 'and once more when Files is pressed', () => page.click(modeBtn('sftp')), [NO_SFTP]);
+    check('the tab stays in its shell', await placeOf(page), ['ssh']);
+  });
+
+  await withCuts(browser, server, 'two tabs of one server, and one loses its connection', async (app) => {
+    const { page } = app;
+    const other = await connect(page);
+    await connect(page);
+    await replies(page, 'system_pick_files', { canceled: false, paths: ['/tmp/x.txt'] });
+    await replies(page, 'system_pick_save_path', { canceled: false, path: '/home/me/x.txt' });
+    const quiet = await logLines(page, other);
+    const pickers = async () => [await app.count('system_pick_files'), await app.count('system_pick_save_path')];
+    const file = () => page.click(inRow('remote', 'a.txt'), { button: 'right' });
+    const empty = async () => { const r = await page.locator(listOf('remote')).boundingBox(); await page.mouse.click(r.x + 100, r.y + r.height - 40, { button: 'right' }); };
+    const WHY = 'Not connected.';
+    for (const [where, open, label, lines] of [
+      ['a file', file, 'Download', []],
+      ['a file', file, 'Download as...', []],
+      ['a file', file, 'Open with system app', [[`Could not open /home/u/a.txt for editing: ${WHY}`, 'error']]],
+      ['a file', file, 'File permissions...', [[`Could not read the current permissions of /home/u/a.txt: ${WHY}`, 'error']]],
+      ['the empty space', empty, 'Upload...', []],
+      ['More', () => page.click(tool('more')), 'Upload files...', []],
+    ]) {
+      await open();
+      await cut(page);
+      await logs(page, `${label}, from a menu of ${where} that was open: what the log says`, async () => { yes('(set-up) the item is there', await clickMenuItem(page, label)); }, lines);
+      check('no file is asked for, and the other tab says nothing of it', [await pickers(), await logLines(page, other)], [[0, 0], quiet]);
+      await press(page, 'Escape');
+      await page.click(RECONNECT);
+      await showsPlace(page, '(set-up) connected again', ['sftp', null, HOME_L, HOME_R]);
+    }
+
+    await hold(page, 'system_pick_save_path');
+    await file();
+    await clickMenuItem(page, 'Download as...');
+    await cut(page);
+    await logs(page, 'a connection that ends while a file is asked for: the failure is in the log of its tab', () => letGo(page, 'system_pick_save_path'),
+      [['Download started: /home/u/a.txt', ''], [`Download failed: /home/u/a.txt - ${WHY}`, 'error']]);
+    const old = await page.evaluate(() => state.sessions.get(state.activeTabId).lastSessionId);
+    await page.click(RECONNECT);
+    await showsPlace(page, '(set-up) connected again', ['sftp', null, HOME_L, HOME_R]);
+    await logs(page, 'and so is a transfer of the session before, which fails when Reconnect has made a new one',
+      () => emitJobs(page, [LOGGED(1, 'x.txt', 'failed', { sessionId: old, startedAt: 1, endedAt: 2, error: 'Session closed.' })]), [['Upload failed: /home/u/x.txt - Session closed.', 'error']]);
+    check('the other tab still says nothing', await logLines(page, other), quiet);
+  });
+}
+
+/// The line, the log, both lists and the transfers together, in every window.
+async function scenarioLineAndLogRoom(browser, server) {
+  await withSessions(browser, server, 'the line and the log together', async (app) => {
+    const { page } = app;
+    await connect(page);
+    await page.evaluate(() => { window.__backend.sessions = []; });
+    await page.waitForFunction(() => !window.tabSessionLive(state.activeTabId));
+    /// The heights of the toolbar, the line and the log; whether each part begins where
+    /// the one above it ends; whether the line, its button and the last line of the log
+    /// are whole in view, on top. In the lowest windows the panel scrolls to the log.
+    const parts = () => page.evaluate(() => {
+      const panel = document.getElementById('sftpPanel-' + state.activeTabId);
+      panel.scrollTop = 0;
+      const of = (sel) => panel.querySelector(sel);
+      const box = (n) => n.getBoundingClientRect();
+      const stack = ['.sftp-toolbar', '.sftp-offline', '.sftp-log', '.sftp-panes'].map(of);
+      const whole = (n) => [box(n).top + 2, box(n).bottom - 2].every((y) => n.contains(document.elementFromPoint(box(n).left + 4, y)));
+      const inSight = (n) => { n.scrollIntoView({ block: 'center' }); return whole(n); };
+      return [stack.slice(0, 3).map((n) => box(n).height), stack.slice(1).every((n, i) => Math.abs(box(n).top - box(stack[i]).bottom) < 1),
+        [whole(of('.sftp-offline')), whole(of('.sftp-offline button')), inSight(of('.sftp-log').lastElementChild)]];
+    });
+    /// How many local rows are whole in view, once the panel has scrolled to the list.
+    const localRows = () => page.evaluate(() => {
+      const panel = document.getElementById('sftpPanel-' + state.activeTabId);
+      const wrap = panel.querySelector('.sftp-local .sftp-tablewrap');
+      wrap.scrollIntoView({ block: 'end' });
+      const top = Math.max(wrap.querySelector('th').getBoundingClientRect().bottom, panel.getBoundingClientRect().top);
+      const bottom = Math.min(wrap.getBoundingClientRect().top + wrap.clientHeight, panel.getBoundingClientRect().bottom);
+      return [...wrap.querySelectorAll('tr.sftp-up, tr.sftp-entry')].map((r) => r.getBoundingClientRect()).filter((r) => r.top >= top - 0.5 && r.bottom <= bottom + 0.5).length;
+    });
+    for (const jobs of [false, true]) {
+      if (jobs) await emitJobs(page, LAYOUT_JOBS);
+      for (const [mode, windows] of [['sftp', [[1100, 720, 58, 20, 13], [880, 560, 24, 14, 8], [704, 448, 24, 9, 4], [440, 280, 24, 2, 2]]], ['split', [[1100, 720, 24, 8, 3], [880, 560, 24, 4, 2], [704, 448, 24, 3, 2], [440, 280, 24, 2, 2]]]]) {
+        await page.evaluate((m) => setSessionMode(m), mode);
+        if (!await isOn(page, 'log')) await page.click(tool('log'));
+        for (const [w, h, log, ...rows] of windows) {
+          await resize(page, w, h);
+          await clearToasts(page);
+          const at = `${mode === 'sftp' ? 'Files' : 'Split'} at ${w}x${h}${jobs ? ' with transfers' : ''}`;
+          await soon(`${at}: the line and the log lie one under the other, both can be read, and Reconnect is whole`, parts, [[33, 32, log], true, [true, true, true]]);
+          const local = await localRows();
+          yes(`and the local list has ${rows[+jobs]} whole rows or more`, local >= rows[+jobs], String(local));
+        }
+      }
+    }
+  });
 }
 
 // ─── runner ─────────────────────────────────────────────────────────────────
@@ -13762,6 +14752,17 @@ const SCENARIOS = [
   ['files screen: a file dropped with the servers open', scenarioDropWithDrawer],
   ['files screen: the side used last', scenarioLitSide],
   ['files screen: a failure with the transfers closed', scenarioFailureShown],
+  ['message log: a connection, from its start to its end', scenarioLogConnection],
+  ['message log: the folders', scenarioLogFolders],
+  ['message log: the transfers', scenarioLogTransfers],
+  ['message log: transfers that the user removes', scenarioLogRemove],
+  ['message log: a transfer that fails with its connection', scenarioLogWhose],
+  ['message log: many lines at once', scenarioLogMany],
+  ['message log: its room', scenarioLogRoom],
+  ['message log: scrolled up', scenarioLogScroll],
+  ['message log: selecting with the mouse', withScrollBars(scenarioLogSelect)],
+  ['message log: Copy and Clear', scenarioLogCopy],
+  ['message log: actions that fail', scenarioLogActions],
   ['files screen: messages cover no line of controls', scenarioMessages],
   ['files screen: the tooltip of a status line', scenarioStatusTooltip],
   ['files screen: looks that follow a state', scenarioStateLooks],
@@ -13796,8 +14797,11 @@ const SCENARIOS = [
   ['connection: folders are stored for saved servers only', scenarioFoldersNotKept],
   ['connection: the last folder is gone', scenarioGoneFolder],
   ['connection: it ends while something is under way', scenarioCutMeanwhile],
+  ['connection: files that are open for editing when it ends', scenarioEditsEnd],
   ['connection: no upload before the folder is there', scenarioUploadWaits],
   ['connection: out of sight, and a lock', scenarioOutOfSight],
+  ['connection: what the log says of it', scenarioLineInLog],
+  ['connection: the line and the log, in every window', scenarioLineAndLogRoom],
 ];
 
 (async () => {

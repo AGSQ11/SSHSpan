@@ -5205,7 +5205,7 @@ pub async fn sftp_queue_add(
     }
     if !tfq::enqueue_more(&app, jobs, cancels) {
         return Err(CmdError(
-            "Nothing was queued: all transfers were removed while the files were looked up.".into(),
+            "Cancel all removed these files too, while they were looked up.".into(),
         ));
     }
     Ok(serde_json::json!({

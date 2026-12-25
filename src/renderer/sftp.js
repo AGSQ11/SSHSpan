@@ -71,7 +71,7 @@ function sftpKeepFolder(tab, side, path) {
   state.settings[key] = path; // at once, for another tab of this server
   clearTimeout(sftpFolderTimers.get(key));
   sftpFolderTimers.set(key, setTimeout(() => {
-    if (saved()) call('settings_set', { key, value: path }).catch((e) => sftpLog(tab.tabId, `Could not remember the folder: ${errSpelled(e)}`));
+    if (saved()) call('settings_set', { key, value: path }).catch((e) => sftpLog(tab.tabId, `Could not remember the folder: ${errSpelled(e)}`, 'error'));
   }, SFTP_KEEP_FOLDER_MS));
 }
 
@@ -126,7 +126,6 @@ function sftpTabState(tab) {
   // The order of each list, kept with the tab.
   if (!tab.sftpSort) tab.sftpSort = { key: 'name', desc: false };
   if (!tab.localSort) tab.localSort = { key: 'name', desc: false };
-  if (!tab.log) tab.log = [];
   if (tab.dualPane === undefined) tab.dualPane = state.sftpDualPane === true;
   // Both sides begin in the folder last used on this server. '' is the start folder
   // of the side: home on this computer, on the server the one that sftp_open says.
@@ -141,38 +140,169 @@ function sftpTabState(tab) {
   return tab;
 }
 
-/// One line in a tab's activity log. A name the line puts in its own words
-/// goes in through sftpInText (sftpLocalInText for a path on this computer):
-/// a line is a sentence, and a right-to-left name left loose takes the words
-/// and numbers next to it into its own run - a rename between two such names
-/// was drawn as a rename the other way round. The backend's own words in a
-/// line are spelled out whole (spellOut), as its errors are.
-function sftpLog(tabId, line) {
+/// How many lines the activity log of a tab keeps. Up to half of them are failures
+/// that stay while older ordinary lines go: a batch of many files writes two lines
+/// for each of them.
+const SFTP_LOG_MAX = 200;
+
+/// One line in a tab's activity log: '' for what happens, 'ok' for what is done,
+/// 'error' for what failed. The words say so too, not the colour alone. A name goes
+/// in through sftpInText (sftpLocalInText for a path on this computer): a line is a
+/// sentence, and a right-to-left name left loose takes the words and numbers next to
+/// it into its own run. The backend's own words are spelled out whole (spellOut), as
+/// its errors are. Nothing secret goes in, and nothing is written to the disk.
+function sftpLog(tabId, text, kind = '') {
   const tab = sftpTab(tabId);
   if (!tab) return;
-  sftpTabState(tab);
-  const ts = new Date().toTimeString().slice(0, 8);
-  tab.log.push(`[${ts}] ${line}`);
-  if (tab.log.length > 200) tab.log.splice(0, tab.log.length - 200);
-  sftpPaintLog(tabId);
+  const line = document.createElement('div');
+  line.className = kind && 'log-' + kind;
+  line.textContent = line.title = `${new Date().toTimeString().slice(0, 8)} ${text}`;
+  const log = tab.log || (tab.log = []);
+  log.push(line);
+  if (log.length > SFTP_LOG_MAX) {
+    const failed = (l) => l.className === 'log-error';
+    const many = log.filter(failed).length > SFTP_LOG_MAX / 2;
+    log.splice(log.findIndex((l) => failed(l) === many), 1);
+  }
+  // Drawn once per frame, however many lines come: a layout for each of them would
+  // stop the window while a batch of small files runs.
+  if (!tab._logFrame) tab._logFrame = requestAnimationFrame(() => { tab._logFrame = 0; sftpPaintLog(tabId); });
+}
+
+/// An action failed: the reason in a message, and what failed with it in the log.
+function sftpFailed(tabId, what, e) {
+  const why = errSpelled(e);
+  sftpLog(tabId, `${what}: ${why}`, 'error');
+  toast(why, 'err');
 }
 
 /// Whether the activity log is open, in Files and in Split, for the app session.
 const sftpLogOpen = { sftp: true, split: false };
 
-/// Show the log of a tab as it is now, at its last line, or hide it.
+/// Bring the log on screen up to date, or hide it. Only new lines are put in, so a
+/// selection in the others stays. The newest line is in view, unless the user has
+/// scrolled up or selects text in it: then the lines in view stay where they are.
 function sftpPaintLog(tabId) {
   const tab = sftpTab(tabId);
-  const log = document.getElementById('sftpLog-' + tabId);
-  if (!tab || !log) return;
-  log.hidden = !sftpLogOpen[tab.mode];
-  log.textContent = sftpTabState(tab).log.join('\n');
-  log.scrollTop = log.scrollHeight;
+  const view = document.getElementById('sftpLog-' + tabId);
+  if (!tab || !view) return;
+  view.hidden = !sftpLogOpen[tab.mode];
+  if (tabId !== state.activeTabId || !view.clientHeight) return; // drawn when it is shown
+  const log = new Set(tab.log);
+  const lines = [...view.children];
+  const at = (line) => line.getBoundingClientRect().bottom - view.getBoundingClientRect().top;
+  const keep = view._up || view.matches(':active') || (document.activeElement === view && !getSelection().isCollapsed);
+  const first = keep && lines.find((line) => log.has(line) && at(line) > 1);
+  // Its place is measured once, not at each drawing: WebKitGTK scrolls by whole pixels,
+  // but a line is 16.7 or 16.8 high at some interface scales, and the errors add up.
+  if (first !== view._first) { view._first = first; view._at = first && at(first); }
+  for (const line of lines) if (!log.has(line)) line.remove();
+  view.append(...[...log].slice(view.childElementCount));
+  if (!keep) view.scrollTop = view.scrollHeight;
+  else if (first) view.scrollTop += at(first) - view._at;
+  view._top = view.scrollTop; // read again: it is rounded, and never past an end
+}
+
+/// Scroll the log by `n` lines, to where the lines in view are whole. Says whether it
+/// moved. A long failure can take several lines, so the lowest of all is one line.
+function sftpScrollLog(view, n) {
+  const line = Math.min(...[...view.children].map((l) => l.getBoundingClientRect().height));
+  const was = view.scrollTop;
+  view.scrollTop = (Math.round(was / line) + n) * line;
+  return view.scrollTop !== was;
+}
+
+// A selection that the mouse pulls past an edge of the log takes in other parts of the
+// page too, such as the hidden names of the buttons above. When the button is let go it
+// is cut to the log, which has the focus then.
+document.addEventListener('mouseup', () => {
+  const view = document.activeElement;
+  const sel = getSelection();
+  if (!view || !view.matches('.sftp-log') || sel.isCollapsed || !sel.containsNode(view, true)) return;
+  const range = sel.getRangeAt(0).cloneRange();
+  if (view.contains(range.startContainer) && view.contains(range.endContainer)) return;
+  if (!view.contains(range.startContainer)) range.setStart(view, 0);
+  if (!view.contains(range.endContainer)) range.setEnd(view, view.childElementCount);
+  sel.removeAllRanges();
+  sel.addRange(range);
+});
+
+/// The log of a tab, above the two sides. A right-click has Copy and Clear, as on
+/// the terminal.
+function sftpMakeLog(tabId) {
+  const view = document.createElement('div');
+  view.className = 'sftp-log';
+  view.id = 'sftpLog-' + tabId;
+  view.tabIndex = 0; // it scrolls
+  view.setAttribute('role', 'region');
+  view.setAttribute('aria-label', 'Activity log');
+  let onText = false;
+  let selecting = false; // the mouse was last used for text; the wheel and the keys end it
+  view.addEventListener('mousedown', (ev) => { onText = selecting = ev.target !== view; }); // not on the scroll bar
+  view.addEventListener('mouseleave', () => { onText = false; });
+  view.addEventListener('scroll', () => {
+    if (view.scrollTop === view._top) return; // sftpPaintLog kept the lines in view
+    // Chromium scrolls while the mouse selects within 20 px of an edge, and in a log
+    // this low that is nearly everywhere. It may when the mouse has left the log.
+    if (onText && view.matches(':active')) { view.scrollTop = view._top; return; }
+    view._top = view.scrollTop;
+    view._first = null; // in another place
+    if (selecting) return; // not to read older lines: when it is gone, the end is in view again
+    view._up = view.scrollHeight - view.clientHeight - view.scrollTop > 4;
+  });
+  // A step of a mouse wheel is four to six lines, so in a log of one line most would never
+  // be in view. Here it is as many as the log shows, one or three.
+  view.addEventListener('wheel', (ev) => {
+    selecting = false;
+    if (Math.abs(ev.deltaY) < 30) return; // a touchpad
+    const steps = Math.round(ev.deltaY / 100) || Math.sign(ev.deltaY);
+    if (sftpScrollLog(view, steps * Math.floor(view.clientHeight / 17))) ev.preventDefault();
+  });
+  // The newest line stays in view when the log gets lower: in Split, in a small window.
+  new ResizeObserver(() => { if (!view._up) view.scrollTop = view.scrollHeight; }).observe(view);
+  // Without the marks that keep a name to itself in its line (sftpInText): a path
+  // pasted with them is another path.
+  const plain = (text) => text.replace(/[\u2068\u2069]/g, '');
+  const selected = () => plain(String(getSelection()));
+  view.addEventListener('copy', (ev) => {
+    const text = selected();
+    if (!text) return; // the clipboard keeps what it has
+    ev.preventDefault();
+    ev.clipboardData.setData('text/plain', text);
+  });
+  view.addEventListener('keydown', (ev) => {
+    selecting = false;
+    if (ev.shiftKey || ev.altKey) return;
+    const ctrl = ev.ctrlKey || ev.metaKey;
+    const by = { ArrowUp: -1, ArrowDown: 1 }[ev.key];
+    if (by && !ctrl) { ev.preventDefault(); sftpScrollLog(view, by); }
+    if (!ctrl || chordLetter(ev) !== 'a') return;
+    ev.preventDefault(); // the webview would select the whole page
+    getSelection().selectAllChildren(view);
+  });
+  view.addEventListener('contextmenu', (ev) => {
+    const some = getSelection().containsNode(view, true) && selected();
+    const range = some && getSelection().getRangeAt(0).cloneRange();
+    const line = ev.target.closest('.sftp-log > div');
+    const text = some || (line ? plain(line.textContent) : '');
+    const log = sftpTab(tabId).log || [];
+    openMenu({ x: ev.clientX, y: ev.clientY }, [
+      { label: some ? 'Copy' : 'Copy line', icon: 'copy', disabled: !text, onSelect: () => sftpCopyPath(text, 'Copied.') },
+      { label: 'Copy all', icon: 'copy', disabled: !log.length, onSelect: () => sftpCopyPath(plain(log.map((l) => l.textContent).join('\n')), 'Log copied.') },
+      'sep',
+      { label: 'Clear log', icon: 'eraser', disabled: !log.length, onSelect: () => { log.length = 0; view._up = false; sftpPaintLog(tabId); } },
+    ], { label: 'Activity log' });
+    if (range) getSelection().addRange(range); // WebKit drops it when the menu takes the focus
+  });
+  return view;
 }
 
 function sftpToggleLog(tabId) {
   const { mode } = sftpTab(tabId);
   sftpLogOpen[mode] = !sftpLogOpen[mode];
+  // Opened with its button it begins at the newest line. A surface without the log, such as
+  // Shell, does not close it: after that it is still where the user has scrolled it to.
+  document.getElementById('sftpLog-' + tabId)._up = false;
   sftpPaintLog(tabId);
   sftpPaintToolbar(tabId);
 }
@@ -245,14 +375,13 @@ function sftpOpenOnce(tab) {
       tab._startPath = r.cwd || '/';
       // The folder it was in before a reconnect, or the one last used on the server.
       tab.sftpPath = tab.sftpPath || tab._startPath;
-      sftpLog(tab.tabId, `SFTP opened at ${sftpInText(tab._startPath)}`);
       sftpCall('sftp_keepalive_start', { sessionId }).catch(() => {});
       // The mode and both folders come back, but not this.
       if (tab._syncEnded) toast('Synchronized browsing is off: it ended with the connection.', 'info');
       tab._syncEnded = false;
       return true;
     } catch (e) {
-      if (ours()) toast(errSpelled(e), 'err');
+      if (ours()) sftpFailed(tab.tabId, 'Could not open the file browser', e);
       return false;
     } finally {
       if (ours()) sftpEndOpening(tab);
@@ -295,16 +424,7 @@ async function toggleSshSftpMode() {
 /// so showing both is a class on the wrapper plus leaving the terminal
 /// visible; xterm has to be re-fit afterwards or it keeps the old size.
 function showSplitForTab(tabId) {
-  showSftpForTab(tabId);
-  const surface = document.getElementById('sessionSurface');
-  const body = document.getElementById('terminalBody');
-  const splitter = document.getElementById('surfaceSplitter');
-  const rec = window.tabRecord ? window.tabRecord(tabId) : null;
-  if (surface) surface.classList.add('split');
-  if (splitter) splitter.hidden = false;
-  if (body) body.style.display = 'flex';
-  if (rec && rec.hostEl) rec.hostEl.style.display = 'block';
-  sftpApplySplit();
+  showSftpForTab(tabId, true);
   if (typeof window.showTabTerminal === 'function') window.showTabTerminal(tabId);
   requestAnimationFrame(() => {
     if (typeof window.fitActiveTerminal === 'function') window.fitActiveTerminal();
@@ -412,18 +532,23 @@ function sftpWireSurfaceSplitter() {
 }
 sftpWireSurfaceSplitter();
 
-function clearSplit() {
+function sftpSetSplit(on) {
   const surface = document.getElementById('sessionSurface');
   const splitter = document.getElementById('surfaceSplitter');
-  if (surface) surface.classList.remove('split');
-  if (splitter) splitter.hidden = true;
+  if (surface) surface.classList.toggle('split', on);
+  if (splitter) splitter.hidden = !on;
 }
+const clearSplit = () => sftpSetSplit(false);
 
-function showSftpForTab(tabId) {
+/// The files of a tab, alone or, with `split`, above its shell. Which of the two comes
+/// first: a tab in Split that is shown once more may not be laid out as Files meanwhile.
+/// Files shows more of the log and of the transfers, so they would lose their place.
+function showSftpForTab(tabId, split = false) {
   const body = document.getElementById('terminalBody');
   const sbody = document.getElementById('sftpBody');
-  clearSplit();
-  if (body) body.style.display = 'none';
+  sftpSetSplit(split);
+  if (body) body.style.display = split ? 'flex' : 'none';
+  if (split) sftpApplySplit();
   if (sbody) {
     sbody.classList.add('visible');
     for (const child of sbody.children) {
@@ -446,7 +571,7 @@ function showSftpForTab(tabId) {
   renderQueuePanel();
   sftpPaintLog(tabId);
   const rec = window.tabRecord ? window.tabRecord(tabId) : null;
-  if (rec && rec.hostEl) rec.hostEl.style.display = 'none';
+  if (rec && rec.hostEl) rec.hostEl.style.display = split ? 'block' : 'none';
   // While this tab was in the background its file browser opened, or a transfer
   // that finished changed its folder: list it now that it is shown.
   const tab = sftpTab(tabId);
@@ -602,8 +727,8 @@ function sftpPaintConnection(tabId) {
   if (line.hidden !== on) ignoreSecondClick(); // the lists move by its height
   line.hidden = on;
   line.classList.toggle('coming', coming);
-  // After an attempt that failed also why: the log can be closed.
-  const says = coming ? tab.status : tab.connectError ? `Disconnected: ${tab.connectError}` : 'Disconnected';
+  // The reason too: the log can be closed.
+  const says = coming ? tab.status : tab.offReason ? `Disconnected: ${tab.offReason}` : 'Disconnected';
   sftpSay(line.firstChild, says);
   line.firstChild.title = says; // whole, where the line is cut
   line.lastChild.disabled = coming; // Cancel is in the header
@@ -691,16 +816,6 @@ function buildSftpPanel(tabId) {
     }
   });
 
-  // ── activity log, above the two sides ──
-  const log = document.createElement('pre');
-  log.className = 'sftp-log';
-  log.id = 'sftpLog-' + tabId;
-  log.tabIndex = 0; // it scrolls
-  log.setAttribute('role', 'region');
-  log.setAttribute('aria-label', 'Activity log');
-  // Its last line stays in view when it gets lower: in Split, in a small window.
-  new ResizeObserver(() => { log.scrollTop = log.scrollHeight; }).observe(log);
-
   // ── the two sides: path box, list, filter bar, status line ──
   const localPane = document.createElement('div');
   localPane.className = 'sftp-pane sftp-local';
@@ -778,7 +893,7 @@ function buildSftpPanel(tabId) {
   hint.textContent = 'Drop files to upload to the current remote folder';
   panesWrap.append(panes, hint);
 
-  panel.append(sftpMakeToolbar(tabId), sftpMakeConnectionLine(), searchBar, log, panesWrap);
+  panel.append(sftpMakeToolbar(tabId), sftpMakeConnectionLine(), searchBar, sftpMakeLog(tabId), panesWrap);
   remoteBox.show(); // known before it is listed
   wireSftpDrop(panel, tabId, hint);
   // The saved comparison applies to a tab that opens with both sides.
@@ -793,7 +908,7 @@ function sftpPreserveTsToggle(tabId) {
   if (!tab) return;
   const on = tab.sftpPreserveTs = !tab.sftpPreserveTs;
   sftpSaveSetting('sftpPreserveTs', on ? '1' : '0', () => { tab.sftpPreserveTs = !on; });
-  sftpLog(tabId, `preserve timestamps ${on ? 'ON' : 'OFF'}`);
+  sftpLog(tabId, on ? 'File times are kept from now on' : 'File times are not kept from now on');
 }
 
 /// Save a preference set from the file browser, whose control has already
@@ -1162,9 +1277,9 @@ function sftpNormalizeLocalPath(input, here) {
   return root[0].replace(/\//g, '\\') + '\\' + parts.join('\\');
 }
 
-/// Copy a path, or one per line, and say so.
-function sftpCopyPath(text) {
-  copyText(text).then((ok) => toast(ok ? 'Path copied.' : 'Clipboard unavailable.', ok ? 'ok' : 'err'));
+/// Copy a path, or one per line, or another text, and say so.
+function sftpCopyPath(text, said = 'Path copied.') {
+  copyText(text).then((ok) => toast(ok ? said : 'Clipboard unavailable.', ok ? 'ok' : 'err'));
 }
 
 /// The folders above `path` on a side, nearest first, up to the root.
@@ -1416,7 +1531,7 @@ const sftpPrevOnSessionClosed = window.onSessionClosed;
 window.onSessionClosed = function sftpOnSessionClosedWithCacheDrop(tabId) {
   const tab = sftpTab(tabId);
   if (tab) sftpCacheInvalidateAll(tab);
-  if (tab) tab._edits = null; // sftp_close stopped every edit watch of the session
+  if (tab) sftpEndEdits(tab);
   // ...so no question about one of its edits is left either.
   if (tab && tab.sessionId) sftpDropEditConflicts((c) => c.sessionId === tab.sessionId);
   if (tab) sftpForgetPendingListings(tab);
@@ -1424,6 +1539,17 @@ window.onSessionClosed = function sftpOnSessionClosedWithCacheDrop(tabId) {
   if (typeof sftpPrevOnSessionClosed === 'function') sftpPrevOnSessionClosed(tabId);
   renderQueuePanel(); // its paused transfers cannot go on now
 };
+
+/// sftp_close stopped every edit watch of the session and deleted the local copies: what
+/// the user saves in an editor that is still open goes nowhere.
+function sftpEndEdits(tab) {
+  const open = [...(tab._edits || [])];
+  tab._edits = null;
+  if (!open.length) return;
+  for (const path of open) sftpLog(tab.tabId, `Stopped editing ${sftpInText(path)}: what you save now does not go to the server`, 'error');
+  const [what, it] = open.length === 1 ? [`${sftpInText(open[0].split('/').pop())} is`, 'it'] : [`${open.length} files are`, 'them'];
+  toast(`The connection ended, so ${what} no longer saved to the server. Open ${it} for editing again after Reconnect.`, 'warn');
+}
 
 /// The session of a tab closed: its SFTP still being opened and its remote
 /// listings still in flight are about nothing any more. Make them stale (their
@@ -1443,9 +1569,11 @@ function sftpForgetPendingListings(tab) {
   tab._notOpened = false;
   if (tab._remoteList) tab._remoteList.open([], null);
   sftpCmpAfterRefresh(tab.tabId);
-  // The local side can move on alone, and the two are not in step any more.
+  // The local side can move on alone, and the two are not in step any more. The line
+  // comes before the one that says why the connection ended (onSessionClosed, app.js):
+  // a low window shows only the last.
   if (sftpSyncTabs.delete(tab.tabId)) {
-    sftpLog(tab.tabId, 'synchronized browsing: off');
+    sftpLog(tab.tabId, 'Synchronized browsing off');
     tab._syncEnded = true;
   }
 }
@@ -1493,13 +1621,12 @@ function sftpBusyEnd(tab, side, seq) {
   sftpPaintBusy(tab.tabId, side, false);
 }
 
-/// A folder could not be listed: which one and why, in a message and as a line
-/// of the activity log, worded as the line of a failed transfer. `folder` is
-/// the folder as a sentence names it.
+/// A folder could not be listed: which one and why, in a message and in the
+/// activity log. `folder` is the folder as a sentence names it.
 function sftpListingFailed(tabId, folder, e) {
-  const why = errSpelled(e);
-  sftpLog(tabId, `listing failed: ${folder} - ${why}`);
-  toast(`Could not open ${folder}: ${why}`, 'err');
+  const text = `Could not open ${folder}: ${errSpelled(e)}`;
+  sftpLog(tabId, text, 'error');
+  toast(text, 'err');
 }
 
 /// The folder in which a side should begin cannot be opened, so it begins in
@@ -1606,8 +1733,11 @@ async function sftpShowListing(tabId, tab, opts, seq) {
   }
   if (seq !== tab._listSeq || sftpTab(tabId) !== tab || tab.sessionId !== sessionId) return false;
   const from = tab.sftpPath;
+  // A folder that the user opened, or the first one. A refresh writes nothing.
+  const opened = opts.path || !tab._entries;
   tab.sftpPath = canonicalPath;
   sftpSetEntries(tab, entries);
+  if (opened) sftpLog(tabId, `Opened ${sftpInText(canonicalPath)}: ${entries.length ? sftpCountText(entries, '') : 'empty folder'}`);
   tab._remoteBox.show();
   sftpRemember(tab, 'remote', canonicalPath, !!opts.path);
   const listed = sftpListed(tab._entries);
@@ -1822,8 +1952,10 @@ async function sftpRemoteEnter(tabId, entry, mayDownload) {
   if (entry.isLink) {
     const r = await sftpResolveSymlink(tabId, path);
     if (sftpTab(tabId) !== tab || tab.sessionId !== sessionId) return;
+    const why = !r || r.ok === false ? errSpelled((r && r.error) || 'unknown error') : r.broken ? 'its target does not exist' : '';
+    if (why) sftpLog(tabId, `Could not open ${sftpInText(path)}: ${why}`, 'error');
     if (!r || r.ok === false) {
-      toast(`Could not resolve "${sftpInText(entry.name)}": ${errSpelled((r && r.error) || 'unknown error')}`, 'err');
+      toast(`Could not resolve "${sftpInText(entry.name)}": ${why}`, 'err');
       return;
     }
     if (tab.sftpPath === dir) sftpMarkLinkRow(tabId, entry.name, !!r.broken);
@@ -2012,11 +2144,11 @@ function sftpNavigateUp(tabId) {
 /// folder's listing is dropped, and re-listed if it is still on screen. `dir`:
 /// the folder, when it is not the one on screen now (a menu opened before).
 async function sftpMkdirPrompt(tabId, dir) {
-  sftpCreatePrompt(tabId, dir, 'New folder', 'Create a folder in', 'new-folder', (sessionId, path) => sftpCall('sftp_mkdir', { sessionId, path }), 'mkdir');
+  sftpCreatePrompt(tabId, dir, 'New folder', 'Create a folder in', 'new-folder', (sessionId, path) => sftpCall('sftp_mkdir', { sessionId, path }), 'folder');
 }
 
 async function sftpTouchPrompt(tabId, dir) {
-  sftpCreatePrompt(tabId, dir, 'New file', 'Create an empty file in', 'new-file.txt', (sessionId, path) => sftpCall('sftp_touch', { sessionId, path }), 'touch');
+  sftpCreatePrompt(tabId, dir, 'New file', 'Create an empty file in', 'new-file.txt', (sessionId, path) => sftpCall('sftp_touch', { sessionId, path }), 'file');
 }
 
 /// Whether the answer to a dialog may still act on the session it was asked
@@ -2030,7 +2162,7 @@ function sftpSameSession(tabId, tab, sessionId) {
 
 /// `create(sessionId, path)` makes the folder or the file: a call with its
 /// command named in it, so scripts/check-ipc-args.js checks its arguments.
-function sftpCreatePrompt(tabId, dir, title, ask, initial, create, verb) {
+function sftpCreatePrompt(tabId, dir, title, ask, initial, create, kind) {
   const tab = sftpTab(tabId);
   if (!tab) return;
   dir = dir || tab.sftpPath;
@@ -2038,11 +2170,12 @@ function sftpCreatePrompt(tabId, dir, title, ask, initial, create, verb) {
   promptModal(title, `${ask} ${sftpInText(dir)}:`, initial, async (name) => {
     if (!name) return;
     if (!sftpSameSession(tabId, tab, sessionId)) return;
+    const what = `${kind} ${sftpInText(sftpJoin(dir, name))}`;
     try {
       await create(sessionId, sftpJoin(dir, name));
-      sftpLog(tabId, `${verb} ${sftpInText(sftpJoin(dir, name))}`);
+      sftpLog(tabId, `Created ${what}`, 'ok');
       await sftpAfterRemoteChange(tabId, tab, { dirs: [dir] });
-    } catch (e) { toast(errSpelled(e), 'err'); }
+    } catch (e) { sftpFailed(tabId, `Could not create ${what}`, e); }
   });
 }
 
@@ -2142,10 +2275,14 @@ function sftpRemoteDelete({ tabId, dir, sessionId, items }, byKey) {
       try {
         await sftpCall('sftp_remove', { sessionId, path, isDir });
         ok++;
-      } catch (e) { fail++; lastErr = errSpelled(e); }
+      } catch (e) {
+        fail++;
+        lastErr = errSpelled(e);
+        sftpLog(tabId, `Could not delete ${sftpInText(path)}: ${lastErr}`, 'error');
+      }
     }
     sftpDeleteInFlight = false;
-    sftpLog(tabId, `delete ${ok} item(s)${fail ? `, ${fail} failed` : ''}`);
+    if (ok) sftpLog(tabId, `Deleted ${one ? sftpInText(items[0].path) : `${plural(ok, 'item')} in ${sftpInText(dir)}`}`, 'ok');
     if (fail) toast(`${ok} deleted, ${fail} failed.${lastErr ? ' ' + lastErr : ''}`, 'err');
     else toast(`Deleted ${one || `${ok} items`}.`, 'ok');
     // A stale listing after a delete is worse than a slow one: the
@@ -2171,11 +2308,11 @@ function sftpRenamePrompt(tabId, entry, dir) {
     if (!sftpSameSession(tabId, tab, sessionId)) return;
     try {
       await sftpCall('sftp_rename', { sessionId, from: fullPath, to: sftpJoin(dir, newName) });
-      sftpLog(tabId, `rename ${sftpInText(entry.name)} → ${sftpInText(newName)}`);
+      sftpLog(tabId, `Renamed ${sftpInText(fullPath)} to ${sftpInText(newName)}`, 'ok');
       if (tab.sftpPath === dir) sftpRenameShown(tab, 'remote', entry.name, newName);
       // Its folder changed; a renamed folder's old subtree is gone.
       await sftpAfterRemoteChange(tabId, tab, { dirs: [dir], trees: entry.isDir ? [fullPath] : [] });
-    } catch (e) { toast(errSpelled(e), 'err'); }
+    } catch (e) { sftpFailed(tabId, `Could not rename ${sftpInText(fullPath)}`, e); }
   });
 }
 
@@ -2229,9 +2366,10 @@ async function sftpCalcDirSize(tabId, name, dir, entry) {
   try {
     const r = await sftpCall('sftp_dir_size', { sessionId: tab.sessionId, path: fullPath });
     show({ state: 'done', bytes: r.bytes || 0, files: r.files || 0, dirs: r.dirs || 0, truncated: !!r.truncated });
-    sftpLog(tabId, `size ${sftpInText(name)}: ${formatSftpSize(r.bytes || 0)}${r.truncated ? '+ (capped)' : ''} (${r.files} files, ${r.dirs} dirs)`);
+    sftpLog(tabId, `Size of ${sftpInText(fullPath)}: ${r.truncated ? 'more than ' : ''}${formatSftpSize(r.bytes || 0)} in ${plural(r.files, 'file')} and ${plural(r.dirs, 'folder')}`, 'ok');
   } catch (e) {
     show({ state: 'error', error: errText(e) });
+    sftpLog(tabId, `Could not get the size of ${sftpInText(fullPath)}: ${errSpelled(e)}`, 'error');
     toast(`Size failed for "${sftpInText(name)}": ${errSpelled(e)}`, 'err');
   }
 }
@@ -2276,6 +2414,7 @@ function openSftpDirMenu(x, y, tabId) {
 async function sftpUploadSelected(tabId, dir) {
   const tab = sftpTab(tabId);
   if (!tab) return;
+  if (!tab.sftpReady) { toast('Not connected.', 'err'); return; } // before any question
   sftpTabState(tab);
   dir = dir || tab.sftpPath || '/';
   let pick;
@@ -2303,15 +2442,14 @@ async function sftpUploadSelected(tabId, dir) {
 /// call fails only when every file does). An item counts as queued only when
 /// it put a transfer in the queue: "queued" with `added` 0 is a pick the
 /// backend walked and skipped (a FIFO, a link to a folder), its reason in its
-/// warnings. Shown generically: every item and its notes in the activity log,
-/// and a toast that counts what went and names the first that did not (or,
-/// all queued, the first note), the notes spelled out as
-/// sftpReportQueueWarnings spells them. Without `items` (an older backend)
-/// the usual queue report is used.
+/// warnings. Shown generically: what was not queued and every note in the activity
+/// log (a transfer has lines of its own there, sftpLogJob), and a toast that
+/// counts what went and names the first that did not (or, all queued, the first
+/// note), the notes spelled out as sftpReportQueueWarnings spells them. Without
+/// `items` (an older backend) the usual queue report is used.
 function sftpReportPickedUploads(tabId, r) {
   const items = arrayOrEmpty(r && r.items).filter(Boolean);
   if (!items.length) {
-    sftpLog(tabId, `queued ${(r && r.added) || 0} upload(s)`);
     sftpReportQueueWarnings(tabId, r);
     if (r && r.added > 0) toast(`${r.added} upload(s) queued.`, 'ok');
     return;
@@ -2325,13 +2463,11 @@ function sftpReportPickedUploads(tabId, r) {
   const left = items.filter((i) => !queued(i));
   const shown = new Set();
   for (const i of items) {
-    sftpLog(tabId, queued(i)
-      ? `upload queued: ${sftpLocalInText(i.path)}${i.added > 1 ? ` (${i.added} transfers)` : ''}`
-      : `upload not queued: ${reasonShown(i)}`);
+    if (!queued(i)) sftpLog(tabId, `Not queued: ${reasonShown(i)}`, 'error');
     shown.add(reasonOf(i));
     for (const w of notesOf(i)) {
       if (!queued(i) && w === reasonOf(i)) continue;
-      sftpLog(tabId, `  ${spellOut(w)}`);
+      sftpLog(tabId, `Note: ${spellOut(w)}`);
       shown.add(w);
     }
     if (i.error) shown.add(i.error);
@@ -2369,7 +2505,7 @@ function openSftpFileMenu(x, y, tabId, entry) {
 
   mk(multi ? `Download ${about.length} items` : 'Download', 'download', () => queueDownloads(tabId, paths), { key: 'Alt+Down' });
   if (!multi && !entry.isDir) {
-    mk('Download as...', 'download', () => sftpDownloadTo(tabId, fullPath, entry.name));
+    mk('Download as...', 'download', () => sftpDownloadTo(tabId, fullPath, entry));
     mk('Open with system app', 'pencil', () => sftpOpenForEdit(tabId, fullPath, entry.name));
     if (tab._edits && tab._edits.has(fullPath)) mk('Stop editing', 'x', () => sftpStopEdit(tabId, fullPath));
   }
@@ -2527,6 +2663,7 @@ function openChmodDialog(tabId, paths, entry) {
     if (bad >= 0) {
       hint.textContent = `Could not read the current permissions of ${sftpInText(paths[bad])}: ${spellOut(results[bad].error)}`;
       hint.hidden = false;
+      sftpLog(tabId, hint.textContent, 'error');
       return;
     }
     modes = results.map((r) => r.mode);
@@ -2588,8 +2725,9 @@ function openChmodDialog(tabId, paths, entry) {
       }
     }
     const same = new Set(targets.map(([, m]) => m)).size === 1;
-    const shown = same ? sftpModeDigits(targets[0][1]) : '(per item)';
-    sftpLog(tabId, `chmod ${shown} on ${paths.length} path(s) - ${changed} changed${failed ? `, ${failed} failed` : ''}`);
+    const shown = same ? sftpModeDigits(targets[0][1]) : '';
+    for (const e of errors) sftpLog(tabId, `Could not set permissions: ${e}`, 'error');
+    sftpLog(tabId, `Permissions ${shown && shown + ' '}on ${paths.length === 1 ? sftpInText(paths[0]) : plural(paths.length, 'item')}: ${changed} changed${failed ? `, ${failed} failed` : ''}`, failed ? 'error' : 'ok');
     if (failed) toast(`${changed} updated, ${failed} failed: ${errors[0] || 'unknown error'}`, 'err');
     else toast(same ? `Permissions set (${shown}).` : `Permissions set on ${paths.length} items.`, 'ok');
     // The Permissions column of a cached listing would otherwise show the
@@ -2697,13 +2835,14 @@ async function runSearch(tabId, query) {
   sftpSearches.set(tabId, search);
   results.innerHTML = '';
   status.textContent = 'Searching...';
-  sftpLog(tabId, `search "${sftpInText(query)}" under ${sftpInText(tab.sftpPath)}`);
+  sftpLog(tabId, `Searching for "${sftpInText(query)}" in ${sftpInText(tab.sftpPath)}`);
   try {
     await call('sftp_search', { sessionId: tab.sessionId, rootPath: tab.sftpPath, query, searchId: search.id });
   } catch (e) {
     if (sftpSearches.get(tabId) !== search) return;
     sftpSearches.delete(tabId);
     status.textContent = 'Search failed: ' + errSpelled(e);
+    sftpLog(tabId, status.textContent, 'error');
   }
 }
 
@@ -2737,7 +2876,7 @@ async function openBookmarkMenu(ev, tabId) {
         name, remotePath: tab.sftpPath, localPath: tab.dualPane ? tab.localPath : null,
       }];
       await sftpCall('sftp_bookmarks_save', { serverId: tab.serverId, bookmarks: updated });
-      sftpLog(tabId, `bookmark "${sftpInText(name)}" → ${sftpInText(tab.sftpPath)}`);
+      sftpLog(tabId, `Bookmark "${sftpInText(name)}" saved for ${sftpInText(tab.sftpPath)}`, 'ok');
       toast('Bookmark saved.', 'ok');
     }),
   });
@@ -3204,15 +3343,20 @@ function localNavigateUp(tabId) {
 /// names, colliding downloads renamed): every line goes to the activity log
 /// and the first to a toast, so nothing drops out of a transfer unseen. A
 /// note quotes the path it is about - a remote name the backend could not
-/// use among them - so it is spelled out (spellOut, app.js).
+/// use among them - so it is spelled out (spellOut, app.js). The reason of an
+/// item that failed is one of them.
 function sftpReportQueueWarnings(tabId, r) {
+  const failed = new Set(arrayOrEmpty(r && r.items).map((i) => i && spellOut(i.error)));
   const warnings = ((r && r.warnings) || []).map((w) => spellOut(w));
   if (!warnings.length) return;
-  for (const w of warnings) sftpLog(tabId, `queue: ${w}`);
+  for (const w of warnings) sftpLog(tabId, `${failed.has(w) ? 'Not queued' : 'Note'}: ${w}`, failed.has(w) ? 'error' : '');
   toast(warnings.length === 1
     ? warnings[0]
     : `${warnings[0]} (and ${warnings.length - 1} more - see the activity log)`, 'warn');
 }
+
+/// The log when an answer, or the setting for it, left no file to transfer.
+const SFTP_ALL_SKIPPED = 'Nothing to transfer: every file exists already and is skipped';
 
 /// `into`: the local folder to download to (a drag onto the local pane or
 /// one of its folders); without it, the local pane's folder. Either way
@@ -3283,7 +3427,7 @@ async function queueDownloads(tabId, remotePaths, into) {
         survivors.push({ remote: p, onExists: 'ask' });
       }
     }
-    if (!survivors.length) { sftpLog(tabId, 'download batch empty after conflict decisions'); return; }
+    if (!survivors.length) { sftpLog(tabId, SFTP_ALL_SKIPPED); return; }
     const r = await sftpCall('sftp_queue_add', {
       sessionId: tab.sessionId,
       direction: 'download',
@@ -3291,13 +3435,12 @@ async function queueDownloads(tabId, remotePaths, into) {
       destDir: dir,
       preserveTs: !!tab.sftpPreserveTs,
     });
-    sftpLog(tabId, `queued ${r.added} download(s) → ${sftpLocalInText(dir)}`);
     sftpReportQueueWarnings(tabId, r);
     if (r.added > 0) toast(`${r.added} download(s) → ${sftpLocalInText(dir)}`, 'ok');
   } catch (e) {
     // A batch whose every item failed is refused with a sentence per item,
     // each quoting its path: spelled out like the notes (errSpelled, app.js).
-    toast(errSpelled(e), 'err');
+    sftpFailed(tabId, 'Not queued', e);
   }
 }
 
@@ -3350,7 +3493,7 @@ async function queueUploads(tabId, pairs, report) {
         items.push({ local: pair.local, remote: pair.remote, onExists: 'ask' }); // as in queueDownloads
       }
     }
-    if (!items.length) { sftpLog(tabId, 'upload batch empty after conflict decisions'); return; }
+    if (!items.length) { sftpLog(tabId, SFTP_ALL_SKIPPED); return; }
     const r = await sftpCall('sftp_queue_add', {
       sessionId: tab.sessionId,
       direction: 'upload',
@@ -3361,10 +3504,9 @@ async function queueUploads(tabId, pairs, report) {
       report(r);
       return;
     }
-    sftpLog(tabId, `queued ${r.added} upload(s)`);
     sftpReportQueueWarnings(tabId, r);
     if (r.added > 0) toast(`${r.added} upload(s) queued.`, 'ok');
-  } catch (e) { toast(errSpelled(e), 'err'); } // as in queueDownloads
+  } catch (e) { sftpFailed(tabId, 'Not queued', e); } // as in queueDownloads
 }
 
 // ─── overwrite-conflict handling (FileZilla "file already exists") ──────────
@@ -3466,7 +3608,7 @@ async function resolveBatchConflicts(tabId, direction, conflicts, question) {
     // Persisted non-ask default: apply silently (FileZilla behavior).
     const applied = conflicts.map(c => applyConflictAction(c, defaults, direction));
     const words = CONFLICT_RULES[defaults] ? `overwrite ${CONFLICT_RULES[defaults]}` : defaults;
-    sftpLog(tabId, `${conflicts.length} target(s) exist already: ${words} (setting)`);
+    sftpLog(tabId, `${plural(conflicts.length, 'item')} already on the other side: ${words}, as set in Settings`);
     return applied;
   }
   // Fail closed: with no tab or no dialog there is nobody to ask, and the
@@ -3689,15 +3831,24 @@ function applyConflictAction(c, action, direction) {
   return out;
 }
 
-async function sftpDownloadTo(tabId, fullPath, name) {
+async function sftpDownloadTo(tabId, fullPath, entry) {
   const tab = sftpTab(tabId);
   if (!tab) return;
+  if (!tab.sftpReady) { toast('Not connected.', 'err'); return; } // before any question
+  // Not in the queue. The log has the same lines for it (sftpLogJob).
+  const job = { kind: 'download', sessionId: tab.sessionId, serverId: tab.serverId, remotePath: fullPath, size: entry.isLink ? null : entry.size };
   try {
-    const pick = await call('system_pick_save_path', { title: 'Save remote file', defaultName: name });
+    const pick = await call('system_pick_save_path', { title: 'Save remote file', defaultName: entry.name });
     if (pick.canceled) return;
+    Object.assign(job, { state: 'active', startedAt: Date.now(), localPath: pick.path });
+    sftpLogJob(job);
     await sftpCall('sftp_download', { sessionId: tab.sessionId, remote: fullPath, local: pick.path });
+    sftpLogJob({ ...job, state: 'done', endedAt: Date.now() });
     toast('Downloaded to ' + sftpLocalInText(pick.path), 'ok');
-  } catch (e) { toast(errSpelled(e), 'err'); }
+  } catch (e) {
+    sftpLogJob({ ...job, state: 'failed', error: errText(e), endedAt: Date.now() });
+    toast(errSpelled(e), 'err');
+  }
 }
 
 async function sftpOpenForEdit(tabId, fullPath, name) {
@@ -3721,13 +3872,13 @@ async function sftpOpenForEdit(tabId, fullPath, name) {
     // copy again (`reused`) - say so, or a second "Editing..." reads as a
     // fresh download that dropped the unsaved changes in the first copy.
     if (r && r.reused) {
-      sftpLog(tabId, `${sftpInText(name)} is already open for editing - opened the same copy again`);
+      sftpLog(tabId, `Opened the same copy of ${sftpInText(fullPath)} again: it is open for editing already`);
       toast(`${sftpInText(name)} is already open for editing - this opens the same copy, and saving it still uploads.`, 'info');
       return;
     }
-    sftpLog(tabId, `editing ${sftpInText(name)} (auto-sync on save)`);
+    sftpLog(tabId, `Editing ${sftpInText(fullPath)}: each save goes to the server`);
     toast(`Editing ${sftpInText(name)} - saves upload automatically.`, 'info');
-  } catch (e) { toast(errSpelled(e), 'err'); }
+  } catch (e) { sftpFailed(tabId, `Could not open ${sftpInText(fullPath)} for editing`, e); }
 }
 
 /// The edits whose "Stop editing" is running, by sftpEditKey: the backend
@@ -3800,13 +3951,13 @@ async function sftpStopEdit(tabId, fullPath) {
       if (!sure || !current()) return;
       r = await call('sftp_close_edit', { sessionId, remote: fullPath, force: true });
     }
-    if (!(r && r.ok === true)) { toast(errSpelled(r), 'err'); return; }
+    if (!(r && r.ok === true)) throw r;
     if (tab._edits) tab._edits.delete(fullPath);
     sftpDropEditConflicts((c) => c.sessionId === sessionId && c.remote === fullPath);
-    sftpLog(tabId, `stopped syncing ${sftpInText(fullPath)}`);
+    sftpLog(tabId, `Stopped editing ${sftpInText(fullPath)}`);
     toast(`Stopped syncing ${sftpInText(name)}.`, 'info');
   } catch (e) {
-    toast(errSpelled(e), 'err');
+    sftpFailed(tabId, `Could not stop editing ${sftpInText(fullPath)}`, e);
   } finally {
     sftpStopping.delete(key);
   }
@@ -3825,6 +3976,12 @@ function sftpTabOfSession(sessionId) {
   return [...state.sessions.values()].find((t) => t.sessionId && t.sessionId === sessionId);
 }
 
+/// The tab that has the session `sessionId` or had it last: what fails with a
+/// connection is told after it has ended.
+function sftpTabThatHad(sessionId) {
+  return sftpTabOfSession(sessionId) || [...state.sessions.values()].find((t) => t.lastSessionId && t.lastSessionId === sessionId);
+}
+
 /// Every save-back of a file open in an external editor is reported: the
 /// `sftp-edit-sync` event `{ sessionId, editId, remote }` plus ok, a failure's
 /// `error`, a `reloaded` flag, or a conflict. A failed upload used to be
@@ -3835,11 +3992,11 @@ function sftpTabOfSession(sessionId) {
 /// toasts (a direction override in a file name must not reorder them).
 function sftpOnEditSync(ev) {
   const p = (ev && ev.payload) || {};
-  const tab = sftpTabOfSession(p.sessionId);
+  const tab = sftpTabThatHad(p.sessionId);
   const remote = String(p.remote || '');
   const name = remote.split('/').filter(Boolean).pop() || remote || 'file';
   if (p.conflict) {
-    if (tab) sftpLog(tab.tabId, `${sftpInText(remote)}: ${p.reason === 'deleted' ? 'deleted' : 'changed'} on the server since it was opened - asking`);
+    if (tab) sftpLog(tab.tabId, `Not saved yet: ${sftpInText(remote)} was ${p.reason === 'deleted' ? 'deleted' : 'changed'} on the server since you opened it`);
     sftpQueueEditConflict(p);
     return;
   }
@@ -3848,13 +4005,13 @@ function sftpOnEditSync(ev) {
   // conflict that was gone.
   if (p.ok) sftpDropEditConflicts((c) => (p.editId ? c.editId === p.editId : c.sessionId === p.sessionId && c.remote === remote));
   if (p.ok && p.reloaded) {
-    if (tab) sftpLog(tab.tabId, `reloaded ${sftpInText(remote)} from the server`);
+    if (tab) sftpLog(tab.tabId, `Reloaded ${sftpInText(remote)} from the server`, 'ok');
     toast(`Reloaded ${sftpInText(name)} - your copy is now the server's version.`, 'ok');
     return;
   }
   if (p.ok) {
     if (tab) {
-      sftpLog(tab.tabId, `saved ${sftpInText(remote)} to the server`);
+      sftpLog(tab.tabId, `Saved ${sftpInText(remote)} to the server`, 'ok');
       // The file changed on the server: so did its folder's listing.
       sftpCacheInvalidate(tab, sftpParent(remote));
       tab._listingDirty = true;
@@ -3862,7 +4019,7 @@ function sftpOnEditSync(ev) {
     toast(`Saved "${sftpInText(name)}" to ${tab && tab.serverName ? serverInText(tab.serverName) : 'the server'}.`, 'ok');
   } else {
     const why = spellOut(p.error || 'unknown error');
-    if (tab) sftpLog(tab.tabId, `save of ${sftpInText(remote)} FAILED: ${why}`);
+    if (tab) sftpLog(tab.tabId, `Could not save ${sftpInText(remote)} to the server: ${why}`, 'error');
     toast(`Could not save "${sftpInText(name)}" to the server: ${sftpSentence(why)} The edit is only on this computer.`, 'err');
   }
 }
@@ -4169,7 +4326,7 @@ async function sftpSendTo(fromTabId, fullPath, targetTab, entry) {
       onExists: answer ? sftpOnExists(answer) : 'ask',
     });
     toast(`Queued ${name} for sending to ${to} - see Transfers.`, 'ok');
-  } catch (e) { toast(errSpelled(e), 'err'); }
+  } catch (e) { sftpFailed(fromTabId, `Could not send ${sftpInText(fullPath)} to ${serverInText(targetTab.serverName)}`, e); }
 }
 
 // ─── transfer queue panel ───────────────────────────────────────────────────
@@ -4250,10 +4407,39 @@ function sftpQueueMissingServer(j) {
   return name ? serverInText(name) : 'the server';
 }
 
-/// Failed jobs already mirrored into a tab's activity log. A flag on the job
-/// object did not work: every snapshot replaces the object, so each one
-/// logged every failure again and pushed real history out of the log.
-const sftpQueueLoggedFailures = new Set();
+/// How long the last run of a job took. Only that run counts, so a file that went on
+/// after a pause says so.
+const sftpJobTime = (j) => sftpClock((j.endedAt - j.startedAt) / 1000) + (j.resume === 'resume' ? ' after a pause' : '');
+
+/// The line in the activity log when a transfer starts, and when it ends or an
+/// automatic retry is due. `was`: the job as it was known before. Its times tell what
+/// is new, because a whole list has every job again. The log is that of the tab whose
+/// session the job has or had: files fail after their connection has ended. When that
+/// tab is closed, it is the log of a tab on the same server, so no failure is lost.
+function sftpLogJob(j, was = {}) {
+  const began = j.state === 'active' && j.startedAt && j.startedAt !== was.startedAt;
+  const again = j.state === 'queued' && j.retryAt && j.retryAt !== was.retryAt;
+  if (!began && !again && !(j.endedAt && j.endedAt !== was.endedAt)) return;
+  const tab = sftpTabThatHad(j.sessionId) || [...state.sessions.values()].find((t) => t.serverId === j.serverId);
+  if (!tab) return;
+  const what = j.kind === 'upload' ? 'Upload' : j.kind === 'download' ? 'Download' : `Send to ${serverInText(j.targetServerName)}`;
+  const file = j.kind === 'upload' || !j.remotePath ? sftpLocalInText(j.localPath) : sftpInText(j.remotePath);
+  const target = j.remotePath ? sftpInText(j.remotePath) : file;
+  const note = spellOut(j.error);
+  const say = (text, kind) => sftpLog(tab.tabId, `${what} ${text}`, kind);
+  if (began) say(`${j.resume === 'resume' ? 'resumed' : j.attempts ? 'started again' : 'started'}: ${file}`);
+  else if (again) say(`interrupted: ${target} - ${note}`); // not failed: it goes on by itself
+  else if (j.state === 'failed') say(`failed: ${target} - ${note || 'no reason was given'}`, 'error');
+  else if (j.state === 'cancelled') {
+    if (!j.removed) say(`cancelled: ${file}`); // else one line is for all of them (sftpQueueRemove)
+  }
+  else if (sftpQueueSkipped(j)) say(`skipped: ${file} - ${note.replace('Skipped - ', '')}`);
+  else {
+    const size = j.size == null ? '' : `, ${formatSftpSize(j.size)}`;
+    const as = j.id === undefined ? `, saved as ${sftpLocalInText(j.localPath)}` : ''; // Download as...
+    say(`finished: ${file}${size} in ${sftpJobTime(j)}${as}${note && ` - ${note}`}`, 'ok');
+  }
+}
 
 function wireQueueEvents() {
   if (queueWired) return;
@@ -4265,16 +4451,7 @@ function wireQueueEvents() {
       if (j.state === 'active' && j.speed == null && was && was.state === 'active') j.speed = was.speed;
       queueJobs.set(j.id, j);
       sftpQueueRunSaw(j);
-      // Mirror failures into the tab's log, once per failure
-      // (a retried job that fails again is logged again). The path is spelled
-      // out as the listing spells it - a job with no remote path is named by
-      // its local one, name by name too (sftpLocalInText) - and the backend's
-      // reason as its other texts are (spellOut, app.js).
-      if (j.state !== 'failed') { sftpQueueLoggedFailures.delete(j.id); continue; }
-      if (sftpQueueLoggedFailures.has(j.id)) continue;
-      sftpQueueLoggedFailures.add(j.id);
-      const tab = [...state.sessions.values()].find(t => t.sessionId === j.sessionId);
-      if (tab) sftpLog(tab.tabId, `transfer failed: ${j.remotePath ? sftpInText(j.remotePath) : sftpLocalInText(j.localPath)} - ${spellOut(j.error || 'error')}`);
+      sftpLogJob(j, was);
     }
     for (const id of queueJobs.keys()) {
       if (!queueJobGone(id)) continue;
@@ -4704,9 +4881,11 @@ function sftpQueueKnown(j) {
 /// Take `jobs` of the open tab off the list. From the queue that cancels them, and a
 /// question comes first when there is more than one, when one has begun, and for `all` of
 /// them. In every tab one comes first, and names the file, when the user may not know
-/// which one it is. One that ends meanwhile stays, in the tab it has come to.
+/// which one it is. One that ends meanwhile stays, in the tab it has come to. The log of
+/// the tab in front has one line for all that leave the queue.
 async function sftpQueueRemove(jobs, all) {
   if (!jobs.length) return;
+  const tabId = state.activeTabId;
   try {
     const queued = queueTab === 'queued';
     const begun = !queued ? 0 : jobs.filter((j) => j.state === 'active' || j.bytesDone > 0).length;
@@ -4719,8 +4898,11 @@ async function sftpQueueRemove(jobs, all) {
     for (const j of jobs) if (sftpQueueRows.has(j.id)) sftpQueueRows.get(j.id)._q.clicked = true;
     if (!queued) { await call('sftp_queue_remove', { jobIds: sftpQueueIds(jobs) }); return; }
     sftpQueueSelected.clear(); // a running one stays for a moment
+    const ids = new Set(sftpQueueIds(jobs));
+    const gone = sftpQueueJobs().filter((j) => (all || ids.has(j.id)) && !j.removed).length; // still there after the question
     if (all) await call('sftp_queue_cancel_all'); // also those that have come since
     else await call('sftp_queue_cancel', { jobIds: sftpQueueIds(jobs), remove: true });
+    if (gone) sftpLog(tabId, `Removed ${plural(gone, 'transfer')} from the queue`);
   } catch (e) { toast(errSpelled(e), 'err'); }
 }
 const sftpQueueCancelAll = () => sftpQueueRemove(sftpQueueJobs(), true);
@@ -4939,9 +5121,7 @@ function sftpQueueStatus(j, place) {
   if (j.state === 'cancelled') return [note || 'Cancelled', '', note];
   if (note) return [note, sftpQueueSkipped(j) ? '' : 'warn', note]; // or what an overwrite could not keep
   if (!j.startedAt || !j.endedAt) return ['', '', ''];
-  // Only the last run counts, so a file that went on after a pause says so.
-  const took = sftpClock((j.endedAt - j.startedAt) / 1000);
-  return [j.resume === 'resume' ? `${took} after a pause` : `Took ${took}`, '', ''];
+  return [(j.resume === 'resume' ? '' : 'Took ') + sftpJobTime(j), '', ''];
 }
 
 /// Put a job's current state into its row, touching only what changed.
@@ -5485,9 +5665,12 @@ async function sftpMoveRemote(tabId, items, dest, o = {}) {
   for (const m of moves) {
     try {
       await sftpCall('sftp_rename', { sessionId, from: m.path, to: m.to });
-      sftpLog(tabId, `move ${sftpInText(m.name)} → ${sftpInText(m.to)}`);
+      sftpLog(tabId, `Moved ${sftpInText(m.path)} to ${sftpInText(m.to)}`, 'ok');
       ok++;
-    } catch (e) { errors.push(errSpelled(e)); }
+    } catch (e) {
+      errors.push(errSpelled(e));
+      sftpLog(tabId, `Could not move ${sftpInText(m.path)}: ${errSpelled(e)}`, 'error');
+    }
   }
   // The folders the items left and the one they went to changed; a moved
   // folder's old subtree is stale wherever it was cached.
@@ -5583,9 +5766,9 @@ async function sftpCmpToggle(tabId) {
     else sftpCmpClear(tabId);
   };
   show(next);
-  sftpLog(tabId, `directory comparison: ${next ? 'by ' + (next === 'size' ? 'file size' : 'modified time') : 'off'}`);
   // Once, here: a line for every refresh filled the log.
-  if (next && tab._sftpCmpCounts) sftpLog(tabId, `compare (${next === 'size' ? 'by size' : 'by mtime'}): ${tab._sftpCmpCounts}`);
+  const says = (mode) => (mode ? `Comparing the two lists by ${mode === 'size' ? 'size' : 'time'}` : 'Comparison off');
+  sftpLog(tabId, says(next) + (next && tab._sftpCmpCounts ? `: ${tab._sftpCmpCounts}` : ''));
   // Persist the last-used mode ('' when turned off from mtime → default off).
   // A mode the backend refuses to keep is taken back off the screen, with its
   // message, like every other setting saved from here (sftpSaveSetting) - the
@@ -5593,7 +5776,7 @@ async function sftpCmpToggle(tabId) {
   sftpSaveSetting('sftpCmpMode', next || '', () => {
     if (sftpTab(tabId) !== tab || sftpCmpModeOf(tabId) !== next) return;
     show(cur);
-    sftpLog(tabId, `directory comparison back ${cur ? 'to by ' + (cur === 'size' ? 'file size' : 'modified time') : 'off'} - the setting could not be saved`);
+    sftpLog(tabId, `Could not save the comparison setting. ${says(cur)} again`, 'error');
   });
 }
 
@@ -5661,7 +5844,7 @@ function sftpCmpRun(tabId) {
   // a scroll came up untinted while the still-mounted ones kept theirs (a
   // contradictory half-tinted view).
   tab._sftpCmpClasses = cls;
-  tab._sftpCmpCounts = `${onlyLocal} only-local, ${onlyRemote} only-remote, ${differ} differ, ${same} identical`;
+  tab._sftpCmpCounts = `${onlyLocal} only local, ${onlyRemote} only remote, ${differ} different, ${same} the same`;
 }
 
 /// Remove all comparison classes from both panes (mode turned off).
@@ -5712,7 +5895,7 @@ async function sftpSyncToggle(tabId) {
   }
   if (sftpSyncTabs.has(tabId)) {
     sftpSyncTabs.delete(tabId);
-    sftpLog(tabId, 'synchronized browsing: off');
+    sftpLog(tabId, 'Synchronized browsing off');
   } else {
     // Not by the paths: the folder in which a side should begin can be gone.
     if (!tab._localLoaded || !tab._entries) {
@@ -5722,7 +5905,7 @@ async function sftpSyncToggle(tabId) {
     sftpSyncTabs.add(tabId);
     // The local folder spelled out too: a download keeps the name the server
     // gave it.
-    sftpLog(tabId, `synchronized browsing: on (anchored at ${sftpLocalInText(tab.localPath)} ⇄ ${sftpInText(tab.sftpPath)})`);
+    sftpLog(tabId, `Synchronized browsing on: ${sftpLocalInText(tab.localPath)} with ${sftpInText(tab.sftpPath)}`);
   }
   sftpPaintToolbar(tabId);
 }
@@ -5738,7 +5921,7 @@ function sftpSyncActive(tabId) {
 function sftpSyncSuspend(tabId, side, name) {
   if (!sftpSyncTabs.delete(tabId)) return;
   toast(`${side} "${sftpInText(name)}" doesn't exist - sync paused for this level`, 'warn');
-  sftpLog(tabId, `synchronized browsing suspended: ${side} "${sftpInText(name)}" has no mirror`);
+  sftpLog(tabId, `Synchronized browsing off: there is no ${side} folder "${sftpInText(name)}"`);
   sftpPaintToolbar(tabId);
 }
 
@@ -5803,6 +5986,7 @@ window.sftpFocusList = sftpFocusList;
 window.sftpPaintConnection = sftpPaintConnection;
 window.sftpQueueDownloads = queueDownloads;
 window.renderQueuePanel = renderQueuePanel;
+window.sftpLog = sftpLog;
 window.sftpConflictDefaults = sftpConflictDefaults;
 window.sftpCmpToggle = sftpCmpToggle;
 window.sftpApplyHidden = sftpApplyHidden;

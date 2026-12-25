@@ -1359,6 +1359,7 @@ impl TransferJob {
             "bytesDone": self.bytes_done,
             "state": self.state,
             "stopping": self.stopping(),
+            "removed": self.remove,
             "error": self.error,
             "speed": speed,
             "targetSessionId": self.target_session_id,
@@ -4520,6 +4521,9 @@ mod tests {
         let shown = q.list_event();
         let stopping: Vec<_> = shown.jobs.iter().map(|j| j["stopping"].clone()).collect();
         assert_eq!(stopping, [true, true, true, false]);
+        // The log of the page has a line for one that ends with its X, but not for these.
+        let removed: Vec<_> = shown.jobs.iter().map(|j| j["removed"].clone()).collect();
+        assert_eq!(removed, [true, true, false, false]);
         // The second one had all its bytes before the worker looked.
         for (job, end) in q
             .jobs

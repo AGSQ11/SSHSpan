@@ -1727,10 +1727,10 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
 
 .terminal-body { display: flex; flex: 1; min-height: 0; flex-direction: column; }
 /* The file surface never scrolls sideways (A1-02): everything in it shrinks
-   to its width - the listing scrolls inside its own pane instead. Its size
-   never comes from what is in it, so it can be a size container: the activity
-   log reads its height. */
-.sftp-body { display: none; flex: 1; min-height: 0; min-width: 0; overflow: auto; flex-direction: column; container: sftp-body / size; }
+   to its width - the listing scrolls inside its own pane instead. It must not be
+   a size container: each text that changes in it would then lay out all of it
+   again, and a running transfer changes several a second. */
+.sftp-body { display: none; flex: 1; min-height: 0; min-width: 0; overflow: auto; flex-direction: column; }
 .sftp-body.visible { display: flex; }
 /* Scrolls up and down itself only when even the list's floor (.sftp-pane)
    does not fit - a tiny window in Split - instead of the list running over
@@ -1987,7 +1987,9 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
   padding: 6px 9px; color: var(--text); font-size: 13px;
 }
 .sftp-searchhint, .sftp-searchstatus { font-size: 11px; color: var(--text-dim); }
-.sftp-searchresults { max-height: min(160px, 25cqh); overflow: auto; display: flex; flex-direction: column; gap: 2px; }
+/* About a quarter of the file surface, which has half of the window in Split. */
+.sftp-searchresults { max-height: min(160px, 25vh); overflow: auto; display: flex; flex-direction: column; gap: 2px; }
+.split .sftp-searchresults { max-height: min(160px, 12vh); }
 .sftp-searchitem {
   padding: 4px 8px; border-radius: 6px; font-size: 12px; cursor: pointer;
   font-family: var(--mono); color: var(--text);
@@ -1998,16 +2000,24 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
 .sftp-searchitem svg { width: 13px; height: 13px; flex: none; }
 .sftp-searchitem:hover { background: var(--hover); color: var(--accent); }
 
-/* The activity log, above the two sides: three lines, one in a small window. It
-   scrolls. */
+/* The activity log, above the two sides: one line in Split and in a low window, else
+   three. It scrolls. What does not fit in a line is in its tooltip, but with three
+   lines a failure wraps: its reason is at the end. */
 .sftp-log {
-  flex: none; height: 58px; margin: 0; padding: 3px 8px; overflow: hidden auto;
-  border-bottom: 1px solid var(--line); font-family: var(--sans); font-size: 12px; line-height: 17px;
-  color: var(--text-dim); white-space: pre-wrap; overflow-wrap: anywhere;
+  flex: none; height: 24px; padding: 3px 8px; overflow: hidden auto;
+  overflow-anchor: none; /* sftpPaintLog keeps the lines in view, in every engine */
+  border-bottom: 1px solid var(--line); font-size: 12px; line-height: 17px; font-variant-numeric: tabular-nums;
+  color: var(--text-dim);
   clip-path: inset(3px 0 0); /* at its last line, the end of the one above would show in the padding */
 }
+.sftp-log > div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sftp-log .log-ok { color: var(--ok); }
+.sftp-log .log-error { color: var(--danger); }
+@media (min-height: 641px) {
+  .session-surface:not(.split) .sftp-log { height: 58px; }
+  .session-surface:not(.split) .log-error { white-space: normal; overflow-wrap: anywhere; }
+}
 .sftp-log:focus-visible { outline-offset: -2px; clip-path: none; }
-@container sftp-body (max-height: 37.5rem) { .sftp-log { height: 24px; } }
 
 /* The transfers: a resizable panel. A1-01: at most about a third of the file
    surface until the user resizes it (sftp.js sets --q-h, and lifts --q-cap, when
