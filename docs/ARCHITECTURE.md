@@ -385,7 +385,7 @@ event. These events go to the renderer:
 
 | Event | Emitted by | Payload | Renderer reaction |
 | --- | --- | --- | --- |
-| `sftp-queue` | `sftp/queue.rs` | `{ jobs: [...] }` (one job, or the whole list) | patches queue rows in place |
+| `sftp-queue` | `sftp/queue.rs` | `{ seq, all, jobs: [...] }` (one job, or the whole list: `all`) | patches queue rows in place, drops those that a whole list is without; ignores what is older than the state it has |
 | `sftp-search` | `sftp_search` walk | one result or a final summary, each with a `searchId` | ignores events whose `searchId` is not the current one |
 | `sftp-edit-sync` | edit watcher, periodic check, `sftp_edit_resolve` | `{ sessionId, editId, remote }` plus `{ ok: true }`, `{ ok: false, error }`, a conflict, or `{ ok: true, reloaded: true }` | toast, or the conflict prompt |
 | `vault-locked-by-watchdog` | idle watchdog in `commands/mod.rs` | none | shows the locked state and disposes tabs |
@@ -673,10 +673,25 @@ skip symlinks, and collect per-item warnings; `sftp_queue_add` returns one resul
 server that reports no file type bits is handled without assuming entries are files (deletes try
 remove first and empty a folder only when it really is one). Transfers write
 `<name>.sshspan-part` (`PART_SUFFIX`) and rename it when it is complete; downloads sync it to disk
-first. A paused transfer continues from it: a local one only when its length is a strict prefix of
-the remote size, an upload's remote one after an `FSTAT` and a read-back of its last 64 KiB. A
-failed transfer that was never paused starts over on Retry. With SHA-256 checking on,
-`finish_remote` and `finish_download` compare the partial file with its source before the rename.
+first. A paused transfer continues from it only when it is shorter than the source and its last
+64 KiB (`RESUME_CHECK_BYTES`) are the source's at the same place. `open_upload_part` and
+`open_download_part` read both through the opened files (`continues_source`); otherwise the transfer
+starts over. If the server does not answer during this check, or not in time, a download fails like
+at any other moment and keeps its partial file. A failed transfer that was never paused starts over
+on Retry. With SHA-256 checking on, `finish_remote` and `finish_download` compare the partial file
+with its source before the rename.
+
+`sftp-queue` events can reach the page in another order than they were made in: a thread can be held
+up between its look at the jobs and the send, and Tauri runs an event of the main thread at once but
+queues one of a worker. `TransferQueue::event` therefore numbers them (`seq`) while the job list is
+locked, and `queueEventJobs` in `app.js` skips a job whose newer state the page already has. A whole
+list says so (`all`): the page drops the rows that it is without ("Clear finished"), also when an
+older event brings one back. A job that ends sends an event of its own, made with the change.
+
+In the table `transfer_queue` no older state replaces a newer one either: a save does not get a row,
+but reads the job itself (`TransferQueue::save`), one save at a time, and removes the row of a job
+that was cleared. Only the first row of a new job is written directly, before the job is in the list
+(`TransferQueue::add`).
 
 #### Existing destinations
 
@@ -695,9 +710,9 @@ source and of the existing file, read when the job looks at its destination. The
 opened local file or what STAT says on the server that is read from; "Send to" asks for it before it
 copies anything. `judge` answers replace, leave alone, or cannot tell, which holds the job back. A
 file that is left alone ends the job as done, with a note that starts with "Skipped - ". If the job
-was started or paused before (its `resume` is set), the partial file is removed; on a first attempt,
-one that is there belongs to another transfer and stays. "Keep times" on an upload sets the time
-that was judged, so a file saved during its upload is still newer than the copy.
+has opened a partial file before (its `resume` is set), that file is removed; otherwise one that is
+there belongs to another transfer and stays. "Keep times" on an upload sets the time that was
+judged, so a file saved during its upload is still newer than the copy.
 
 `remote_target` and `local_target` check the destination before the first byte moves;
 `put_remote_in_place` and `put_local_in_place` check it again before the rename. If the first check

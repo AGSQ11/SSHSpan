@@ -153,6 +153,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   again during its upload left the time of that save on the older copy.
 - **Rename works for a folder download.** The folder was merged into the existing one instead.
 - **An unknown action for an existing file is refused.** The backend read it as "Overwrite".
+- **A download that goes on after a pause notices a replaced file.** If the file was replaced on the
+  server meanwhile, the finished copy was the start of the old one joined to the end of the new one.
+  The last 64 KiB of the partial file are now compared with the source, as for uploads, and the
+  download starts over when they differ.
+- **The transfer list shows the last state of every transfer.** Now and then, a transfer that had
+  ended stayed listed as queued or active, or "Clear finished" brought back what it had cleared.
+- **A finished transfer is not listed as paused after a restart.** An older state could replace its
+  saved one, for example when it ended while many others were added or resumed. Resume then sent it
+  again, with "Overwrite" also over a file that was changed since. What "Clear finished" removed
+  could come back in the same way.
 - **No key reloads the window.** F5 and Ctrl+R, also with Shift or Ctrl, are the webview's reload
   keys, and a reload drops every open tab. They are stopped in every view. So are the webview's keys
   for find, print, downloads and caret browsing. In a focused terminal they go to the shell as

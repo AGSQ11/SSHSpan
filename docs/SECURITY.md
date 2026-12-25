@@ -503,10 +503,9 @@ program running as the user can write, so the listing treats every one as untrus
 - transfer files are created without following symlinks, and a fresh partial file is created
   exclusively. It is named `<name>.sshspan-part`, so a file of the user's own, such as
   `<name>.part`, is never read, renamed or deleted;
-- downloads are written to a partial file, synced to disk and renamed only after success, and a
-  resumed local partial file is continued only when its length is a strict prefix of the remote
-  size; an upload's remote partial file is checked by size and by reading back its last 64 KiB
-  before more bytes are appended;
+- downloads are written to a partial file, synced to disk and renamed only after success. A partial
+  file, local or remote, is continued only when it is shorter than the source and its last 64 KiB
+  are the source's at the same place. It is read through the handle that is written to;
 - no upload, download or "Send to" replaces a file without the user's choice (see
   [Replacing files](#replacing-files));
 - expected-size short copies fail;

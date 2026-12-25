@@ -209,8 +209,10 @@ which lists every accepted risk; the status of every audit finding is in the
   or replace a new one. Without "Keep times", and always after "Send to", a copy has the time of its
   transfer and counts as newer than its source. So a file that you save again while it is being sent
   can be left out by the "If" choices; send it again with Overwrite.
-- **A file that changes while its transfer is paused.** The finished copy can mix both versions, and
-  the "If" choices can then leave it alone. SHA-256 checking, which is off by default, finds this.
+- **A file that changes while its transfer is paused.** Before a transfer goes on, the last 64 KiB
+  of its partial file are compared with the source, and it starts over when they differ. A change
+  only before that block goes unnoticed: the finished copy then mixes both versions, and the "If"
+  choices can leave it alone. SHA-256 checking, which is off by default, finds this.
 - **Edit in your editor.** Saving needs write permission in the file's folder and replaces the
   file, so ownership, ACLs and hard links are not kept. A conflict is detected by size and
   modification time (in whole seconds), so a same-size change in the same second is not noticed.

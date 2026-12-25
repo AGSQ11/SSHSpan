@@ -1881,6 +1881,11 @@ async function scenarioManualLock(browser, server) {
     const { page } = app;
     await page.evaluate(() => window.__emit('sftp-queue', { jobs: [{ id: 1, state: 'active' }, { id: 2, state: 'queued' }, { id: 3, state: 'done' }, { id: 4, state: 'paused' }] }));
     await page.evaluate(() => window.__emit('sftp-queue', { jobs: [{ id: 2, state: 'active' }] }));
+    // A finished one is not counted again when an older event arrives after its last.
+    await page.evaluate(() => {
+      window.__emit('sftp-queue', { seq: 9, jobs: [{ id: 5, state: 'done' }] });
+      window.__emit('sftp-queue', { seq: 8, jobs: [{ id: 5, state: 'active' }] });
+    });
     await page.keyboard.press('Control+l');
     const asked = await waitVisible(page, '#confirmModal', 800);
     yes('A5-09 a lock with transfers running asks', asked);

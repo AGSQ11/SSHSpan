@@ -854,11 +854,58 @@ async function scenarioQueue(browser, server) {
     await emitJobs(page, [JOB(8, 'small.txt', 'done', { bytesDone: 1000 })]);
     await showQueueTab(page, 'done');
     check('a finished job shows under Done', await queueRowNames(page), ['small.txt']);
+    // The backend answers with an event: the list that is left.
+    await page.evaluate((left) => {
+      window.__replies.sftp_queue_clear_finished = () => { window.__emit('sftp-queue', left); return { ok: true }; };
+    }, { seq: 1, all: true, jobs: [JOB(70, 'zz-late.bin', 'queued')] });
     await page.click('#sftpQueuePanel .sftp-queueactions-head button:has-text("Clear finished")');
     await settle(page);
     check('Clear finished empties Done', await queueRowNames(page), []);
     await showQueueTab(page, 'failed');
     check('and Failed', await queueRowNames(page), []);
+    check('no page errors', app.errors, []);
+  });
+
+  // The backend numbers its queue events, because an older one can arrive last. A
+  // list with every transfer says so: one that is not in it was cleared.
+  await withFiles(browser, server, spec, 'a queue event that arrives late', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    const emit = (seq, ...jobs) => page.evaluate((p) => window.__emit('sftp-queue', p), { seq, all: false, jobs });
+    const emitAll = (seq, ...jobs) => page.evaluate((p) => window.__emit('sftp-queue', p), { seq, all: true, jobs });
+    const shown = async () => {
+      const rows = {};
+      for (const t of ['queued', 'failed', 'done']) { await showQueueTab(page, t); rows[t] = await queueRowNames(page); }
+      return rows;
+    };
+    const [a, b, c, d, e] = ['a.txt', 'b.txt', 'c.txt', 'd.txt', 'e.txt'].map((name, i) => (state) => JOB(i + 1, name, state));
+    await emitAll(1, a('queued'), b('queued'), c('paused'));
+    await emit(4, a('done'));
+    await emitAll(3, a('active'), b('failed'), c('paused'), d('active'));
+    check('a late list does not undo a finished file, and brings what is new of the others',
+      await shown(), { queued: ['c.txt', 'd.txt'], failed: ['b.txt'], done: ['a.txt'] });
+    // d.txt fails after the backend has cleared the list, and before its answer is here.
+    await page.evaluate((events) => {
+      window.__replies.sftp_queue_clear_finished = () => {
+        for (const ev of events) window.__emit('sftp-queue', ev);
+        return { ok: true };
+      };
+    }, [{ seq: 6, all: true, jobs: [c('paused'), d('active')] }, { seq: 7, all: false, jobs: [d('failed')] }]);
+    await page.click('#sftpQueuePanel .sftp-queueactions-head button:has-text("Clear finished")');
+    await settle(page);
+    const cleared = { queued: ['c.txt'], failed: ['d.txt'], done: [] };
+    check('Clear finished leaves a file that failed after it', await shown(), cleared);
+    await emitAll(5, a('done'), b('failed'), c('paused'), d('active'));
+    await emit(2, b('active'));
+    check('an event from before does not bring a cleared file back', await shown(), cleared);
+    // c.txt goes on, and fails. It is cleared before the page has heard of that.
+    await emit(8, c('active'));
+    check('a file that goes on counts for the lock question', await page.evaluate(() => liveWorkText()), 'pauses 1 transfer');
+    const now = async () => [await shown(), await page.evaluate(() => liveWorkText())];
+    await emitAll(10, e('paused'));
+    check('a file that was cleared at once is not left as active', await now(), [{ queued: ['e.txt'], failed: [], done: [] }, '']);
+    await emit(9, c('failed'));
+    check('nor listed when its last event is late', await now(), [{ queued: ['e.txt'], failed: [], done: [] }, '']);
     check('no page errors', app.errors, []);
   });
 

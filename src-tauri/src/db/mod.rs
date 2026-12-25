@@ -3248,6 +3248,17 @@ impl Database {
         })
     }
 
+    /// Delete one row, whatever its state.
+    pub fn delete_queue_job(&self, id: i64) -> Result<()> {
+        block(async {
+            sqlx::query("DELETE FROM transfer_queue WHERE id = ?")
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+            Ok(())
+        })
+    }
+
     /// Jobs left `Queued`/`Active`/`Paused` by a previous run, or held back
     /// because their destination exists - what `sftp::queue::restore_pending`
     /// reloads at startup.

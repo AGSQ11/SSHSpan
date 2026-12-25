@@ -461,17 +461,6 @@ fn part_alignment(part_len: u64, total: u64) -> Result<u64, String> {
     Ok(part_len)
 }
 
-/// Resume offset for a LOCAL `.part` (download direction): its length must
-/// be a strict prefix of the known remote total. A missing `.part` yields
-/// Ok(0) (fresh start); an existing-but-untrustworthy one yields Err.
-async fn local_part_offset(lpart: &str, total: u64) -> Result<u64, String> {
-    match tokio::fs::metadata(lpart).await {
-        Ok(md) if md.is_file() => part_alignment(md.len(), total),
-        Ok(_) => Err(format!("{lpart} exists but is not a file - starting over")),
-        Err(_) => Ok(0),
-    }
-}
-
 /// Resume offset for a REMOTE `.part` (upload direction, incl. the
 /// server-copy target leg). A missing `.part` yields Ok(0). Only a REGULAR
 /// file is continued: it is examined with LSTAT, never STAT - STAT follows a
@@ -987,8 +976,8 @@ async fn remove_remote_part(sftp: &russh_sftp::client::SftpSession, rpart: &str)
 }
 
 /// The note of an upload that was left out. A rule judges at every attempt, so an
-/// earlier one can have left a `.part`: it is of no use any more. On a first
-/// attempt (`resume` is `None`) a `.part` there is another transfer's and stays.
+/// earlier one can have left a `.part`: it is of no use any more. If the job never
+/// opened one (`resume` is `None`), a `.part` there is another transfer's and stays.
 async fn left_alone_remote(
     sftp: &russh_sftp::client::SftpSession,
     remote: &str,
@@ -1064,7 +1053,7 @@ where
             .await
             .map_err(sftp_error_detail)?;
         let size_ok = matches!(file.metadata().await, Ok(md) if md.size == Some(offset));
-        if size_ok && continues_source(&mut file, local, offset).await {
+        if size_ok && matches!(continues_source(&mut file, local, offset).await, Ok(true)) {
             return Ok((file, offset));
         }
         let _ = file.close().await;
@@ -1103,13 +1092,14 @@ where
 }
 
 /// Whether the `min(offset, RESUME_CHECK_BYTES)` bytes before `offset` are
-/// the same in the opened remote `.part` and in the local source. Leaves
-/// both at `offset` when they are.
+/// the same in the opened remote and local files, one of which is a `.part` and
+/// the other its source. Leaves both at `offset` when they are. `Err`: the remote
+/// ones could not be read.
 async fn continues_source<L>(
     remote: &mut russh_sftp::client::fs::File,
     local: &mut L,
     offset: u64,
-) -> bool
+) -> std::io::Result<bool>
 where
     L: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin,
 {
@@ -1118,34 +1108,71 @@ where
     let start = offset - len;
     let mut theirs = vec![0u8; len as usize];
     let mut ours = vec![0u8; len as usize];
-    let remote_read = async {
-        remote.seek(SeekFrom::Start(start)).await?;
-        remote.read_exact(&mut theirs).await.map(drop)
-    }
-    .await;
+    remote.seek(SeekFrom::Start(start)).await?;
+    remote.read_exact(&mut theirs).await?;
     let local_read = async {
         local.seek(SeekFrom::Start(start)).await?;
         local.read_exact(&mut ours).await.map(drop)
     }
     .await;
-    remote_read.is_ok() && local_read.is_ok() && theirs == ours
+    Ok(local_read.is_ok() && theirs == ours)
 }
 
-/// Position an open remote file at `offset` for a resumed download WITHOUT
-/// reading the part that is already on disk (A7-35). russh-sftp's `File`
-/// implements `AsyncSeek`, and `SeekFrom::Start` is a free local assignment:
-/// every later read just asks the server for that offset. (The code used to
-/// read-and-discard the prefix on the false belief that the crate cannot
-/// seek - re-transferring it all, ignoring pause, cancel and the bandwidth
-/// cap, with the job frozen at its old progress meanwhile.)
-async fn seek_remote<S: tokio::io::AsyncSeek + Unpin>(
-    file: &mut S,
-    offset: u64,
-) -> Result<(), String> {
-    file.seek(SeekFrom::Start(offset))
+/// [`open_upload_part`] for a download: the `.part` it writes, and the offset it
+/// goes on from, where `remote`, the opened source of `size` bytes, is left too.
+///
+/// Only `Resume` continues a `.part`, and only one that is shorter than the source
+/// and whose last `min(length, 64 KiB)` bytes are the source's at the same offsets.
+/// The length alone used to decide: when the file on the server was replaced during
+/// a pause, the start of the old version was joined to the end of the new one.
+/// Nothing before that block is read again.
+///
+/// The `.part` is judged through the handle that is written to, which never comes
+/// from a link: one planted at `dest/name.sshspan-part` would report its target's
+/// length, and the download would be appended to that file.
+///
+/// Anything else starts over. A server that does not answer, or not in time, is an
+/// error like any other, and the `.part` stays for the next attempt.
+async fn open_download_part(
+    remote: &mut russh_sftp::client::fs::File,
+    lpart: &str,
+    size: u64,
+    resume: Option<ResumeMode>,
+) -> Result<(tokio::fs::File, u64), String> {
+    use russh_sftp::client::error::Error;
+    let path = std::path::Path::new(lpart);
+    if resume == Some(ResumeMode::Resume) {
+        let why = match crate::sftp::open_transfer_file_append(path).await {
+            Ok((mut file, md)) => match part_alignment(md.len(), size) {
+                Ok(0) => "nothing to continue - starting over".into(),
+                Ok(offset) => match continues_source(remote, &mut file, offset).await {
+                    Ok(true) => return Ok((file, offset)),
+                    Ok(false) => "not the start of the source - starting over".into(),
+                    Err(e) => {
+                        // After a timeout the server can answer again, but the block
+                        // was only late. (The error is a text by now.)
+                        let late = e.to_string() == Error::Timeout.to_string();
+                        let answers = |md| matches!(md, Ok(_) | Err(Error::Status(_)));
+                        if late || !answers(remote.metadata().await) {
+                            return Err(crate::commands::sftp::describe_download_read_error(e).0);
+                        }
+                        format!("the source could not be compared ({e}) - starting over")
+                    }
+                },
+                Err(why) => why,
+            },
+            Err(e) => format!("not continued ({e}) - starting over"),
+        };
+        log::info!("[sshspan-sftp] {lpart}: {why}");
+    }
+    remote
+        .seek(SeekFrom::Start(0))
         .await
-        .map(|_| ())
-        .map_err(|e| format!("resume seek on remote failed: {e}"))
+        .map_err(|e| format!("remote seek failed: {e}"))?;
+    let file = crate::sftp::create_transfer_file(path)
+        .await
+        .map_err(|e| format!("local create failed: {e}"))?;
+    Ok((file, 0))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1192,8 +1219,8 @@ pub struct TransferJob {
     /// ServerCopy only: absolute remote destination path on the target.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_remote_path: Option<String>,
-    /// What to do with a leftover `.part`. `None` on the first attempt: one that is
-    /// there is not this job's, and the job starts over.
+    /// What to do with a leftover `.part`. `None` until the job has opened one: one
+    /// that is there is then not this job's, and the job starts over.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resume: Option<ResumeMode>,
     /// What the user chose for a destination that already exists.
@@ -1378,10 +1405,32 @@ impl Default for RateBucket {
     }
 }
 
+/// The payload of an `sftp-queue` event: some jobs, or all, at one moment.
+///
+/// The page can get two events in the wrong order. A thread can be held up between
+/// its look at the jobs and the send. And Tauri runs an event of the main thread,
+/// where commands such as Pause run, at once, but queues one of a worker: a lock
+/// around the look and the send would not help there. So the page keeps, of each
+/// job, the state with the highest `seq` (`queueEventJobs` in app.js).
+#[derive(Debug, Clone, Serialize)]
+struct QueueEvent {
+    seq: u64,
+    /// `jobs` is the whole list. A job that is not in it was cleared, and the page
+    /// drops it.
+    all: bool,
+    jobs: Vec<serde_json::Value>,
+}
+
 /// Global queue state (Tauri-managed).
 pub struct TransferQueue {
     jobs: Mutex<Vec<TransferJob>>,
+    /// Held while the saved rows are changed (see [`TransferQueue::alone`]).
+    saving: Mutex<()>,
     next_id: AtomicU64,
+    /// The next [`QueueEvent::seq`].
+    next_event: AtomicU64,
+    /// How often [`pause_all`] ran (see [`TransferQueue::add`]).
+    pauses: AtomicU64,
     /// Generation counter - dispatcher restart when jobs are added.
     generation: AtomicU64,
     /// Shared bytes/sec cap for every worker combined (0 = unlimited). Lives
@@ -1397,8 +1446,11 @@ impl Default for TransferQueue {
     fn default() -> Self {
         Self {
             jobs: Mutex::new(Vec::new()),
+            saving: Mutex::new(()),
             next_id: AtomicU64::new(0),
+            next_event: AtomicU64::new(0),
             generation: AtomicU64::new(0),
+            pauses: AtomicU64::new(0),
             rate_bps: AtomicU64::new(0),
             rate_bucket: Mutex::new(RateBucket::default()),
         }
@@ -1410,25 +1462,107 @@ impl TransferQueue {
         Self::default()
     }
 
-    fn snapshot(&self) -> Vec<serde_json::Value> {
-        self.jobs
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|j| j.snapshot(None))
-            .collect()
+    /// The event about `jobs`, which the caller borrows from the locked list: a
+    /// higher number is then never an older state.
+    fn event(&self, jobs: &[TransferJob], speed: Option<f64>) -> QueueEvent {
+        QueueEvent {
+            seq: self.next_event.fetch_add(1, Ordering::SeqCst),
+            all: false,
+            jobs: jobs.iter().map(|j| j.snapshot(speed)).collect(),
+        }
     }
 
-    /// See [`answer_used_up`]. The row to save, if that changed the job.
-    fn use_up_answer(&self, job_id: u64) -> Option<crate::db::QueueJobRow> {
-        let mut jobs = self.jobs.lock().unwrap();
-        let job = jobs.iter_mut().find(|j| j.id == job_id)?;
-        let left = job.on_exists.once_used();
-        if left == job.on_exists {
-            return None;
+    /// The event with the whole list.
+    fn list_event(&self) -> QueueEvent {
+        QueueEvent {
+            all: true,
+            ..self.event(&self.jobs.lock().unwrap(), None)
         }
+    }
+
+    /// Put new jobs in the list, after `save` has stored the first row of each. A
+    /// row stored later could replace the last one of a job that has ended by then.
+    /// Saving many takes seconds: jobs that were all paused meanwhile, by the user
+    /// or by the vault lock, are added paused. Their rows still say queued, which a
+    /// restart brings back as paused too.
+    fn add(&self, mut new: Vec<TransferJob>, save: impl Fn(crate::db::QueueJobRow)) {
+        let pauses = self.pauses.load(Ordering::SeqCst);
+        for job in &new {
+            save(job.to_row());
+        }
+        let mut jobs = self.jobs.lock().unwrap();
+        if self.pauses.load(Ordering::SeqCst) != pauses {
+            for job in &mut new {
+                job.state = JobState::Paused;
+            }
+        }
+        jobs.extend(new);
+    }
+
+    /// Run `act`, which changes saved rows, with no other such change beside it.
+    /// `saving` comes before `jobs`: never call this with `jobs` locked. A worker
+    /// thread waits here like for the database itself, with `block_in_place`: its
+    /// other tasks go on elsewhere, and the one that saves can need one of them (the
+    /// database pool gets a connection back in a task).
+    fn alone<T>(&self, act: impl FnOnce() -> T) -> T {
+        tokio::task::block_in_place(|| {
+            let _saving = self
+                .saving
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            act()
+        })
+    }
+
+    /// Save a job after a change: `write` gets its row, or `None` when it was
+    /// cleared. The row is read here and not where the change was made. So the last
+    /// save of a job writes its newest state, whichever thread comes last.
+    fn save(&self, job_id: u64, write: impl FnOnce(Option<crate::db::QueueJobRow>)) {
+        self.alone(|| {
+            let row = self
+                .jobs
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|j| j.id == job_id)
+                .map(TransferJob::to_row);
+            write(row);
+        });
+    }
+
+    /// Take the ended jobs out of the list, and with `delete` out of the table. A job
+    /// that ends meanwhile stays in both: it is saved after this.
+    fn clear(&self, delete: impl FnOnce()) {
+        self.alone(|| {
+            self.jobs.lock().unwrap().retain(|j| {
+                !matches!(
+                    j.state,
+                    JobState::Done | JobState::Failed | JobState::Cancelled
+                )
+            });
+            delete();
+        });
+    }
+
+    /// The job has a `.part` of its own from here on, which a later attempt may
+    /// continue or remove. Saved with the next progress.
+    fn part_opened(&self, job_id: u64) {
+        let mut jobs = self.jobs.lock().unwrap();
+        if let Some(job) = jobs.iter_mut().find(|j| j.id == job_id) {
+            job.resume.get_or_insert(ResumeMode::Overwrite);
+        }
+    }
+
+    /// See [`answer_used_up`]. Whether that changed the job.
+    fn use_up_answer(&self, job_id: u64) -> bool {
+        let mut jobs = self.jobs.lock().unwrap();
+        let Some(job) = jobs.iter_mut().find(|j| j.id == job_id) else {
+            return false;
+        };
+        let left = job.on_exists.once_used();
+        let changed = left != job.on_exists;
         job.on_exists = left;
-        Some(job.to_row())
+        changed
     }
 
     /// Pace one chunk against the shared cap, sleeping only when this call
@@ -1494,8 +1628,8 @@ fn rate_bucket_step(
 /// Emit the full queue state to the renderer.
 pub fn emit_queue<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     let q = app.state::<TransferQueue>();
-    let jobs = q.snapshot();
-    let _ = app.emit("sftp-queue", serde_json::json!({ "jobs": jobs }));
+    let event = q.list_event();
+    let _ = app.emit("sftp-queue", event);
 }
 
 // ─── queue persistence (`transfer_queue` table) ────────────────────────────
@@ -1506,13 +1640,26 @@ pub fn emit_queue<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
 // it must never fail (or roll back) the transfer it's shadowing. Persistence
 // only exists to survive a restart (see `restore_pending`).
 
-/// Upsert one job's persisted row. Called on every meaningful state
-/// transition (enqueue, dispatch → Active, pause/resume, cancel/retry,
+/// Save one job as it is now (see [`TransferQueue::save`]). Called after every
+/// meaningful state transition (dispatch → Active, pause/resume, cancel/retry,
 /// completion) and, throttled, on progress - never anywhere hotter than that.
-fn persist_job<R: tauri::Runtime>(app: &tauri::AppHandle<R>, row: crate::db::QueueJobRow) {
-    let id = row.id;
-    if let Err(e) = app.state::<crate::AppState>().db.upsert_queue_job(&row) {
-        log::warn!("[sshspan-sftp] queue persistence: upsert job {id} failed: {e}");
+/// Only [`TransferQueue::add`] saves rows itself, because its jobs are not in the
+/// list yet.
+fn persist_job<R: tauri::Runtime>(app: &tauri::AppHandle<R>, job_id: u64) {
+    let state = app.state::<crate::AppState>();
+    app.state::<TransferQueue>()
+        .save(job_id, |row| write_row(&state.db, job_id, row));
+}
+
+/// Write the row of a job, or remove the one of a job that was cleared: its last
+/// row can say "active", which "Clear finished" leaves in the table.
+fn write_row(db: &crate::db::Database, job_id: u64, row: Option<crate::db::QueueJobRow>) {
+    let written = match &row {
+        Some(row) => db.upsert_queue_job(row),
+        None => db.delete_queue_job(job_id as i64),
+    };
+    if let Err(e) = written {
+        log::warn!("[sshspan-sftp] queue persistence: save of job {job_id} failed: {e}");
     }
 }
 
@@ -1520,8 +1667,8 @@ fn persist_job<R: tauri::Runtime>(app: &tauri::AppHandle<R>, row: crate::db::Que
 /// It must not cover one that turns up later either: every further attempt
 /// (after a pause, a restart or a lost connection) looks again.
 fn answer_used_up<R: tauri::Runtime>(app: &tauri::AppHandle<R>, job_id: u64) {
-    if let Some(row) = app.state::<TransferQueue>().use_up_answer(job_id) {
-        persist_job(app, row);
+    if app.state::<TransferQueue>().use_up_answer(job_id) {
+        persist_job(app, job_id);
     }
 }
 
@@ -1672,21 +1819,15 @@ pub fn enqueue<R: tauri::Runtime>(app: &tauri::AppHandle<R>, items: Vec<QueuedIt
         let registry = app.state::<Arc<SessionRegistry>>();
         endpoint_server_ids(&items, |session| registry.server_id_of(session))
     };
-    let mut new_rows = Vec::new();
-    {
-        let mut guard = q.jobs.lock().unwrap();
-        for (item, (server_id, target_server_id)) in items.into_iter().zip(server_ids) {
-            let id = q.next_id.fetch_add(1, Ordering::SeqCst);
-            let job = new_job(id, item, server_id, target_server_id, verify);
-            new_rows.push(job.to_row());
-            guard.push(job);
-        }
+    let mut jobs = Vec::new();
+    for (item, (server_id, target_server_id)) in items.into_iter().zip(server_ids) {
+        let id = q.next_id.fetch_add(1, Ordering::SeqCst);
+        jobs.push(new_job(id, item, server_id, target_server_id, verify));
     }
+    let state = app.state::<crate::AppState>();
+    q.add(jobs, |row| write_row(&state.db, row.id as u64, Some(row)));
     q.generation.fetch_add(1, Ordering::SeqCst);
     drop(q);
-    for row in new_rows {
-        persist_job(app, row);
-    }
     emit_queue(app);
     dispatch(app);
 }
@@ -1796,7 +1937,6 @@ pub fn dispatch<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     let q = app.state::<TransferQueue>();
     let limit = parallel_limit(app);
 
-    let mut persisted_rows = Vec::new();
     let to_start: Vec<(
         u64,
         String,
@@ -1843,7 +1983,6 @@ pub fn dispatch<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
                 j.preserve_ts.unwrap_or(false),
                 j.verify.unwrap_or(false),
             ));
-            persisted_rows.push(j.to_row());
         }
         started
     };
@@ -1854,8 +1993,8 @@ pub fn dispatch<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     let gen = q.generation.load(Ordering::SeqCst);
     drop(q);
 
-    for row in persisted_rows {
-        persist_job(app, row);
+    for job in &to_start {
+        persist_job(app, job.0);
     }
 
     for (
@@ -2086,7 +2225,7 @@ fn update_progress<RT: tauri::Runtime>(
     speed: Option<f64>,
 ) {
     let q = app.state::<TransferQueue>();
-    let (job_json, persist_row) = {
+    let (event, due) = {
         let mut guard = q.jobs.lock().unwrap();
         match guard.iter_mut().find(|j| j.id == job_id) {
             Some(j) => {
@@ -2095,23 +2234,20 @@ fn update_progress<RT: tauri::Runtime>(
                 let due = j
                     .last_persist_at
                     .is_none_or(|t| now.duration_since(t) >= PROGRESS_PERSIST_INTERVAL);
-                let row = if due {
+                if due {
                     j.last_persist_at = Some(now);
-                    Some(j.to_row())
-                } else {
-                    None
-                };
-                (Some(j.snapshot(speed)), row)
+                }
+                (Some(q.event(std::slice::from_ref(j), speed)), due)
             }
-            None => (None, None),
+            None => (None, false),
         }
     };
     drop(q);
-    if let Some(job) = job_json {
-        let _ = app.emit("sftp-queue", serde_json::json!({ "jobs": [job] }));
+    if let Some(event) = event {
+        let _ = app.emit("sftp-queue", event);
     }
-    if let Some(row) = persist_row {
-        persist_job(app, row);
+    if due {
+        persist_job(app, job_id);
     }
 }
 
@@ -2127,7 +2263,7 @@ fn finish_job<RT: tauri::Runtime>(
     error: Option<String>,
 ) {
     let q = app.state::<TransferQueue>();
-    let (job_json, row) = {
+    let event = {
         let mut guard = q.jobs.lock().unwrap();
         match guard.iter_mut().find(|j| j.id == job_id) {
             Some(j) => {
@@ -2145,17 +2281,15 @@ fn finish_job<RT: tauri::Runtime>(
                         j.progress_total()
                     };
                 }
-                (Some(j.snapshot(None)), Some(j.to_row()))
+                Some(q.event(std::slice::from_ref(j), None))
             }
-            None => (None, None),
+            None => None,
         }
     };
-    if let Some(job) = job_json {
-        let _ = app.emit("sftp-queue", serde_json::json!({ "jobs": [job] }));
-    }
     drop(q);
-    if let Some(row) = row {
-        persist_job(app, row);
+    if let Some(event) = event {
+        let _ = app.emit("sftp-queue", event);
+        persist_job(app, job_id);
     }
     // Something finished (or paused) - try to start the next queued job.
     dispatch(app);
@@ -2517,6 +2651,7 @@ async fn run_server_copy<RT: tauri::Runtime>(
                 log::error!("[sshspan-sftp] sendto leg2 open {tpart}: {d}");
                 format!("target open: {d}")
             })?;
+    app.state::<TransferQueue>().part_opened(job_id);
     // Progress = second half of the overall copy, reported absolutely
     // (leg 1 already covered 0..size; a resumed leg 2 starts at
     // size + already-uploaded prefix).
@@ -2681,6 +2816,7 @@ async fn run_job<RT: tauri::Runtime + 'static>(
                             open_upload_part(&sftp, &rpart, offset, &mut lf, old)
                                 .await
                                 .map_err(|d| format!("remote open failed: {d}"))?;
+                        app.state::<TransferQueue>().part_opened(job_id);
                         // Report progress absolutely: offset = already-uploaded
                         // prefix that this attempt skips.
                         copy_with_progress(
@@ -2804,72 +2940,9 @@ async fn run_job<RT: tauri::Runtime + 'static>(
                         // final file, so the completion rename is atomic on
                         // the same filesystem, never a cross-volume move).
                         let lpart = part_path(&local);
-                        let offset = match resume {
-                            Some(ResumeMode::Resume) if size != u64::MAX => {
-                                match local_part_offset(&lpart, size).await {
-                                    Ok(off) => off,
-                                    Err(note) => {
-                                        log::info!("[sshspan-sftp] download {remote}: {note}");
-                                        0
-                                    }
-                                }
-                            }
-                            _ => 0,
-                        };
-                        // Decide the REAL resume offset against the exact
-                        // object we will append to, then open it without
-                        // following a planted symlink.
-                        //
-                        // The `offset` above came from `local_part_offset`,
-                        // which uses `metadata()` - that FOLLOWS a symlink at
-                        // `dest/name.sshspan-part`, so a planted link to a nonzero
-                        // victim file would report the VICTIM's length and
-                        // pass the alignment check, after which a plain
-                        // `append(true).open()` would write remote bytes into
-                        // the victim. `open_transfer_file_append` lstat-checks
-                        // and opens with O_NOFOLLOW (Unix) so the append can
-                        // never resolve through a link. If the existing
-                        // `.part` is a link, a non-file, or its true length
-                        // disagrees with the aligned offset, we fall back to a
-                        // fresh download (offset 0).
-                        let mut effective_offset = offset;
-                        let mut lf = if offset > 0 {
-                            match crate::sftp::open_transfer_file_append(std::path::Path::new(&lpart))
-                                .await
-                            {
-                                Ok((file, md)) if md.len() == offset => {
-                                    // Genuine resumable partial: continue where
-                                    // it ended, without re-reading the prefix.
-                                    seek_remote(&mut rf, offset).await?;
-                                    file
-                                }
-                                Ok((_, md)) => {
-                                    log::info!(
-                                        "[sshspan-sftp] download {remote}: .part length {} != aligned offset {offset}; starting over",
-                                        md.len()
-                                    );
-                                    effective_offset = 0;
-                                    crate::sftp::create_transfer_file(std::path::Path::new(&lpart))
-                                        .await
-                                        .map_err(|e| format!("local create failed: {e}"))?
-                                }
-                                Err(e) => {
-                                    log::info!(
-                                        "[sshspan-sftp] download {remote}: unsafe .part ({e}); starting over"
-                                    );
-                                    effective_offset = 0;
-                                    crate::sftp::create_transfer_file(std::path::Path::new(&lpart))
-                                        .await
-                                        .map_err(|e| format!("local create failed: {e}"))?
-                                }
-                            }
-                        } else {
-                            // Fresh start: replaces a leftover .part (the
-                            // Overwrite mode's "delete/ignore the .part").
-                            crate::sftp::create_transfer_file(std::path::Path::new(&lpart))
-                                .await
-                                .map_err(|e| format!("local create failed: {e}"))?
-                        };
+                        let (mut lf, offset) =
+                            open_download_part(&mut rf, &lpart, size, resume).await?;
+                        app.state::<TransferQueue>().part_opened(job_id);
                         // As on the server (`open_upload_part`): the new
                         // content of a private file is private from the start.
                         keep_local_mode(&lf, dest.old.as_ref(), 0o600).await;
@@ -2880,8 +2953,8 @@ async fn run_job<RT: tauri::Runtime + 'static>(
                             &mut lf,
                             cancel.clone(),
                             pause.clone(),
-                            Some(size.saturating_sub(effective_offset)),
-                            effective_offset,
+                            Some(size.saturating_sub(offset)),
+                            offset,
                         )
                         .await?;
                         lf.flush()
@@ -3115,7 +3188,7 @@ fn backoff_delay(attempt: u32) -> std::time::Duration {
 /// must never resurrect a job the user just stopped.
 fn handle_job_failure<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, job_id: u64, error: String) {
     let q = app.state::<TransferQueue>();
-    let row = {
+    let event = {
         let mut guard = q.jobs.lock().unwrap();
         let Some(j) = guard.iter_mut().find(|j| j.id == job_id) else {
             return;
@@ -3131,7 +3204,6 @@ fn handle_job_failure<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, job_id: u6
                 classify_error(&error) == ErrorClass::Retryable && j.attempts < MAX_AUTO_RETRIES;
             if retryable {
                 j.attempts += 1;
-                j.resume.get_or_insert(ResumeMode::Overwrite);
                 let delay = backoff_delay(j.attempts);
                 j.state = JobState::Queued;
                 j.retry_at = Some(std::time::SystemTime::now() + delay);
@@ -3159,11 +3231,11 @@ fn handle_job_failure<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, job_id: u6
                 j.error = Some(error);
             }
         }
-        j.to_row()
+        q.event(std::slice::from_ref(j), None)
     };
     drop(q);
-    persist_job(app, row);
-    emit_queue(app);
+    persist_job(app, job_id);
+    let _ = app.emit("sftp-queue", event);
     // A retry frees no slot (the job stays Queued/counted-not-Active only
     // once dispatched again), but Failed/Cancelled/Paused all do - cheap to
     // call unconditionally, same as `finish_job`.
@@ -3173,7 +3245,7 @@ fn handle_job_failure<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, job_id: u6
 /// Cancel one job (active jobs abort at their next chunk; queued flip state).
 pub fn cancel_job<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, job_id: u64) {
     let q = app.state::<TransferQueue>();
-    let row = {
+    let found = {
         let mut guard = q.jobs.lock().unwrap();
         match guard.iter_mut().find(|j| j.id == job_id) {
             Some(j) => {
@@ -3189,14 +3261,14 @@ pub fn cancel_job<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, job_id: u64) {
                 if matches!(j.state, JobState::Queued | JobState::Paused) {
                     j.state = JobState::Cancelled;
                 }
-                Some(j.to_row())
+                true
             }
-            None => None,
+            None => false,
         }
     };
     drop(q);
-    if let Some(row) = row {
-        persist_job(app, row);
+    if found {
+        persist_job(app, job_id);
     }
     emit_queue(app);
 }
@@ -3237,12 +3309,12 @@ fn retry_failed(j: &mut TransferJob, live: &[LiveSession], on_exists: Option<OnE
     j.pause = None;
     j.attempts = 0;
     j.retry_at = None;
-    j.resume.get_or_insert(ResumeMode::Overwrite);
 }
 
 /// Paused → Queued, forcing `ResumeMode::Resume` (the whole point of pausing
 /// is that the `.part` survives, so the resumed attempt must continue from it
-/// rather than restart from `Overwrite`/`Ask` semantics). A job whose session
+/// rather than restart from `Overwrite`/`Ask` semantics). A job that has not opened
+/// a `.part` yet has none to continue. A job whose session
 /// died is first re-pointed at a reconnected session of the same saved server
 /// (see [`rebind_job`]); if there is none it stays Paused with a reconnect
 /// note instead of being started only to fail with "Session closed.".
@@ -3254,7 +3326,7 @@ fn resume_paused(j: &mut TransferJob, live: &[LiveSession]) {
     j.state = JobState::Queued;
     j.error = None;
     j.retry_at = None;
-    j.resume = Some(ResumeMode::Resume);
+    j.resume = j.resume.map(|_| ResumeMode::Resume);
 }
 
 /// Re-queue a failed/cancelled job - see [`retry_failed`].
@@ -3265,19 +3337,19 @@ pub fn retry_job<RT: tauri::Runtime>(
 ) {
     let live = live_sessions(app);
     let q = app.state::<TransferQueue>();
-    let row = {
+    let changed = {
         let mut guard = q.jobs.lock().unwrap();
         match guard.iter_mut().find(|j| j.id == job_id) {
             Some(j) if matches!(j.state, JobState::Failed | JobState::Cancelled) => {
                 retry_failed(j, &live, on_exists);
-                Some(j.to_row())
+                true
             }
-            _ => None,
+            _ => false,
         }
     };
     drop(q);
-    if let Some(row) = row {
-        persist_job(app, row);
+    if changed {
+        persist_job(app, job_id);
     }
     emit_queue(app);
     dispatch(app);
@@ -3286,15 +3358,8 @@ pub fn retry_job<RT: tauri::Runtime>(
 /// Remove Done/Failed/Cancelled jobs from the list (and their persisted
 /// rows, so a restart's `restore_pending` doesn't resurrect them).
 pub fn clear_finished<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>) {
-    let q = app.state::<TransferQueue>();
-    q.jobs.lock().unwrap().retain(|j| {
-        !matches!(
-            j.state,
-            JobState::Done | JobState::Failed | JobState::Cancelled
-        )
-    });
-    drop(q);
-    persist_clear_finished(app);
+    app.state::<TransferQueue>()
+        .clear(|| persist_clear_finished(app));
     emit_queue(app);
 }
 
@@ -3397,7 +3462,7 @@ fn reconnect_note(server_name: &str, then: &str) -> String {
 /// (Done/Failed/Cancelled/already Paused) is left untouched.
 pub fn pause_job<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, job_id: u64) {
     let q = app.state::<TransferQueue>();
-    let row = {
+    let changed = {
         let mut guard = q.jobs.lock().unwrap();
         let Some(j) = guard.iter_mut().find(|j| j.id == job_id) else {
             return;
@@ -3407,19 +3472,19 @@ pub fn pause_job<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, job_id: u64) {
                 if let Some(p) = &j.pause {
                     p.store(true, Ordering::SeqCst);
                 }
-                None
+                false
             }
             JobState::Queued => {
                 j.state = JobState::Paused;
                 j.retry_at = None;
-                Some(j.to_row())
+                true
             }
             _ => return,
         }
     };
     drop(q);
-    if let Some(row) = row {
-        persist_job(app, row);
+    if changed {
+        persist_job(app, job_id);
     }
     emit_queue(app);
 }
@@ -3429,19 +3494,19 @@ pub fn pause_job<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, job_id: u64) {
 pub fn resume_job<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, job_id: u64) {
     let live = live_sessions(app);
     let q = app.state::<TransferQueue>();
-    let row = {
+    let changed = {
         let mut guard = q.jobs.lock().unwrap();
         match guard.iter_mut().find(|j| j.id == job_id) {
             Some(j) if j.state == JobState::Paused => {
                 resume_paused(j, &live);
-                Some(j.to_row())
+                true
             }
-            _ => None,
+            _ => false,
         }
     };
     drop(q);
-    if let Some(row) = row {
-        persist_job(app, row);
+    if changed {
+        persist_job(app, job_id);
     }
     emit_queue(app);
     dispatch(app);
@@ -3451,9 +3516,10 @@ pub fn resume_job<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, job_id: u64) {
 /// behavior applied to each.
 pub fn pause_all<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>) {
     let q = app.state::<TransferQueue>();
-    let mut rows = Vec::new();
+    let mut ids = Vec::new();
     {
         let mut guard = q.jobs.lock().unwrap();
+        q.pauses.fetch_add(1, Ordering::SeqCst);
         for j in guard.iter_mut() {
             match j.state {
                 JobState::Active => {
@@ -3464,15 +3530,15 @@ pub fn pause_all<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>) {
                 JobState::Queued => {
                     j.state = JobState::Paused;
                     j.retry_at = None;
-                    rows.push(j.to_row());
+                    ids.push(j.id);
                 }
                 _ => {}
             }
         }
     }
     drop(q);
-    for row in rows {
-        persist_job(app, row);
+    for id in ids {
+        persist_job(app, id);
     }
     emit_queue(app);
 }
@@ -3483,19 +3549,19 @@ pub fn pause_all<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>) {
 pub fn resume_all<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>) {
     let live = live_sessions(app);
     let q = app.state::<TransferQueue>();
-    let mut rows = Vec::new();
+    let mut ids = Vec::new();
     {
         let mut guard = q.jobs.lock().unwrap();
         for j in guard.iter_mut() {
             if j.state == JobState::Paused {
                 resume_paused(j, &live);
-                rows.push(j.to_row());
+                ids.push(j.id);
             }
         }
     }
     drop(q);
-    for row in rows {
-        persist_job(app, row);
+    for id in ids {
+        persist_job(app, id);
     }
     emit_queue(app);
     dispatch(app);
@@ -3521,6 +3587,10 @@ fn job_from_row(row: crate::db::QueueJobRow) -> Result<TransferJob, String> {
         );
         (JobState::Paused, Some(note))
     };
+    let first_leg = match kind {
+        JobKind::ServerCopy => row.size,
+        _ => 0,
+    };
     Ok(TransferJob {
         id: row.id.max(0) as u64,
         kind,
@@ -3540,7 +3610,12 @@ fn job_from_row(row: crate::db::QueueJobRow) -> Result<TransferJob, String> {
         target_server_name: row.target_server_name,
         target_server_id: row.target_server_id,
         target_remote_path: row.target_remote_path,
-        resume: row.resume.as_deref().map(ResumeMode::from_db_str),
+        // A row of an older version can leave out that the job had opened a `.part`.
+        // Its bytes say so: those after the first leg, for a "Send to".
+        resume: match row.resume.as_deref() {
+            Some(word) => Some(ResumeMode::from_db_str(word)),
+            None => (row.bytes_done > first_leg).then_some(ResumeMode::Overwrite),
+        },
         // Rows of older versions have none, and their "overwrite" only meant
         // that nobody had looked: nothing is replaced until the user says so.
         on_exists: row
@@ -3589,7 +3664,7 @@ pub fn restore_pending<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> usize {
     }
 
     let q = app.state::<TransferQueue>();
-    let mut restored_rows = Vec::new();
+    let mut restored = Vec::new();
     {
         let mut guard = q.jobs.lock().unwrap();
         let mut max_id = q.next_id.load(Ordering::SeqCst);
@@ -3603,18 +3678,18 @@ pub fn restore_pending<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> usize {
                     continue;
                 }
             };
-            restored_rows.push(job.to_row());
+            restored.push(id);
             guard.push(job);
         }
         q.next_id.store(max_id, Ordering::SeqCst);
     }
     drop(q);
 
-    let n = restored_rows.len();
-    for row in restored_rows {
+    let n = restored.len();
+    for id in restored {
         // Normalize the persisted rows to the restored Paused state/error so
         // a second restart doesn't need to re-derive it.
-        persist_job(app, row);
+        persist_job(app, id);
     }
     if n > 0 {
         emit_queue(app);
@@ -3686,36 +3761,649 @@ mod tests {
         assert!(part_alignment(300, u64::MAX).is_err());
     }
 
-    // ── resume by seeking (A7-35) ────────────────────────────────────────────
+    // ── the order of the `sftp-queue` events ─────────────────────────────────
 
-    /// Against a real russh-sftp client: after `seek_remote` the next read
-    /// returns the bytes from `offset` on, and ONLY those cross the wire. The
-    /// old read-and-discard loop moved the whole prefix first - resuming a
-    /// 10 GB download at 9.9 GB transferred 9.9 GB again before the first new
-    /// byte.
+    /// What the page shows after `events` arrived in this order: of each job the
+    /// state with the highest number, unless a newer whole list is without it
+    /// (`queueEventJobs` in app.js).
+    fn shown<'a>(
+        events: impl IntoIterator<Item = &'a QueueEvent>,
+    ) -> std::collections::BTreeMap<u64, serde_json::Value> {
+        let mut page = std::collections::BTreeMap::new();
+        let mut list = 0;
+        for event in events {
+            if event.all {
+                list = list.max(event.seq);
+            }
+            for job in &event.jobs {
+                let id = job["id"].as_u64().unwrap();
+                if !matches!(page.get(&id), Some((seq, _)) if event.seq < *seq) {
+                    page.insert(id, (event.seq, job.clone()));
+                }
+            }
+            page.retain(|_, (seq, _)| *seq >= list);
+        }
+        page.into_iter().map(|(id, (_, job))| (id, job)).collect()
+    }
+
+    /// A thread can be held up between its look at the jobs and the send, so that
+    /// what it saw arrives after a newer event. The page then showed a finished
+    /// file as running until the next event, which may never come.
+    #[test]
+    fn an_event_that_arrives_late_does_not_undo_a_newer_one() {
+        let q = TransferQueue::new();
+        q.jobs
+            .lock()
+            .unwrap()
+            .extend([test_job(1, JobState::Active), test_job(2, JobState::Queued)]);
+        let (send, page) = std::sync::mpsc::channel();
+        let late = send.clone();
+        let (looked, sent) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+        std::thread::scope(|s| {
+            // `emit_queue`, held up before the send.
+            s.spawn(|| {
+                let event = q.list_event();
+                looked.wait();
+                sent.wait();
+                late.send(event).unwrap();
+            });
+            // `finish_job` of job 1 meanwhile.
+            s.spawn(|| {
+                looked.wait();
+                let event = {
+                    let mut jobs = q.jobs.lock().unwrap();
+                    jobs[0].state = JobState::Done;
+                    q.event(&jobs[..1], None)
+                };
+                send.send(event).unwrap();
+                sent.wait();
+            });
+        });
+        let arrived: Vec<_> = page.try_iter().collect();
+        assert_eq!(
+            arrived.iter().map(|e| e.jobs.len()).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        let page = shown(&arrived);
+        assert_eq!(page[&1]["state"], "done", "the newest state of job 1");
+        assert_eq!(page[&2]["state"], "queued", "the only one of job 2");
+    }
+
+    /// The same for events of many threads that arrive in the worst order, the
+    /// newest first.
+    #[test]
+    fn the_page_ends_with_the_newest_state_in_any_order() {
+        let q = TransferQueue::new();
+        let jobs = (0..4).map(|id| test_job(id, JobState::Active));
+        q.jobs.lock().unwrap().extend(jobs);
+        let events = Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for thread in 0..4 {
+                let (q, events) = (&q, &events);
+                s.spawn(move || {
+                    for round in 0..100 {
+                        let mut jobs = q.jobs.lock().unwrap();
+                        let i = (thread + round) % 4;
+                        jobs[i].bytes_done += 1;
+                        let event = match round % 10 {
+                            0 => {
+                                drop(jobs);
+                                q.list_event()
+                            }
+                            _ => q.event(&jobs[i..=i], Some(1.0)),
+                        };
+                        events.lock().unwrap().push(event);
+                    }
+                });
+            }
+        });
+        let mut events = events.into_inner().unwrap();
+        events.reverse();
+        let bytes: Vec<u64> = shown(&events)
+            .values()
+            .map(|job| job["bytesDone"].as_u64().unwrap())
+            .collect();
+        assert_eq!(bytes, [100; 4]);
+    }
+
+    /// "Clear finished" removes jobs while others end. In whatever order the events
+    /// arrive, the page ends with the jobs that are left: a cleared one neither
+    /// stays as it was before its end nor comes back with a list from before.
+    #[test]
+    fn a_cleared_job_is_gone_in_any_order() {
+        let q = TransferQueue::new();
+        q.jobs
+            .lock()
+            .unwrap()
+            .extend((1..4).map(|id| test_job(id, JobState::Active)));
+        let ends = |i: usize| {
+            let mut jobs = q.jobs.lock().unwrap();
+            jobs[i].state = JobState::Failed;
+            q.event(&jobs[i..=i], None)
+        };
+        let mut events = vec![q.list_event(), ends(0), q.list_event()];
+        q.jobs
+            .lock()
+            .unwrap()
+            .retain(|j| j.state != JobState::Failed);
+        events.extend([q.list_event(), ends(1)]);
+        // Every order of the five.
+        for mut n in 0..120 {
+            let mut left: Vec<_> = events.iter().collect();
+            let mut order = Vec::new();
+            while !left.is_empty() {
+                order.push(left.remove(n % left.len()));
+                n /= left.len() + 1;
+            }
+            let page = shown(order.iter().copied());
+            let page: Vec<_> = page.iter().map(|(id, job)| (*id, &job["state"])).collect();
+            let seqs: Vec<_> = order.iter().map(|e| e.seq).collect();
+            assert_eq!(
+                page,
+                [(2, &"active".into()), (3, &"failed".into())],
+                "{seqs:?}"
+            );
+        }
+    }
+
+    /// Every place that sends the event sends a numbered one. A job that ends sends
+    /// its own, made with the change: in a list that is taken later, a job that was
+    /// cleared meanwhile is missing, and with 20,000 jobs a list has 7 MB.
+    #[test]
+    fn every_queue_event_has_a_number() {
+        let source = include_str!("queue.rs");
+        let code = source.split("\nmod tests {").next().unwrap();
+        let count = |text: &str| code.matches(text).count();
+        assert_eq!(
+            count("\"sftp-queue\""),
+            4,
+            "list, progress, end and failure of a job"
+        );
+        assert_eq!(count(".emit(\"sftp-queue\", event)"), 4);
+        assert_eq!(count("q.event(std::slice::from_ref(j), "), 3);
+        assert_eq!(count("= q.list_event();"), 1);
+        for end in ["fn finish_job", "fn handle_job_failure"] {
+            let body = code.split(end).nth(1).unwrap();
+            let body = body.split("\n}\n").next().unwrap();
+            assert!(
+                body.contains("q.event(std::slice::from_ref(j), None)"),
+                "{end}"
+            );
+            assert!(!body.contains("emit_queue("), "{end}");
+        }
+    }
+
+    /// The first row of a job is saved before a worker can see the job. Saved after,
+    /// it could replace the row of a job that has ended meanwhile: after a restart
+    /// that one was listed as paused, and Resume did it again.
+    #[test]
+    fn a_new_job_is_saved_before_it_can_run() {
+        let q = TransferQueue::new();
+        let listed = || {
+            q.jobs
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|j| (j.id, j.state))
+                .collect::<Vec<_>>()
+        };
+        let new = |ids: [u64; 2]| ids.map(|id| test_job(id, JobState::Queued)).to_vec();
+        let saved = Mutex::new(Vec::new());
+        q.add(new([1, 2]), |row| {
+            assert_eq!(listed(), [], "job {} could run already", row.id);
+            saved.lock().unwrap().push((row.id, row.state));
+        });
+        assert_eq!(
+            saved.into_inner().unwrap(),
+            [(1, "queued".into()), (2, "queued".into())]
+        );
+        let queued = [(1, JobState::Queued), (2, JobState::Queued)];
+        assert_eq!(listed(), queued);
+        // "Pause all" and the vault lock mean the new ones too.
+        q.add(new([3, 4]), |row| {
+            if row.id == 3 {
+                q.pauses.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        assert_eq!(listed()[..2], queued);
+        assert_eq!(
+            listed()[2..],
+            [(3, JobState::Paused), (4, JobState::Paused)]
+        );
+        let source = include_str!("queue.rs");
+        let code = source.split("\nmod tests {").next().unwrap();
+        assert_eq!(
+            code.matches("q.add(jobs, |row| write_row(&state.db, row.id as u64, Some(row)));")
+                .count(),
+            1
+        );
+        let pause_all = code.split("pub fn pause_all<").nth(1).unwrap();
+        let pause_all = pause_all.split("\n}\n").next().unwrap();
+        assert!(pause_all.contains("q.pauses.fetch_add(1, Ordering::SeqCst);"));
+    }
+
+    // ── the saved rows ───────────────────────────────────────────────────────
+
+    /// A queue with active jobs 1 to `n` and its database, all of them saved.
+    fn saved_queue(n: u64) -> (TransferQueue, crate::db::Database, std::path::PathBuf) {
+        let dir = scratch();
+        let db = crate::db::Database::open_at(dir.join("queue.db")).expect("open test db");
+        let q = TransferQueue::new();
+        let jobs = (1..=n).map(|id| test_job(id, JobState::Active)).collect();
+        q.add(jobs, |row| write_row(&db, row.id as u64, Some(row)));
+        (q, db, dir)
+    }
+
+    /// What a restart would bring back.
+    fn unfinished(db: &crate::db::Database) -> Vec<(i64, String)> {
+        let rows = db.list_pending_queue_jobs().unwrap();
+        rows.into_iter().map(|row| (row.id, row.state)).collect()
+    }
+
+    /// Wait until another thread has its turn at the saved rows. The caller has locked
+    /// `jobs`: a thread that needs the list before its turn does not get there.
+    fn wait_for_a_turn(q: &TransferQueue) {
+        let start = std::time::Instant::now();
+        while q.saving.try_lock().is_ok() {
+            assert!(start.elapsed().as_secs() < 20, "the list before the turn");
+            std::thread::yield_now();
+        }
+    }
+
+    /// "Resume all" changes many jobs and then saves them one by one, which takes
+    /// seconds. Some end meanwhile. Their last rows were replaced by what "Resume all"
+    /// had seen: after a restart they were listed as paused, and Resume did them again.
+    #[test]
+    fn a_save_writes_what_the_job_is_now() {
+        let (q, db, dir) = saved_queue(2);
+        let save = |id| q.save(id, |row| write_row(&db, id, row));
+        let (looked, ended) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+        std::thread::scope(|s| {
+            // `resume_all`, held up before its saves.
+            s.spawn(|| {
+                let mut ids = Vec::new();
+                for job in q.jobs.lock().unwrap().iter_mut() {
+                    job.state = JobState::Queued;
+                    ids.push(job.id);
+                }
+                looked.wait();
+                ended.wait();
+                ids.into_iter().for_each(save);
+            });
+            // `finish_job` of job 2 meanwhile.
+            s.spawn(|| {
+                looked.wait();
+                q.jobs.lock().unwrap()[1].state = JobState::Done;
+                save(2);
+                ended.wait();
+            });
+        });
+        assert_eq!(unfinished(&db), [(1, "queued".into())]);
+        // No other function reads a row, to write it later.
+        let source = include_str!("queue.rs");
+        let code = source.split("\nmod tests {").next().unwrap();
+        for (text, times) in [
+            ("save(job.to_row());", 1),
+            (".map(TransferJob::to_row);", 1),
+            ("to_row(", 2), // the first one, and the function
+            ("upsert_queue_job(", 1),
+        ] {
+            assert_eq!(code.matches(text).count(), times, "{text}");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The job is read when its save has its turn. A row that was read before the wait
+    /// would be old when the save of the end goes first.
+    #[test]
+    fn a_save_reads_the_job_in_its_turn() {
+        let q = TransferQueue::new();
+        q.jobs.lock().unwrap().push(test_job(1, JobState::Active));
+        std::thread::scope(|s| {
+            let mut jobs = q.jobs.lock().unwrap();
+            s.spawn(|| q.save(1, |row| assert_eq!(row.unwrap().state, "done")));
+            wait_for_a_turn(&q);
+            jobs[0].state = JobState::Done;
+        });
+    }
+
+    /// A job can also end after a save has read it and before that is written. The
+    /// save of the end then waits for this one.
+    #[test]
+    fn saves_run_one_after_the_other() {
+        let (q, db, dir) = saved_queue(1);
+        let ended = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            q.save(1, |row| {
+                s.spawn(|| {
+                    q.jobs.lock().unwrap()[0].state = JobState::Done;
+                    ended.wait();
+                    q.save(1, |row| write_row(&db, 1, row));
+                });
+                ended.wait();
+                assert_eq!(row.as_ref().unwrap().state, "active");
+                assert!(q.saving.try_lock().is_err(), "the newer row can be first");
+                assert!(q.jobs.try_lock().is_ok(), "the list waits for the disk");
+                write_row(&db, 1, row);
+            });
+        });
+        assert_eq!(unfinished(&db), []);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// "Clear finished" while jobs end. One that has ended but is not saved yet is
+    /// still "active" in the table: its row goes with its late save. One that ends
+    /// after the look at the list stays in the table too: no job is saved between the
+    /// look and the removal of the rows.
+    #[test]
+    fn a_cleared_job_leaves_no_row_and_the_others_keep_theirs() {
+        let (q, db, dir) = saved_queue(3);
+        let held_back = |id| {
+            let mut jobs = q.jobs.lock().unwrap();
+            let job = jobs.iter_mut().find(|j| j.id == id).unwrap();
+            (job.state, job.exists) = (JobState::Failed, true);
+        };
+        held_back(1);
+        let delete = || {
+            assert_eq!(q.jobs.lock().unwrap().len(), 2);
+            held_back(2);
+            assert!(q.saving.try_lock().is_err(), "job 2 could be saved now");
+            db.delete_finished_queue_jobs().unwrap();
+        };
+        std::thread::scope(|s| {
+            let _jobs = q.jobs.lock().unwrap();
+            s.spawn(|| q.clear(delete));
+            wait_for_a_turn(&q);
+        });
+        for id in [1, 2] {
+            q.save(id, |row| write_row(&db, id, row));
+        }
+        assert_eq!(unfinished(&db), [(2, "held".into()), (3, "active".into())]);
+        let source = include_str!("queue.rs");
+        let code = source.split("\nmod tests {").next().unwrap();
+        for text in [
+            ".clear(|| persist_clear_finished(app));",
+            ".delete_finished_queue_jobs()",
+        ] {
+            assert_eq!(code.matches(text).count(), 1, "{text}");
+        }
+        // The look and the removal are one turn.
+        assert_eq!(code.matches("self.alone(").count(), 2, "save and clear");
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A save that waits for another one keeps no worker thread from its tasks. With
+    /// all of them waiting, the save that runs could wait for one of these tasks: the
+    /// database pool gets a connection back in one. Here there is one worker thread.
+    #[test]
+    fn a_save_that_waits_holds_up_no_other_task() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let q = Arc::new(TransferQueue::new());
+        let (other, (ran, runs)) = (q.clone(), std::sync::mpsc::channel());
+        q.save(1, |_| {
+            // Run in this order.
+            runtime.spawn(async move { other.save(2, |_| {}) });
+            runtime.spawn(async move { ran.send(()).unwrap() });
+            runs.recv_timeout(std::time::Duration::from_secs(20))
+                .expect("the worker thread only waits");
+        });
+    }
+
+    // ── a resumed download ───────────────────────────────────────────────────
+
+    /// Download `remote` to `part` as the leg of a resumed job does, from the
+    /// opened source to the last byte. The offset it went on from.
+    #[cfg(unix)]
+    async fn resume_download(
+        sftp: &russh_sftp::client::SftpSession,
+        remote: &str,
+        part: &std::path::Path,
+    ) -> Result<u64, String> {
+        let size = sftp.metadata(remote).await.unwrap().size.unwrap();
+        let mut rf = sftp.open(remote).await.unwrap();
+        let resume = Some(ResumeMode::Resume);
+        let (mut lf, offset) =
+            open_download_part(&mut rf, part.to_str().unwrap(), size, resume).await?;
+        let (cancel, pause) = (AtomicBool::new(false), AtomicBool::new(false));
+        copy_chunks(
+            &mut rf,
+            &mut lf,
+            &cancel,
+            &pause,
+            Some(size - offset),
+            offset,
+            |_, _| {},
+            |_| async {},
+        )
+        .await?;
+        Ok(offset)
+    }
+
+    /// `len` bytes that differ from place to place and from seed to seed.
+    #[cfg(unix)]
+    fn noise(seed: u32, len: usize) -> Vec<u8> {
+        (0..len as u32)
+            .map(|i| ((i ^ seed).wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect()
+    }
+
+    /// A file that was replaced on the server while its download was paused ended
+    /// as the start of the old version joined to the end of the new one, and the
+    /// row said Done. The last block of the partial file must be the source's.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_resumed_download_never_joins_two_versions() {
+        let (sftp, fx) = crate::sftp::testkit::serve().await;
+        let dir = scratch();
+        let part = dir.join("a.sshspan-part");
+        let block = RESUME_CHECK_BYTES as usize;
+        let old = noise(1, 200_000);
+        let changed_at = |at: usize| {
+            let mut bytes = old.clone();
+            bytes[at] ^= 1;
+            bytes
+        };
+        let grown = [&old[..], b"more lines"].concat();
+        let longer = noise(2, 300_000);
+        for (case, had, source, goes_on) in [
+            ("a longer file", 100_000, &longer, false),
+            ("unchanged", 100_000, &old, true),
+            ("grown", 100_000, &grown, true),
+            (
+                "the block's first byte",
+                100_000,
+                &changed_at(100_000 - block),
+                false,
+            ),
+            ("the block's last byte", 100_000, &changed_at(99_999), false),
+            ("one block", block, &old, true),
+            ("one block of a longer file", block, &longer, false),
+            ("less than a block", 10, &old, true),
+            ("less than a block of a longer file", 10, &longer, false),
+            ("nothing yet", 0, &old, false),
+            ("as long as the source", 200_000, &old, false),
+            ("longer than the source", 200_001, &changed_at(0), false),
+        ] {
+            fx.write("/a", source);
+            std::fs::write(&part, &grown[..had]).unwrap();
+            let offset = resume_download(&sftp, "/a", &part).await;
+            let expected = if goes_on { had } else { 0 };
+            assert_eq!(offset, Ok(expected as u64), "{case}");
+            // (`assert!`: a failure must not dump the file.)
+            assert!(std::fs::read(&part).unwrap() == *source, "{case}");
+        }
+        // What the README says about the limit: only an earlier change goes unnoticed.
+        fx.write("/a", &changed_at(100_000 - block - 1));
+        std::fs::write(&part, &old[..100_000]).unwrap();
+        assert_eq!(resume_download(&sftp, "/a", &part).await, Ok(100_000));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Only the compared block and the missing rest cross the wire. The old
+    /// read-and-discard loop moved the whole prefix first: resuming a 10 GB
+    /// download at 9.9 GB transferred 9.9 GB again before the first new byte.
     #[cfg(unix)]
     #[tokio::test]
     async fn resume_seeks_the_remote_instead_of_rereading_the_prefix() {
-        use tokio::io::AsyncReadExt;
         let (sftp, fx) = crate::sftp::testkit::serve().await;
-        let data: Vec<u8> = (0..=250u8).cycle().take(1_000_000).collect();
+        let dir = scratch();
+        let part = dir.join("big.bin.sshspan-part");
+        let data = noise(1, 1_000_000);
         fx.write("/big.bin", &data);
+        std::fs::write(&part, &data[..900_000]).unwrap();
+        let offset = resume_download(&sftp, "/big.bin", &part).await;
+        assert_eq!(offset, Ok(900_000));
+        assert!(std::fs::read(&part).unwrap() == data);
+        let read = fx.knobs.lock().unwrap().bytes_read;
+        assert_eq!(read, RESUME_CHECK_BYTES + 100_000);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
-        let mut rf = sftp.open("/big.bin").await.unwrap();
-        seek_remote(&mut rf, 900_000).await.unwrap();
-        let mut rest = Vec::new();
-        rf.read_to_end(&mut rest).await.unwrap();
+    /// A block that the server does not read out starts the download over. A server
+    /// that is gone is an error, and the partial file stays for the next attempt.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unreadable_block_starts_over_and_a_lost_server_does_not() {
+        let (sftp, fx) = crate::sftp::testkit::serve().await;
+        let dir = scratch();
+        let part = dir.join("a.sshspan-part");
+        let source = noise(1, 200_000);
+        fx.write("/a", &source);
+        let resume = Some(ResumeMode::Resume);
+        let path = part.to_str().unwrap();
 
-        // (`assert!`, not `assert_eq!`: a failure must not dump a megabyte.)
-        assert!(
-            rest == data[900_000..],
-            "read the wrong bytes after seeking"
-        );
-        assert_eq!(
-            fx.knobs.lock().unwrap().bytes_read,
-            100_000,
-            "only the missing suffix may be read from the server"
-        );
+        std::fs::write(&part, &source[..100_000]).unwrap();
+        fx.knobs.lock().unwrap().read_fail_at = Some(1);
+        let mut rf = sftp.open("/a").await.unwrap();
+        let (mut lf, offset) = open_download_part(&mut rf, path, 200_000, resume)
+            .await
+            .unwrap();
+        assert_eq!(offset, 0);
+        // Both sides are at the start.
+        fx.knobs.lock().unwrap().read_fail_at = None;
+        tokio::io::copy(&mut rf, &mut lf).await.unwrap();
+        lf.flush().await.unwrap();
+        assert!(std::fs::read(&part).unwrap() == source);
+
+        std::fs::write(&part, &source[..100_000]).unwrap();
+        let mut rf = sftp.open("/a").await.unwrap();
+        sftp.close().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let gone = open_download_part(&mut rf, path, 200_000, resume).await;
+        assert!(gone.is_err(), "went on or started over without a server");
+        assert!(std::fs::read(&part).unwrap() == source[..100_000]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A slow answer is not an unreadable block. The server is there again a moment
+    /// later, and the download started over although nothing was wrong with it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_block_that_is_only_late_does_not_start_over() {
+        let (sftp, fx) = crate::sftp::testkit::serve().await;
+        let dir = scratch();
+        let part = dir.join("a.sshspan-part");
+        let source = noise(1, 200_000);
+        fx.write("/a", &source);
+        std::fs::write(&part, &source[..100_000]).unwrap();
+        sftp.set_timeout(1);
+        fx.knobs.lock().unwrap().read_delay = Some(std::time::Duration::from_millis(1500));
+        let late = resume_download(&sftp, "/a", &part).await;
+        assert!(std::fs::read(&part).unwrap() == source[..100_000]);
+        assert_eq!(classify_error(&late.unwrap_err()), ErrorClass::Retryable);
+        // The next attempt goes on.
+        assert_eq!(resume_download(&sftp, "/a", &part).await, Ok(100_000));
+        assert!(std::fs::read(&part).unwrap() == source);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The comparison does not follow a link either: a file that is the start of the
+    /// source is not appended to through a link at the partial file's name.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_planted_link_is_not_continued() {
+        let (sftp, fx) = crate::sftp::testkit::serve().await;
+        let dir = scratch();
+        let (part, victim) = (dir.join("a.sshspan-part"), dir.join("victim"));
+        fx.write("/a", b"0123456789");
+        std::fs::write(&victim, b"0123").unwrap();
+        std::os::unix::fs::symlink("victim", &part).unwrap();
+        assert_eq!(resume_download(&sftp, "/a", &part).await, Ok(0));
+        assert_eq!(std::fs::read(&victim).unwrap(), b"0123");
+        assert!(std::fs::symlink_metadata(&part).unwrap().is_file());
+        assert_eq!(std::fs::read(&part).unwrap(), b"0123456789");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Only a job that has opened a partial file may continue or remove the one at
+    /// its target. One that was paused in the queue, or that failed before it wrote
+    /// anything, took the partial file of another transfer for its own.
+    #[test]
+    fn only_a_job_that_opened_a_partial_file_owns_it() {
+        let live = [live("s1", "server-1", 1)];
+        let q = TransferQueue::new();
+        q.jobs.lock().unwrap().push(test_job(1, JobState::Paused));
+        let again = |q: &TransferQueue, then: fn(&mut TransferJob, &[LiveSession])| {
+            let mut jobs = q.jobs.lock().unwrap();
+            let mut job = job_from_row(jobs[0].to_row()).unwrap();
+            then(&mut job, &live);
+            assert_eq!(job.state, JobState::Queued);
+            jobs[0] = job;
+            jobs[0].resume
+        };
+        let resumed: fn(&mut TransferJob, &[LiveSession]) = resume_paused;
+        let retried: fn(&mut TransferJob, &[LiveSession]) = |j, live| retry_failed(j, live, None);
+        // Paused while it waited, or failed at once; with a restart in between.
+        assert_eq!(again(&q, resumed), None);
+        assert_eq!(again(&q, retried), None);
+        q.part_opened(1);
+        // A retry starts over, a resume goes on, and later attempts do the same.
+        assert_eq!(again(&q, retried), Some(ResumeMode::Overwrite));
+        assert_eq!(again(&q, resumed), Some(ResumeMode::Resume));
+        q.part_opened(1);
+        assert_eq!(again(&q, retried), Some(ResumeMode::Resume));
+
+        // Rows of older versions: a "resume" goes on, and so does a job that was
+        // paused on its first attempt, which only its bytes tell.
+        for (kind, word, bytes_done, resume) in [
+            (
+                JobKind::Download,
+                Some("resume"),
+                0,
+                Some(ResumeMode::Resume),
+            ),
+            (
+                JobKind::Download,
+                Some("overwrite"),
+                0,
+                Some(ResumeMode::Resume),
+            ),
+            (JobKind::Download, None, 1, Some(ResumeMode::Resume)),
+            (JobKind::Download, None, 0, None),
+            // The first leg of a "Send to" (100 bytes) is not at its target yet.
+            (JobKind::ServerCopy, None, 101, Some(ResumeMode::Resume)),
+            (JobKind::ServerCopy, None, 100, None),
+        ] {
+            let mut row = test_job(2, JobState::Paused).to_row();
+            row.kind = kind.as_db_str().into();
+            row.resume = word.map(String::from);
+            row.bytes_done = bytes_done;
+            let mut job = job_from_row(row).unwrap();
+            resume_paused(&mut job, &live);
+            assert_eq!(job.resume, resume, "{kind:?}, {word:?}, {bytes_done} bytes");
+        }
+
+        // The three legs say so, and nothing else sets it on the way.
+        let source = include_str!("queue.rs");
+        let code = source.split("\nmod tests {").next().unwrap();
+        assert_eq!(code.matches(".part_opened(job_id)").count(), 3);
+        assert_eq!(code.matches("resume.get_or_insert(").count(), 1);
     }
 
     // ── replacing a remote file (rename over an existing one) ────────────────
@@ -4691,8 +5379,9 @@ mod tests {
             let dest = local_target(local.to_str().unwrap(), choice, SizeTime::default()).unwrap();
             assert!(dest.unwrap().old.is_none());
 
-            let row = q.use_up_answer(1).expect("a change to save");
-            assert!(q.use_up_answer(1).is_none(), "saved once");
+            assert!(q.use_up_answer(1), "a change to save");
+            assert!(!q.use_up_answer(1), "saved once");
+            let row = q.jobs.lock().unwrap()[0].to_row();
             let mut job = job_from_row(row).unwrap();
             assert_eq!(job.state, JobState::Paused);
             resume_paused(&mut job, &live);
@@ -4714,7 +5403,7 @@ mod tests {
             let mut job = test_job(1, JobState::Active);
             job.on_exists = choice;
             q.jobs.lock().unwrap().push(job);
-            assert!(q.use_up_answer(1).is_none());
+            assert!(!q.use_up_answer(1));
         }
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -4734,6 +5423,12 @@ mod tests {
         assert_eq!(count("on_exists, source)"), looks);
         let left = count("left_alone_remote(&sftp,") + count("left_alone_local(&local,");
         assert_eq!(left, looks);
+        // Each compares the end of its partial file with the source before it goes on.
+        let opens = count("open_upload_part(&sftp,")
+            + count("open_upload_part(&target_sftp,")
+            + count("open_download_part(&mut rf,");
+        assert_eq!(opens, looks);
+        assert_eq!(count("continues_source("), 2, "one for each side");
     }
 
     /// "Keep times" gives an upload the time that a rule judged. A time read after
@@ -4992,7 +5687,7 @@ mod tests {
 
     /// The partial file beside a file that is left alone can belong to a transfer
     /// that is paused, or that runs through another entry for the same server. A
-    /// job removes it only after an earlier attempt of its own.
+    /// job removes it only after it has opened one of its own.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_first_attempt_leaves_a_partial_file_that_is_there() {
@@ -5001,25 +5696,26 @@ mod tests {
         let local = dir.join("a").display().to_string();
         let part = std::path::PathBuf::from(part_path(&local));
         for rule in RULES {
-            let mut job = test_job(1, JobState::Failed);
-            job.on_exists = rule;
+            let q = TransferQueue::new();
+            q.jobs.lock().unwrap().push(TransferJob {
+                on_exists: rule,
+                ..test_job(1, JobState::Failed)
+            });
             for stays in [true, false] {
+                let mut job = q.jobs.lock().unwrap()[0].clone();
+                retry_failed(&mut job, &[live("s1", "server-1", 1)], None);
                 fx.write("/a.sshspan-part", b"half");
                 std::fs::write(&part, b"half").unwrap();
                 left_alone_remote(&sftp, "/a", rule, job.resume).await;
                 left_alone_local(&local, rule, job.resume).await;
                 assert_eq!(fx.exists("/a.sshspan-part"), stays, "{rule:?}");
                 assert_eq!(part.exists(), stays, "{rule:?}");
-                retry_failed(&mut job, &[live("s1", "server-1", 1)], None);
+                // The mark does not make a retry continue the partial file.
+                let mark = (!stays).then_some(ResumeMode::Overwrite);
+                assert_eq!(job.resume, mark);
+                q.part_opened(1);
             }
-            // The mark does not make a retry continue the partial file.
-            assert_eq!(job.resume, Some(ResumeMode::Overwrite));
         }
-        // An automatic retry sets it too.
-        let source = include_str!("queue.rs");
-        let code = source.split("\nmod tests {").next().unwrap();
-        let marks = code.matches("j.resume.get_or_insert(ResumeMode::Overwrite)");
-        assert_eq!(marks.count(), 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 

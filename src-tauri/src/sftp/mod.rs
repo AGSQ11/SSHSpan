@@ -770,7 +770,8 @@ pub async fn create_transfer_file(path: &std::path::Path) -> std::io::Result<tok
 }
 
 /// Open an EXISTING transfer file for append during a resume, without
-/// following a symlink planted at the final component.
+/// following a symlink planted at the final component. It can be read too: the
+/// caller compares its end with the source.
 ///
 /// `create_transfer_file` removes-then-recreates, which is correct for a
 /// fresh transfer but would delete the very `.part` a resume is supposed to
@@ -791,8 +792,8 @@ pub async fn create_transfer_file(path: &std::path::Path) -> std::io::Result<tok
 ///    authenticated-local-attacker scenario the symlink needs is already a
 ///    reduced threat there) is the accepted residual, documented here.
 ///
-/// Returns the metadata captured by the lstat so the caller can align its
-/// resume offset against the SAME object it is about to append to.
+/// Returns the metadata of the opened file, so the caller aligns its resume
+/// offset against the SAME object it is about to append to.
 pub async fn open_transfer_file_append(
     path: &std::path::Path,
 ) -> std::io::Result<(tokio::fs::File, std::fs::Metadata)> {
@@ -807,10 +808,11 @@ pub async fn open_transfer_file_append(
         ));
     }
     let mut opts = tokio::fs::OpenOptions::new();
-    opts.append(true);
+    opts.read(true).append(true);
     #[cfg(unix)]
     opts.custom_flags(libc::O_NOFOLLOW);
     let file = opts.open(path).await?;
+    let md = file.metadata().await?;
     Ok((file, md))
 }
 

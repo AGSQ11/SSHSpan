@@ -4071,7 +4071,7 @@ function wireQueueEvents() {
   if (queueWired) return;
   queueWired = true;
   sftpListen('sftp-queue', (ev) => {
-    for (const j of ev.payload.jobs || []) {
+    for (const j of queueEventJobs(ev)) {
       queueJobs.set(j.id, j);
       // Mirror failures into the tab's log + status strip, once per failure
       // (a retried job that fails again is logged again). The path is spelled
@@ -4084,6 +4084,7 @@ function wireQueueEvents() {
       const tab = [...state.sessions.values()].find(t => t.sessionId === j.sessionId);
       if (tab) sftpLog(tab.tabId, `transfer failed: ${j.remotePath ? sftpInText(j.remotePath) : sftpLocalInText(j.localPath)} - ${spellOut(j.error || 'error')}`);
     }
+    for (const id of queueJobs.keys()) if (queueJobGone(id)) queueJobs.delete(id);
     renderQueuePanel();
   }).then(() => {
     // The starting state, asked for ONCE, now that its answer (an sftp-queue
@@ -4249,13 +4250,8 @@ function buildQueuePanel() {
   const resumeAllBtn = headBtn(Q_ICON_RESUME, 'Resume all', 'Resume every paused transfer whose server is connected (Ctrl+P when none runs or waits)');
   resumeAllBtn.addEventListener('click', () => sftpQueueResumeAllResumable());
   const clearBtn = headBtn(ico('trash-2'), 'Clear finished', 'Remove finished, failed and cancelled transfers from the list');
-  clearBtn.addEventListener('click', async () => {
-    await call('sftp_queue_clear_finished');
-    for (const [id, j] of [...queueJobs]) {
-      if (['done', 'failed', 'cancelled'].includes(j.state)) queueJobs.delete(id);
-    }
-    renderQueuePanel();
-  });
+  // The answer is an sftp-queue event with the list that is left.
+  clearBtn.addEventListener('click', () => call('sftp_queue_clear_finished'));
   headActions.appendChild(pauseAllBtn);
   headActions.appendChild(resumeAllBtn);
   headActions.appendChild(clearBtn);

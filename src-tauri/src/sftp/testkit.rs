@@ -44,6 +44,8 @@ pub struct Knobs {
     /// Once: a file with these bytes turns up at the new name just before the
     /// next RENAME is served - someone else's upload.
     pub appears_before_rename: Option<Vec<u8>>,
+    /// Once: answer the next READ only after this time.
+    pub read_delay: Option<std::time::Duration>,
     /// Fail a WRITE at or past this offset.
     pub write_fail_at: Option<u64>,
     /// Server paths (spelled as the client sends them) whose OPENDIR is refused
@@ -346,10 +348,13 @@ impl russh_sftp::server::Handler for FsHandler {
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
-        let (eof_at, fail_at) = {
-            let k = self.knobs.lock().unwrap();
-            (k.read_eof_at, k.read_fail_at)
+        let (eof_at, fail_at, delay) = {
+            let mut k = self.knobs.lock().unwrap();
+            (k.read_eof_at, k.read_fail_at, k.read_delay.take())
         };
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         if fail_at.is_some_and(|at| offset >= at) {
             return Err(StatusCode::Failure);
         }

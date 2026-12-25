@@ -7280,6 +7280,29 @@ function wire() {
 /// and this does not trust that alone).
 let trayNoticeShown = false;
 
+/// The number of the last sftp-queue event that was used, by job id, and of the
+/// newest one with the whole list.
+const queueEventSeqs = new Map();
+let queueListSeq = 0;
+
+/// The jobs of an sftp-queue event, without those a newer event has told of. An
+/// older one can arrive last (QueueEvent in sftp/queue.rs), and its state would
+/// then stay. Drop the jobs that are gone after it (queueJobGone).
+function queueEventJobs(ev) {
+  const { seq = 0, all, jobs } = (ev && ev.payload) || {};
+  if (all) queueListSeq = Math.max(queueListSeq, seq);
+  return arrayOrEmpty(jobs).filter((j) => {
+    if (!j || seq < queueEventSeqs.get(j.id)) return false;
+    queueEventSeqs.set(j.id, seq);
+    return true;
+  });
+}
+
+/// Whether a job was cleared: the newest whole list is without it.
+function queueJobGone(id) {
+  return queueEventSeqs.get(id) < queueListSeq;
+}
+
 /// Transfer states as the queue reports them, by job id (sftp-queue events
 /// carry every job or just one), for the lock and quit questions. sftp.js
 /// keeps its own copy for its panel, which exists only once a file browser
@@ -7287,9 +7310,10 @@ let trayNoticeShown = false;
 const transferStates = new Map();
 
 function onQueueEvent(ev) {
-  for (const j of arrayOrEmpty(ev && ev.payload && ev.payload.jobs)) {
-    if (j && j.id !== undefined) transferStates.set(j.id, j.state);
+  for (const j of queueEventJobs(ev)) {
+    if (j.id !== undefined) transferStates.set(j.id, j.state);
   }
+  for (const id of transferStates.keys()) if (queueJobGone(id)) transferStates.delete(id);
 }
 
 /// What a lock, a quit or an update would end, in words - "closes 2 live SSH
