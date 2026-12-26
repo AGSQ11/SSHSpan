@@ -25,7 +25,8 @@
  *      resize chatter, one "[connection closed]", focus that never takes the
  *      user's control;
  *   4. Quit, the tray notice and the real version;
- *   5. the lock: a manual lock with live work asks, an idle lock warns;
+ *   5. the lock: a manual lock with live work asks, an idle lock warns, both say
+ *      whether the transfers go on, and the locked page says how many are left;
  *   6. the updater dialog; 7. Bitwarden sync honesty; 8. the Upload picker;
  *   9. approval cards show invisible characters;
  *   plus the leftovers: busy buttons, dead code, copy, stylesheet hygiene;
@@ -61,6 +62,11 @@ const UAC = 'Update cancelled - Windows did not get permission to run the instal
 const TRAY = 'SSHSpan keeps running in the tray - Quit from the tray or Ctrl+Q';
 const WARN60 = 'Locking in 60 s - move the mouse or press a key to stay unlocked';
 const WARN30 = 'Locking in 30 s - move the mouse or press a key to stay unlocked';
+/// The setting with which a lock pauses the transfers. Not stored, they go on.
+const LOCK_PAUSES = { sftpRunWhileLocked: 'false' };
+/// Transfers as an event of the queue has them; WAITING: its connection was lost.
+const MOVING = (id, state = 'active', more) => ({ id, state, waits: false, localPath: `/home/me/plan-${id}.pdf`, remotePath: `/srv/plan-${id}.pdf`, serverName: 'shop', ...more });
+const WAITING = (id) => MOVING(id, 'paused', { waits: true });
 const CLOSED_BANNER = '\r\n\x1b[1;33m[connection closed]\x1b[0m\r\n';
 
 const PW_SERVER = (id, name) => SERVER(id, name, 'password');
@@ -127,6 +133,7 @@ const termText = (page, tabId) => page.evaluate((t) => {
 const writeTerm = (page, tabId, text) => page.evaluate(({ t, s }) =>
   new Promise((r) => window.tabRecord(t).term.write(s, r)), { t: tabId, s: text });
 const focusTerm = (page, tabId) => page.evaluate((t) => window.tabRecord(t).term.focus(), tabId);
+const tellTransfers = (page, jobs) => page.evaluate((j) => window.__emit('sftp-queue', { all: true, jobs: j }), jobs);
 const inTerminal = (page) => page.evaluate(() =>
   !!document.activeElement && document.activeElement.classList.contains('xterm-helper-textarea'));
 const count = (text, needle) => (String(text || '').split(needle).length - 1);
@@ -1866,7 +1873,7 @@ async function scenarioManualLock(browser, server) {
     check('no page errors', app.errors, []);
   });
 
-  await withApp(browser, server, {}, 'A5-09 running transfers count too', async (app) => {
+  await withApp(browser, server, { settings: LOCK_PAUSES }, 'A5-09 running transfers count too', async (app) => {
     const { page } = app;
     await page.evaluate(() => window.__emit('sftp-queue', { jobs: [{ id: 1, state: 'active' }, { id: 2, state: 'queued' }, { id: 3, state: 'done' }, { id: 4, state: 'paused' }] }));
     await page.evaluate(() => window.__emit('sftp-queue', { jobs: [{ id: 2, state: 'active' }] }));
@@ -1880,11 +1887,37 @@ async function scenarioManualLock(browser, server) {
     yes('A5-09 a lock with transfers running asks', asked);
     if (asked) {
       const c = await confirmText(page);
-      yes('A5-09 naming the transfers it pauses', /2 transfers/.test(c.message), c.message);
+      check('A5-09 naming the transfers it pauses', c.message, 'Locking pauses 2 transfers.\n\nPress Ctrl+L again to lock.');
       await answerConfirm(page, 'ok');
     }
     await page.waitForTimeout(200);
     check('A5-09 and locks on OK', await app.count('vault_lock'), 1);
+    check('no page errors', app.errors, []);
+  });
+
+  for (const [settings, transfers, text] of [
+    [{}, [MOVING(1), MOVING(2, 'queued')], 'Locking closes 1 live SSH session. 2 file transfers go on.'],
+    [{}, [MOVING(1), MOVING(2, 'paused'), WAITING(3), MOVING(4, 'done')], 'Locking closes 1 live SSH session. 1 file transfer goes on.'],
+    [{}, [MOVING(1, 'paused'), WAITING(2)], 'Locking closes 1 live SSH session.'],
+    [LOCK_PAUSES, [MOVING(1), WAITING(2)], 'Locking closes 1 live SSH session and pauses 2 transfers.'],
+  ]) {
+    await withApp(browser, server, { settings }, 'a lock with a live session and transfers', async (app) => {
+      const { page } = app;
+      await openLiveTab(app);
+      await tellTransfers(page, transfers);
+      await page.evaluate(() => { lockFromUser(); }); // Ctrl+L is for the shell while the terminal has the focus
+      await waitVisible(page, '#confirmModal', 800);
+      check(`the question: ${text}`, (await confirmText(page)).message, text + '\n\nPress Ctrl+L again to lock.');
+      check('no page errors', app.errors, []);
+    });
+  }
+
+  await withApp(browser, server, {}, 'a lock with transfers, but no session', async (app) => {
+    const { page } = app;
+    await tellTransfers(page, [MOVING(1), WAITING(2)]);
+    await page.keyboard.press('Control+l');
+    await page.waitForTimeout(200);
+    check('it ends nothing, so it does not ask', [await app.open('confirmModal'), await app.count('vault_lock')], [false, 1]);
     check('no page errors', app.errors, []);
   });
 
@@ -1940,6 +1973,56 @@ async function scenarioManualLock(browser, server) {
   });
 }
 
+/// The numbers of vault_status are all that the locked page says of the transfers.
+async function scenarioLockedFiles(browser, server) {
+  await withApp(browser, server, { replies: { app_quit: { ok: true } } }, 'how many files are left behind the lock', async (app) => {
+    const { page } = app;
+    /// The line in the unlock dialog, the one under "Locked", and the name of that box.
+    const said = async (filesLeft, filesWaiting) => {
+      await page.evaluate((now) => { Object.assign(window.__backend, now); return refreshVaultStatus(true); }, { filesLeft, filesWaiting });
+      return page.evaluate(() => [...['vaultFiles', 'vaultSub'].map((id) => { const n = document.getElementById(id); return n.hidden ? null : n.textContent; }),
+        document.getElementById('vaultStatus').getAttribute('aria-label')]);
+    };
+    await openLiveTab(app);
+    await tellTransfers(page, [MOVING(1), MOVING(2, 'queued'), MOVING(3, 'queued'), WAITING(4)]);
+    yes('unlocked, nothing is said of them', (await said(3, 0)).every((t, i) => (i ? !/file/.test(t) : t === null)));
+    await page.evaluate(() => lockNow());
+    await waitVisible(page, '#vaultModal');
+    for (const [left, waiting, dialog, box] of [
+      [3, 0, 'Still transferring 3 files.', '3 files left'],
+      [1, 0, 'Still transferring 1 file.', '1 file left'],
+      [3, 12, 'Still transferring 3 files. Connection lost: 12 files not transferred yet.', '3 files left'],
+      [0, 12, 'Connection lost: 12 files not transferred yet.', '12 files wait'],
+      [0, 1, 'Connection lost: 1 file not transferred yet.', '1 file waits'],
+      [0, 0, null, null],
+      [10000, 0, 'Still transferring 10000 files.', '10000 files left'],
+    ]) {
+      check(`${left} left, ${waiting} wait`, await said(left, waiting), [dialog, box, 'Vault: locked' + (box ? ' - ' + box : '')]);
+      check('and it fits, in one line under "Locked"', await page.evaluate(() => ['vaultFiles', 'vaultSub', 'vaultStatus'].filter((id) => {
+        const n = document.getElementById(id);
+        return n.scrollWidth > n.clientWidth || (id === 'vaultSub' && n.offsetHeight > 20);
+      })), []);
+    }
+    check('no path and no server on the locked page', await page.evaluate(() => /plan|srv|shop/.test(document.body.innerText + [...document.querySelectorAll('[title], [aria-label]')].map((n) => n.title + n.ariaLabel).join())), false);
+
+    await page.click('#vaultCancelBtn');
+    await said(3, 12);
+    for (const how of ['cancel', 'ok']) {
+      await page.keyboard.press('Control+q');
+      yes('Quit asks behind the lock too', await waitVisible(page, '#confirmModal', 800));
+      check('it counts what goes on and what waits', (await confirmText(page)).message, 'Quitting pauses 15 transfers.\n\nPress Ctrl+Q again to quit.');
+      await answerConfirm(page, how);
+      await page.waitForTimeout(100);
+      check(`${how}: quit or not`, await app.count('app_quit'), how === 'ok' ? 1 : 0);
+    }
+    await said(0, 0);
+    await page.keyboard.press('Control+q');
+    await page.waitForTimeout(100);
+    check('with no file left it does not ask', [await app.open('confirmModal'), await app.count('app_quit')], [false, 2]);
+    check('no page errors', app.errors, []);
+  });
+}
+
 async function scenarioIdleWarning(browser, server) {
   await withApp(browser, server, { clock: true, settings: { autoLockMinutes: '2' } }, 'A5-09 a warning before an idle lock', async (app) => {
     const { page } = app;
@@ -1972,6 +2055,21 @@ async function scenarioIdleWarning(browser, server) {
     check('A5-09 the warning comes half-way, saying how long is left', await warnings(), [WARN30]);
     check('no page errors', app.errors, []);
   });
+  const STAY = 'Move the mouse or press a key to stay unlocked';
+  for (const [settings, transfers, text] of [
+    [{}, [MOVING(1), MOVING(2, 'queued'), MOVING(3, 'queued'), WAITING(4)], `Locking in 60 s - 3 file transfers go on. ${STAY}`],
+    [{ sftpRunWhileLocked: 'true' }, [MOVING(1)], `Locking in 60 s - 1 file transfer goes on. ${STAY}`],
+    [{}, [WAITING(1), MOVING(2, 'paused')], WARN60],
+    [LOCK_PAUSES, [MOVING(1), MOVING(2, 'queued'), WAITING(3)], `Locking in 60 s - this pauses 3 file transfers. ${STAY}`],
+    [LOCK_PAUSES, [MOVING(1), MOVING(2, 'done')], `Locking in 60 s - this pauses 1 file transfer. ${STAY}`],
+  ]) {
+    await withApp(browser, server, { clock: true, settings: { autoLockMinutes: '2', ...settings } }, 'the warning with transfers', async (app) => {
+      await tellTransfers(app.page, transfers);
+      await app.tick(61 * 1000);
+      check(text, (await liveToasts(app.page)).filter((t) => /^Locking in/.test(t)), [text]);
+      check('no page errors', app.errors, []);
+    });
+  }
 }
 
 // ─── item 6: the updater ────────────────────────────────────────────────────
@@ -4692,6 +4790,7 @@ const SCENARIOS = [
   ['item 4: version (R12 A2-24 A8-26)', scenarioVersion],
   ['item 5: manual lock (A5-09)', scenarioManualLock],
   ['item 5: idle-lock warning (A5-09)', scenarioIdleWarning],
+  ['item 5: the transfers behind a lock', scenarioLockedFiles],
   ['item 6: updater (A5-22 A2-41)', scenarioUpdater],
   ['item 7: Bitwarden form (A5-35 A8-25)', scenarioBwForm],
   ['item 7: Bitwarden test and save (A2-52 A2-18)', scenarioBwTest],

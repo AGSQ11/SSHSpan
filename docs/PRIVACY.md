@@ -217,15 +217,18 @@ secrets inside them.
 ## Memory, clipboard, and lock behavior
 
 While unlocked, the master password and decrypted material needed by active operations exist in
-process memory. Locking clears the password store, kills SSH/SFTP sessions, pauses transfers,
-stops edit watches and deletes their staged local copies on a best-effort basis, clears backend AI
-levels, and ends MCP sessions. The renderer then removes terminal tabs, assistant conversations
-and secret-field contents. Every exit - the tray's Quit, the Quit command, `Ctrl+Q`, an update
-handing over to its installer - runs the same teardown.
+process memory. Locking clears the password store, ends the shells and the file browser, stops edit
+watches and deletes their staged local copies on a best-effort basis, clears backend AI levels, and
+ends MCP sessions. The renderer then removes terminal tabs, assistant conversations and secret-field
+contents. Files in the transfer queue go on over the connection that they have, until the last one is
+done. "Keep transferring files when the vault locks" in Settings switches that off; then a lock pauses
+them ([SECURITY.md](SECURITY.md#transfers-behind-a-lock)). Every exit - the tray's Quit, the Quit
+command, `Ctrl+Q`, an update handing over to its installer - runs the same teardown and always pauses
+the transfers.
 
 The default idle lock is 15 minutes (`0` disables it) and is driven by real input, not remote
 output. A warning shows 60 seconds before it, and a lock or quit started in the window asks first
-while sessions or transfers are live (the tray's Lock and Quit and the idle lock do not).
+when it ends live sessions or pauses transfers (the tray's Lock and Quit and the idle lock do not).
 
 SSHSpan copies public keys, configuration text, paths, and URLs to the clipboard when the user asks,
 and copies a terminal selection when text is selected (PuTTY-style). It does not intentionally place

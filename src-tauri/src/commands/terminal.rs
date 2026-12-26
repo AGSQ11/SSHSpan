@@ -4,7 +4,8 @@
 //! `ResolvedConnection`, hands it to the russh glue, and returns immediately;
 //! terminal bytes stream back through `on_data: tauri::ipc::Channel<String>`.
 //! `terminal_send`/`terminal_resize`/`terminal_disconnect` address an in-memory
-//! `SessionRegistry`; `vault_lock` clears every active session.
+//! `SessionRegistry`; `vault_lock` clears every active session. A connection that it keeps
+//! for the files in the queue is out of their reach.
 
 use std::sync::Arc;
 use tauri::ipc::Channel;
@@ -406,7 +407,11 @@ pub fn terminal_resize(
 }
 
 #[tauri::command(async)]
-pub fn terminal_disconnect(app: AppHandle, session_id: String) -> CmdResult<serde_json::Value> {
+pub fn terminal_disconnect(
+    app: AppHandle,
+    session_id: String,
+    server_id: Option<String>,
+) -> CmdResult<serde_json::Value> {
     let registry = app.state::<Arc<SessionRegistry>>().inner().clone();
     let server_name = registry
         .list()
@@ -414,8 +419,8 @@ pub fn terminal_disconnect(app: AppHandle, session_id: String) -> CmdResult<serd
         .find(|(id, _, _, _, _)| id == &session_id)
         .map(|(_, name, _, _, _)| name);
     // A tab whose connection was lost comes here too when it is closed: its files do not
-    // go on by themselves any more.
-    crate::sftp::queue::session_ended(&app, &session_id, false);
+    // go on by themselves any more. After a lock they do.
+    crate::sftp::queue::tab_closed(&app, &session_id, server_id.as_deref());
     app.state::<crate::sftp::EditRegistry>()
         .stop_all_for_session(&session_id);
     app.state::<crate::sftp::KeepaliveRegistry>()

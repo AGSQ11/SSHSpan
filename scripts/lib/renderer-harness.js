@@ -148,6 +148,7 @@ function stubInit(cfg) {
     hasVault: cfg.hasVault, unlocked: cfg.unlocked,
     settings: Object.assign({}, cfg.settings),
     sessions: [], channels: [],
+    filesLeft: 0, filesWaiting: 0, // transfers behind a lock
   };
   const clone = (v) => {
     try { return JSON.parse(JSON.stringify(v === undefined ? null : v)); } catch (e) { return String(v); }
@@ -171,7 +172,7 @@ function stubInit(cfg) {
   };
 
   const H = {
-    vault_status: () => ({ hasVault: backend.hasVault, unlocked: backend.unlocked }),
+    vault_status: () => ({ hasVault: backend.hasVault, unlocked: backend.unlocked, filesLeft: backend.filesLeft, filesWaiting: backend.filesWaiting }),
     vault_lock: () => { backend.unlocked = false; return { ok: true }; },
     vault_unlock: (a) => {
       if (a.password !== cfg.password) throw 'Incorrect master password.';
@@ -203,8 +204,14 @@ function stubInit(cfg) {
     sftp_list_dir: () => ({ entries: [], path: '/' }),
   };
 
+  // While the vault is locked the backend refuses these (SECURITY_SETTINGS in
+  // commands/mod.rs, and every command of the queue) and sends no queue event.
+  const SECURITY = ['autoLockMinutes', 'confirmDelete', 'autoUpdateCheck', 'confirmMultiLinePaste', 'sftpRunWhileLocked', 'sftpMaxBps'];
+  const refused = (cmd, args) => !backend.unlocked && (/^sftp_queue_/.test(cmd) || (cmd === 'settings_set' && SECURITY.includes(args.key)));
+
   async function invoke(cmd, args) {
     calls.push({ cmd, args: clone(args) });
+    if (refused(cmd, args)) throw 'Vault is locked.';
     const gate = window.__gates[cmd];
     if (gate) await gate.promise;
     const r = window.__replies[cmd];
@@ -227,7 +234,7 @@ function stubInit(cfg) {
       },
     },
   };
-  window.__emit = (name, payload) => { for (const cb of (listeners[name] || [])) cb({ payload }); };
+  window.__emit = (name, payload) => { if (name !== 'sftp-queue' || backend.unlocked) for (const cb of (listeners[name] || [])) cb({ payload }); };
 
   // Opt-in: the window API's OS file drop (Tauri's onDragDropEvent). The
   // handler the renderer registers is kept as window.__dragDrop, so a test can

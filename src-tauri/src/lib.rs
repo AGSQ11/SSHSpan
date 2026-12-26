@@ -112,7 +112,8 @@ pub fn run() {
             // proposals handed to dialogs (cleared on lock)
             app.manage(handoff::state::HandoffState::new());
 
-            // Live SSH terminal sessions; cleared on vault lock
+            // Live SSH terminal sessions; cleared on vault lock, which leaves
+            // only the connections that files in the queue need
             app.manage(std::sync::Arc::new(SessionRegistry::new()));
             app.manage(SftpRegistry::new());
             app.manage(EditRegistry::new());
@@ -354,7 +355,7 @@ pub fn run() {
         .expect("error while building tauri application")
         // Lifecycle teardown: every exit - the tray's Quit, `app_quit`, the
         // updater handing over to an installer, closing a tray-less window -
-        // runs the vault lock path (`lock_vault_internal`): live sessions
+        // runs the vault lock path (`end_for_exit`): live sessions
         // killed, SFTP and edit registries cleared (staged copies of remote
         // files deleted), the transfer queue paused, MCP sessions torn down,
         // the master password cleared and `vault.lock` audited (A6-09 / A7-47
@@ -461,23 +462,25 @@ fn app_quit(app: tauri::AppHandle) -> Result<serde_json::Value, commands::CmdErr
 /// holds the exit.
 const EXIT_TEARDOWN_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// The teardown for an exit: the vault lock path, once, and only when there
-/// is something to tear down - after a completed setup (a failed one manages
-/// no state) and while the vault is unlocked (a lock already tore everything
-/// down). Then the MCP session teardowns that lock started - and any still
-/// running from an earlier lock or a server edit - are waited for,
-/// [`EXIT_TEARDOWN_BUDGET`] at most, the unsealing of their credentials
-/// included (the lock path no longer does it before returning): they used
-/// to be started and forgotten, so the exit could cut them off and leave the
-/// sessions open on the servers.
+/// How long an exit waits at most for the transfers to stop. They look every
+/// 100 ms whether they have to.
+const EXIT_TRANSFERS_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The teardown for an exit: the vault lock path, once, and only after a
+/// completed setup (a failed one manages no state). Also when the vault is
+/// locked: a lock can have left transfers running. These end here, and are
+/// waited for, [`EXIT_TRANSFERS_BUDGET`] at most. Then the MCP session
+/// teardowns that lock started - and any still running from an earlier lock or
+/// a server edit - are waited for, [`EXIT_TEARDOWN_BUDGET`] at most, the
+/// unsealing of their credentials included (the lock path no longer does it
+/// before returning): they used to be started and forgotten, so the exit could
+/// cut them off and leave the sessions open on the servers.
 fn exit_teardown(app: &tauri::AppHandle) {
-    let unlocked = app
-        .try_state::<commands::VaultPasswordStore>()
-        .is_some_and(|store| store.is_set());
-    if unlocked && first_time(&EXIT_TEARDOWN_DONE) {
-        commands::lock_vault_internal(app);
-    }
     if let Some(queue) = app.try_state::<sftp::queue::TransferQueue>() {
+        if first_time(&EXIT_TEARDOWN_DONE) {
+            commands::end_for_exit(app);
+            queue.finish_workers(EXIT_TRANSFERS_BUDGET);
+        }
         queue.finish_save();
     }
     if let Some(mcp) = app.try_state::<assistant::mcp::McpState>() {
@@ -578,7 +581,7 @@ fn create_tray(app: &tauri::AppHandle) -> anyhow::Result<()> {
                     // Enforce the lock in the BACKEND, not by asking the
                     // renderer: a hung or compromised webview could otherwise
                     // ignore `vault-lock-requested` and leave the vault
-                    // unsealed. `lock_vault_internal` kills sessions, stops
+                    // unsealed. `lock_vault_internal` ends sessions, stops
                     // watches, clears the in-memory password and bumps the
                     // vault generation; the emit afterwards is only so a
                     // healthy renderer updates its UI.
@@ -725,6 +728,23 @@ mod tests {
             "{waited:?}"
         );
         assert!(mcp.take_teardowns().is_empty(), "each is waited for once");
+    }
+
+    /// An exit ends the transfers whether the vault is locked or not, waits for their
+    /// workers, and then for the last save.
+    #[test]
+    fn an_exit_ends_files_behind_a_lock() {
+        let code = include_str!("lib.rs");
+        let exit = code.split("fn exit_teardown(").nth(1).unwrap();
+        let exit = exit.split("\n}\n").next().unwrap();
+        let steps = [
+            "commands::end_for_exit(app);",
+            "queue.finish_workers(EXIT_TRANSFERS_BUDGET);",
+            "queue.finish_save();",
+        ];
+        let at = steps.map(|step| exit.find(step).expect(step));
+        assert!(at.is_sorted());
+        assert!(!exit.contains("VaultPasswordStore") && !exit.contains("is_set"));
     }
 
     #[test]

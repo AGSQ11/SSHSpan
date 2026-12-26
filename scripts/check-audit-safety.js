@@ -611,7 +611,18 @@ async function scenarioAutoLockSettings(browser, server) {
       return { title: r.querySelector('.settings-row-title').textContent, sub: r.querySelector('.settings-row-sub').textContent };
     });
     yes('the copy warns that SSH sessions are closed', /ssh sessions/i.test(row.sub) && /clos/i.test(row.sub), row.sub);
-    yes('the copy warns that transfers are paused', /transfers/i.test(row.sub) && /paus/i.test(row.sub), row.sub);
+    check('what becomes of the transfers is a setting of its own, right below', await page.evaluate(() =>
+      [...document.querySelectorAll('#settingsRows .settings-row-title')].map((n) => n.textContent).slice(0, 2)), ['Lock the vault when idle', KEEP_ON]);
+    const keep = settingsRow(page, KEEP_ON);
+    yes('its copy says that without it a lock pauses them', /off, a lock pauses/.test(await keep.locator('.settings-row-sub').textContent()));
+    check('it is on when nothing is stored', await keep.locator('input').isChecked(), true);
+    for (const value of ['false', 'true']) {
+      await keep.locator('.toggle-box').click();
+      await page.waitForTimeout(80);
+      check(`a click saves "${value}"`, [(await app.calls('settings_set')).at(-1).args, await keep.locator('input').isChecked()], [{ key: 'sftpRunWhileLocked', value }, value === 'true']);
+      await page.evaluate(() => switchView('settings'));
+      check('and it is shown again', await settingsRow(page, KEEP_ON).locator('input').isChecked(), value === 'true');
+    }
     yes('the copy says 0 turns it off', /\b0\b/.test(row.sub) && /off/i.test(row.sub), row.sub);
     yes('the copy says remote output is not activity', /output/i.test(row.sub), row.sub);
 
@@ -1177,6 +1188,7 @@ const buttonState = (page, id) => page.evaluate((i) => {
   return { disabled: b.disabled, ariaBusy: b.getAttribute('aria-busy'), label: b.textContent.trim() };
 }, id);
 
+const KEEP_ON = 'Keep transferring files when the vault locks';
 /// A Settings row by its title, as the page renders it.
 const settingsRow = (page, title) => page.locator('#settingsRows .settings-row').filter({
   has: page.locator('.settings-row-title', { hasText: title }),
@@ -1515,7 +1527,7 @@ async function scenarioLockGates(browser, server) {
   };
   await withApp(browser, server, opts, 'lock gates', async (app) => {
     const { page } = app;
-    const GATED = ['Lock the vault when idle', 'Confirm before deleting a key', 'Confirm multi-line pastes into the terminal', 'Check GitHub for new releases'];
+    const GATED = ['Lock the vault when idle', KEEP_ON, 'Confirm before deleting a key', 'Confirm multi-line pastes into the terminal', 'Check GitHub for new releases'];
     const gatedRows = async () => {
       const out = [];
       for (const t of GATED) {
@@ -1559,7 +1571,7 @@ async function scenarioLockGates(browser, server) {
     yes('A6-08 with the reason', /unlock the vault/i.test(lockedOther.clear[1]), lockedOther.clear[1]);
     check('A6-08 every Forget is disabled, with the reason',
       lockedOther.forget.map(([d, t]) => d && /unlock the vault/i.test(t)), [true]);
-    check('A2-14 locked: the four security settings are disabled and say why', await gatedRows(),
+    check('A2-14 locked: the security settings are disabled and say why', await gatedRows(),
       GATED.map(() => ({ disabled: true, hint: true })));
     check('A2-14 the other settings stay usable',
       [await settingsRow(page, 'Interface scale').locator('select').isDisabled(),
@@ -1596,6 +1608,35 @@ async function scenarioLockGates(browser, server) {
       { add: false, addTitle: 'New top-level category', menus: [[false, 'Category actions']], drag: [true] });
     check('no page errors', app.errors, []);
   });
+}
+
+/// The bandwidth limit has three controls. A lock switches them off as one, and each has
+/// the state of its own again after it.
+async function scenarioLockedBandwidth(browser, server) {
+  for (const [stored, open] of [['1048576', [true, true, true]], ['0', [true, false, false]]]) {
+    await withApp(browser, server, { settings: { sftpMaxBps: stored } }, 'the bandwidth limit behind a lock', async (app) => {
+      const { page } = app;
+      await page.evaluate(() => switchView('settings'));
+      const row = settingsRow(page, 'Bandwidth limit');
+      /// Whether Unlimited, the number and the unit can be used, and the reason if not.
+      const now = async () => [await row.locator('input, select').evaluateAll((all) => all.map((n) => n.matches(':enabled'))),
+        await row.locator('.settings-row-locked').evaluateAll((all) => all.filter((n) => !n.hidden).map((n) => n.textContent).join())];
+      const vault = async (unlocked) => {
+        await page.evaluate((u) => { window.__backend.unlocked = u; return refreshVaultStatus(); }, unlocked);
+        await page.evaluate(() => { document.getElementById('vaultModal').hidden = true; });
+      };
+      check(`(set-up) a limit of ${stored}`, await now(), [open, '']);
+      await vault(false);
+      check('locked: none of them can be used, and the row says why', await now(), [[false, false, false], 'Unlock the vault to change this.']);
+      const tag = await row.locator('.settings-combo-tag').boundingBox();
+      await page.mouse.click(tag.x + tag.width / 2, tag.y + tag.height / 2);
+      await page.waitForTimeout(80);
+      check('a click on Unlimited does nothing', [await app.count('settings_set'), await row.locator('input[type="checkbox"]').isChecked()], [0, stored === '0']);
+      await vault(true);
+      check('unlocked: each is as it was', await now(), [open, '']);
+      check('no page errors', app.errors, []);
+    });
+  }
 }
 
 /// A2-18 / RU1 C1: changing the master password re-seals every record and can
@@ -1910,6 +1951,7 @@ const SCENARIOS = [
   ['settings: the values in effect are shown', scenarioSettingsDefaults],
   ['settings: a refused save puts the control back', scenarioSettingsRevert],
   ['lock: controls the backend refuses while locked are disabled', scenarioLockGates],
+  ['lock: the bandwidth limit', scenarioLockedBandwidth],
   ['master password change: busy, not dismissable, safe across a lock', scenarioPasswordChange],
   ['audit CSV: formula cells are neutralised', scenarioAuditCsv],
   ['create dialog: names the real KDF', scenarioCreateCopy],

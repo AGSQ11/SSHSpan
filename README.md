@@ -15,9 +15,9 @@ keys to `~/.ssh/` with matching `Host` blocks in SSHSpan's managed SSH config (y
 files - all from one keyboard-friendly app. Private keys are encrypted at rest with
 AES-256-GCM behind a master password; the master password itself lives only in memory and the
 vault auto-locks after 15 minutes without a key press, click, scroll or touch by default
-(locking closes every live SSH session and pauses transfers, so a warning appears 60 seconds
-before an idle lock and a lock you start in the window asks first while sessions or transfers
-are live).
+(locking closes every live SSH session; file transfers go on until they are done, unless you
+switch that off. A warning appears 60 seconds before an idle lock, and a lock you start in the
+window asks first when it ends something).
 
 All sensitive logic - crypto, vault, database, SSH, SFTP - runs in a compiled **Rust** core.
 The UI is vanilla HTML/CSS/JS in your OS webview: no Electron, no bundled Chromium, no Node
@@ -186,7 +186,9 @@ which lists every accepted risk; the status of every audit finding is in the
   rather than claimed as a control.
 - **Sleep does not lock the vault.** Tauri v2 exposes no suspend or lock event of the operating
   system on the desktop, so suspending or locking the computer leaves the vault unlocked until
-  the idle timer, the lock command or the tray's Lock ends it.
+  the idle timer, the lock command or the tray's Lock ends it. A computer that sleeps also stops
+  its transfers. If their connection is gone when it wakes up, they wait, and go on after you connect
+  again.
 - **Secrets in memory.** The master password and decrypted keys are in memory while the vault is
   unlocked, so a memory dump taken then exposes them. The SSH library keeps a password or
   keyboard-interactive answer in its send buffer until it is overwritten, and SSHSpan cannot
@@ -260,9 +262,14 @@ which lists every accepted risk; the status of every audit finding is in the
   second before the dialog is visible. On Windows a stray Enter answers "Don't allow"
   (the default button); the GTK dialog sets no default button, so only a deliberate click on
   "Allow" can come early.
-- **Locking.** Locking ends live sessions, so a long unattended job is still cut at the idle
-  timeout. Transfers are paused by it, also those that waited for a lost connection. After the
-  unlock, reconnect and press Resume all, which also resumes the files that you had paused.
+- **Locking.** Locking ends live sessions, so a long unattended job in a terminal is still cut at the
+  idle timeout. File transfers go on (Settings, "Keep transferring files when the vault locks"). After
+  the unlock their tab is not there any more: open the files of any server to see the list. If their
+  connection is lost while the vault is locked, they wait until you unlock and connect again; with a
+  Quick connect server that you did not save they fail, and you send them again. A folder that was
+  still being read then can be missing from the list, or a part of it: a message after the unlock says
+  so. With the setting off, a lock pauses the transfers, also those that waited for a lost connection.
+  After the unlock, reconnect and press Resume all, which also resumes the files that you had paused.
 - **PMXSpan links: registration and discovery.** On Linux the registration writes a desktop entry
   under `~/.local/share/applications` and asks `xdg-mime` to make it the `sshspan` handler; on
   Windows it writes `HKCU\Software\Classes\sshspan`. An AppImage or a moved binary registers the
@@ -455,8 +462,9 @@ those two shots no longer match a view you can navigate to.
   the tabs).
 - **Right-click any key -> "Use this key to connect..."** - pick a saved server (its username
   + your clicked key) or create a new server pre-filled with that key.
-- **Vault-gated**: locking the vault closes every live session (a lock you start in the window
-  asks first while sessions or transfers are live).
+- **Vault-gated**: locking the vault closes every live session; only files in the queue go on, and a
+  command of the file browser that already runs, such as "Download as..." (a lock you start in the
+  window asks first when it ends something).
 - Test button per server (open -> authenticate -> close, with latency); it asks for a password
   when none is saved.
 - **Connect lifecycle** - connecting times out after 20 seconds and authentication after 30 (time
@@ -472,9 +480,10 @@ those two shots no longer match a view you can navigate to.
   bracketed-paste markers.
 - **Quit and tray** - Quit is in the vault menu, the command palette and `Ctrl+Q` (in a focused
   terminal `Ctrl+Q` stays the shell's). Closing the window hides SSHSpan to the tray (with a
-  one-time notice); without a tray it quits. Locking or quitting from the window with live
-  sessions or transfers asks first (the tray's Lock and Quit and the idle lock do not; the idle
-  lock warns 60 seconds ahead), and every exit runs the same teardown as a lock.
+  one-time notice); without a tray it quits. Locking or quitting from the window asks first when it
+  ends live sessions or pauses transfers (the tray's Lock and Quit and the idle lock do not; the idle
+  lock warns 60 seconds ahead). Every exit runs the same teardown as a lock, and always pauses the
+  transfers.
 
 ### PMXSpan integration (optional)
 [PMXSpan](https://github.com/AGSQ11/PMXSpan), the Proxmox VE desktop manager, and SSHSpan can
@@ -723,10 +732,14 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
 - **A lost connection fails no transfer** - its files wait in their places, and go on by themselves
   from where they were when the server is connected again, in the same tab or in another one. A
   message says so when the list of transfers is not in view. What you had paused stays paused. After
-  Disconnect, Restart, a closed tab, a lock or the end of the shell (`exit`) nothing goes on by
-  itself: the files are paused until you press Resume. A connection that gives no sign of life for
-  two minutes counts as lost; for an upload on Windows and macOS the system decides how long that
-  takes.
+  Disconnect, Restart, a closed tab or the end of the shell (`exit`) nothing goes on by itself: the
+  files are paused until you press Resume. A connection that gives no sign of life for two minutes
+  counts as lost; for an upload on Windows and macOS the system decides how long that takes.
+- **Transfers go on behind a lock** - when the vault locks, the files that run or wait for their turn
+  go on over the connection that is open, and it closes after the last one. The locked window says
+  how many files are left, and after the unlock a message says what became of them. Pause, or
+  Disconnect in the last tab of the server, stops them then. "Keep transferring files when the vault
+  locks" in Settings switches this off.
 - **Folders** - folder uploads create the remote directories first; folder downloads skip symlinks
   and cap depth and entry counts.
 - **Compare & synchronized browsing** - diff the local and remote panes and keep them in step. The

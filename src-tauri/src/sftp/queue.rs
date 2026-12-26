@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::io::SeekFrom;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use russh_sftp::protocol::OpenFlags;
 use serde::{Deserialize, Serialize};
@@ -1406,8 +1406,8 @@ pub struct TransferJob {
     remove: bool,
     /// A lost connection stopped the job and not the user: it goes on by itself as soon
     /// as its server is connected ([`go_on`]). Every later pause, by the user, by a lock
-    /// or by the end of a session, takes that away. Not saved: after a restart every job
-    /// waits for the user.
+    /// that stops the files or by the end of a session, takes that away. Not saved: after a
+    /// restart every job waits for the user.
     #[serde(skip)]
     waits: bool,
     /// The worker puts the file in its place, which can replace another one: it is not
@@ -1500,6 +1500,19 @@ impl TransferJob {
             JobKind::ServerCopy => self.size.saturating_mul(2),
             _ => self.size,
         }
+    }
+
+    /// Its session, and that of its target.
+    fn sessions(&self) -> impl Iterator<Item = &str> {
+        [Some(&self.session_id), self.target_session_id.as_ref()]
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+    }
+
+    /// Whether it runs or waits for its turn.
+    fn on_its_way(&self) -> bool {
+        matches!(self.state, JobState::Active | JobState::Queued)
     }
 
     /// Whether it was cancelled and its worker has yet to stop.
@@ -1760,6 +1773,8 @@ pub struct TransferQueue {
     /// How often [`pause_all`] and [`cancel_all`] ran (see [`TransferQueue::add`]).
     pauses: AtomicU64,
     cancels: AtomicU64,
+    /// The sessions of the files that are being collected for the list (see [`collecting`]).
+    collecting: Mutex<Vec<Weak<Vec<String>>>>,
     /// Generation counter - dispatcher restart when jobs are added.
     generation: AtomicU64,
     /// Shared bytes/sec cap for every worker combined (0 = unlimited). Lives
@@ -1781,6 +1796,7 @@ impl Default for TransferQueue {
             generation: AtomicU64::new(0),
             pauses: AtomicU64::new(0),
             cancels: AtomicU64::new(0),
+            collecting: Mutex::new(Vec::new()),
             rate_bps: AtomicU64::new(0),
             rate_bucket: Mutex::new(RateBucket::default()),
         }
@@ -1814,32 +1830,76 @@ impl TransferQueue {
         }
     }
 
+    /// What is being collected now: the sessions of each.
+    fn collections(&self) -> Vec<Arc<Vec<String>>> {
+        let mut all = self.collecting.lock().unwrap();
+        all.retain(|sessions| sessions.strong_count() > 0);
+        all.iter().filter_map(Weak::upgrade).collect()
+    }
+
+    /// Whether a file needs this session.
+    fn needs(&self, jobs: &[TransferJob], session_id: &str) -> bool {
+        let runs_on = |j: &TransferJob| j.sessions().any(|id| id == session_id);
+        jobs.iter().any(|j| j.on_its_way() && runs_on(j))
+            || self
+                .collections()
+                .iter()
+                .flat_map(|c| c.iter())
+                .any(|id| id == session_id)
+    }
+
+    /// How many files are left for the connections that are open, without those whose worker
+    /// has yet to stop. A folder that is still being read counts as one.
+    pub fn left(&self) -> usize {
+        let left = |j: &&TransferJob| j.on_its_way() && !j.stopping() && !j.pausing();
+        self.jobs.lock().unwrap().iter().filter(left).count() + self.collections().len()
+    }
+
+    /// How many files wait until their server is connected again.
+    pub fn waiting(&self) -> usize {
+        self.jobs.lock().unwrap().iter().filter(|j| j.waits).count()
+    }
+
+    /// Wait until every worker has stopped, but not longer than `at_most`. For the exit: the
+    /// copy that a "Send to" has in the temp folder goes with its worker.
+    pub fn finish_workers(&self, at_most: std::time::Duration) {
+        let began = std::time::Instant::now();
+        let runs = |j: &TransferJob| j.state == JobState::Active;
+        while self.jobs.lock().unwrap().iter().any(runs) && began.elapsed() < at_most {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     /// Put new jobs in the list, after `save` has stored the first row of each. A
     /// row stored later could replace the last one of a job that has ended by then.
     /// Saving many takes a moment: jobs that were all paused meanwhile, by the user
-    /// or by the vault lock, are added paused. Their rows still say queued, which a
-    /// restart brings back as paused too. False, and none is added, if all jobs were
-    /// cancelled since `cancels` was read: the caller then removes their rows.
+    /// or by a lock that stops them, are added paused. Their rows still say queued, which a
+    /// restart brings back as paused too. An error, and none is added, if all jobs were
+    /// cancelled since `cancels` was read, or if a session is not `open` any more: its end
+    /// may have missed these jobs. The caller then removes their rows.
     fn add(
         &self,
         mut new: Vec<TransferJob>,
         cancels: u64,
+        open: impl Fn(&str) -> bool,
         save: impl FnOnce(&[crate::db::QueueJobRow]),
-    ) -> bool {
+    ) -> Result<(), &'static str> {
         let pauses = self.pauses.load(Ordering::SeqCst);
         let rows: Vec<_> = new.iter().map(TransferJob::to_row).collect();
         save(&rows);
         let mut jobs = self.jobs.lock().unwrap();
         if self.cancels.load(Ordering::SeqCst) != cancels {
-            return false;
+            return Err("Cancel all removed these files too, while they were looked up.");
         }
         if self.pauses.load(Ordering::SeqCst) != pauses {
             for job in &mut new {
                 job.state = JobState::Paused;
             }
+        } else if !new.iter().flat_map(TransferJob::sessions).all(open) {
+            return Err(HAS_ENDED);
         }
         jobs.extend(new);
-        true
+        Ok(())
     }
 
     /// Run `act`, which changes saved rows, with no other such change beside it.
@@ -2034,7 +2094,19 @@ fn rate_bucket_step(
 pub fn emit_queue<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     let q = app.state::<TransferQueue>();
     let event = q.list_event();
-    let _ = app.emit("sftp-queue", event);
+    tell(app, event);
+}
+
+/// Send an event to the page, but not to a locked one: it names paths and servers. After the
+/// unlock the page asks for the whole list.
+fn tell<R: tauri::Runtime>(app: &tauri::AppHandle<R>, event: QueueEvent) {
+    if !locked(app) {
+        let _ = app.emit("sftp-queue", event);
+    }
+}
+
+fn locked<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> bool {
+    !app.state::<crate::commands::VaultPasswordStore>().is_set()
 }
 
 // ─── queue persistence (`transfer_queue` table) ────────────────────────────
@@ -2087,7 +2159,7 @@ fn part_opened<R: tauri::Runtime>(app: &tauri::AppHandle<R>, job_id: u64, source
         let jobs = q.jobs.lock().unwrap();
         q.event(jobs.iter().filter(|j| taken.contains(&j.id)), None)
     };
-    let _ = app.emit("sftp-queue", event);
+    tell(app, event);
     persist_jobs(app, &taken);
 }
 
@@ -2249,6 +2321,21 @@ pub fn enqueue<R: tauri::Runtime>(
     enqueue_more(app, items, cancels(app))
 }
 
+/// Files for these sessions are being collected. As long as the answer lives, a lock of the
+/// vault that lets files go on keeps their connections: the files are not in the list yet.
+#[must_use]
+pub fn collecting<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    sessions: Vec<String>,
+) -> Arc<Vec<String>> {
+    let sessions = Arc::new(sessions);
+    let q = app.state::<TransferQueue>();
+    q.collecting.lock().unwrap().push(Arc::downgrade(&sessions));
+    sessions
+}
+
+const HAS_ENDED: &str = "The connection has ended.";
+
 /// How often all transfers were cancelled, for [`enqueue_more`].
 pub fn cancels<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> u64 {
     let q = app.state::<TransferQueue>();
@@ -2268,15 +2355,12 @@ pub fn enqueue_more<R: tauri::Runtime>(
     let verify = verify_enabled(app);
     // Remember which SAVED SERVER each session belongs to: the session ids die
     // with the connection, the server ids are what a reconnected session is
-    // matched on (A7-17). Looked up BEFORE the queue lock is taken, so the
-    // session-registry lock is never held inside it.
-    let server_ids = {
-        let registry = app.state::<Arc<SessionRegistry>>();
-        endpoint_server_ids(&items, |session| registry.server_id_of(session))
-    };
+    // matched on (A7-17).
+    let registry = app.state::<Arc<SessionRegistry>>();
+    let server_ids = endpoint_server_ids(&items, |session| registry.server_id_of(session));
     let mut ends = items.iter().zip(&server_ids);
     if ends.any(|(i, (from, to))| from.is_none() || i.target.is_some() && to.is_none()) {
-        return Err("The connection has ended.".into());
+        return Err(HAS_ENDED.into());
     }
     let mut jobs = Vec::new();
     for (item, (server_id, target_server_id)) in items.into_iter().zip(server_ids) {
@@ -2285,9 +2369,11 @@ pub fn enqueue_more<R: tauri::Runtime>(
     }
     let ids: Vec<u64> = jobs.iter().map(|j| j.id).collect();
     let state = app.state::<crate::AppState>();
-    if !q.add(jobs, cancels, |rows| write_rows(&state.db, rows, &[])) {
+    // One that is lost can still be in the registry. Of a folder on it only a part was read.
+    let open = |session: &str| registry.is_lost(session) == Some(false);
+    if let Err(why) = q.add(jobs, cancels, open, |rows| write_rows(&state.db, rows, &[])) {
         persist_jobs(app, &ids);
-        return Err("Cancel all removed these files too, while they were looked up.".into());
+        return Err(why.into());
     }
     q.generation.fetch_add(1, Ordering::SeqCst);
     drop(q);
@@ -2417,16 +2503,46 @@ fn go_on(jobs: &mut [TransferJob], live: &[LiveSession]) -> bool {
     changed
 }
 
+const NOT_SAVED: &str = "The connection has ended, and this file belongs to a Quick connect that \
+     was not saved then. Connect and send it again.";
+
+/// End the jobs that wait for a server that was not saved and that nobody `knows` any more: a
+/// lock of the vault forgets it. Their ids.
+fn give_up(
+    jobs: &mut [TransferJob],
+    live: &[LiveSession],
+    knows: impl Fn(&str) -> bool,
+) -> Vec<u64> {
+    let is_gone = |id: &String| {
+        crate::quick_connect::is_ephemeral_id(id)
+            && !knows(id)
+            && !live.iter().any(|s| s.server_id == *id)
+    };
+    let mut failed = Vec::new();
+    let waiting = |j: &&mut TransferJob| j.waits && j.state == JobState::Paused;
+    for j in jobs.iter_mut().filter(waiting) {
+        let ends = [&j.server_id, &j.target_server_id];
+        if ends.into_iter().flatten().any(is_gone) {
+            j.settle(JobState::Failed);
+            j.error = Some(NOT_SAVED.into());
+            failed.push(j.id);
+        }
+    }
+    failed
+}
+
 /// Spawn workers for queued jobs while fewer than the limit are active.
 /// Cheap to call repeatedly: each call checks state under the lock and only
 /// spawns when there is work and capacity. Jobs that wait for their connection are
-/// looked at here too ([`go_on`]), so it is also called when a session begins or ends.
+/// looked at here too ([`go_on`], [`give_up`]), so it is also called when a session begins or
+/// ends.
 pub fn dispatch<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     let q = app.state::<TransferQueue>();
     let limit = parallel_limit(app);
 
     let event;
     let changed;
+    let failed;
     let to_start: Vec<(
         u64,
         String,
@@ -2443,7 +2559,10 @@ pub fn dispatch<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
         let mut guard = q.jobs.lock().unwrap();
         // Read under the lock, under which a session also ends (`session_ended`): one
         // that is over is never taken for a live one.
-        changed = go_on(&mut guard, &live_sessions(app));
+        let live = live_sessions(app);
+        let unsaved = app.state::<crate::quick_connect::EphemeralRegistry>();
+        failed = give_up(&mut guard, &live, |id| unsaved.get(id).is_some());
+        changed = go_on(&mut guard, &live) || !failed.is_empty();
         let next = next_jobs(&guard, limit, std::time::SystemTime::now());
         let mut started = Vec::new();
         for &i in &next {
@@ -2486,6 +2605,9 @@ pub fn dispatch<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     if changed {
         emit_queue(app);
     }
+    if !failed.is_empty() {
+        persist_jobs(app, &failed);
+    }
     if to_start.is_empty() {
         return;
     }
@@ -2493,7 +2615,7 @@ pub fn dispatch<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     drop(q);
 
     // Without it the page had them waiting until their first progress.
-    let _ = app.emit("sftp-queue", event);
+    tell(app, event);
     persist_jobs(app, &to_start.iter().map(|job| job.0).collect::<Vec<_>>());
 
     for (
@@ -2571,7 +2693,7 @@ pub(crate) async fn open_transfer_channel<R: tauri::Runtime>(
 ) -> Result<russh_sftp::client::SftpSession, String> {
     let registry = app.state::<Arc<SessionRegistry>>();
     let tx = registry
-        .get_sftp_tx(session_id)
+        .file_tx(session_id)
         .ok_or_else(|| "Session closed.".to_string())?;
     let (reply, rx) = tokio::sync::oneshot::channel();
     let _ = tx.send(reply); // refused or dropped, it is the same
@@ -2783,7 +2905,7 @@ fn update_progress<RT: tauri::Runtime>(
     };
     drop(q);
     if let Some(event) = event {
-        let _ = app.emit("sftp-queue", event);
+        tell(app, event);
     }
     if due {
         persist_jobs(app, &[job_id]);
@@ -2828,7 +2950,7 @@ fn finish_job<RT: tauri::Runtime>(
     };
     drop(q);
     if let Some(event) = event {
-        let _ = app.emit("sftp-queue", event);
+        tell(app, event);
         change_jobs(app, Some(&[job_id]), remove_stopped);
         persist_jobs(app, &[job_id]);
     }
@@ -3925,7 +4047,7 @@ fn handle_job_failure<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, job_id: u6
         q.event(std::slice::from_ref(j), None)
     };
     drop(q);
-    let _ = app.emit("sftp-queue", event);
+    tell(app, event);
     change_jobs(app, Some(&[job_id]), remove_stopped);
     persist_jobs(app, &[job_id]);
     // A retry frees no slot (the job stays Queued/counted-not-Active only
@@ -3949,22 +4071,17 @@ fn change_jobs<RT: tauri::Runtime>(
 }
 
 /// [`change_jobs`] for jobs that are to run again, on the sessions that are live, and
-/// start them. None is changed after a [`pause_all`]: the vault lock ends the sessions
-/// and then pauses all, and a job queued after that would fail.
+/// start them. The sessions are read with the queue locked. The end of a session and a lock
+/// of the vault need that too: they come before, and the job finds no session, or after, and
+/// find the job.
 fn run_again<RT: tauri::Runtime>(
     app: &tauri::AppHandle<RT>,
     ids: Option<&[u64]>,
     mut change: impl FnMut(&mut TransferJob, &[LiveSession]) -> Change,
 ) {
-    let q = app.state::<TransferQueue>();
-    let pauses = q.pauses.load(Ordering::SeqCst);
-    let live = live_sessions(app);
+    let mut live = None;
     change_jobs(app, ids, |j| {
-        if q.pauses.load(Ordering::SeqCst) == pauses {
-            change(j, &live)
-        } else {
-            Change::Nothing
-        }
+        change(j, live.get_or_insert_with(|| live_sessions(app)))
     });
     dispatch(app);
 }
@@ -4123,7 +4240,7 @@ pub fn clear_finished<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, ended: End
 // ─── rebinding to reconnected sessions (A7-17) ──────────────────────────────
 //
 // A job names the SSH SESSION it runs on, and a session id is minted per
-// connection. After a drop, a vault lock or an app restart the id is dead for
+// connection. After a drop, most vault locks or an app restart the id is dead for
 // good, so a paused/restored job pointing at it could never be resumed even
 // after the user reconnected. Each job therefore also carries the id of the
 // SAVED SERVER its session belonged to, and resume/retry re-point it at the
@@ -4131,7 +4248,10 @@ pub fn clear_finished<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, ended: End
 //
 // A job whose session has ended pauses and does not fail ([`session_ended`]). What a
 // LOST connection stopped goes on by itself when the server is connected again; after a
-// lock, a Disconnect, a closed tab or the end of the shell the user has to press Resume.
+// Disconnect, a closed tab or the end of the shell the user has to press Resume. A lock of
+// the vault stops no job that has its connection, unless the user has switched that off
+// ([`vault_locked`]). A connection that is lost behind the lock is not opened again: its files
+// wait for the next connect like all others.
 
 /// A live SSH session as far as rebinding queued transfers is concerned.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4141,9 +4261,8 @@ struct LiveSession {
     started_at_ms: i64,
 }
 
-/// Snapshot of the live sessions that the page has. `run_again` takes it before it locks
-/// the queue. `dispatch` and `session_ended` look at the registry with the queue locked:
-/// never lock the queue while the registry is locked.
+/// Snapshot of the live sessions that the page has, or that a lock has left for files. It is
+/// taken with the queue locked: never lock the queue while the registry is locked.
 fn live_sessions<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Vec<LiveSession> {
     app.state::<Arc<SessionRegistry>>()
         .live_server_sessions()
@@ -4223,18 +4342,30 @@ fn reconnect_note(j: &TransferJob, live: &[LiveSession], then: &str) -> String {
 /// A session has ended: take it out of the registry and pause its running and waiting
 /// jobs. When its connection was `lost` they go on by themselves as soon as the server
 /// is connected, here also in another tab. After every other end they are for the user
-/// to resume, and so are those that waited for the connection until now.
+/// to resume, and so are those that waited for the connection until now. If the user ends the
+/// last tab of a server so, what a lock of the vault has left open there ends too: he has no
+/// tab for those files.
 ///
 /// The rows are not saved: whatever they say, a restart brings these jobs back as paused.
 pub fn session_ended<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, session_id: &str, lost: bool) {
     let changed = {
         let q = app.state::<TransferQueue>();
         let mut jobs = q.jobs.lock().unwrap();
-        let changed = stop_jobs(&mut jobs, session_id, lost);
-        // After that: a worker that misses its session raises its own pause flag, and the
-        // job would look as if the user had paused it.
         let registry = app.state::<Arc<SessionRegistry>>();
-        crate::ssh_client::session_disconnect(&registry, session_id);
+        let mut end = |id: &str| {
+            let changed = stop_jobs(&mut jobs, id, lost);
+            // After that: a worker that misses its session raises its own pause flag, and the
+            // job would look as if the user had paused it.
+            crate::ssh_client::session_disconnect(&registry, id);
+            changed
+        };
+        let server = registry.server_of_tab(session_id);
+        let mut changed = end(session_id);
+        if let Some(server) = server.filter(|_| !lost && !locked(app)) {
+            for id in registry.left_behind(&server) {
+                changed |= end(&id);
+            }
+        }
         changed
     };
     if changed {
@@ -4247,8 +4378,7 @@ pub fn session_ended<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, session_id:
 fn stop_jobs(jobs: &mut [TransferJob], session_id: &str, lost: bool) -> bool {
     let mut changed = false;
     for j in jobs {
-        let target = j.target_session_id.as_deref();
-        if j.session_id != session_id && target != Some(session_id) {
+        if !j.sessions().any(|id| id == session_id) {
             continue;
         }
         let stopped = match (j.state, &j.pause) {
@@ -4268,6 +4398,70 @@ fn stop_jobs(jobs: &mut [TransferJob], session_id: &str, lost: bool) -> bool {
         j.waits = waits;
     }
     changed
+}
+
+/// The page ends a session: a Disconnect, or a tab that is closed. After a lock of the vault
+/// it closes all tabs. That says nothing about the files: those of a connection that the lock
+/// has left go on, and those that wait for one still wait. A tab can have lost its own
+/// connection before: then only the page knows its `server`.
+pub fn tab_closed<RT: tauri::Runtime>(
+    app: &tauri::AppHandle<RT>,
+    session_id: &str,
+    server: Option<&str>,
+) {
+    let registry = app.state::<Arc<SessionRegistry>>();
+    // In this order: a connection can break in between.
+    let is_kept = registry.is_files_only(session_id);
+    let is_gone = registry.is_lost(session_id).is_none();
+    if is_kept || is_gone && locked(app) {
+        return;
+    }
+    session_ended(app, session_id, false);
+    if is_gone {
+        for id in server.map_or_else(Vec::new, |server| registry.left_behind(server)) {
+            session_ended(app, &id, false);
+        }
+    }
+}
+
+/// The vault locks, and every session ends. The connections that files need stay for them
+/// until [`vault_locked`]. A folder that is still being read for the list counts as a file.
+pub fn end_sessions<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>) {
+    let q = app.state::<TransferQueue>();
+    // So no file is queued meanwhile on a session that ends.
+    let jobs = q.jobs.lock().unwrap();
+    app.state::<Arc<SessionRegistry>>()
+        .lock(|id| q.needs(&jobs, id));
+}
+
+/// The vault is locked. With `go_on` the files go on over the connections that
+/// [`end_sessions`] has left. Without it these end too, and all files pause. What the audit
+/// log says about it.
+pub fn vault_locked<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, go_on: bool) -> String {
+    let registry = app.state::<Arc<SessionRegistry>>();
+    if !go_on {
+        registry.kill_all();
+        pause_all(app);
+        return String::new();
+    }
+    let (connections, files) = (registry.files_only(), app.state::<TransferQueue>().left());
+    dispatch(app); // it knows now which files cannot go on any more (`give_up`)
+    let stay = if connections == 1 { " stays" } else { "s stay" };
+    let many = if files == 1 { "" } else { "s" };
+    match connections {
+        0 => String::new(),
+        n => format!("{n} connection{stay} open for {files} file{many}"),
+    }
+}
+
+/// A connection that a lock has left open asks this once a second: does a file still need it?
+/// If not, it is out of the registry in the same moment, and no file can be queued on it. A
+/// session with a shell gets a no and stays there: [`session_ended`] has yet to be told.
+pub fn still_needed<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, session_id: &str) -> bool {
+    let q = app.state::<TransferQueue>();
+    let jobs = q.jobs.lock().unwrap();
+    app.state::<Arc<SessionRegistry>>()
+        .still_files_only(session_id, || q.needs(&jobs, session_id))
 }
 
 /// Pause jobs, or all. Of an Active job only the flag is raised here: its worker stops
@@ -4300,8 +4494,8 @@ fn pause(j: &mut TransferJob) -> Change {
     }
 }
 
-/// Pause every job, and those that are being added (see [`TransferQueue::add`]). Every
-/// lock of the vault calls this, so nothing goes on by itself after one.
+/// Pause every job, and those that are being added (see [`TransferQueue::add`]). So does a
+/// lock of the vault that stops the files, and every exit: nothing goes on by itself then.
 pub fn pause_all<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>) {
     let q = app.state::<TransferQueue>();
     q.pauses.fetch_add(1, Ordering::SeqCst);
@@ -4694,10 +4888,15 @@ mod tests {
         let count = |text: &str| code.matches(text).count();
         assert_eq!(
             count("\"sftp-queue\""),
+            1,
+            "nothing sends one past the lock"
+        );
+        assert_eq!(count(".emit(\"sftp-queue\", event)"), 1);
+        assert_eq!(
+            count("    tell("),
             6,
             "list, start, lost partial file, progress, end and failure of a job"
         );
-        assert_eq!(count(".emit(\"sftp-queue\", event)"), 6);
         assert_eq!(count("q.event(std::slice::from_ref(j), "), 3);
         assert_eq!(count("= q.list_event();"), 1);
         // The start is told as it was made too, before the list is free again.
@@ -4731,17 +4930,19 @@ mod tests {
         };
         let new = |ids: [u64; 2]| ids.map(|id| test_job(id, JobState::Queued)).to_vec();
         let mut saved = Vec::new();
-        q.add(new([1, 2]), 0, |rows| {
+        let save = |rows: &[crate::db::QueueJobRow]| {
             assert_eq!(listed(), [], "they could run already");
             saved.extend(rows.iter().map(|row| (row.id, row.state.clone())));
-        });
+        };
+        q.add(new([1, 2]), 0, |_| true, save).unwrap();
         assert_eq!(saved, [(1, "queued".into()), (2, "queued".into())]);
         let queued = [(1, JobState::Queued), (2, JobState::Queued)];
         assert_eq!(listed(), queued);
-        // "Pause all" and the vault lock mean the new ones too.
-        q.add(new([3, 4]), 0, |_| {
+        // "Pause all" and a lock that stops the files mean the new ones too.
+        let pause = |_: &[_]| {
             q.pauses.fetch_add(1, Ordering::SeqCst);
-        });
+        };
+        q.add(new([3, 4]), 0, |_| true, pause).unwrap();
         assert_eq!(listed()[..2], queued);
         assert_eq!(
             listed()[2..],
@@ -4750,7 +4951,7 @@ mod tests {
         let source = include_str!("queue.rs");
         let code = source.split("\nmod tests {").next().unwrap();
         assert_eq!(
-            code.matches("q.add(jobs, cancels, |rows| write_rows(&state.db, rows, &[]))")
+            code.matches("q.add(jobs, cancels, open, |rows| write_rows(&state.db, rows, &[]))")
                 .count(),
             1
         );
@@ -4767,10 +4968,12 @@ mod tests {
         let (q, db, dir) = saved_queue(1);
         let began = q.cancels.load(Ordering::SeqCst);
         let add = |id, cancels, meanwhile: u64| {
-            q.add(vec![test_job(id, JobState::Queued)], cancels, |rows| {
+            let save = |rows: &[_]| {
                 write_rows(&db, rows, &[]);
                 q.cancels.fetch_add(meanwhile, Ordering::SeqCst);
-            })
+            };
+            let job = test_job(id, JobState::Queued);
+            q.add(vec![job], cancels, |_| true, save).is_ok()
         };
         assert!(add(2, began, 0));
         assert!(!add(3, began, 1), "cancelled while it was saved");
@@ -4797,6 +5000,10 @@ mod tests {
         let at = |text| add.find(text).expect(text);
         assert!(at("let cancels = tfq::cancels(&app);") < at("expand_upload_batch("));
         assert!(at("expand_download_batch(") < at("tfq::enqueue_more(&app, jobs, cancels)"));
+        // What a lock of the vault takes away it has before it waits for anything.
+        let first_wait = at(".await");
+        assert!(at("let _collecting = tfq::collecting(&app, ") < first_wait);
+        assert!(at("sftp_from_session(") < first_wait && at(".list()") < first_wait);
     }
 
     /// The text of the function that begins with `head`.
@@ -4852,7 +5059,8 @@ mod tests {
         let db = crate::db::Database::open_at(dir.join("queue.db")).expect("open test db");
         let q = TransferQueue::new();
         let jobs = (1..=n).map(|id| test_job(id, JobState::Active)).collect();
-        q.add(jobs, 0, |rows| write_rows(&db, rows, &[]));
+        q.add(jobs, 0, |_| true, |rows| write_rows(&db, rows, &[]))
+            .unwrap();
         (q, db, dir)
     }
 
@@ -5016,10 +5224,7 @@ mod tests {
             assert!(saved.load(Ordering::SeqCst));
         });
         let exit = body(include_str!("../lib.rs"), "fn exit_teardown(");
-        let (lock, save) = (
-            exit.find("lock_vault_internal("),
-            exit.find(".finish_save()"),
-        );
+        let (lock, save) = (exit.find("end_for_exit("), exit.find(".finish_save()"));
         assert!(lock.is_some() && lock < save, "the lock saves too");
     }
 
@@ -7904,7 +8109,7 @@ mod tests {
         jobs[2].retry_at = Some(std::time::SystemTime::now());
         jobs[2].error = Some("Timeout - retrying (2/3)".into());
         let q = TransferQueue::new();
-        q.add(jobs, 0, |_| ());
+        q.add(jobs, 0, |_| true, |_| ()).unwrap();
         q
     }
 
@@ -7956,9 +8161,9 @@ mod tests {
         assert_eq!((&jobs[2].error, jobs[2].retry_at), (&None, None));
     }
 
-    /// After a lock, "Pause all", Pause on one file and every end of a session that is
-    /// not a loss nothing goes on by itself, whether it comes before the drop, after it
-    /// or while the workers still stop.
+    /// After a lock that stops the files, "Pause all", Pause on one file and every end of a
+    /// session that is not a loss nothing goes on by itself, whether it comes before the
+    /// drop, after it or while the workers still stop.
     #[test]
     fn a_pause_after_a_lost_connection_is_for_good() {
         let back = [live("s9", "server-1", 9), live("s8", "server-2", 9)];
@@ -8061,7 +8266,7 @@ mod tests {
                 copy.target_session_id = Some("s2".into());
                 copy.target_server_id = Some("server-2".into());
                 let q = TransferQueue::new();
-                q.add(vec![copy], 0, |_| ());
+                q.add(vec![copy], 0, |_| true, |_| ()).unwrap();
                 q
             };
             let both = [live("s9", "server-1", 9), live("s8", "server-2", 9)];
@@ -8175,6 +8380,10 @@ mod tests {
             app.manage(Arc::new(SessionRegistry::new()));
             app.manage(crate::sftp::SftpRegistry::new());
             app.manage(TransferQueue::new());
+            app.manage(crate::quick_connect::EphemeralRegistry::new());
+            app.manage(crate::commands::VaultPasswordStore::new());
+            app.state::<crate::commands::VaultPasswordStore>()
+                .set("password".into());
             app
         }
 
@@ -8191,6 +8400,10 @@ mod tests {
 
         /// A session as `start_interactive` registers it.
         fn register(&self, session: &str) {
+            self.register_on(session, "server-1");
+        }
+
+        fn register_on(&self, session: &str, server: &str) {
             let (input_tx, _) = tokio::sync::mpsc::unbounded_channel();
             let (resize_tx, _) = tokio::sync::mpsc::unbounded_channel();
             let (sftp_tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
@@ -8207,22 +8420,28 @@ mod tests {
             let (lost, id) = (self.lost.clone(), session.to_string());
             self.registry().insert(crate::ssh_client::SessionHandle {
                 session_id: session.into(),
-                server_id: "server-1".into(),
-                server_name: "shop".into(),
+                connection: crate::ssh_client::Connection {
+                    server_id: server.into(),
+                    server_name: "shop".into(),
+                    started_at_ms: 0,
+                    sftp_tx,
+                    is_lost: Box::new(move || lost.lock().unwrap().contains(&id)),
+                },
                 host: "127.0.0.1".into(),
                 port: 22,
-                started_at_ms: 0,
                 input_tx,
                 resize_tx,
-                sftp_tx,
-                is_lost: Box::new(move || lost.lock().unwrap().contains(&id)),
                 taken: false,
             });
         }
 
         /// A session that the page has, as `terminal_resize` says.
         fn connect(&self, session: &str) {
-            self.register(session);
+            self.connect_to(session, "server-1");
+        }
+
+        fn connect_to(&self, session: &str, server: &str) {
+            self.register_on(session, server);
             assert!(self.registry().take(session));
             dispatch(self.app.handle());
         }
@@ -8266,7 +8485,17 @@ mod tests {
         }
 
         fn send(&self, session: &str, n: u32, size: usize, on_exists: OnExists) {
-            let items = (0..n).map(|i| {
+            self.send_files(session, 0..n, size, on_exists);
+        }
+
+        fn send_files(
+            &self,
+            session: &str,
+            ids: impl IntoIterator<Item = u32>,
+            size: usize,
+            on_exists: OnExists,
+        ) {
+            let items = ids.into_iter().map(|i| {
                 let local = self.dir.join(format!("f{i}"));
                 std::fs::write(&local, noise(i, size)).unwrap();
                 let mut item = QueuedItem::simple(
@@ -8379,11 +8608,111 @@ mod tests {
         }
     }
 
-    /// What the lock of the vault does with sessions and transfers (`lock_vault_internal`).
+    /// What the lock of the vault does with sessions and transfers (`lock_vault`), when
+    /// they do not go on.
     #[cfg(unix)]
     fn lock(app: &tauri::AppHandle<tauri::test::MockRuntime>) {
-        app.state::<Arc<SessionRegistry>>().kill_all();
-        pause_all(app);
+        lock_vault(app, false);
+    }
+
+    #[cfg(unix)]
+    fn lock_vault(app: &tauri::AppHandle<tauri::test::MockRuntime>, go_on: bool) -> String {
+        app.state::<crate::quick_connect::EphemeralRegistry>()
+            .clear();
+        end_sessions(app);
+        app.state::<crate::commands::VaultPasswordStore>().clear();
+        vault_locked(app, go_on)
+    }
+
+    /// Transfers and a lock of the vault that does not stop them.
+    #[cfg(unix)]
+    impl Rig {
+        /// What the audit log says of the lock.
+        fn lock(&self) -> String {
+            lock_vault(self.app.handle(), true)
+        }
+
+        fn unlock(&self) {
+            self.app
+                .state::<crate::commands::VaultPasswordStore>()
+                .set("password".into());
+        }
+
+        /// A server of Quick connect that was not saved: its id.
+        fn unsaved_server(&self) -> String {
+            use crate::quick_connect::{EphemeralRegistry, EphemeralServer};
+            let now = chrono::Utc::now();
+            let server = EphemeralServer {
+                record: crate::db::ServerRecord {
+                    id: String::new(),
+                    name: "shop".into(),
+                    host: "127.0.0.1".into(),
+                    port: 22,
+                    username: "me".into(),
+                    key_id: None,
+                    pem_path: None,
+                    auth_method: "password".into(),
+                    saved_password: None,
+                    category_id: None,
+                    color: None,
+                    last_connected_at: None,
+                    created_at: now,
+                    updated_at: now,
+                    bitwarden_id: None,
+                    bitwarden_revision_ts: None,
+                    bitwarden_updated_at: None,
+                },
+                password: None,
+                proposal: None,
+            };
+            let unsaved = self.app.state::<EphemeralRegistry>();
+            unsaved.insert(server).unwrap()
+        }
+
+        /// What the task of a session asks once a second after a lock.
+        fn needed(&self, session: &str) -> bool {
+            still_needed(self.app.handle(), session)
+        }
+
+        /// Until no file needs a session that a lock has kept. Then nothing knows it any more.
+        async fn until_over(&self, session: &str) {
+            let start = std::time::Instant::now();
+            while self.needed(session) {
+                assert!(start.elapsed().as_secs() < 20, "{}", self.reasons());
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert_eq!(self.registry().is_lost(session), None);
+        }
+
+        /// The locked screen: how many files are left, and how many wait for a connection.
+        fn numbers(&self) -> (usize, usize) {
+            let q = self.app.state::<TransferQueue>();
+            (q.left(), q.waiting())
+        }
+
+        /// Put jobs in the list that no worker has begun.
+        fn list(&self, jobs: Vec<TransferJob>) {
+            let q = self.app.state::<TransferQueue>();
+            q.jobs.lock().unwrap().extend(jobs);
+        }
+
+        /// A job of session "s1" that sends `file` to the server of session "s2".
+        fn send_to(&self, file: &str) {
+            let mut item = QueuedItem::simple(
+                JobKind::ServerCopy,
+                "s1".into(),
+                "shop".into(),
+                String::new(),
+                file.into(),
+                0,
+            );
+            item.target = Some(ServerCopyTarget {
+                session_id: "s2".into(),
+                server_name: "store".into(),
+                remote_path: format!("{file}.copy"),
+            });
+            enqueue(self.app.handle(), vec![item]).unwrap();
+        }
     }
 
     /// More bytes than are on their way at once: a worker whose writes get no answer still
@@ -8452,23 +8781,52 @@ mod tests {
         }
     }
 
-    /// The vault is locked while transfers are being resumed. Those that come after that
-    /// would only fail: their sessions have ended.
+    /// Resume beside a lock of the vault. When the lock comes first, the session has ended
+    /// and nothing is queued. When it comes last, the session stays for the files, or they
+    /// are paused again. None fails.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn nothing_is_resumed_after_a_lock() {
+    async fn resume_and_lock_do_not_cross() {
         let rig = Rig::new().await;
         rig.connect("s1");
-        let q = rig.app.state::<TransferQueue>();
-        let paused = |id| test_job(id, JobState::Paused);
-        q.jobs.lock().unwrap().extend([0, 1].map(paused));
-        run_again(rig.app.handle(), None, |j, live| {
-            q.pauses.fetch_add(1, Ordering::SeqCst); // the lock, after the first one
-            resume(j, live)
-        });
-        let jobs = q.jobs.lock().unwrap().clone();
-        assert!(jobs[0].state != JobState::Paused);
-        assert_eq!(jobs[1].state, JobState::Paused);
+        rig.list(vec![test_job(1, JobState::Paused)]);
+        rig.lock();
+        resume_jobs(rig.app.handle(), None);
+        assert_eq!(rig.count(), "1 paused");
+        assert!(rig.reasons().contains("Reconnect to"), "{}", rig.reasons());
+
+        for round in 0..60 {
+            let go_on = round % 3 > 0;
+            let rig = Rig::new().await;
+            rig.connect("s1");
+            rig.stall(true);
+            rig.upload("s1", 6, 1000);
+            pause_all(rig.app.handle());
+            rig.until_count("6 paused").await;
+            let app = rig.app.handle();
+            std::thread::scope(|s| {
+                s.spawn(|| resume_jobs(app, None));
+                s.spawn(|| lock_vault(app, go_on));
+            });
+            // Nothing is done yet, because the server is stalled.
+            let lock_was_first = rig.count() == "6 paused";
+            rig.stall(false);
+            let start = std::time::Instant::now();
+            let ended = loop {
+                let now = rig.count();
+                if !now.contains("active") && !now.contains("queued") {
+                    break now;
+                }
+                assert!(start.elapsed().as_secs() < 20, "{}", rig.reasons());
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            };
+            if go_on {
+                let want = if lock_was_first { "6 paused" } else { "6 done" };
+                assert_eq!(ended, want, "{}", rig.reasons());
+            }
+            assert!(!ended.contains("failed") && !ended.contains("waits"));
+            assert!(!rig.needed("s1"));
+        }
     }
 
     /// A quit while "Cancel all" is still being saved: the next start lists nothing.
@@ -8479,7 +8837,8 @@ mod tests {
         let q = rig.app.state::<TransferQueue>();
         let jobs = (0..3000).map(|id| test_job(id, JobState::Paused)).collect();
         let db = &rig.app.state::<crate::AppState>().db;
-        q.add(jobs, 0, |rows| write_rows(db, rows, &[]));
+        q.add(jobs, 0, |_| true, |rows| write_rows(db, rows, &[]))
+            .unwrap();
         assert_eq!(unfinished(db).len(), 3000);
         let app = rig.app.handle().clone();
         let cancel = std::thread::spawn(move || cancel_all(&app));
@@ -8578,7 +8937,7 @@ mod tests {
             let mut job = test_job(id, JobState::Active);
             job.resume = Some(ResumeMode::Overwrite);
             job.bytes_done = 50;
-            q.add(vec![job], 0, |_| ());
+            q.add(vec![job], 0, |_| true, |_| ()).unwrap();
             handle_job_failure(rig.app.handle(), id, error);
             let jobs = q.jobs.lock().unwrap();
             let job = jobs.last().unwrap();
@@ -8588,9 +8947,9 @@ mod tests {
         }
     }
 
-    /// Four ends after which a connect starts nothing: a Disconnect or `exit`, a lock, a
-    /// lock after a drop, and a dead tab that the user closes. And the user has a hung
-    /// file back at once, also with Pause alone.
+    /// Four ends after which a connect starts nothing: a Disconnect or `exit`, a lock that
+    /// stops the files, such a lock after a drop, and a dead tab that the user closes. And
+    /// the user has a hung file back at once, also with Pause alone.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn after_every_other_end_a_connect_starts_nothing() {
@@ -8617,8 +8976,8 @@ mod tests {
         }
     }
 
-    /// The vault locks while a reconnect brings the files back. Whichever comes first,
-    /// nothing runs after that.
+    /// The vault locks while a reconnect brings the files back, and they are not to go on
+    /// then. Whichever comes first, nothing runs after that.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_lock_during_the_reconnect_leaves_nothing_running() {
@@ -8634,6 +8993,556 @@ mod tests {
             dispatch(rig.app.handle());
             assert_eq!(rig.count(), "6 paused");
         }
+    }
+
+    /// The vault locks with 4 running and 50 waiting files, and one that the user has paused.
+    /// Nobody can use the session any more, but the files go on in their order. Only when the
+    /// last one is done, the connection ends.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_lock_lets_the_files_of_connected_servers_go_on() {
+        let rig = Rig::new().await;
+        rig.connect("s1");
+        rig.connect_to("s2", "server-2");
+        rig.stall(true);
+        rig.upload("s1", 55, 100_000);
+        pause_jobs(rig.app.handle(), Some(&[54]));
+        rig.until_count("4 active, 50 queued, 1 paused").await;
+        assert_eq!(rig.lock(), "1 connection stays open for 54 files");
+        assert_eq!(rig.registry().list(), [], "no command finds it");
+        assert_eq!(rig.registry().is_lost("s2"), None, "no file needs it");
+        rig.stays("4 active, 50 queued, 1 paused").await;
+        assert!(rig.needed("s1"));
+        assert_eq!(rig.numbers(), (54, 0));
+        // The vault is locked again, by the tray and then the page.
+        rig.lock();
+        rig.stall(false);
+        rig.until_over("s1").await;
+        assert_eq!(rig.count(), "1 paused, 54 done");
+        assert_eq!(rig.numbers(), (0, 0));
+        rig.assert_sent(0..54, 100_000);
+    }
+
+    /// A lock at any moment, with files of every kind on two servers: none fails, none is
+    /// lost, and each connection ends by itself.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_lock_harms_no_file_at_any_moment() {
+        const SIZE: usize = 400_000;
+        for round in 0..40 {
+            let rig = Rig::new().await;
+            let db = &rig.app.state::<crate::AppState>().db;
+            let verify = if round % 2 == 0 { "true" } else { "false" };
+            db.set_config("setting.sftpVerifyTransfers", verify)
+                .unwrap();
+            rig.connect("s1");
+            rig.connect_to("s2", "server-2");
+            for i in 0..3 {
+                rig.fx.write(&format!("/f{i}"), b"old");
+                rig.fx.write(&format!("/c{i}"), &noise(90 + i, SIZE));
+            }
+            rig.send_files("s1", 0..6, SIZE, OnExists::Overwrite);
+            rig.send_files("s2", 6..9, SIZE, OnExists::Ask);
+            for i in 0..3 {
+                rig.send_to(&format!("/c{i}"));
+            }
+            tokio::time::sleep(std::time::Duration::from_micros(700 * round)).await;
+            rig.lock();
+            tokio::join!(rig.until_over("s1"), rig.until_over("s2"));
+            assert_eq!(rig.count(), "12 done", "{round}: {}", rig.reasons());
+            rig.assert_sent(0..9, SIZE);
+            for i in 0..3 {
+                assert!(rig.fx.read(&format!("/c{i}.copy")) == noise(90 + i, SIZE));
+            }
+        }
+    }
+
+    /// However the last file of a server ends, its connection goes, and that of another
+    /// server stays. Also when its files only wait, because the other one has all places.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_connection_ends_with_its_last_file() {
+        type App = tauri::AppHandle<tauri::test::MockRuntime>;
+        let ends: [fn(&App); 4] = [
+            |app| pause_jobs(app, Some(&[4, 5])),
+            |app| cancel_jobs(app, &[4, 5], false),
+            |app| cancel_jobs(app, &[4, 5], true),
+            pause_all,
+        ];
+        for (i, end) in ends.into_iter().enumerate() {
+            let rig = Rig::new().await;
+            rig.connect("s1");
+            rig.connect_to("s2", "server-2");
+            rig.stall(true);
+            rig.send_files("s2", 0..4, HALF_WAY, OnExists::Ask);
+            rig.send_files("s1", 4..6, 1000, OnExists::Ask);
+            rig.until_count("4 active, 2 queued").await;
+            assert_eq!(rig.lock(), "2 connections stay open for 6 files");
+            assert!(rig.needed("s1") && rig.needed("s2"));
+            end(rig.app.handle());
+            assert!(!rig.needed("s1"), "{i}");
+            assert_eq!(rig.registry().is_lost("s1"), None);
+            if i < 3 {
+                assert!(rig.needed("s2"), "{i}");
+                rig.stall(false);
+            }
+            rig.until_over("s2").await;
+        }
+
+        // Done, failed, and held back because the name is taken.
+        let rig = Rig::new().await;
+        rig.connect("s1");
+        rig.stall(true);
+        rig.upload("s1", 6, 1000);
+        rig.until_count("4 active, 2 queued").await;
+        rig.fx.write("/f4", b"other");
+        std::fs::remove_file(rig.dir.join("f5")).unwrap();
+        rig.lock();
+        rig.stall(false);
+        rig.until_over("s1").await;
+        assert_eq!(rig.count(), "4 done, 2 failed");
+        assert_eq!(rig.fx.read("/f4"), b"other");
+
+        // Not while a file waits for its next try, and a "Send to" needs both.
+        for (job, sessions) in [(0, &["s1"] as &[&str]), (1, &["s1", "s2"])] {
+            let rig = Rig::new().await;
+            rig.connect("s1");
+            rig.connect_to("s2", "server-2");
+            let mut late = test_job(1, JobState::Queued);
+            let hour = std::time::Duration::from_secs(3600);
+            late.retry_at = Some(std::time::SystemTime::now() + hour);
+            late.target_session_id = (job == 1).then(|| "s2".into());
+            rig.list(vec![late]);
+            rig.lock();
+            assert_eq!([rig.needed("s1"), rig.needed("s2")], [true, job == 1]);
+            cancel_jobs(rig.app.handle(), &[1], false);
+            for session in sessions {
+                assert!(!rig.needed(session));
+            }
+        }
+    }
+
+    /// A session with its shell can ask too, when that has ended. It stays in the registry:
+    /// its end has yet to say what becomes of its files.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_question_from_a_normal_session_changes_nothing() {
+        let rig = Rig::new().await;
+        rig.connect("s1");
+        rig.stall(true);
+        rig.upload("s1", 6, HALF_WAY);
+        rig.until_count("4 active, 2 queued").await;
+        assert!(!rig.needed("s1"));
+        assert_eq!(rig.registry().is_lost("s1"), Some(false));
+        rig.end("s1", false);
+        rig.until_count("6 paused").await;
+    }
+
+    /// A connection that breaks behind the lock is not opened again, and its files wait, as
+    /// do those of one that broke before. The page closes its tabs after the lock: that
+    /// leaves them all as they are, also when it is late. After the unlock a connect to
+    /// their server starts them.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_connection_lost_behind_the_lock_waits() {
+        let rig = Rig::new().await;
+        rig.connect_to("s2", "server-2");
+        rig.connect("s1");
+        rig.stall(true);
+        rig.send_files("s2", 6..8, HALF_WAY, OnExists::Ask);
+        rig.until_count("2 active").await;
+        rig.end("s2", true);
+        rig.until_count("2 waits").await;
+        rig.upload("s1", 6, HALF_WAY);
+        rig.until_count("4 active, 2 queued, 2 waits").await;
+        assert_eq!(rig.lock(), "1 connection stays open for 6 files");
+        let app = rig.app.handle();
+        tab_closed(app, "s1", None);
+        tab_closed(app, "s2", None);
+        rig.stays("4 active, 2 queued, 2 waits").await;
+        assert_eq!(rig.numbers(), (6, 2));
+        rig.end("s1", true);
+        rig.until_count("8 waits").await;
+        tab_closed(app, "s1", None);
+        rig.stays("8 waits").await;
+        assert_eq!(rig.numbers(), (0, 8));
+
+        rig.unlock();
+        rig.stall(false);
+        rig.connect("s3");
+        rig.until_count("2 waits, 6 done").await;
+        rig.connect_to("s4", "server-2");
+        rig.until_count("8 done").await;
+        rig.assert_sent(0..8, HALF_WAY);
+        // Now the user closes tabs. A dead one ends the waiting.
+        rig.stall(true);
+        rig.send_files("s3", 8..10, HALF_WAY, OnExists::Ask);
+        rig.end("s3", true);
+        rig.until_count("2 waits, 8 done").await;
+        tab_closed(app, "s3", Some("server-1"));
+        rig.until_count("2 paused, 8 done").await;
+    }
+
+    /// A server that was not saved is forgotten at the lock. While its connection is there,
+    /// its files go on. Without it they can never go on, and they say so.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn files_of_an_unsaved_server_fail_with_a_reason() {
+        for (lock, lost_first, want) in [
+            (Some(true), true, "2 failed"),
+            (Some(true), false, "2 failed"),
+            (Some(false), true, "2 paused"),
+            (None, true, "2 waits"),
+        ] {
+            let rig = Rig::new().await;
+            let app = rig.app.handle();
+            rig.connect_to("s1", &rig.unsaved_server());
+            rig.stall(true);
+            rig.upload("s1", 2, HALF_WAY);
+            rig.until_count("2 active").await;
+            if lost_first {
+                rig.end("s1", true);
+                rig.until_count("2 waits").await;
+                rig.stays("2 waits").await;
+            }
+            if let Some(go_on) = lock {
+                lock_vault(app, go_on);
+            }
+            if !lost_first {
+                rig.stays("2 active").await;
+                rig.end("s1", true);
+            }
+            rig.until_count(want).await;
+            dispatch(app);
+            rig.stays(want).await;
+            if want == "2 failed" {
+                assert!(rig.reasons().contains(NOT_SAVED), "{}", rig.reasons());
+                app.state::<TransferQueue>().finish_save();
+                let db = &app.state::<crate::AppState>().db;
+                assert_eq!(unfinished(db), [], "a restart does not bring them back");
+            }
+        }
+
+        // A "Send to" from there waits for the other server. As long as the unsaved one is
+        // connected, that can still end well.
+        let rig = Rig::new().await;
+        let server = rig.unsaved_server();
+        rig.connect_to("s1", &server);
+        rig.connect_to("s2", "server-2");
+        rig.fx.write("/c", &noise(1, HALF_WAY));
+        rig.stall(true);
+        rig.send_to("/c");
+        rig.until_count("1 active").await;
+        rig.end("s2", true);
+        rig.until_count("1 waits").await;
+        let app = rig.app.handle();
+        app.state::<crate::quick_connect::EphemeralRegistry>()
+            .remove(&server);
+        dispatch(app);
+        rig.stays("1 waits").await;
+        rig.stall(false);
+        rig.connect_to("s3", "server-2");
+        rig.until_count("1 done").await;
+    }
+
+    /// Files of a folder that is still being read at the lock go on too. Until they are in
+    /// the list, the folder counts as one file. An empty one holds the connection no longer.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn files_that_are_being_collected_go_on() {
+        for found in [3, 0] {
+            let rig = Rig::new().await;
+            rig.connect("s1");
+            rig.connect_to("s2", "server-2");
+            let reading = collecting(rig.app.handle(), vec!["s1".into(), "s2".into()]);
+            assert_eq!(rig.lock(), "2 connections stay open for 1 file");
+            assert_eq!(rig.numbers(), (1, 0));
+            assert!(rig.needed("s1") && rig.needed("s2"));
+            rig.upload("s1", found, 1000);
+            drop(reading);
+            assert!(!rig.needed("s2"));
+            rig.until_over("s1").await;
+            assert_eq!(rig.listed().len(), found as usize);
+            rig.assert_sent(0..found, 1000);
+            assert_eq!(rig.numbers(), (0, 0));
+        }
+    }
+
+    /// The vault locks while "Send to" still reads the folder. What it finds after that is
+    /// sent as well.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_lock_does_not_cut_a_send_to_that_still_reads_its_folder() {
+        let rig = Rig::new().await;
+        let files = ["one/a", "one/b", "two/a", "two/b"];
+        for file in files {
+            rig.fx.write(&format!("/shop/{file}"), &noise(1, 1000));
+        }
+        rig.connect("s1");
+        rig.connect_to("s2", "server-2");
+        // Only the folder itself: no file is in the list yet.
+        rig.fx.knobs.lock().unwrap().listings_left = Some(1);
+        let send = tokio::spawn(crate::commands::sftp::server_copy(
+            rig.app.handle().clone(),
+            "s1".into(),
+            "/shop".into(),
+            "s2".into(),
+            "/backup".into(),
+            None,
+            None,
+        ));
+        let start = std::time::Instant::now();
+        while rig.fx.knobs.lock().unwrap().listings_left != Some(0) {
+            assert!(start.elapsed().as_secs() < 20);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        rig.lock();
+        assert!(rig.needed("s1") && rig.needed("s2"));
+        rig.fx.knobs.lock().unwrap().listings_left = None;
+        send.await.unwrap().unwrap();
+        tokio::join!(rig.until_over("s1"), rig.until_over("s2"));
+        assert_eq!(rig.count(), "4 done");
+        for file in files {
+            assert_eq!(rig.fx.read(&format!("/backup/shop/{file}")), noise(1, 1000));
+        }
+    }
+
+    /// After the unlock the user has no tab for what a lock has left on a server. The end of
+    /// the last tab that he has there pauses those files too. They go on when there is another
+    /// tab, when it is one of another server or one that the page never had, when its
+    /// connection was lost, and when the vault is locked. A tab that has lost its connection
+    /// is the last one until the user closes it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_last_tab_of_a_server_ends_what_a_lock_left() {
+        for (case, paused) in [
+            ("last tab", true),
+            ("dead tab", true),
+            ("dead tab, two tabs", false),
+            ("two tabs", false),
+            ("another server", false),
+            ("cancelled connect", false),
+            ("lost", false),
+            ("locked", false),
+        ] {
+            let rig = Rig::new().await;
+            let app = rig.app.handle();
+            rig.connect("s1");
+            rig.stall(true);
+            rig.upload("s1", 6, HALF_WAY);
+            rig.until_count("4 active, 2 queued").await;
+            rig.lock();
+            if case != "locked" {
+                rig.unlock();
+            }
+            match case {
+                "another server" => rig.connect_to("s2", "server-2"),
+                "cancelled connect" => rig.register("s2"),
+                _ => rig.connect("s2"),
+            }
+            if case.ends_with("two tabs") {
+                rig.connect("s3");
+            }
+            if case == "lost" || case.starts_with("dead tab") {
+                rig.end("s2", true);
+                assert_eq!(rig.count(), "4 active, 2 queued");
+            }
+            if case != "lost" {
+                let server = (case == "another server").then_some("server-2");
+                tab_closed(app, "s2", server.or(Some("server-1")));
+            }
+            assert_eq!(rig.registry().is_lost("s2"), None, "{case}");
+            if paused {
+                rig.until_count("6 paused").await;
+                assert!(!rig.needed("s1"));
+                rig.connect("s4");
+                rig.stays("6 paused").await;
+            } else {
+                rig.stays("4 active, 2 queued").await;
+                assert!(rig.needed("s1"), "{case}");
+                rig.stall(false);
+                rig.until_count("6 done").await;
+            }
+        }
+    }
+
+    /// The page closes its tabs after the lock, and in that moment the connection breaks that
+    /// the lock has left. Its files wait: nobody has ended it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_tab_that_closes_beside_a_loss_leaves_the_files_waiting() {
+        let rig = Rig::new().await;
+        let app = rig.app.handle();
+        let q = app.state::<TransferQueue>();
+        for round in 0..1000 {
+            rig.unlock();
+            rig.connect("s1");
+            let mut job = test_job(round, JobState::Queued);
+            job.server_id = Some("server-1".into());
+            let hour = std::time::Duration::from_secs(3600);
+            job.retry_at = Some(std::time::SystemTime::now() + hour);
+            *q.jobs.lock().unwrap() = vec![job];
+            rig.lock();
+            let both = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    both.wait();
+                    tab_closed(app, "s1", None);
+                });
+                both.wait();
+                rig.end("s1", true);
+            });
+            assert_eq!(rig.numbers(), (0, 1), "round {round}");
+        }
+    }
+
+    /// The connection breaks while the rows of new files are saved, which takes a moment for
+    /// thousands of them. They are refused like files that come after it: nothing would tell
+    /// them later that they wait. Their rows go.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn files_whose_connection_ends_while_they_are_saved_are_refused() {
+        let rig = Rig::new().await;
+        let app = rig.app.handle();
+        rig.connect("s1");
+        rig.connect_to("s2", "server-2");
+        for lost in ["s1", "s2"] {
+            let mut job = test_job(1, JobState::Queued);
+            job.target_session_id = Some("s2".into());
+            let registry = rig.registry();
+            let open = |session: &str| registry.is_lost(session) == Some(false);
+            let q = app.state::<TransferQueue>();
+            assert_eq!(q.add(vec![job.clone()], 0, open, |_| ()), Ok(()));
+            q.jobs.lock().unwrap().clear();
+            let added = q.add(vec![job], 0, open, |_| rig.end(lost, true));
+            assert_eq!(added, Err(HAS_ENDED), "{lost}");
+            assert_eq!(rig.count(), "");
+            rig.connect("s1");
+        }
+        // The same for a file that the page sends, with its row.
+        let (send, db) = (app.clone(), &app.state::<crate::AppState>().db);
+        let local = rig.dir.join("f");
+        std::fs::write(&local, b"x").unwrap();
+        let item = |i| {
+            let (session, name) = ("s1".into(), "shop".into());
+            let local = local.display().to_string();
+            QueuedItem::simple(JobKind::Upload, session, name, local, format!("/f{i}"), 1)
+        };
+        rig.stall(true);
+        let items = (0..3000).map(item).collect();
+        let sends = tokio::task::spawn_blocking(move || enqueue(&send, items));
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        rig.end("s1", true);
+        if sends.await.unwrap().is_err() {
+            assert_eq!((rig.count().as_str(), unfinished(db).len()), ("", 0));
+        } else {
+            rig.until_count("3000 waits").await; // the save was over
+        }
+        // The task of the session has yet to see the loss: behind a lock it looks once a
+        // second.
+        let listed = rig.listed();
+        rig.connect("s1");
+        rig.lost.lock().unwrap().insert("s1".into());
+        assert_eq!(enqueue(app, vec![item(3000)]), Err(HAS_ENDED.into()));
+        assert_eq!(rig.listed().len(), listed.len());
+    }
+
+    /// The page asks right after a lock, and maybe right after a connection was lost. A file
+    /// whose worker has yet to stop is not left, and it waits already. It still needs its
+    /// connection: the worker can be in its last step.
+    #[test]
+    fn a_file_that_has_to_stop_is_not_left() {
+        let running = |pause, cancel, waits| TransferJob {
+            pause: Some(Arc::new(AtomicBool::new(pause))),
+            cancel: Some(Arc::new(AtomicBool::new(cancel))),
+            waits,
+            ..test_job(1, JobState::Active)
+        };
+        let q = TransferQueue::new();
+        for (job, numbers) in [
+            (running(false, false, false), (1, 0)),
+            (test_job(1, JobState::Queued), (1, 0)),
+            (running(true, false, false), (0, 0)),
+            (running(false, true, false), (0, 0)),
+            (running(true, false, true), (0, 1)),
+        ] {
+            *q.jobs.lock().unwrap() = vec![job];
+            assert_eq!((q.left(), q.waiting()), numbers);
+            assert!(q.needs(&q.jobs.lock().unwrap(), "s1"));
+        }
+    }
+
+    /// Events name paths and servers. None is sent to a locked page, whatever happens to the
+    /// files there. After the unlock the page asks for the list, and that is complete.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_page_hears_nothing_while_locked() {
+        for go_on in [true, false] {
+            let rig = Rig::new().await;
+            let app = rig.app.handle();
+            rig.connect("s1");
+            rig.stall(true);
+            rig.upload("s1", 6, HALF_WAY);
+            rig.until_count("4 active, 2 queued").await;
+            lock_vault(app, go_on);
+            let heard = Arc::new(Mutex::new(Vec::new()));
+            let page = heard.clone();
+            tauri::Listener::listen(app, "sftp-queue", move |event| {
+                page.lock().unwrap().push(event.payload().to_string());
+            });
+            emit_queue(app);
+            rig.stall(false);
+            let end = if go_on { "6 done" } else { "6 paused" };
+            rig.until_count(end).await;
+            rig.stays(end).await;
+            assert_eq!(*heard.lock().unwrap(), [""; 0]);
+            rig.unlock();
+            emit_queue(app);
+            let heard = heard.lock().unwrap();
+            let list: serde_json::Value = serde_json::from_str(&heard[0]).unwrap();
+            let state = if go_on { "done" } else { "paused" };
+            let jobs = list["jobs"].as_array().unwrap();
+            assert_eq!((heard.len(), jobs.len()), (1, 6));
+            assert!(jobs.iter().all(|j| j["state"] == state), "{list}");
+        }
+    }
+
+    /// The exit ends the files behind a lock too, and waits a moment for the workers: the
+    /// copy of a "Send to" in the temp folder goes with its worker. One that hangs does not
+    /// hold the exit.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_exit_waits_for_the_copies_of_send_to() {
+        let rig = Rig::new().await;
+        let file = format!("exit{}", uuid::Uuid::new_v4().simple());
+        rig.fx.write(&format!("/{file}"), &noise(1, HALF_WAY));
+        rig.connect("s1");
+        rig.connect_to("s2", "server-2");
+        rig.stall(true);
+        rig.send_to(&format!("/{file}"));
+        let copies = || {
+            let files = std::fs::read_dir(crate::sftp::edit_temp_dir()).unwrap();
+            let names = files.map(|f| f.unwrap().file_name().into_string().unwrap());
+            names.filter(|name| name.contains(&file)).count()
+        };
+        while !rig.fx.exists(&format!("/{file}.copy.sshspan-part")) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(copies(), 1);
+        rig.lock();
+        lock(rig.app.handle());
+        let q = rig.app.state::<TransferQueue>();
+        let wait = |ms| {
+            let began = std::time::Instant::now();
+            let most = std::time::Duration::from_millis(ms);
+            tokio::task::block_in_place(|| q.finish_workers(most));
+            began.elapsed().as_millis()
+        };
+        assert!(wait(10_000) < 10_000);
+        assert_eq!((copies(), rig.count().as_str()), (0, "1 paused"));
+
+        rig.list(vec![test_job(9, JobState::Active)]);
+        assert!((500..4000).contains(&wait(500)));
     }
 
     /// The user removes files that wait while the reconnect queues them again. They are
@@ -8769,7 +9678,7 @@ mod tests {
         late.session_id = "s2".into();
         late.retry_at = Some(std::time::SystemTime::now() + std::time::Duration::from_secs(3600));
         let q = rig.app.state::<TransferQueue>();
-        q.add(vec![late], 0, |_| ());
+        q.add(vec![late], 0, |_| true, |_| ()).unwrap();
         rig.connect("s3");
         rig.stays("1 queued, 6 done").await;
         rig.end("s2", true);

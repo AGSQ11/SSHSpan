@@ -444,8 +444,15 @@ pub fn vault_status(app: AppHandle) -> CmdResult<serde_json::Value> {
         .unwrap_or(false);
 
     let unlocked = app.state::<VaultPasswordStore>().is_set();
+    // All that a locked page gets to know of the transfers.
+    let queue = app.state::<crate::sftp::queue::TransferQueue>();
 
-    Ok(serde_json::json!({ "hasVault": has_vault, "unlocked": unlocked }))
+    Ok(serde_json::json!({
+        "hasVault": has_vault,
+        "unlocked": unlocked,
+        "filesLeft": queue.left(),
+        "filesWaiting": queue.waiting(),
+    }))
 }
 
 /// Create a new vault. Stores an Argon2id verification hash and unlocks in one
@@ -580,35 +587,56 @@ pub fn vault_lock(app: AppHandle) -> CmdResult<serde_json::Value> {
     Ok(serde_json::json!({ "ok": true, "alreadyLocked": !was_unlocked }))
 }
 
-/// Shared teardown for manual lock and the backend idle watchdog: kill every
-/// live interactive SSH session BEFORE clearing the master password; sessions
-/// that survive into a locked vault would otherwise be using unsealed key
-/// material with no way to re-derive it. True when the vault was unlocked;
-/// only then is `vault.lock` audited.
+/// Shared teardown for manual lock and the backend idle watchdog: end every
+/// live interactive SSH session BEFORE clearing the master password. The
+/// files in the transfer queue go on over the connections that they have,
+/// unless the user has switched that off ([`runs_while_locked`]): such a
+/// connection needs no secret of the vault any more, it has no shell, and no
+/// command can reach it. True when the vault was unlocked; only then is
+/// `vault.lock` audited.
 pub(crate) fn lock_vault_internal(app: &AppHandle) -> bool {
+    lock_vault(app, false)
+}
+
+/// [`lock_vault_internal`] for the exit of the app: it ends the transfers in any
+/// case, also those that a lock has left running.
+pub(crate) fn end_for_exit(app: &AppHandle) {
+    lock_vault(app, true);
+}
+
+/// Whether transfers go on when the vault locks (`setting.sftpRunWhileLocked`):
+/// on unless it was switched off. When the database cannot be read they pause.
+fn runs_while_locked(db: &db::Database) -> bool {
+    db.get_config("setting.sftpRunWhileLocked")
+        .is_ok_and(|v| v.as_deref() != Some("false"))
+}
+
+/// The setting is read only after the password is gone. The database can keep a
+/// reader waiting for up to 30 seconds, and until then nothing would be locked.
+fn lock_vault(app: &AppHandle, exits: bool) -> bool {
+    let db = &app.state::<AppState>().db;
     lock_vault_with(
         app.state::<VaultGeneration>().inner(),
         app.state::<VaultPasswordStore>().inner(),
-        &app.state::<AppState>().db,
+        db,
         &|| {
-            app.state::<std::sync::Arc<crate::ssh_client::SessionRegistry>>()
-                .kill_all();
-            app.state::<crate::sftp::EditRegistry>().stop_all();
-            app.state::<crate::sftp::KeepaliveRegistry>().stop_all();
-            // SFTP runs on its own channel per session, so killing the shell
-            // registry does not close it. Without this the registry kept live
-            // handles and every sftp_* command carried on working against a
-            // "locked" vault - and the transfer queue carried on writing files.
-            app.state::<crate::sftp::SftpRegistry>().clear();
-            crate::sftp::queue::pause_all(app);
-            app.state::<crate::assistant::AssistantLevels>().clear();
             // Quick connect's unsaved servers (and the passwords typed for
             // them) and the proposals links handed to dialogs go with the
-            // vault; a link still waiting for an unlock stays.
+            // vault; a link still waiting for an unlock stays. Before the
+            // transfers: a file that waits for such a server cannot go on.
             app.state::<crate::quick_connect::EphemeralRegistry>()
                 .clear();
             app.state::<crate::handoff::state::HandoffState>()
                 .clear_proposals();
+            crate::sftp::queue::end_sessions(app);
+            app.state::<crate::sftp::EditRegistry>().stop_all();
+            app.state::<crate::sftp::KeepaliveRegistry>().stop_all();
+            // SFTP runs on its own channel per session, so ending the shells
+            // does not close it. Without this the registry kept live handles
+            // and every sftp_* command carried on working against a "locked"
+            // vault.
+            app.state::<crate::sftp::SftpRegistry>().clear();
+            app.state::<crate::assistant::AssistantLevels>().clear();
             // MCP sessions die with the vault too: HTTP DELETE with
             // Mcp-Session-Id, carrying the static auth header (405 is valid
             // per spec - ignored; other refusals are audited, never
@@ -619,17 +647,20 @@ pub(crate) fn lock_vault_internal(app: &AppHandle) -> bool {
             // waits for an Argon2id derivation or a server.
             crate::assistant::mcp::teardown_all(app);
         },
+        &|| crate::sftp::queue::vault_locked(app, !exits && runs_while_locked(db)),
     )
 }
 
-/// [`lock_vault_internal`] without the `AppHandle`: `teardown` ends every
-/// live session, watch and transfer while the password is still in the
-/// store. True when the vault was unlocked.
+/// [`lock_vault`] without the `AppHandle`: `teardown` ends every live session
+/// and watch while the password is still in the store. After that `transfers`
+/// says what becomes of the files: the detail of the audit row. True when the
+/// vault was unlocked.
 fn lock_vault_with(
     generations: &VaultGeneration,
     store: &VaultPasswordStore,
     db: &db::Database,
     teardown: &dyn Fn(),
+    transfers: &dyn Fn() -> String,
 ) -> bool {
     // Bump the generation FIRST, before any teardown. An in-progress connect,
     // SFTP open, export, or sync that captured the old generation observes the
@@ -639,12 +670,13 @@ fn lock_vault_with(
     let was_unlocked = store.is_set();
     teardown();
     store.clear();
+    let detail = transfers();
     // One lock, one audit row: the tray's Lock locks, then the renderer asks
     // `vault_lock` again - that second request finds nothing to lock (it
     // still bumped the generation and ran the teardown, which are cheap and
     // make a lock request win over an unlock running at that moment).
     if was_unlocked {
-        audit_or_log(db, "vault.lock", None, "");
+        audit_or_log(db, "vault.lock", None, &detail);
     }
     was_unlocked
 }
@@ -1981,6 +2013,7 @@ mod tests {
             "sftpCmpMode",
             "sftpMaxBps",
             "sftpVerifyTransfers",
+            "sftpRunWhileLocked",
             "autoLockMinutes",
             "autoUpdateCheck",
             "confirmDelete",
@@ -2873,6 +2906,8 @@ mod tests {
             ("confirmDelete", "false"),
             ("autoUpdateCheck", "false"),
             ("confirmMultiLinePaste", "0"),
+            ("sftpRunWhileLocked", "false"),
+            ("sftpMaxBps", "1024"),
         ] {
             assert_refused_while_locked(settings_set_in(&db, &locked_vault(), key, value));
             assert_eq!(
@@ -2926,6 +2961,7 @@ mod tests {
             ],
         ),
         ("sftpVerifyTransfers", &["true", "false"]),
+        ("sftpRunWhileLocked", &["true", "false"]),
         // Settings select ("ask") + the conflict dialog's CONFLICT_ACTIONS
         (
             "sftpConflictUpload",
@@ -2997,6 +3033,7 @@ mod tests {
         ("sftpShowHidden", &["true", "", "yes"]),
         ("sftpMaxBps", &["-1", "", "1e6", "1048576000001"]),
         ("sftpVerifyTransfers", &["1", "", "on"]),
+        ("sftpRunWhileLocked", &["1", "0", "", "off"]),
         ("sftpConflictUpload", &["", "replace", "ASK", "resume"]),
         ("sftpConflictDownload", &["", "older", "Newer", "resume"]),
         ("terminalScrollback", &["999", "50001", "", "5k"]),
@@ -7523,6 +7560,8 @@ const SETTINGS_KEYS: &[&str] = &[
     "sftpCmpMode",
     "sftpMaxBps",
     "sftpVerifyTransfers",
+    // "Keep transferring files when the vault locks" (default on).
+    "sftpRunWhileLocked",
     "uiScale",
     "terminalScrollback",
     "terminalBackspace",
@@ -7541,13 +7580,17 @@ const SETTINGS_KEYS: &[&str] = &[
 /// be changed while it is locked (A6-08): a script in a locked window could
 /// otherwise switch the idle lock off (`autoLockMinutes` = 0 disables both the
 /// renderer timer and the backend watchdog), drop the delete and multi-line
-/// paste confirmations, or the update check. Display, terminal and
-/// file-browser preferences stay writable on a locked vault.
+/// paste confirmations, or the update check. And what decides about transfers
+/// behind a lock: whether they go on, and the bandwidth limit, which could
+/// bring them to a stop. Display, terminal and other file-browser preferences
+/// stay writable on a locked vault.
 const SECURITY_SETTINGS: &[&str] = &[
     "autoLockMinutes",
     "confirmDelete",
     "autoUpdateCheck",
     "confirmMultiLinePaste",
+    "sftpRunWhileLocked",
+    "sftpMaxBps",
 ];
 
 /// `sftp::queue::parallel_limit`'s fallback when `sftpParallel` is not stored.
@@ -7598,9 +7641,11 @@ fn setting_domain(key: &str) -> Option<SettingDomain> {
             min: 0,
             max: SFTP_MAX_BPS_LIMIT,
         },
-        "confirmDelete" | "autoUpdateCheck" | "sftpVerifyTransfers" | "deepLinkRegister" => {
-            OneOf(TRUE_FALSE)
-        }
+        "confirmDelete"
+        | "autoUpdateCheck"
+        | "sftpVerifyTransfers"
+        | "sftpRunWhileLocked"
+        | "deepLinkRegister" => OneOf(TRUE_FALSE),
         "quickConnectSave" => OneOf(ONE_ZERO),
         "confirmMultiLinePaste"
         | "sftpShowHidden"
@@ -8976,8 +9021,103 @@ mod rw_tests {
 
     // ── Locking a locked vault ────────────────────────────────────────
 
+    /// Not stored means on. When the answer cannot be read, the transfers pause.
+    #[test]
+    fn the_setting_decides_what_a_lock_does() {
+        let db = test_db();
+        assert!(runs_while_locked(&db));
+        for on in [false, true] {
+            settings_set_in(&db, &unlocked(), "sftpRunWhileLocked", &on.to_string()).unwrap();
+            assert_eq!(runs_while_locked(&db), on);
+        }
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(sqlx::query("DROP TABLE config").execute(&db.pool))
+            .unwrap();
+        assert!(!runs_while_locked(&db));
+    }
+
+    /// Every lock asks the setting, and an exit does not. The functions need the
+    /// app, so this looks at their text.
+    #[test]
+    fn a_lock_and_an_exit_say_what_becomes_of_the_transfers() {
+        let source = include_str!("mod.rs");
+        let body = |head: &str| {
+            let from = source.split(head).nth(1).expect(head);
+            from.split("\n}\n").next().unwrap()
+        };
+        assert!(body("fn lock_vault_internal(").contains("lock_vault(app, false)"));
+        assert!(body("fn end_for_exit(").contains("lock_vault(app, true);"));
+        let lock = body("fn lock_vault(");
+        let at = |text| lock.find(text).expect(text);
+        // A file can only be given up when its server is forgotten.
+        assert!(at("quick_connect::EphemeralRegistry") < at("end_sessions(app)"));
+        // Only the second part, after the password is gone, may wait for the database.
+        let (ends, transfers) = lock.split_once("mcp::teardown_all(app);").unwrap();
+        assert!(ends.contains("end_sessions(app)") && !ends.contains("(db)"));
+        assert!(transfers.contains("vault_locked(app, !exits && runs_while_locked(db))"));
+    }
+
+    /// The only thing that a locked page gets to know of the transfers.
+    #[test]
+    fn the_vault_status_says_how_many_files_are_left() {
+        let source = include_str!("mod.rs");
+        let status = source.split("pub fn vault_status(").nth(1).unwrap();
+        let status = status.split("\n}\n").next().unwrap();
+        assert!(status.contains("\"filesLeft\": queue.left(),"));
+        assert!(status.contains("\"filesWaiting\": queue.waiting(),"));
+    }
+
+    /// Transfers go on behind a lock. So no command that has to do with a
+    /// session, an open file or a transfer works there without asking whether
+    /// the vault is unlocked, except those that only end something and those
+    /// that look for a session with a shell, of which a lock leaves none.
+    #[test]
+    fn no_command_works_on_a_session_while_locked() {
+        const FREE: [&str; 5] = [
+            "terminal_resize",
+            "terminal_disconnect",
+            "sftp_close",
+            "sftp_close_edit",
+            "sftp_search_cancel",
+        ];
+        const CHECKS: [&str; 4] = [
+            "require_unlocked(&app)?;",
+            "sftp_from_session(&app, ",
+            "capture_vault_generation(&app)?",
+            "vault_password(&app)?.is_empty()",
+        ];
+        let mut looked_at = Vec::new();
+        for source in [
+            include_str!("mod.rs"),
+            include_str!("sftp.rs"),
+            include_str!("terminal.rs"),
+            include_str!("server.rs"),
+            include_str!("../assistant/mod.rs"),
+            include_str!("../assistant/mcp.rs"),
+        ] {
+            for command in source.split("\n#[tauri::command").skip(1) {
+                let command = command.split("\n}\n").next().unwrap();
+                let (head, body) = command.split_once("{\n").unwrap();
+                let name = head.split("fn ").nth(1).unwrap();
+                let name = name.split('(').next().unwrap();
+                let of_session = ["session_id:", "job_ids:", "edit_id:"];
+                if !name.starts_with("sftp_queue_") && !of_session.iter().any(|p| head.contains(p))
+                {
+                    continue;
+                }
+                looked_at.push(name);
+                let checked = CHECKS.iter().any(|check| body.contains(check));
+                assert_eq!(checked, !FREE.contains(&name), "{name}");
+            }
+        }
+        assert!(looked_at.len() > 30, "{looked_at:?}");
+        assert!(FREE.iter().all(|name| looked_at.contains(name)));
+    }
+
     /// The tray's Lock locks the vault, then the renderer asks `vault_lock`
-    /// again: a second `vault.lock` audit row for one lock.
+    /// again: a second `vault.lock` audit row for one lock. It says which
+    /// connections stay open.
     #[test]
     fn rw_a1_locking_a_locked_vault_writes_no_second_audit_row() {
         let db = test_db();
@@ -8987,12 +9127,17 @@ mod rw_tests {
         let teardown = || {
             teardowns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         };
+        let transfers = || {
+            assert!(!vault.is_set(), "this can take long");
+            let n = teardowns.load(std::sync::atomic::Ordering::SeqCst);
+            format!("detail {n}")
+        };
         assert!(
-            lock_vault_with(&generations, &vault, &db, &teardown),
+            lock_vault_with(&generations, &vault, &db, &teardown, &transfers),
             "it was unlocked"
         );
         assert!(
-            !lock_vault_with(&generations, &vault, &db, &teardown),
+            !lock_vault_with(&generations, &vault, &db, &teardown, &transfers),
             "already locked"
         );
         let rows = db
@@ -9000,8 +9145,9 @@ mod rw_tests {
             .unwrap()
             .into_iter()
             .filter(|r| r.action == "vault.lock")
-            .count();
-        assert_eq!(rows, 1, "one lock, one audit row");
+            .map(|r| r.details)
+            .collect::<Vec<_>>();
+        assert_eq!(rows, ["detail 1"], "one lock, one audit row");
         assert!(!vault.is_set());
         // A lock request still bumps the generation (an unlock running at
         // that moment must lose) and ends whatever could be left over.

@@ -1604,7 +1604,7 @@ let pointerDrag = null;
 /// Returns false (and watches nothing) while another gesture is under way.
 function beginPointerDrag(ev, o) {
   if (pointerDrag) return false;
-  const g = { id: ev.pointerId, x: ev.clientX, y: ev.clientY, started: false, cancelled: false, cleaned: false, ghost: null };
+  const g = { id: ev.pointerId, x: ev.clientX, y: ev.clientY, started: false, cancelled: false, cleaned: false, ghost: null, stop: onCancel };
   pointerDrag = g;
   const tidy = () => {
     if (g.ghost) { g.ghost.remove(); g.ghost = null; }
@@ -1659,9 +1659,10 @@ function beginPointerDrag(ev, o) {
     if (g.started) swallowNextClick();
     if (drop) o.drop(e.clientX, e.clientY);
   }
-  // The window lost the pointer (blur) or the system took the gesture
-  // (pointercancel): the drag ends here. Its release, if it still comes, is
-  // not a click either; a new press means it never will.
+  // The window lost the pointer (blur), the system took the gesture
+  // (pointercancel) or the vault locked (stop): the drag ends here. Its
+  // release, if it still comes, is not a click either; a new press means it
+  // never will.
   function onCancel(e) {
     if (e && e.pointerId !== undefined && e.pointerId !== g.id) return;
     const started = g.started;
@@ -2418,6 +2419,8 @@ async function refreshVaultStatus(silent) {
   const prevGate = state.vaultGate;
   state.hasVault = s.hasVault;
   state.unlocked = s.unlocked;
+  state.filesLeft = s.filesLeft || 0;
+  state.filesWaiting = s.filesWaiting || 0;
 
   const status = el('vaultStatus');
   const info = vaultStatusHTML(s.unlocked, s.hasVault);
@@ -2456,6 +2459,10 @@ async function refreshVaultStatus(silent) {
   state.vaultGate = gate;
   if (wasUnlocked && !s.unlocked) onVaultLocked();
   if (gate !== prevGate) state.vaultDismissed = false;
+  paintVaultFiles();
+  // The answer is an event with the whole list (onQueueEvent).
+  if (transfersMissed && !wasUnlocked && s.unlocked) call('sftp_queue_list').catch(() => {});
+  if (s.unlocked) for (const go of unlockWaits.splice(0)) go();
 
   if (gate === 'create') {
     clearKeysUI(); // the Keys view says there is no vault yet (and the tree goes)
@@ -2537,8 +2544,8 @@ function applyNavLockState() {
 
 /// Controls whose command the backend refuses while the vault is locked, with
 /// a bare "Vault is locked." (A6-08): clearing the audit log, forgetting a
-/// pinned host key, every category change, and the four security settings
-/// (autoLockMinutes, confirmDelete, autoUpdateCheck, confirmMultiLinePaste).
+/// pinned host key, every category change, and the settings of
+/// SECURITY_SETTINGS (commands/mod.rs), such as autoLockMinutes.
 /// Settings and the known hosts stay on screen while locked; the category
 /// tree is cleared. These controls are disabled then, with a tooltip that
 /// says why, instead of offering a click that can only fail.
@@ -5766,7 +5773,7 @@ async function loadSettings() {
   /// the deploy options one screen away used styled toggles, so the same control
   /// had two appearances depending on where you found it.
   ///
-  /// opts.lockGated marks the four settings the backend refuses to change
+  /// opts.lockGated marks the settings the backend refuses to change
   /// while the vault is locked (A6-08): the control is disabled then and the
   /// row says why, until the vault is unlocked (applyLockGates).
   ///
@@ -5834,7 +5841,7 @@ async function loadSettings() {
 
   /// Save one setting for a control that has already changed on screen. When
   /// the backend refuses it - a value outside that key's domain, a locked
-  /// vault for the four security settings, a write error - `revert` puts the
+  /// vault for the security settings, a write error - `revert` puts the
   /// control back to the value still in effect (state.settings changes only
   /// after a save that went through) and the backend's own message is shown.
   /// The rows used to stay flipped on a failure, so the screen and the setting
@@ -5908,7 +5915,12 @@ async function loadSettings() {
     toast('Auto-lock updated.', 'ok');
   });
   mkRow('Lock the vault when idle', autoLock,
-    'Minutes without keyboard or mouse input before the vault locks. Locking closes open SSH sessions and pauses file transfers. Typing in a terminal counts as activity; output from a server does not. 0 turns auto-lock off.',
+    'Minutes without keyboard or mouse input before the vault locks. Locking closes open SSH sessions. Typing in a terminal counts as activity; output from a server does not. 0 turns auto-lock off.',
+    { lockGated: true });
+
+  const goOnLocked = toggleFor('sftpRunWhileLocked', (v) => v !== 'false', 'true', 'false');
+  mkRow('Keep transferring files when the vault locks', goOnLocked,
+    'Files in the queue go on, and their connection closes after the last one. When this is off, a lock pauses them.',
     { lockGated: true });
 
   // Interface scale. The stylesheet is written in px throughout, so a root
@@ -6000,7 +6012,7 @@ async function loadSettings() {
   // Bandwidth throttle (Task 3): stored as whole bytes/sec (sftpMaxBps), but
   // shown as a magnitude + KB/s-or-MB/s unit with an explicit Unlimited
   // toggle - nobody thinks in raw bytes/sec.
-  const bpsWrap = document.createElement('span');
+  const bpsWrap = document.createElement('fieldset'); // the lock disables all of it
   bpsWrap.className = 'settings-combo';
   const bpsUnlimited = document.createElement('input');
   bpsUnlimited.type = 'checkbox';
@@ -6070,7 +6082,7 @@ async function loadSettings() {
   // The caption names the number field (a click on it focuses the number,
   // and does nothing while Unlimited has the field disabled).
   mkRow('Bandwidth limit', bpsWrap,
-    'Shared across every transfer, not per file.', { labelFor: bpsNum });
+    'Shared across every transfer, not per file.', { labelFor: bpsNum, lockGated: true });
 
   // Verify toggle (Task 4): off by default - the label states the actual
   // cost up front rather than burying it in a tooltip, since re-reading
@@ -7423,17 +7435,33 @@ function onQueueEvent(ev) {
     if (j.id !== undefined) transferStates.set(j.id, j.waits ? 'waits' : j.state);
   }
   for (const id of transferStates.keys()) if (queueJobGone(id)) transferStates.delete(id);
+  if (transfersMissed && state.unlocked && ev.payload.all) sayTransfersAfterLock();
 }
 
-/// What a lock, a quit or an update would end, in words - "closes 2 live SSH
-/// sessions and pauses 1 transfer" - or '' when nothing is running.
-function liveWorkText() {
+/// How many transfers are in one of these states.
+const transfersIn = (...states) => [...transferStates.values()].filter((s) => states.includes(s)).length;
+
+/// Whether transfers go on when the vault locks: a setting, on unless it was switched off.
+const transfersGoOnLocked = () => state.settings?.sftpRunWhileLocked !== 'false';
+
+/// How many transfers a lock would pause.
+const pausedByLock = () => (transfersGoOnLocked() ? 0 : transfersIn('active', 'queued', 'waits'));
+
+/// "3 file transfers go on", or '' when none would run behind a lock.
+function goOnText() {
+  const n = transfersGoOnLocked() ? transfersIn('active', 'queued') : 0;
+  return n ? plural(n, 'file transfer') + (n === 1 ? ' goes on' : ' go on') : '';
+}
+
+/// What a quit or an update would end, or a lock (`locking`), in words - "closes 2 live
+/// SSH sessions and pauses 1 transfer" - or '' when nothing is running.
+function liveWorkText(locking) {
   let sessions = 0;
   for (const tabId of state.sessions.keys()) {
     if (window.tabSessionLive && window.tabSessionLive(tabId)) sessions += 1;
   }
-  let transfers = 0;
-  for (const s of transferStates.values()) if (['active', 'queued', 'waits'].includes(s)) transfers += 1;
+  const transfers = locking ? pausedByLock()
+    : state.unlocked ? transfersIn('active', 'queued', 'waits') : state.filesLeft + state.filesWaiting;
   const parts = [];
   if (sessions) parts.push('closes ' + plural(sessions, 'live SSH session'));
   if (transfers) parts.push('pauses ' + plural(transfers, 'transfer'));
@@ -7468,11 +7496,10 @@ function confirmLiveWork(kind, title, message, okLabel) {
 }
 
 /// A lock the user asked for in this window - the vault menu, Ctrl+L, the
-/// palette, Settings. With sessions live or transfers running it asks first,
-/// naming them (A5-09, R2): a lock ends every session and pauses every
-/// transfer, and Ctrl+L outside a terminal took them all without a word. The
-/// tray's lock and the idle timer do not ask (the window may be hidden; the
-/// idle lock warns a minute ahead).
+/// palette, Settings. When it would end sessions, or pause transfers, it asks
+/// first, naming them (A5-09, R2): Ctrl+L outside a terminal took them all
+/// without a word. The tray's lock and the idle timer do not ask (the window
+/// may be hidden; the idle lock warns a minute ahead).
 function lockFromUser() {
   return lockNow({ ask: true });
 }
@@ -7500,9 +7527,10 @@ async function quitApp() {
 async function lockNow(opts) {
   if (!state.unlocked) return;
   if (opts && opts.ask) {
-    const work = liveWorkText();
+    const work = liveWorkText(true);
     if (work) {
-      const ok = await confirmLiveWork('lock', 'Lock the vault?', 'Locking ' + work + '.\n\nPress Ctrl+L again to lock.', 'Lock');
+      const files = goOnText();
+      const ok = await confirmLiveWork('lock', 'Lock the vault?', 'Locking ' + work + '.' + (files && ` ${files}.`) + '\n\nPress Ctrl+L again to lock.', 'Lock');
       if (!ok) return; // no, or null: a second Ctrl+L answered the first question
     }
     // Locked meanwhile (the tray, the watchdog): nothing left to do.
@@ -7526,8 +7554,38 @@ async function lockNow(opts) {
 /// watchdog): settle and close every dialog, blank every secret field, stop
 /// the idle timer.
 function onVaultLocked() {
+  transfersMissed = true;
   closeDialogsForLock();
   cancelAutoLockTimer();
+}
+
+/// The vault was locked, and the whole list of transfers has not come since. The queue
+/// sends no event then, because its events carry paths: only how many files are left, or
+/// wait for a lost connection, comes, with vault_status.
+let transfersMissed = false;
+
+/// Until the next unlock. What a command of the file browser says behind the lock can have a
+/// path in it, and it is not lost either: it is looked at then (sftpCall).
+const unlockWaits = [];
+const nextUnlock = () => new Promise((go) => unlockWaits.push(go));
+
+/// These numbers in the unlock dialog.
+function paintVaultFiles() {
+  const line = el('vaultFiles');
+  line.textContent = state.unlocked ? '' : [
+    state.filesLeft && `Still transferring ${plural(state.filesLeft, 'file')}.`,
+    state.filesWaiting && `Connection lost: ${plural(state.filesWaiting, 'file')} not transferred yet.`,
+  ].filter(Boolean).join(' ');
+  line.hidden = !line.textContent;
+}
+
+/// The first list after the unlock: say what cannot be seen, because the lock has closed
+/// the tabs, and the list of transfers is in them.
+function sayTransfersAfterLock() {
+  transfersMissed = false;
+  const [going, waiting] = [transfersIn('active', 'queued'), transfersIn('waits')];
+  if (going) toast(`Still transferring ${plural(going, 'file')}. Open the files of any server for the list.`, 'info');
+  if (waiting) toast(`Connection lost: ${plural(waiting, 'file')} not transferred yet. Connect to the server again to go on.`, 'warn', { sticky: true });
 }
 
 /// Close every open dialog through its own closer - its lock closer, where it
@@ -7538,8 +7596,10 @@ function onVaultLocked() {
 /// dismissed: the unlock gate that follows must show.
 function closeDialogsForLock() {
   // An open menu goes too: a category's Rename / Delete or a key's Connect,
-  // over a tree and a list the lock empties.
+  // over a tree and a list the lock empties. So does a drag, whose label can
+  // be the name of a file.
   closeKeyConnectMenu();
+  if (pointerDrag) pointerDrag.stop();
   // An import from PuTTY still saving stops too, its dialog open or already
   // closed: the loop below reaches open dialogs only.
   stopPuttyImportForLock();
@@ -7744,14 +7804,14 @@ function noteUserActivity() {
 window.noteUserActivity = noteUserActivity;
 
 /// A minute before an idle lock the user is told (A5-09, R2): the lock ends
-/// every SSH session and pauses every transfer, and it used to come without a
-/// word. Any input takes the warning away and moves the deadline; while it is
-/// up, moving the mouse counts too, as it says. With an auto-lock of two
-/// minutes or less it comes half-way instead, so it is never up from the start.
-/// It gives the time really left when it appears (a shorter auto-lock set
-/// meanwhile can leave less than the usual minute - it said "60 s" whatever),
-/// it is pinned so newer toasts cannot push it off the screen, and it comes
-/// back if anything removed it.
+/// every SSH session, and it used to come without a word. The warning also says
+/// whether the transfers go on or pause. Any input takes it away and moves the
+/// deadline; while it is up, moving the mouse counts too, as it says. With an
+/// auto-lock of two minutes or less it comes half-way instead, so it is never up
+/// from the start. It gives the time really left when it appears (a shorter
+/// auto-lock set meanwhile can leave less than the usual minute - it said "60 s"
+/// whatever), it is pinned so newer toasts cannot push it off the screen, and it
+/// comes back if anything removed it.
 const AUTO_LOCK_WARN_MS = 60 * 1000;
 let autoLockWarning = null;
 
@@ -7769,7 +7829,9 @@ function paintAutoLockWarning() {
   if (!due) { dismissAutoLockWarning(); return; }
   if (autoLockWarning && autoLockWarning.isConnected && !autoLockWarning._done) return;
   const secs = Math.ceil(left / 1000);
-  autoLockWarning = toast(`Locking in ${secs} s - move the mouse or press a key to stay unlocked`, 'warn', { sticky: true, pinned: true });
+  const pausing = pausedByLock();
+  const files = goOnText() || (pausing ? `this pauses ${plural(pausing, 'file transfer')}` : '');
+  autoLockWarning = toast(`Locking in ${secs} s - ${files ? files + '. M' : 'm'}ove the mouse or press a key to stay unlocked`, 'warn', { sticky: true, pinned: true });
   // Once only, however often the warning is raised (the same listener again
   // is not added twice).
   window.addEventListener('mousemove', onWarningMouseMove, { capture: true, passive: true });
@@ -7807,7 +7869,11 @@ function onHumanInput(ev) {
 function renderVaultCountdown() {
   const sub = el('vaultSub');
   if (!sub) return;
-  if (!state.unlocked) { sub.hidden = true; sub.textContent = ''; }
+  if (!state.unlocked) {
+    const { filesLeft: left, filesWaiting: wait } = state; // see transfersMissed
+    sub.textContent = left ? `${plural(left, 'file')} left` : wait ? `${plural(wait, 'file')} ${wait === 1 ? 'waits' : 'wait'}` : '';
+    sub.hidden = !sub.textContent;
+  }
   else if (!autoLockDeadline) { sub.hidden = false; sub.innerHTML = '<span class="vault-sub-word">auto-lock </span>off'; }
   else {
     const left = Math.max(0, autoLockDeadline - Date.now());
@@ -9101,7 +9167,7 @@ async function closeSessionTab(tabId, { skipConfirm = false } = {}) {
   }
   // Of a dead tab too: its files that wait for the connection are paused then.
   const sessionId = live ? liveSessionId(tabId) : tab.lastSessionId;
-  if (sessionId) call('terminal_disconnect', { sessionId }).catch(() => {});
+  if (sessionId) call('terminal_disconnect', { sessionId, serverId: tab.serverId }).catch(() => {});
   if (tab.sftpReady) call('sftp_close', { sessionId: tab.sessionId || '' }).catch(() => {});
   window.destroyTabTerminal(tabId);
   const panel = document.getElementById('sftpPanel-' + tabId);

@@ -50,6 +50,8 @@
  * their places and go on with the next session, what the user can do with them meanwhile,
  * what the backend is told of the sessions, and why a connection has ended, in every place
  * that says it;
+ * and the transfers of a vault that locks ("a lock: ..."): they go on, what the page asks
+ * and says after the unlock, and that no answer shows a path on the locked page;
  * and the message log ("message log: ..."): what is said of a connection, a folder, a
  * transfer and an action that fails, and reading, selecting and copying it while lines
  * come;
@@ -126,7 +128,7 @@ function installFs(spec) {
   // emit_queue: the answer is an EVENT carrying the whole snapshot, delivered
   // after the command returned.
   R.sftp_queue_list = () => {
-    setTimeout(() => window.__emit('sftp-queue', { jobs: clone(fs.queue) }), 0);
+    setTimeout(() => window.__emit('sftp-queue', { all: true, jobs: clone(fs.queue) }), 0);
     return { ok: true };
   };
   R.sftp_bookmarks_list = { ok: true, bookmarks: [] };
@@ -9292,7 +9294,7 @@ async function scenarioDisconnect(browser, server) {
     const cut = async () => (await app.calls('terminal_disconnect')).map((c) => c.args.sessionId);
     const FROM = `Disconnect from ${inText('web-1')}?`;
     for (const [mode, where, button] of [['sftp', 'Files', tool('disconnect')], ['split', 'Split', tool('disconnect')], ['ssh', 'Shell', '#termDisconnectBtn']]) {
-      for (const [busy, moving] of [['', ''], [' with 2 transfers', ' 2 transfers of this connection will pause until you resume them.']]) {
+      for (const [busy, moving] of [['', ''], [' with 2 transfers', ' 2 transfers will pause until you resume them.']]) {
         const id = await connect(page, WEB, mode);
         const session = await page.evaluate((t) => state.sessions.get(t).sessionId, id);
         await emitJobs(page, moving ? [JOB(1, 'a.bin', 'active', { sessionId: session }), JOB(2, 'b.bin', 'queued', { sessionId: session }), JOB(3, 'c.bin', 'active', { sessionId: 'another' }), JOB(4, 'd.bin', 'done', { sessionId: session })] : []);
@@ -9315,7 +9317,7 @@ async function scenarioDisconnect(browser, server) {
     const RESTART = `Restart the session to ${inText('web-1')}? Its shell ends - anything running in it stops - and a new one starts in this tab.`;
     const CLOSE = `Close the session to ${inText('web-1')}?`;
     for (const [what, act, asks] of [['Restart', () => page.evaluate(() => { reconnectActiveTab(); }), RESTART], ['closing the tab', () => page.evaluate(() => { closeSessionTab(state.activeTabId); }), CLOSE]]) {
-      for (const moving of ['', ' 1 transfer of this connection will pause until you resume it.']) {
+      for (const moving of ['', ' 1 transfer will pause until you resume it.']) {
         const id = await connect(page, WEB, 'ssh');
         const session = await page.evaluate((t) => state.sessions.get(t).sessionId, id);
         await emitJobs(page, moving ? [JOB(1, 'a.bin', 'active', { sessionId: session }), JOB(2, 'b.bin', 'paused', { sessionId: session })] : []);
@@ -9333,8 +9335,8 @@ async function scenarioDisconnect(browser, server) {
     await page.evaluate(async (t) => { await sftpOpenForEdit(t, '/home/u/file-01.txt', 'file-01.txt'); }, id);
     const session = await page.evaluate((t) => state.sessions.get(t).sessionId, id);
     await emitJobs(page, [JOB(1, 'a.bin', 'active', { sessionId: session })]);
-    for (const [mode, button, text] of [['split', tool('disconnect'), `${FROM} The shell of this tab ends too. 1 transfer of this connection will pause until you resume it, and 1 file open for editing will no longer be saved to the server.`],
-      ['ssh', '#termDisconnectBtn', `${FROM} 1 transfer of this connection will pause until you resume it, and 1 file open for editing will no longer be saved to the server.`]]) {
+    for (const [mode, button, text] of [['split', tool('disconnect'), `${FROM} The shell of this tab ends too. 1 transfer will pause until you resume it, and 1 file open for editing will no longer be saved to the server.`],
+      ['ssh', '#termDisconnectBtn', `${FROM} 1 transfer will pause until you resume it, and 1 file open for editing will no longer be saved to the server.`]]) {
       await page.evaluate((m) => setSessionMode(m), mode);
       await page.click(button);
       await soon(`${mode === 'ssh' ? 'Shell' : 'Split'}: it names a file open for editing`, () => question(page), text);
@@ -9344,7 +9346,7 @@ async function scenarioDisconnect(browser, server) {
     for (const [what, act, text] of [['the X of the tab', () => page.click(chip(id) + ' .term-tab-close'), CLOSE], ['Restart session', () => page.evaluate(() => { reconnectActiveTab(); }), RESTART]]) {
       const before = await cut();
       await act();
-      await soon(`${what} says it too`, () => question(page), `${text} 1 transfer of this connection will pause until you resume it, and 1 file open for editing will no longer be saved to the server.`);
+      await soon(`${what} says it too`, () => question(page), `${text} 1 transfer will pause until you resume it, and 1 file open for editing will no longer be saved to the server.`);
       await page.click('#confirmCancelBtn');
       await afterScheduledTimers(page, 100);
       check('Cancel leaves the session', [await cut(), await page.evaluate((t) => window.tabSessionLive(t), id)], [before, true]);
@@ -12419,6 +12421,7 @@ const serveTransfers = async (page, ...jobs) => {
       if (j.state === 'cancelled' && j.removed) change([id], () => 'gone');
     };
     const R = window.__replies;
+    R.sftp_queue_list = () => { setTimeout(() => tell(true, queue.jobs)); return { ok: true }; };
     R.sftp_queue_cancel = ({ jobIds, remove }) => change(jobIds, (j) => {
       if (over(j)) return false;
       if (j.state !== 'active') return remove ? 'gone' : to(j, 'cancelled');
@@ -15712,6 +15715,9 @@ async function scenarioColumnsKept(browser, server) {
   }
 }
 
+/// What the locked page says of the transfers: in the unlock dialog, and under "Locked".
+const lockedSays = (page) => page.evaluate(() => ['vaultFiles', 'vaultSub'].map((id) => { const n = document.getElementById(id); return n.hidden ? null : n.textContent; }));
+
 // ─── the transfers of a connection that is lost ─────────────────────────────
 
 /// The last line that the backend writes to a terminal, as its source has it: 'lost' when
@@ -15721,8 +15727,8 @@ const lastLine = (how) => {
   return JSON.parse(`"${source.match(new RegExp(`"([^"\\n]*\\[connection ${how}\\][^"\\n]*)"`))[1].replace(/\\x1b/g, '\\u001b')}"`);
 };
 
-/// withCuts, and a queue behind the page (serveTransfers) that hears of the sessions, with
-/// the rules of queue.rs (session_ended, go_on, dispatch). A session counts for it when
+/// withCuts, and a queue behind the page (serveTransfers) that hears of the sessions and of
+/// a lock, with the rules of queue.rs (session_ended, go_on, dispatch, vault_locks). A session counts for it when
 /// the page has told its size. `jobs` are those of the first session, which is open in
 /// `o.mode`, or in Files.
 const withDrops = (browser, server, title, jobs, fn, o = {}) => withCuts(browser, server, title, async (app) => {
@@ -15732,11 +15738,16 @@ const withDrops = (browser, server, title, jobs, fn, o = {}) => withCuts(browser
     const [R, sessions, stops] = [window.__replies, {}, new Map()]; // stops: files that run and have to stop
     const connects = R.terminal_connect;
     let [taken, clock] = [0, 1000];
-    const session = (serverId) => Object.keys(sessions).filter((id) => sessions[id].taken && sessions[id].serverId === serverId && window.__backend.sessions.includes(id))
+    /// The sessions that a lock has left for their files. Each ends with its last file.
+    let kept = [];
+    const count = (of) => window.__transfers.jobs.filter(of).length;
+    const moves = (j) => j.state === 'active' || j.state === 'queued';
+    const needed = (id) => count((j) => moves(j) && [j.sessionId, j.targetSessionId].includes(id)) > 0;
+    const live = (id) => !!id && !!sessions[id]?.taken && (window.__backend.sessions.includes(id) || (kept.includes(id) && needed(id)));
+    const session = (serverId) => Object.keys(sessions).filter((id) => sessions[id].serverId === serverId && live(id))
       .sort((a, b) => sessions[b].taken - sessions[a].taken)[0];
     const dispatch = () => {
       const { jobs: all, tell } = window.__transfers;
-      const live = (id) => !!id && window.__backend.sessions.includes(id) && !!sessions[id]?.taken;
       let moved = false;
       for (const j of all.filter((x) => x.waits)) {
         for (const [server, own] of [['serverId', 'sessionId'], ['targetServerId', 'targetSessionId']]) {
@@ -15787,7 +15798,30 @@ const withDrops = (browser, server, title, jobs, fn, o = {}) => withCuts(browser
       if (!sessions[sessionId].taken) { sessions[sessionId].taken = ++taken; setTimeout(dispatch); }
       return { ok: true };
     };
-    R.terminal_disconnect = ({ sessionId }) => { ended(sessionId, false); setTimeout(window.__rest); return { ok: true }; };
+    R.terminal_disconnect = ({ sessionId, serverId: ofTab }) => {
+      if (kept.includes(sessionId)) return { ok: true }; // the page closes its tabs after a lock
+      const live = window.__backend.sessions;
+      const serverId = live.includes(sessionId) ? sessions[sessionId].serverId : ofTab; // a dead tab says it itself
+      const last = !live.some((id) => id !== sessionId && sessions[id].serverId === serverId);
+      ended(sessionId, false);
+      for (const id of kept.filter((x) => last && sessions[x].serverId === serverId)) ended(id, false);
+      setTimeout(window.__rest);
+      return { ok: true };
+    };
+    R.vault_status = () => ({ hasVault: true, unlocked: window.__backend.unlocked, filesLeft: count(moves), filesWaiting: count((j) => j.waits) });
+    R.vault_lock = () => {
+      const on = window.__backend.settings.sftpRunWhileLocked !== 'false';
+      window.__backend.unlocked = false;
+      if (!on) for (const j of window.__transfers.jobs) j.waits = false;
+      for (const id of window.__backend.sessions) {
+        if (on && needed(id)) kept.push(id); else ended(id, false);
+      }
+      window.__backend.sessions = [];
+      if (!on) window.__rest();
+      return { ok: true };
+    };
+    /// The connections that a lock has left are lost.
+    window.__losesKept = () => { for (const id of kept.splice(0)) ended(id, true); window.__rest(); };
     /// The session of a tab ends, with these last words.
     window.__ends = (tabId, line, lost) => {
       const id = window.tabRecord(tabId).sessionId;
@@ -16295,7 +16329,17 @@ async function scenarioDropTold(browser, server) {
     check('nothing waits, and nothing goes on', [await summaryOf(page), (await told(app, from)).length], ['10 paused, not connected', 3]);
   });
 
-  await withDrops(browser, server, 'a lock and a quit while files wait for their connection', DROP(), async (app) => {
+  await withDrops(browser, server, 'a lock while files wait for their connection', DROP(), async (app) => {
+    const { page } = app;
+    await lose(page);
+    await keys(page, 'Control+l');
+    await soon('it ends nothing, so it does not ask', async () => [await question(page), await app.count('vault_lock'), await lockedSays(page)], [null, 1, ['Connection lost: 7 files not transferred yet.', '7 files wait']]);
+    await unlockVault(page);
+    await connect(page);
+    await soon('after the unlock and a connect they go on by themselves', async () => [await summaryOf(page), (await waitRows(page)).filter((r) => r.includes('Starting')).length], ['1 paused, not connected \u00B7 4 active \u00B7 5.2 MB left \u00B7 2 paused', 4]);
+  });
+
+  await withDrops(browser, server, 'a lock that pauses, and a quit, while files wait for their connection', DROP(), async (app) => {
     const { page } = app;
     await lose(page);
     for (const [key, cmd, text] of [['Control+l', 'vault_lock', 'Locking pauses 7 transfers.\n\nPress Ctrl+L again to lock.'], ['Control+q', 'app_quit', 'Quitting pauses 7 transfers.\n\nPress Ctrl+Q again to quit.']]) {
@@ -16308,7 +16352,7 @@ async function scenarioDropTold(browser, server) {
     await drawn(page);
     await keys(page, 'Control+q');
     await soon('when all are for the user to resume, there is nothing to ask', async () => [await question(page), await app.count('app_quit')], [null, 1]);
-  });
+  }, { settings: { sftpRunWhileLocked: 'false' } });
 
   await withDrops(browser, server, 'a tab that never had a session', [], async (app) => {
     const { page } = app;
@@ -16365,14 +16409,14 @@ async function scenarioDropMore(browser, server) {
     const [W, D] = ['web-1', 'db-1'].map((n) => `"${inText(n)}"`);
     check('its target is lost: it waits for that one, and the other file goes on', [await row('a.iso'), await tip('a.iso'), await row('f2')], [WAITS, goesOn(D + ' is'), 'Starting']);
     const cutsOff = () => page.evaluate((id) => window.sftpCutOff(state.sessions.get(id)), web);
-    check('the question before the other server is disconnected counts both', await cutsOff(), '2 transfers of this connection will pause until you resume them');
+    check('the question before the other server is disconnected counts both', await cutsOff(), '2 transfers will pause until you resume them');
     await lose(page, { tab: web });
     check('so is its source', [await row('a.iso'), await tip('a.iso'), await row('f2')], [WAITS, goesOn(`${W} and ${D} are`), WAITS]);
     check('the name of a server is text: markup, and a direction override spelled out', await tip('f2'), `The connection was lost. This file goes on by itself when "${inText('<img src=x><U+202E>gnp')}" is connected again.`);
     await page.click(chip(web) + ' .term-tab-name');
     await comeBack(page);
     check('one of them is back: only the other file goes on', [await row('a.iso'), await tip('a.iso'), await row('f2'), await summaryOf(page)], [WAITS, goesOn(D + ' is'), 'Starting', '1 waits for connection \u00B7 1 active \u00B7 976.6 KB left']);
-    check('it is counted there too', await cutsOff(), '2 transfers of this connection will pause until you resume them');
+    check('it is counted there too', await cutsOff(), '2 transfers will pause until you resume them');
     await transferButton(page, 'a.iso', 'Pause').click();
     await drawn(page);
     const resume = () => page.locator('#sftpQueueList .sftp-queueitem', { hasText: 'a.iso' }).locator('button').first().getAttribute('title');
@@ -17529,7 +17573,8 @@ async function scenarioTreeOffline(browser, server) {
 /// Where the rows of the transfers are on the screen.
 const rowTops = (page) => page.evaluate(() => [...document.querySelectorAll('#sftpQueueList .sftp-queueitem')].map((row) => Math.round(row.getBoundingClientRect().top)));
 /// A connection breaks while files run into new folders. They go on with the next one, and
-/// their folders come into the trees, however the end of the session and theirs meet.
+/// their folders come into the trees, however the end of the session and theirs meet. They
+/// go on behind a lock too, which closes the tab.
 async function scenarioTreeDrop(browser, server) {
   /// f1 and f2 go to the server and f3 and f4 come from it, each into a new folder below
   /// docs or Documents. f5 waits.
@@ -17596,6 +17641,44 @@ async function scenarioTreeDrop(browser, server) {
     await soon('its folder is there without a connection', () => both(page), ['', '/ home me Documents down3 sub']);
     await page.click(RECONNECT);
     await soon('and with the next one', () => both(page), ['/ home u', '/ home me Documents down3 sub']);
+  });
+
+  await withDrops(browser, server, 'files that go on behind a lock', JOBS, async (app) => {
+    const { page } = app;
+    await page.focus(TREE_HANDLE);
+    await press(page, 'ArrowUp');
+    await page.dblclick(inRow('remote', 'docs'));
+    await page.dblclick(inRow('local', 'Documents'));
+    await soon('(set-up) the lists are in the two folders, the trees have three rows', async () => [(await placeOf(page)).slice(2), await treesAt(page)], [[DOCS_L, DOCS_R], [3, 3, true]]);
+    const { sftpLayout } = await keptLayout(page);
+    await lockTwice(page);
+    let from = await listedIn(app);
+    const read = async () => { const now = await listedIn(app, from); from = await listedIn(app); return now; };
+    await arrives(page, 1);
+    await arrives(page, 3);
+    check('the locked page shows none of the folders and files', await onPage(page, ['docs', 'Documents', 'up1', 'down3', 'in-doc']), []);
+    await unlockVault(page);
+    await soon('(set-up) the page knows what became of them', () => page.evaluate(() => [1, 2, 3, 4, 5].map((id) => transferStates.get(id))), ['done', 'active', 'done', 'active', 'queued']);
+    await transferIs(page, 5, DONE);
+    await page.waitForTimeout(1800); // longer than the transfer-done ticker
+    check('nothing is read for the tab that is gone, neither at the unlock nor for a file that ends then', await read(), { remote: [], local: [] });
+
+    await connect(page);
+    await soon('a new tab is in the same folders', async () => [(await placeOf(page)).slice(2).map(([path]) => path), await both(page), await treesAt(page)], [['/home/me/Documents', '/home/u/docs'], ['/ home u docs', '/ home me Documents'], [3, 3, true]]);
+    await expand(page, 'remote', '/home/u/docs');
+    await expand(page, 'local', '/home/me/Documents');
+    check('its lists and trees have what came behind the lock', [(await placeOf(page)).slice(2).map((side) => side[1]), await both(page)], [['down3,sub,in-documents.txt', 'sub,up1,in-docs.txt'], ['/ home u docs sub up1', '/ home me Documents down3 sub']]);
+    check('the layout was neither changed nor saved', [(await keptLayout(page)).sftpLayout, await layoutWrites(app)], [sftpLayout, 1]);
+    check('(set-up) two files still run on the connection without a tab', await page.evaluate(() => [queueJobs.get(2).sessionId, queueJobs.get(4).sessionId, state.sessions.get(state.activeTabId).sessionId]), ['conn-1', 'conn-1', 'conn-2']);
+    await page.click('.sftp-remote .sftp-node[data-path="/home/u"]:visible .sftp-name');
+    await soon('(set-up) the remote list is in the folder above', async () => (await placeOf(page))[3], HOME_R);
+    await read();
+    await arrives(page, 2);
+    await arrives(page, 4);
+    await soon('their folders come too: into the tree, and into the list that is there', async () => [(await placeOf(page))[2][1], await both(page)], ['down3,down4,sub,in-documents.txt', ['/ home u docs sub up1 up2', '/ home me Documents down3 down4 sub']]);
+    await page.waitForTimeout(1800);
+    const { remote, local } = await read();
+    check('after few listings: one or two of each list, one of the tree', [remote.filter((p) => p === '/home/u/docs').length, remote.length <= 3, local.length <= 2], [1, true, true]);
   });
 
   await withDrops(browser, server, 'a folder that is expanded just then', [], async (app) => {
@@ -17779,6 +17862,308 @@ async function scenarioTreeSwitch(browser, server) {
     await resize(page, 1600, 600);
     await soon('also when the window gets too low for them', async () => [await treesAt(page), await focusOf(page)], [[0, 0, false], 'remote list']);
   });
+}
+
+// ─── the transfers of a vault that locks ────────────────────────────────────
+
+/// The vault locks with Ctrl+L, twice: the first one asks.
+const lockTwice = async (page) => {
+  await keys(page, 'Control+l');
+  const text = await question(page);
+  await keys(page, 'Control+l');
+  await waitVisible(page, '#vaultModal');
+  await clearToasts(page);
+  return text;
+};
+const GO_ON_LEFT = (n) => `Still transferring ${n} file${n === 1 ? '' : 's'}. Open the files of any server for the list.`;
+const GO_ON_LOST = (n) => `Connection lost: ${n} file${n === 1 ? '' : 's'} not transferred yet. Connect to the server again to go on.`;
+
+/// The queue sends no event while the vault is locked. The page asks once after the unlock,
+/// and says what cannot be seen without a tab.
+async function scenarioLockGoesOn(browser, server) {
+  /// A lock, what became of the files behind it, and the unlock.
+  const over = async (app, behind) => {
+    const { page } = app;
+    const text = await lockTwice(page);
+    const from = (await app.calls()).length;
+    await page.evaluate(behind);
+    await page.evaluate(() => refreshVaultStatus(true)); // the page asks every 10 s
+    const said = await lockedSays(page);
+    check('no command for the queue while it is locked', (await app.calls()).slice(from).filter((c) => /^sftp_/.test(c.cmd)), []);
+    await unlockVault(page);
+    await drawn(page);
+    for (let i = 0; i < 2; i++) await page.evaluate(() => refreshVaultStatus(true));
+    await drawn(page);
+    check('it asks for the list once', (await app.calls()).slice(from).filter((c) => /^sftp_/.test(c.cmd)).map((c) => c.cmd), ['sftp_queue_list']);
+    check('no tab is left', await page.evaluate(() => state.sessions.size), 0);
+    return [text, said, await saidOfFiles(page)];
+  };
+  /// Whether the message about the files goes after a while.
+  const goes = (page) => page.evaluate(() => !![...document.querySelectorAll('#toast .toast-item')].at(-1)._timer);
+  const QUESTION = 'Locking closes 1 live SSH session. 7 file transfers go on.\n\nPress Ctrl+L again to lock.';
+
+  await withDrops(browser, server, 'three files are left at the unlock', DROP(), async (app) => {
+    const { page } = app;
+    check('what is said: the question, the locked page, the message after it', await over(app, () => { for (const id of [1, 2, 4, 5]) window.__transfers.set(id, { state: 'done', startedAt: 1, endedAt: 2 }); }),
+      [QUESTION, ['Still transferring 3 files.', '3 files left'], [GO_ON_LEFT(3)]]);
+    check('it goes after a while', await goes(page), true);
+    await clearToasts(page);
+    await connect(page);
+    check('Files has the list, as it is now', [await transferTabs(page), (await waitRows(page)).filter((r) => /^f[689] /.test(r)).length], [['Queued files (6)', 'Failed transfers', 'Successful transfers (4)'], 3]);
+    await transferIs(page, 6, { state: 'failed', error: 'Permission denied', endedAt: 9 });
+    await page.evaluate(() => window.__transfers.add([])); // the whole list once more
+    check('the message is not said again', await saidOfFiles(page), []);
+    for (const id of [8, 9]) await transferIs(page, id, DONE);
+    check('at the end there is one for all', await saidOfFiles(page), ['Transfers finished: 7 files, 1 failed.']);
+  });
+
+  await withDrops(browser, server, 'the connection is lost behind the lock', DROP(), async (app) => {
+    const { page } = app;
+    check('what is said', await over(app, () => window.__losesKept()), [QUESTION, ['Connection lost: 7 files not transferred yet.', '7 files wait'], [GO_ON_LOST(7)]]);
+    check('this one stays until it is closed', await goes(page), false);
+    await connect(page);
+    await soon('and after a connect the files go on by themselves', async () => (await waitRows(page)).map((r) => r.split(' | ').slice(0, 2).join(': ')),
+      ['f1: Starting', 'f2: Starting', 'f4: Starting', 'f5: Starting', 'f3: Paused', 'f6: Queued', 'f8: Queued', 'f9: Queued', 'f7: Paused', 'f10: ' + APART]);
+  });
+
+  await withDrops(browser, server, 'some go on, and some have lost their connection', [FILE(1, 'active', BEGUN), FILE(2, 'queued'), FILE(3, 'paused', { waits: true, ...ON_DB, sessionId: 'gone' })], async (app) => {
+    check('both are said', await over(app, () => {}),
+      ['Locking closes 1 live SSH session. 2 file transfers go on.\n\nPress Ctrl+L again to lock.', ['Still transferring 2 files. Connection lost: 1 file not transferred yet.', '2 files left'], [GO_ON_LEFT(2), GO_ON_LOST(1)]]);
+  });
+
+  await withDrops(browser, server, 'all files are done at the unlock', DROP(), async (app) => {
+    check('only that they are done', await over(app, () => { for (const id of [1, 2, 4, 5, 6, 8, 9]) window.__transfers.set(id, { state: 'done', startedAt: 1, endedAt: 2 }); }),
+      [QUESTION, [null, null], ['Transfers finished: 7 files.']]);
+  });
+
+  await withDrops(browser, server, 'with the setting off', DROP(), async (app) => {
+    const { page } = app;
+    check('the lock pauses them, and nothing is left to say', await over(app, () => {}), ['Locking closes 1 live SSH session and pauses 7 transfers.\n\nPress Ctrl+L again to lock.', [null, null], []]);
+    await keys(page, 'Control+q');
+    await soon('the page knows it: Quit does not ask', async () => [await question(page), await app.count('app_quit')], [null, 1]);
+    await connect(page);
+    await afterScheduledTimers(page, 100);
+    check('and a connect starts nothing', await summaryOf(page), '1 paused, not connected \u00B7 9 paused');
+  }, { settings: { sftpRunWhileLocked: 'false' } });
+}
+
+/// Files that a lock left run on a connection without a tab. They pause with the last tab of
+/// their server, or nobody could see or stop them.
+async function scenarioLockLeftovers(browser, server) {
+  await withDrops(browser, server, 'Disconnect after a lock', [FILE(1, 'active', BEGUN), FILE(2, 'queued'), FILE(3, 'paused')], async (app) => {
+    const { page } = app;
+    const kept = 'conn-1';
+    await lockTwice(page);
+    await unlockVault(page);
+    const one = await connect(page);
+    const own = await page.evaluate(() => state.sessions.get(state.activeTabId).sessionId);
+    const asked = (id = one) => page.evaluate((t) => window.sftpCutOff(state.sessions.get(t)), id);
+    const says = (n) => `${n} transfer${n === 1 ? ' will pause until you resume it' : 's will pause until you resume them'}`;
+    check('two files are left on a connection without a tab', await asked(), says(2));
+    await page.evaluate((list) => window.__transfers.add(list), [FILE(4, 'queued', { sessionId: own }), FILE(5, 'queued', { ...ON_DB, sessionId: 'conn-9' }),
+      COPY(6, 'to.iso', 's2', 's1', { sessionId: 'conn-9', targetSessionId: kept }), COPY(7, 'away.iso', 's1', 's9', { state: 'paused', waits: true, sessionId: kept, targetSessionId: 'gone' })]);
+    await drawn(page);
+    check('with one of the tab, and each "Send to" on that connection; not one of another server', await asked(), says(5));
+    const two = await connect(page);
+    check('while the server has another tab they go on', [await asked(), await asked(two)], [says(1), '']);
+    await page.evaluate((t) => closeSessionTab(t, { skipConfirm: true }), two);
+    check('(set-up) one tab is left', [await page.evaluate(() => state.sessions.size), await asked()], [1, says(5)]);
+    await page.click(tool('disconnect'));
+    await soon('the question of Disconnect', () => question(page), `Disconnect from ${inText('web-1')}? The shell of this tab ends too. ${says(5)}.`);
+    await page.click('#confirmOkBtn');
+    await soon('and they are paused', async () => (await waitRows(page)).filter((r) => /^(f1|f2|f4|to\.iso|away\.iso) /.test(r)).map((r) => r.split(' | ')[1]), Array(5).fill(APART));
+  });
+  await withDrops(browser, server, 'a tab that is closed after it has lost its own connection', [FILE(1, 'active', BEGUN), FILE(2, 'queued')], async (app) => {
+    const { page } = app;
+    await lockTwice(page);
+    await unlockVault(page);
+    const one = await connect(page);
+    await connect(page, DB);
+    await lose(page, { tab: one });
+    const states = () => page.evaluate(() => window.__transfers.jobs.map((j) => j.state));
+    check('while it is there the files go on', await states(), ['active', 'active']);
+    await page.evaluate((t) => closeSessionTab(t), one);
+    await soon('with it they pause', states, ['paused', 'paused']);
+  });
+}
+
+/// A command can end behind the lock, such as a folder that is still being read for the
+/// queue. What it says can have a path in it, so it is not shown over the locked page. And
+/// it is not lost: files of that folder can be missing. The user reads it after the unlock,
+/// when the tab and its log are gone, so the message names what it is about.
+async function scenarioLockLateAnswers(browser, server) {
+  const spec = { remote: { '/home/u': ['secret/', 'docs/', 'a.txt'], '/srv': [] }, local: { '/home/me': ['b.txt'] } };
+  const ENDED = 'The connection has ended.';
+  const DENIED = 'permission denied';
+  const NOTES = { ok: true, added: 2, warnings: ['/home/u/secret/x: could not be read.', '/home/u/secret/y: could not be read.', '...and 12 more'], items: [{ index: 0 }] };
+  const two = NOTES.warnings.slice(0, 2);
+  const PICKED = { ok: true, added: 1, warnings: two, items: [{ index: 0, path: '/home/me/secret.txt', status: 'queued', added: 1, warnings: two }] };
+  const [SECRET, A] = [inText('secret'), inText('a.txt')];
+  const down = () => queueDownloads('t1', ['/home/u/secret']);
+  const up = () => queueUploads('t1', [{ local: '/home/me/secret', remote: '/home/u/new' }]);
+  const upOver = () => queueUploads('t1', [{ local: '/home/me/a.txt', remote: '/home/u/a.txt' }]);
+  const pick = () => sftpUploadSelected('t1', '/home/u');
+  const send = () => sftpSendTo('t1', '/home/u/secret', state.sessions.get('t2'), { name: 'secret', isDir: true });
+  const as = () => sftpDownloadTo('t1', '/home/u/secret', { name: 'secret', size: 1 });
+  const del = () => new Promise((asked) => {
+    const { sessionId } = state.sessions.get('t1');
+    sftpRemoteDelete({ tabId: 't1', dir: '/home/u', sessionId, items: [{ name: 'a.txt', path: '/home/u/a.txt', isDir: false }] });
+    el('deleteYesBtn').click();
+    asked();
+  });
+  const move = () => sftpMoveRemote('t1', [{ name: 'a.txt', path: '/home/u/a.txt', isDir: false }], '/home/u/docs');
+  const size = () => sftpCalcDirSize('t1', 'secret', '/home/u');
+  const edit = () => sftpOpenForEdit('t1', '/home/u/a.txt', 'a.txt');
+  const localDel = () => new Promise((asked) => {
+    sftpLocalDelete('t1', ['b.txt'], { name: 'b.txt', isDir: false });
+    el('deleteYesBtn').click();
+    asked();
+  });
+  const localDels = () => new Promise((asked) => {
+    sftpLocalDelete('t1', ['b.txt', 'c.txt', 'd.txt']);
+    el('deleteYesBtn').click();
+    asked();
+  });
+  const marks = () => openBookmarkMenu({ currentTarget: document.querySelector('#sftpPanel-t1 button[title="Bookmarks"]') }, 't1');
+  for (const [what, cmd, reply, start, said] of [
+    ['a download with notes', 'sftp_queue_add', NOTES, down, ['/home/u/secret/x: could not be read. (and 13 more)', `2 download(s) \u2192 ${inText('/home/me')}`]],
+    ['a download whose connection is lost', 'sftp_queue_add', { $reject: ENDED }, down, [`Could not queue "${SECRET}": ${ENDED}`]],
+    ['an upload', 'sftp_queue_add', { ok: true, added: 2 }, up, ['2 upload(s) queued.']],
+    ['an upload whose connection is lost', 'sftp_queue_add', { $reject: ENDED }, up, [`Could not queue "${inText('new')}": ${ENDED}`]],
+    ['an upload that still looks at the folder', 'sftp_list_dir', undefined, up, [`Could not queue "${inText('new')}": ${ENDED}`]],
+    ['an upload that finds the file there', 'sftp_list_dir', undefined, upOver, [`Could not queue "${A}": ${ENDED}`]],
+    ['the files of the picker', 'sftp_queue_add', PICKED, pick, ['1 file queued for upload - /home/u/secret/x: could not be read. (and 1 more)']],
+    ['the picker is still open', 'system_pick_files', { canceled: false, paths: ['/home/me/a.txt', '/home/me/b.txt'] }, pick, [`Could not queue "${A}", "${inText('b.txt')}": ${ENDED}`]],
+    ['a "Send to"', 'sftp_server_copy', { ok: true }, send, [`Queued ${SECRET} for sending to ${inText('host-t2')} - see Transfers.`]],
+    ['a "Send to" of which a part is missing', 'sftp_server_copy', { $reject: `The rest of /home/u/secret is not sent. ${ENDED}` }, send, [`Could not send ${inText('/home/u/secret')} to ${inText('host-t2')}: The rest of /home/u/secret is not sent. ${ENDED}`]],
+    ['Download as', 'sftp_download', { ok: true }, as, [`Downloaded to ${inText('/home/me/secret')}`]],
+    ['Download as that fails', 'sftp_download', { $reject: DENIED }, as, [`Could not download ${inText('/home/u/secret')}: ${DENIED}`]],
+    ['a delete', 'sftp_remove', { ok: true }, del, [`Deleted "${A}".`]],
+    ['a delete that fails', 'sftp_remove', { $reject: DENIED }, del, [`0 deleted, 1 failed. ${DENIED}`]],
+    ['a move that fails', 'sftp_rename', { $reject: DENIED }, move, [`0 moved, 1 failed: ${DENIED}`]],
+    ['the size of a folder', 'sftp_dir_size', { ok: true, bytes: 5000, files: 3, dirs: 1 }, size, [`Size of ${inText('/home/u/secret')}: 4.9 KB in 3 files and 1 folder`]],
+    ['the size of a folder that fails', 'sftp_dir_size', { $reject: DENIED }, size, [`Size failed for "${SECRET}": ${DENIED}`]],
+    ['a file that is opened for editing', 'sftp_open_for_edit', { $reject: 'Vault was locked while the operation was in progress.' }, edit, [`Could not open ${inText('/home/u/a.txt')} for editing: Vault was locked while the operation was in progress.`]],
+    ['a local delete that fails', 'sftp_local_remove', { $reject: `/home/me/b.txt: ${DENIED}` }, localDel, [`0 deleted, 1 failed: /home/me/b.txt: ${DENIED}`]],
+    ['a local delete of three files, of which the rest stays', 'sftp_local_remove', { ok: true }, localDels, ['1 deleted, 2 failed: The tab was closed.']],
+    ['the menu of the bookmarks', 'sftp_bookmarks_list', { ok: true, bookmarks: [{ name: 'secret', remotePath: '/home/u/secret' }] }, marks, []],
+  ]) {
+    await withFiles(browser, server, spec, what, async (app) => {
+      const { page } = app;
+      const vault = (unlocked) => page.evaluate((u) => { window.__backend.unlocked = u; return refreshVaultStatus(); }, unlocked);
+      await openFilesTab(page, { tabId: 't2', tab: { sftpPath: '/srv' } });
+      await openFilesTab(page);
+      await page.evaluate(([c, r, ended]) => {
+        // The session is gone, but not for an answer that was given before.
+        const add = window.__replies.sftp_queue_add;
+        window.__replies.sftp_queue_add = (a) => (state.sessions.size ? add(a) : Promise.reject(ended));
+        Object.assign(window.__replies, { system_pick_files: { canceled: false, paths: ['/home/me/secret.txt'] }, system_pick_save_path: { canceled: false, path: '/home/me/secret' } });
+        if (r) window.__replies[c] = r;
+      }, [cmd, reply, ENDED]);
+      const from = await app.count(cmd);
+      await hold(page, cmd);
+      const done = page.evaluate(start);
+      await soon('(set-up) it is sent', () => app.count(cmd), from + 1);
+      await vault(false);
+      await clearToasts(page);
+      await letGo(page, cmd);
+      await settle(page);
+      const dialogs = () => page.evaluate(() => [...document.querySelectorAll('.modal-backdrop:not([hidden]), .ctx-menu')].map((d) => d.id));
+      check('behind the lock nothing is shown', [await toasts(page), await dialogs()], [[], ['vaultModal']]);
+      await vault(true);
+      await done;
+      await soon('after the unlock it is said', () => toasts(page), said);
+      check('and nothing is asked, neither the user nor again the backend', [await dialogs(), await app.count(cmd)], [[], from + 1]);
+      check('no page errors', app.errors, []);
+    });
+  }
+
+  await withFiles(browser, server, spec, 'a save of an edited file', async (app) => {
+    const { page } = app;
+    const vault = (unlocked) => page.evaluate((u) => { window.__backend.unlocked = u; return refreshVaultStatus(); }, unlocked);
+    await openFilesTab(page);
+    await vault(false);
+    await clearToasts(page);
+    for (const p of [{ ok: false, error: DENIED }, { ok: false, conflict: true, conflictId: 'c1', reason: 'changed' }]) {
+      await page.evaluate((x) => window.__emit('sftp-edit-sync', { sessionId: 'sess-t1', editId: 'e1', remote: '/home/u/a.txt', ...x }), p);
+    }
+    await settle(page);
+    check('behind the lock nothing is shown', await toasts(page), []);
+    await vault(true);
+    await soon('after the unlock the user knows that it failed', () => toasts(page), [`Could not save "${A}" to the server: ${DENIED}. The edit is only on this computer.`]);
+    check('there is no question about an edit that has ended', await app.open('editConflictModal'), false);
+    check('no page errors', app.errors, []);
+  });
+}
+
+/// Which of these names the page shows: in a text, a tooltip, what assistive tools read, or a
+/// field.
+const onPage = (page, names) => page.evaluate((list) => {
+  const shown = [...document.querySelectorAll('body, body *')].filter((n) => n.getClientRects().length);
+  const all = shown.flatMap((n) => [...[...n.childNodes].map((c) => c.data), ...[...n.attributes].map((a) => a.value), n.value]).join('\n');
+  return list.filter((n) => all.includes(n));
+}, names);
+
+/// A folder tree reads or changes a folder when the vault locks, and the answer comes behind
+/// the lock.
+async function scenarioLockTrees(browser, server, P) {
+  const ROCKS = { '/': ['home/'], '/home': ['me/'], '/home/me': ['basalt/', 'quartz/', 'flint.txt'], '/home/me/basalt': ['slate/'], '/home/me/basalt/slate': [], '/home/me/quartz': ['onyx/'], '/home/me/quartz/onyx': [] };
+  const NAMES = ['basalt', 'quartz', 'slate', 'onyx', 'flint', 'opal'];
+  const DENIED = 'Permission denied';
+  const cmd = (name) => (P === LOCAL ? 'sftp_local_' : 'sftp_') + name;
+  const list = P === LOCAL ? 'sftp_local_list' : 'sftp_list_dir';
+  const QUARTZ = inText('/home/me/quartz');
+  const ask = (key, then) => async (page) => { await press(page, key); await then(page); };
+  for (const [what, held, start, reject, said] of [
+    ['F5, which reads what is open in the tree', list, (page) => press(page, 'F5'), null, []],
+    ['a folder that is opened', list, (page) => page.click(node(P, '/home/me/quartz/onyx') + ' .sftp-name'), null, []],
+    ['a folder that is expanded', list, (page) => page.click(arrow(P, '/home/me/quartz/onyx')), null, []],
+    ['a folder that is expanded and cannot be read', list, (page) => page.click(arrow(P, '/home/me/quartz/onyx')), DENIED, []],
+    ['a delete', cmd('remove'), ask('Delete', sayYes), null, [P === LOCAL ? 'Deleted.' : `Deleted "${inText('quartz')}".`]],
+    ['a delete that fails', cmd('remove'), ask('Delete', sayYes), DENIED, [P === LOCAL ? `0 deleted, 1 failed: ${DENIED}` : `0 deleted, 1 failed. ${DENIED}`]],
+    ['a new name', cmd('rename'), ask('F2', (page) => sayName(page, 'opal')), null, P === LOCAL ? ['Renamed.'] : []],
+    ['a new name that fails', cmd('rename'), ask('F2', (page) => sayName(page, 'opal')), DENIED, [P === LOCAL ? DENIED : `Could not rename ${QUARTZ}: ${DENIED}`]],
+    ['a new folder', cmd('mkdir'), (page) => makeIn(page, P, '/home/me/quartz', 'opal'), null, P === LOCAL ? ['Folder created.'] : []],
+    ['a menu', null, (page) => page.click(node(P, '/home/me/quartz'), { button: 'right' }), null, []],
+    ...(P === LOCAL ? [['a folder that the file manager cannot open', 'sftp_local_open_folder', async (page) => {
+      await page.click(node(P, '/home/me/quartz'), { button: 'right' });
+      await clickMenuItem(page, 'Open in file manager');
+    }, DENIED, [DENIED]]] : []),
+    ['a file that is dragged to the other side', null, async (page) => {
+      const [from, to] = [await centre(page, P.row('flint.txt')), await centre(page, `${paneSel(P.other)} .sftp-tablewrap`)];
+      await page.mouse.move(from.x, from.y);
+      await page.mouse.down();
+      await page.mouse.move(to.x, to.y, { steps: 5 });
+    }, null, []],
+  ]) {
+    await withFiles(browser, server, specFor(P, ROCKS), what, async (app) => {
+      const { page } = app;
+      await resize(page, 1100, 720);
+      await openList(page, P, '/home/me');
+      for (const path of ['/home/me', '/home/me/basalt', '/home/me/quartz']) await page.click(arrow(P, path));
+      await soon('(set-up) two folders are open in the tree, and the keyboard is on one', () => treeRows(page, P), ['v / ?', '  v home ?', '    v me *', '      v basalt', '        > slate ?', '      v quartz _', '        > onyx ?']);
+      if (held) await hold(page, held);
+      if (reject) await page.evaluate(([c, r]) => { window.__replies[c] = { $reject: r }; }, [held, reject]);
+      const from = held && await app.count(held);
+      await start(page);
+      if (held) await soon('(set-up) it is asked for', async () => await app.count(held) > from, true);
+      check('(set-up) the page shows folders', (await onPage(page, NAMES)).length > 0, true);
+      await LOCK_PATHS[1][1](page);
+      await soon('(set-up) the vault is locked', () => page.evaluate(() => state.unlocked), false);
+      await clearToasts(page);
+      const asked = (await app.calls()).length;
+      if (held) await letGo(page, held);
+      await settle(page);
+      check('behind the lock the page says nothing, and shows none of the folders', [await toasts(page), await onPage(page, NAMES)], [[], []]);
+      await page.mouse.up(); // of the drag
+      await unlockVault(page);
+      await soon('after the unlock there is one message, or none when only the tree or the log would show it', () => toasts(page), ['Vault unlocked.', ...said]);
+      await settle(page, 300);
+      check('and it stays at that', (await toasts(page)).slice(1), said);
+      check('nothing is asked for a tab that is gone, only for the transfers', (await app.calls()).slice(asked).map((c) => c.cmd).filter((c) => /^sftp_/.test(c)), ['sftp_queue_list']);
+      check('no page errors', app.errors, []);
+    });
+  }
 }
 
 // ─── runner ─────────────────────────────────────────────────────────────────
@@ -17977,10 +18362,14 @@ const SCENARIOS = [
   ['trees: synchronized browsing', onBoth(scenarioTreeSync)],
   ['trees: synchronized browsing on Windows', scenarioTreeSyncWindows],
   ['trees: no connection, and a lock', scenarioTreeOffline],
-  ['trees: a lost connection, and the files that go on', scenarioTreeDrop],
+  ['trees: a lost connection, a lock, and the files that go on', scenarioTreeDrop],
   ['trees: their room when a connection is lost', scenarioTreeDropRoom],
   ['trees: their room in every window', withScrollBars(scenarioTreeRoom)],
   ['trees: the switch and the border', scenarioTreeSwitch],
+  ['a lock: the transfers go on, and the page after the unlock', scenarioLockGoesOn],
+  ['a lock: what Disconnect pauses then', scenarioLockLeftovers],
+  ['a lock: what comes after it is said after the unlock', scenarioLockLateAnswers],
+  ['a lock: a folder tree at work', onBoth(scenarioLockTrees)],
 ];
 
 (async () => {

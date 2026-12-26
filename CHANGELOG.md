@@ -118,9 +118,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in the failed ones. Now they say "Waits for connection" in their places, and go on by themselves
   from where they were when the server is connected again, in the same tab or in another one. You can
   pause, cancel or remove them meanwhile, and files that you had paused stay paused. SSHSpan does not
-  reconnect by itself: a message says it when the list of transfers is not in view. A lock of the
-  vault, also the idle lock, pauses the files that wait: after the unlock, reconnect and press Resume
-  all.
+  reconnect by itself: a message says it when the list of transfers is not in view. Files that wait
+  when the vault locks still wait after the unlock, unless you have switched off "Keep transferring
+  files when the vault locks".
 - **How much is left.** The same line says how many files run, how fast, how much is left of all of
   them and for how long, such as "4 active, 27.9 MB/s, 716.3 MB left, under 1 min".
 - **One message when all transfers are over**, such as "Transfers finished: 14 files, 2 failed.". A
@@ -205,6 +205,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is while files end.
 - **Thousands of transfers are saved in one step.** Each file was saved on its own, so adding,
   pausing or resuming 5,000 of them, or locking the vault meanwhile, took seconds.
+- **File transfers go on when the vault locks.** A lock used to pause them, so a long upload stopped
+  15 minutes after the last key press. Now files in the queue go on over the connection that is open,
+  and it closes after the last one. Terminals end and the vault is locked as before. The locked
+  window says only how many files are left, and after the unlock a message says what became of them.
+  If the connection is lost meanwhile, the files wait until you unlock and connect again. The
+  question and the warning before a lock say whether the transfers go on.
+  This takes back a part of an older security fix, on purpose: the queue reads and writes files while
+  the vault is locked. No command can use the connection then, and none can change the queue or the
+  bandwidth limit. What stays in memory is listed under
+  [Accepted risks and limitations](https://github.com/AGSQ11/SSHSpan/blob/main/docs/SECURITY.md#accepted-risks-and-limitations).
+  To have every lock pause the transfers again, switch off "Keep transferring files when the vault
+  locks" in Settings.
 - **Disconnect and `exit` pause the transfers of the connection**, and so does closing the tab. The
   waiting ones used to fail, and the running ones kept the connection open until they were done. A
   file that is just being put in its place is finished first. Resume continues the others after you
@@ -334,6 +346,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   started, or while a long text was pasted, everything else on the connection could stop.
 - **An upload or a "Send to" whose last answer was lost is not listed as failed.** The file was
   complete, but the next attempt said that it already existed.
+- **What a command of the file browser says behind a lock is shown after the unlock.** A delete, a
+  move, a "Download as..." or a folder that was still being read for a transfer when the vault locked
+  showed its result over the locked window, with the path.
+- **A delete of several items on this computer stops when its tab closes**, by the lock or by you, as
+  a delete on the server does. The message says how many are left.
+- **A shell ends with its session, also when something else still uses the connection.** While a
+  "Download as..." ran, and for up to 30 seconds after the file browser was used, the shell stayed on
+  the server after a lock or a Disconnect. It went on with the lines that had been pasted into it.
+- **A file that was just being opened for editing when the vault locked is not opened any more.** It
+  opened behind the lock, and what was saved in it went to the server.
+- **Quitting during a "Send to" leaves no copy of the file behind.** It could stay in the temp folder
+  for a day.
 - **An upload that the server had refused in part could end with wrong bytes** when it was paused and
   resumed. It now goes on before the part that may be missing.
 - **A replaced file could disappear when the server was slow.** SSHSpan waited ten seconds for the

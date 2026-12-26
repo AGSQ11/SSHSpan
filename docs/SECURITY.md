@@ -210,17 +210,26 @@ watchdog and every exit:
 
 1. increment `VaultGeneration` so pending connect/SFTP/export/sync operations abort at their next
    commit point;
-2. kill interactive SSH sessions;
-3. stop SFTP edit watches and best-effort delete their staged local copies;
-4. stop SFTP keepalives, clear SFTP handles, and pause all transfers: also those that wait for a
-   lost connection, so none goes on by itself after the unlock;
-5. clear backend AI access levels, the registry of unsaved Quick connect servers (the passwords
-   typed for them go with it) and the proposals that links handed to dialogs;
+2. clear the registry of unsaved Quick connect servers (the passwords typed for them go with it) and
+   the proposals that links handed to dialogs;
+3. end every interactive SSH session. Its shell gets a hangup and then its channel is closed: with
+   the close alone a server would first give the shell all that was typed or pasted, and the shell
+   would run it. A connection that files in the queue need stays open for them (see
+   [Transfers behind a lock](#transfers-behind-a-lock));
+4. stop SFTP edit watches and best-effort delete their staged local copies;
+5. stop SFTP keepalives, and clear SFTP handles and backend AI access levels;
 6. drain MCP session/status state and end every MCP session at the endpoint it was set up with, one
    background task per session (each unseals its own credential on the blocking pool from one
    zeroizing copy of the password taken before the store clears);
 7. clear the zeroizing master-password store;
-8. append `vault.lock` best-effort.
+8. read "Keep transferring files when the vault locks" (on by default), only now, because the database
+   can keep a reader waiting. When it is off, or cannot be read, the connections that step 3 has left
+   end within about a second, and every transfer pauses, also those that wait for a lost connection,
+   so none goes on by itself after the unlock;
+9. append `vault.lock` best-effort, with the number of connections that stay open and of their files.
+
+A command of the file browser that already runs, such as "Download as..." or the delete of a folder,
+goes to its end over its connection, whatever the setting says. No new one can start.
 
 After the renderer observes the lock, it closes dialogs, wipes password and import fields,
 destroys terminal tabs (discarding terminal scrollback), and clears each tab's assistant
@@ -229,10 +238,13 @@ next save (a save already sent finishes), and what it reports afterwards is coun
 session name, host, user name or key path.
 
 Every exit - the tray's Quit, `app_quit`, the updater handing over to an installer, closing a
-tray-less window - passes `RunEvent::ExitRequested`, which runs the same lock path once (while the
-vault is unlocked) and then waits for the MCP session DELETEs still running, 2 seconds at most, so
-a hung server cannot hold the exit and a server that answers sees its session ended (A6-09,
-A7-47). The window close button otherwise hides to the tray and is not a lock or exit boundary.
+tray-less window - passes `RunEvent::ExitRequested`, which runs the same lock path once, also when
+the vault is locked, because a lock can have left transfers running. An exit always ends them,
+whatever the setting says, and waits for them, half a second at most, so that the copies that "Send
+to" has in the temp folder are deleted. Then it waits for the MCP session DELETEs still running, 2
+seconds at most, so a hung server cannot hold the exit and a server that answers sees its session
+ended (A6-09, A7-47). The window close button otherwise hides to the tray and is not a lock or exit
+boundary.
 
 Locked state protects integrity as well as secret reads, but only where security-relevant:
 
@@ -243,8 +255,11 @@ Locked state protects integrity as well as secret reads, but only where security
   (`ssh_config_list_hosts`) and PuTTY's saved sessions (`putty_list_sessions`). Each checks the
   lock before the file or the registry is read: `require_unlocked` is the first step of
   `ssh_config_hosts_in` and of `putty_sessions_in`;
-- `autoLockMinutes`, `confirmDelete`, `autoUpdateCheck`, and `confirmMultiLinePaste` cannot change
-  while locked;
+- every command of the transfer queue refuses while locked (list, add, pause, resume, retry, cancel,
+  remove, clear and the bandwidth limit), because files can go on there;
+- `autoLockMinutes`, `confirmDelete`, `autoUpdateCheck`, `confirmMultiLinePaste`,
+  `sftpRunWhileLocked` and `sftpMaxBps` cannot change while locked. The last one is the bandwidth
+  limit: a very low one would bring a transfer behind the lock to a stop;
 - harmless display, terminal, and file-browser preferences remain editable while locked. This is
   intentional and should not be documented as "all settings are read-only."
 
@@ -252,10 +267,47 @@ The default auto-lock is 15 minutes; `0` disables it. The deadline is the last r
 keyboard, pointer, touch, wheel, or terminal input event) plus the configured minutes; the renderer
 heartbeat is sent only after such activity, and remote output and periodic polls do not count. A
 warning shows 60 seconds before an idle lock, and a lock or quit started in the window asks first
-while sessions or transfers are live (a second real keypress answers yes; a held key never does);
-the tray's Lock and Quit and the idle lock do not ask. The backend watchdog provides a second lock
-path if the webview timer cannot run. Tauri v2's desktop run loop exposes no OS suspend or lock
-event, so an OS suspend does not lock the vault.
+when it ends live sessions or pauses transfers (a second real keypress answers yes; a held key never
+does). The warning and the question say whether transfers go on or pause. The tray's Lock and Quit
+and the idle lock do not ask. The backend watchdog provides a second lock path if the webview timer
+cannot run. Tauri v2's desktop run loop exposes no OS suspend or lock event, so an OS suspend does not
+lock the vault.
+
+### Transfers behind a lock
+
+With "Keep transferring files when the vault locks" on, files that run or wait for their turn go on
+over the connection that is open at the lock, and so do files that are still being collected for the
+queue. The login is complete, so this needs no secret of the vault: the master password is cleared as
+at every lock.
+
+The connection leaves the registry that commands look at, and its shell ends. No terminal, listing,
+search, edit or assistant command can reach it, and nobody can start a new transfer. Only the queue
+opens file channels on it. It ends within about a second after its last file: done, failed, paused or
+cancelled. The keep-alive of the file browser can hold a connection up to 30 seconds longer. It can do
+that with the setting off too, as before.
+
+A server can refuse the hangup: OpenSSH does so for a login with a forced command. Its shell then gets
+what was pasted before the lock, and can run it until the connection ends.
+
+A lost connection is not opened again, because that needs the vault. Its files wait until the vault is
+unlocked and the user has connected to the server again. Files of a Quick connect server that was not
+saved fail, because the lock has forgotten the server.
+
+Of the queue the locked page gets only how many files are left and how many wait for a connection. No
+queue event, which would carry paths, is sent to it. The answer of a file command that was running at
+the lock still reaches the page, but nothing of it is shown before the unlock. The page also has in
+memory, but not on screen, the list of transfers from before the lock, and a message that is on screen
+at the lock stays until it goes by itself or is closed. The audit log, which can be read while locked,
+gets one row with the server's name when a connection ends that step 3 had left open, but not when the
+app quits.
+
+"Send to" keeps a copy of the file that it sends in the private temp folder until the file is sent,
+also behind the lock.
+
+There is no time limit: a server that hangs, or that is slow on purpose, holds its own connection
+until its files are paused or cancelled, which needs the unlock, or until the app quits. Someone at the
+locked window can change the number of parallel transfers (1 to 4) and the SHA-256 check of files that
+are queued later, and can quit the app.
 
 ## Key import and deployment
 
@@ -1107,6 +1159,17 @@ Each is a known, deliberate state, with the reason it was left.
   connections](#ssh-host-keys-and-connections)).
 - **Memory.** While the vault is unlocked, the master password and any key material an operation
   needs are in process memory; a debugger, memory dump, or kernel-level attacker can read them.
+- **Transfers go on behind a lock. This takes back a part of an older security fix, on purpose.** An
+  early version left two things working on a locked vault: every file command, and the transfer queue,
+  which went on writing files. The fix (`acab37c`) stopped both. The first stays stopped, and no
+  command can reach the connection any more. The second is back, by default: the queue goes on reading
+  and writing files, here and on the servers, until the files that it had at the lock are done. It is
+  accepted because a long transfer should not need someone at the keyboard, and because it needs no
+  secret of the vault. Until such a connection has ended, its session keys stay in memory, and so
+  does the copy of the password or of a keyboard-interactive answer that the SSH library may hold (see
+  the next entry). The master password does not, and the private key is dropped after the login. To
+  switch it off, use "Keep transferring files when the vault locks" in Settings: then every lock pauses
+  all transfers and ends their connections. See [Transfers behind a lock](#transfers-behind-a-lock).
 - **The SSH library keeps a password copy (A6-11, Accepted).** `russh` zeroizes the password
   `String` it takes, but builds the `USERAUTH_REQUEST` and `USERAUTH_INFO_RESPONSE` packets in a
   cleartext buffer it clears without wiping, and frees keyboard-interactive answers unwiped; SSHSpan

@@ -26,41 +26,50 @@ use crate::db::{Database, ServerRecord};
 /// One live interactive session.
 pub struct SessionHandle {
     pub session_id: String,
+    pub connection: Connection,
+    pub host: String,
+    pub port: u16,
+    pub input_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    pub resize_tx: tokio::sync::mpsc::UnboundedSender<(u32, u32)>,
+    /// Whether the page has the session (see [`SessionRegistry::take`]).
+    pub taken: bool,
+}
+
+/// What the transfer queue needs of a session. It is all that is left of one that a lock
+/// of the vault keeps for its files ([`SessionRegistry::lock`]).
+pub struct Connection {
     /// Saved-server id this session was opened for. Session ids die with the
     /// connection; this is what the SFTP transfer queue matches a RECONNECTED
     /// session against so paused/restored transfers can resume (A7-17).
     pub server_id: String,
     pub server_name: String,
-    pub host: String,
-    pub port: u16,
     pub started_at_ms: i64,
-    pub input_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
-    pub resize_tx: tokio::sync::mpsc::UnboundedSender<(u32, u32)>,
     /// Requests an SFTP subsystem channel on the session's authenticated
     /// connection. The session task owns the russh `Handle` (it is not
     /// Clone), so SFTP open requests are sent to it over this channel and
     /// answered on a oneshot.
-    pub sftp_tx: tokio::sync::mpsc::UnboundedSender<
-        tokio::sync::oneshot::Sender<anyhow::Result<russh_sftp::client::SftpSession>>,
-    >,
+    pub sftp_tx: SftpRequests,
     /// Whether the connection is gone. The session's task sees that too, and takes
     /// the session out of the registry a moment later.
     pub is_lost: Box<dyn Fn() -> bool + Send + Sync>,
-    /// Whether the page has the session (see [`SessionRegistry::take`]).
-    pub taken: bool,
 }
+
+type SftpRequests = tokio::sync::mpsc::UnboundedSender<
+    tokio::sync::oneshot::Sender<anyhow::Result<russh_sftp::client::SftpSession>>,
+>;
 
 /// Registry of all live SSH sessions (Tauri-managed state).
 #[derive(Default)]
 pub struct SessionRegistry {
     sessions: Mutex<HashMap<String, SessionHandle>>,
+    /// The connections that a lock of the vault left open for files. Only what the transfer
+    /// queue asks looks here: no command can reach them. Locked after `sessions`.
+    files_only: Mutex<HashMap<String, Connection>>,
 }
 
 impl SessionRegistry {
     pub fn new() -> Self {
-        Self {
-            sessions: Mutex::new(HashMap::new()),
-        }
+        Self::default()
     }
 
     pub fn insert(&self, handle: SessionHandle) {
@@ -89,39 +98,42 @@ impl SessionRegistry {
             .map(|s| s.resize_tx.clone())
     }
 
-    pub fn get_sftp_tx(
-        &self,
-        id: &str,
-    ) -> Option<
-        tokio::sync::mpsc::UnboundedSender<
-            tokio::sync::oneshot::Sender<anyhow::Result<russh_sftp::client::SftpSession>>,
-        >,
-    > {
+    pub fn get_sftp_tx(&self, id: &str) -> Option<SftpRequests> {
         self.sessions
             .lock()
             .unwrap()
             .get(id)
-            .map(|s| s.sftp_tx.clone())
+            .map(|s| s.connection.sftp_tx.clone())
     }
 
-    pub fn remove(&self, id: &str) -> Option<SessionHandle> {
-        self.sessions.lock().unwrap().remove(id)
+    /// The connection of a session, with its shell or without. For the transfer queue only.
+    fn connection<T>(&self, id: &str, look: impl FnOnce(&Connection) -> T) -> Option<T> {
+        if let Some(s) = self.sessions.lock().unwrap().get(id) {
+            return Some(look(&s.connection));
+        }
+        self.files_only.lock().unwrap().get(id).map(look)
+    }
+
+    /// [`Self::get_sftp_tx`] for a transfer.
+    pub fn file_tx(&self, id: &str) -> Option<SftpRequests> {
+        self.connection(id, |c| c.sftp_tx.clone())
     }
 
     /// Saved-server id a live session was opened for.
     pub fn server_id_of(&self, id: &str) -> Option<String> {
-        self.sessions
-            .lock()
-            .unwrap()
-            .get(id)
-            .map(|s| s.server_id.clone())
+        self.connection(id, |c| c.server_id.clone())
     }
 
     /// Whether the connection of a session broke; `None` when the session is not
     /// here. One that was ended from this side is taken out first, so it never
     /// looks broken.
     pub fn is_lost(&self, id: &str) -> Option<bool> {
-        self.sessions.lock().unwrap().get(id).map(|s| (s.is_lost)())
+        self.connection(id, |c| (c.is_lost)())
+    }
+
+    pub fn remove(&self, id: &str) {
+        self.sessions.lock().unwrap().remove(id);
+        self.files_only.lock().unwrap().remove(id);
     }
 
     /// The page has taken a new session. Only then transfers go on over it: a connect
@@ -135,15 +147,16 @@ impl SessionRegistry {
     }
 
     /// `(session_id, server_id, started_at_ms)` of every live session that the page
-    /// has - what the SFTP transfer queue matches paused jobs against after a
-    /// reconnect.
+    /// has, and of those that a lock has left for files - what the SFTP transfer queue
+    /// matches paused jobs against after a reconnect.
     pub fn live_server_sessions(&self) -> Vec<(String, String, i64)> {
-        self.sessions
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|s| s.taken)
-            .map(|s| (s.session_id.clone(), s.server_id.clone(), s.started_at_ms))
+        let sessions = self.sessions.lock().unwrap();
+        let files_only = self.files_only.lock().unwrap();
+        let of_page = sessions.iter().filter(|(_, s)| s.taken);
+        of_page
+            .map(|(id, s)| (id, &s.connection))
+            .chain(files_only.iter())
+            .map(|(id, c)| (id.clone(), c.server_id.clone(), c.started_at_ms))
             .collect()
     }
 
@@ -155,10 +168,10 @@ impl SessionRegistry {
             .map(|(id, s)| {
                 (
                     id.clone(),
-                    s.server_name.clone(),
+                    s.connection.server_name.clone(),
                     s.host.clone(),
                     s.port,
-                    s.started_at_ms,
+                    s.connection.started_at_ms,
                 )
             })
             .collect()
@@ -170,10 +183,62 @@ impl SessionRegistry {
 
     /// Terminate every live session (used on vault lock / app quit).
     pub fn kill_all(&self) {
-        let mut guard = self.sessions.lock().unwrap();
+        self.lock(|_| false);
+    }
+
+    /// The vault locks, and every session ends. Of those that `needed` names the connection
+    /// stays for their files.
+    pub fn lock(&self, needed: impl Fn(&str) -> bool) {
+        let mut sessions = self.sessions.lock().unwrap();
+        let mut files_only = self.files_only.lock().unwrap();
+        files_only.retain(|id, _| needed(id));
         // Dropping each input_tx makes the session task's recv() return None,
         // which the task treats as "disconnect requested".
-        guard.clear();
+        for (id, session) in sessions.drain() {
+            if needed(&id) {
+                files_only.insert(id, session.connection);
+            }
+        }
+    }
+
+    /// Whether a lock has left this session only for its files.
+    pub fn is_files_only(&self, id: &str) -> bool {
+        self.files_only.lock().unwrap().contains_key(id)
+    }
+
+    /// Whether a lock has left this session for its files, and these still need it. If they
+    /// do not, it is taken out here. One that has its shell is not touched.
+    pub fn still_files_only(&self, id: &str, needed: impl FnOnce() -> bool) -> bool {
+        let mut files_only = self.files_only.lock().unwrap();
+        let stays = files_only.contains_key(id) && needed();
+        if !stays {
+            files_only.remove(id);
+        }
+        stays
+    }
+
+    /// How many connections a lock has left for files.
+    pub fn files_only(&self) -> usize {
+        self.files_only.lock().unwrap().len()
+    }
+
+    /// The server of a session, if the page has that one.
+    pub fn server_of_tab(&self, id: &str) -> Option<String> {
+        let sessions = self.sessions.lock().unwrap();
+        let tab = sessions.get(id).filter(|s| s.taken);
+        tab.map(|s| s.connection.server_id.clone())
+    }
+
+    /// What a lock has left open on a server that has no other session any more.
+    pub fn left_behind(&self, server_id: &str) -> Vec<String> {
+        let sessions = self.sessions.lock().unwrap();
+        let on_it = |c: &Connection| c.server_id == server_id;
+        if sessions.values().any(|s| on_it(&s.connection)) {
+            return Vec::new();
+        }
+        let files_only = self.files_only.lock().unwrap();
+        let left = files_only.iter().filter(|(_, c)| on_it(c));
+        left.map(|(id, _)| id.clone()).collect()
     }
 }
 
@@ -2176,15 +2241,17 @@ pub async fn start_interactive(
 
     registry.insert(SessionHandle {
         session_id: session_id.clone(),
-        server_id: params.server.id.clone(),
-        server_name: params.server.name.clone(),
+        connection: Connection {
+            server_id: params.server.id.clone(),
+            server_name: params.server.name.clone(),
+            started_at_ms: chrono::Utc::now().timestamp_millis(),
+            sftp_tx,
+            is_lost: Box::new(move || connection.upgrade().is_none_or(|c| c.is_closed())),
+        },
         host: target_host.clone(),
         port: target_port,
-        started_at_ms: chrono::Utc::now().timestamp_millis(),
         input_tx,
         resize_tx,
-        sftp_tx,
-        is_lost: Box::new(move || connection.upgrade().is_none_or(|c| c.is_closed())),
         taken: false,
     });
 
@@ -2223,20 +2290,41 @@ pub async fn start_interactive(
     }
 
     let task_app = app.clone();
+    let task_db = db.clone();
     tauri::async_runtime::spawn(async move {
         let requests = SessionRequests {
             input_rx,
             resize_rx,
             sftp_rx,
         };
-        let lost = run_session(&reg_session_id, channel, &session, &on_data, requests).await;
-        // The page tells the two apart (terminal.js).
-        let last = if lost {
-            "\r\n\x1b[1;33m[connection lost]\x1b[0m\r\n"
-        } else {
-            "\r\n\x1b[1;33m[connection closed]\x1b[0m\r\n"
+        // Whether a lock of the vault has kept the connection for its files.
+        let kept = std::sync::atomic::AtomicBool::new(false);
+        let still_needed = || {
+            let needed = crate::sftp::queue::still_needed(&task_app, &reg_session_id);
+            kept.fetch_or(needed, std::sync::atomic::Ordering::Relaxed);
+            needed
         };
-        let _ = on_data.send(last.to_string());
+        let lost = run_session(
+            &reg_session_id,
+            channel,
+            &session,
+            &on_data,
+            requests,
+            &still_needed,
+        )
+        .await;
+        if kept.into_inner() {
+            // The page has closed the tab long ago.
+            crate::commands::audit_or_log(&task_db, "connect.stop", None, &server_name);
+        } else {
+            // The page tells the two apart (terminal.js).
+            let last = if lost {
+                "\r\n\x1b[1;33m[connection lost]\x1b[0m\r\n"
+            } else {
+                "\r\n\x1b[1;33m[connection closed]\x1b[0m\r\n"
+            };
+            let _ = on_data.send(last.to_string());
+        }
         if let Some(socket) = socket.filter(|_| !lost) {
             give_up_after(&socket, SILENT_END);
         }
@@ -2266,13 +2354,16 @@ struct SessionRequests {
 }
 
 /// Carry the bytes of a shell session until it ends. True when the connection broke:
-/// neither the shell nor this side ended the session.
+/// neither the shell nor this side ended the session. When a lock of the vault has ended
+/// it, `still_needed` says whether files need the connection: then it stays for them. The
+/// shell ends in any case, because a command that still runs can hold the connection too.
 async fn run_session(
     session_id: &str,
     channel: russh::Channel<client::Msg>,
     session: &Handle<TerminalHandler>,
     on_data: &Channel<String>,
     requests: SessionRequests,
+    still_needed: &(dyn Fn() -> bool + Sync),
 ) -> bool {
     let SessionRequests {
         mut input_rx,
@@ -2320,7 +2411,10 @@ async fn run_session(
         }
         std::future::pending::<()>().await // the typing ends the session
     };
-    tokio::pin!(typing, resizing, opening);
+    tokio::pin!(opening);
+    // Boxed, so that they can go before the rest: one that nobody asks any more can hold what
+    // russh waits for.
+    let (mut typing, mut resizing) = (Box::pin(typing), Box::pin(resizing));
     // stdout and stderr are separate byte streams: each keeps its own
     // unfinished character (A7-08).
     let mut stdout_text = Utf8Stream::default();
@@ -2380,7 +2474,38 @@ async fn run_session(
             "\r\n\x1b[1;31m[process exited with status {exit_status}]\x1b[0m\r\n"
         ));
     }
-    lost
+    if lost {
+        return true;
+    }
+    let needed = still_needed();
+    // What nobody reads goes too, or russh would wait for that.
+    drop((typing, resizing, output));
+    // The hangup comes first. A server ends a shell with its channel only when that has got
+    // all that was typed: it would still run what was pasted.
+    let closing = async {
+        let _ = shell.signal(russh::Sig::HUP).await;
+        let _ = shell.close().await;
+        if needed {
+            std::future::pending().await
+        }
+    };
+    // A server can leave the others without an answer. This ends the wait for them.
+    let over = async {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if session.is_closed() {
+                return needed;
+            }
+            if !still_needed() {
+                return false;
+            }
+        }
+    };
+    tokio::select! {
+        lost = over => lost,
+        () = closing => false,
+        () = &mut opening => false,
+    }
 }
 
 /// Send raw bytes (keystrokes) to a live session's stdin.
@@ -2414,9 +2539,7 @@ pub fn session_resize(
 
 /// Request a disconnect. Drops the sender; the session task closes the channel.
 pub fn session_disconnect(registry: &SessionRegistry, session_id: &str) {
-    if let Some(handle) = registry.remove(session_id) {
-        drop(handle); // input_tx dropped => task recv() returns None => clean shutdown
-    }
+    registry.remove(session_id); // input_tx dropped => task recv() returns None => clean shutdown
 }
 
 #[cfg(test)]
@@ -2999,15 +3122,17 @@ mod tests {
         let (sftp_tx, _) = tokio::sync::mpsc::unbounded_channel();
         SessionHandle {
             session_id: session_id.into(),
-            server_id: server_id.into(),
-            server_name: format!("name of {server_id}"),
+            connection: Connection {
+                server_id: server_id.into(),
+                server_name: format!("name of {server_id}"),
+                started_at_ms,
+                sftp_tx,
+                is_lost: Box::new(|| false),
+            },
             host: "127.0.0.1".into(),
             port: 22,
-            started_at_ms,
             input_tx,
             resize_tx,
-            sftp_tx,
-            is_lost: Box::new(|| false),
             taken: true,
         }
     }
@@ -3050,6 +3175,43 @@ mod tests {
         );
         registry.kill_all();
         assert!(registry.live_server_sessions().is_empty());
+    }
+
+    /// A lock ends every session. Of those with files the connection stays, where only the
+    /// transfer queue looks: no command finds it, and nobody can type.
+    #[test]
+    fn a_lock_leaves_only_the_connections_that_files_need() {
+        use tokio::sync::mpsc::error::TryRecvError::Disconnected;
+        let registry = SessionRegistry::new();
+        let (input_tx, mut typed) = tokio::sync::mpsc::unbounded_channel();
+        let (resize_tx, mut sizes) = tokio::sync::mpsc::unbounded_channel();
+        registry.insert(SessionHandle {
+            input_tx,
+            resize_tx,
+            ..session("s1", "srv-a", 10)
+        });
+        registry.insert(session("s2", "srv-b", 20));
+        // The tray locks, and then the page does.
+        for _ in 0..2 {
+            registry.lock(|id| id == "s1");
+            assert_eq!(registry.files_only(), 1);
+            assert_eq!(typed.try_recv(), Err(Disconnected));
+            assert_eq!(sizes.try_recv(), Err(Disconnected));
+            assert!(registry.get_input_tx("s1").is_none());
+            assert!(registry.get_resize_tx("s1").is_none());
+            assert!(registry.get_sftp_tx("s1").is_none());
+            assert!(registry.list().is_empty() && registry.len() == 0);
+            assert!(!registry.take("s1"));
+
+            assert!(registry.is_files_only("s1") && registry.file_tx("s1").is_some());
+            assert_eq!(registry.server_id_of("s1").as_deref(), Some("srv-a"));
+            assert_eq!(registry.is_lost("s1"), Some(false));
+            let left = [("s1".to_string(), "srv-a".to_string(), 10)];
+            assert_eq!(registry.live_server_sessions(), left);
+            assert!(!registry.is_files_only("s2") && registry.is_lost("s2").is_none());
+        }
+        registry.kill_all();
+        assert!(registry.is_lost("s1").is_none());
     }
 
     /// Every algorithm the client offers, in the order it offers them. russh
@@ -3134,6 +3296,7 @@ mod ru4_tests {
     use crate::crypto::keys::{export_private_key, generate_key_pair, KeyFormat, KeyType};
     use russh::server::{Auth, Response};
     use std::borrow::Cow;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::io::AsyncReadExt;
 
     const SAMPLE: &str = "é€😀";
@@ -3347,6 +3510,13 @@ mod ru4_tests {
         opens: Option<ServerOpens>,
         /// The channels in which nothing runs yet.
         channels: std::collections::HashMap<ChannelId, russh::Channel<russh::server::Msg>>,
+        /// How long the server takes to open a channel.
+        opens_after: Duration,
+        /// The channel that something was typed in, and how the client has ended it.
+        shell: Option<ChannelId>,
+        shell_end: Arc<Mutex<Vec<&'static str>>>,
+        /// See "cut later".
+        cut: Arc<tokio::sync::Notify>,
     }
 
     fn password_prompt() -> Auth {
@@ -3416,8 +3586,31 @@ mod ru4_tests {
             reply: russh::server::ChannelOpenHandle,
             _session: &mut russh::server::Session,
         ) -> Result<(), Self::Error> {
+            tokio::time::sleep(self.opens_after).await;
             self.channels.insert(channel.id(), channel);
             reply.accept().await;
+            Ok(())
+        }
+
+        async fn channel_close(
+            &mut self,
+            channel: ChannelId,
+            _session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            if self.shell == Some(channel) {
+                self.shell_end.lock().unwrap().push("close");
+            }
+            Ok(())
+        }
+
+        async fn signal(
+            &mut self,
+            channel: ChannelId,
+            signal: russh::Sig,
+            _session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            assert!(self.shell == Some(channel) && matches!(signal, russh::Sig::HUP));
+            self.shell_end.lock().unwrap().push("hangup");
             Ok(())
         }
 
@@ -3448,6 +3641,10 @@ mod ru4_tests {
             data: &[u8],
             session: &mut russh::server::Session,
         ) -> Result<(), Self::Error> {
+            // Not the channel of a transfer.
+            if self.channels.contains_key(&channel) {
+                self.shell = Some(channel);
+            }
             match data {
                 b"exit" => {
                     session.exit_status_request(channel, 0)?;
@@ -3473,6 +3670,28 @@ mod ru4_tests {
                 b"end" => session.eof(channel)?,
                 b"goodbye" => session.disconnect(Disconnect::ByApplication, "goodbye", "en")?,
                 b"cut" => return Err(russh::Error::Disconnect),
+                b"cut later" => {
+                    let (handle, cut) = (session.handle(), self.cut.clone());
+                    tokio::spawn(async move {
+                        cut.notified().await;
+                        let why = Disconnect::ByApplication;
+                        handle.disconnect(why, String::new(), "en".into()).await
+                    });
+                }
+                b"flood" => {
+                    let handle = session.handle();
+                    tokio::spawn(
+                        async move { while handle.data(channel, "y\r\n").await.is_ok() {} },
+                    );
+                }
+                b"slow channels" => self.opens_after = Duration::from_millis(500),
+                b"no channels" => self.opens_after = GUARD,
+                // Nothing is read for a moment, and then all of it.
+                b"busy" => {
+                    let mut shell = self.channels.remove(&channel).unwrap();
+                    tokio::spawn(async move { while shell.wait().await.is_some() {} });
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
                 // A long paste. Its echo is more than the client's buffer holds, and no
                 // room is made for more of the paste before the cut.
                 paste if paste.starts_with(b"paste") => {
@@ -3556,6 +3775,11 @@ mod ru4_tests {
         port: u16,
         blob_b64: String,
         openssh_public: String,
+        /// See `FixtureHandler`.
+        shell_end: Arc<Mutex<Vec<&'static str>>>,
+        cut: Arc<tokio::sync::Notify>,
+        /// How many connections have ended.
+        over: Arc<AtomicUsize>,
     }
 
     async fn start_server(behaviour: Behaviour) -> FixtureServer {
@@ -3592,6 +3816,10 @@ mod ru4_tests {
             .await
             .unwrap();
         let port = listener.local_addr().unwrap().port();
+        let (shell_end, over) = (Arc::<Mutex<_>>::default(), Arc::<AtomicUsize>::default());
+        let (shell_ends, ends) = (shell_end.clone(), over.clone());
+        let cut = Arc::<tokio::sync::Notify>::default();
+        let cuts = cut.clone();
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
                 let config = config.clone();
@@ -3600,11 +3828,17 @@ mod ru4_tests {
                     kbd_rounds: 0,
                     opens: opens.clone(),
                     channels: Default::default(),
+                    opens_after: Duration::ZERO,
+                    shell: None,
+                    shell_end: shell_ends.clone(),
+                    cut: cuts.clone(),
                 };
+                let ends = ends.clone();
                 tokio::spawn(async move {
                     if let Ok(running) = russh::server::run_stream(config, socket, handler).await {
                         let _ = running.await;
                     }
+                    ends.fetch_add(1, Ordering::SeqCst);
                 });
             }
         });
@@ -3612,6 +3846,9 @@ mod ru4_tests {
             port,
             blob_b64,
             openssh_public,
+            shell_end,
+            cut,
+            over,
         }
     }
 
@@ -3785,18 +4022,24 @@ mod ru4_tests {
         assert!(took >= AFTER_OUTPUT, "{took:?}");
     }
 
+    /// Wait here, while the other tasks go on.
+    fn pause(ms: u64) {
+        tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(ms)));
+    }
+
     /// The senders of a session whose loop runs against the server in the test, as the
     /// registry has them.
     struct Running {
         input_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
-        _resize_tx: tokio::sync::mpsc::UnboundedSender<(u32, u32)>,
-        _sftp_tx: tokio::sync::mpsc::UnboundedSender<
-            tokio::sync::oneshot::Sender<anyhow::Result<russh_sftp::client::SftpSession>>,
-        >,
+        resize_tx: Option<tokio::sync::mpsc::UnboundedSender<(u32, u32)>>,
+        sftp_tx: SftpRequests,
+        /// Whether files need the connection after a lock.
+        needed: Arc<AtomicBool>,
         /// Whether its connection was lost, and whether it is closed now.
         end: tokio::task::JoinHandle<(bool, bool)>,
         /// What the terminal shows.
         shown: Arc<Mutex<String>>,
+        server: FixtureServer,
         _db: TestDb,
     }
 
@@ -3825,6 +4068,8 @@ mod ru4_tests {
             };
             let shown = Arc::<Mutex<String>>::default();
             let screen = shown.clone();
+            let needed = Arc::<AtomicBool>::default();
+            let asked = needed.clone();
             let end = tokio::spawn(async move {
                 let on_data = Channel::new(move |body| {
                     let tauri::ipc::InvokeResponseBody::Json(text) = body else {
@@ -3835,17 +4080,47 @@ mod ru4_tests {
                     screen.lock().unwrap().push_str(&text);
                     Ok(())
                 });
-                let lost = run_session("s1", channel, &session, &on_data, requests).await;
+                // It can wait for the lock of the queue.
+                let still_needed = || {
+                    pause(20);
+                    asked.load(Ordering::SeqCst)
+                };
+                let lost =
+                    run_session("s1", channel, &session, &on_data, requests, &still_needed).await;
                 (lost, session.is_closed())
             });
             Running {
                 input_tx: Some(input_tx),
-                _resize_tx: resize_tx,
-                _sftp_tx: sftp_tx,
+                resize_tx: Some(resize_tx),
+                sftp_tx,
+                needed,
                 end,
                 shown,
+                server,
                 _db: t,
             }
+        }
+
+        /// The vault locks. Only the sender for files is left in the registry.
+        fn lock(&mut self) {
+            self.input_tx = None;
+            self.resize_tx = None;
+        }
+
+        /// A transfer asks for its channel.
+        fn asks_for_files(
+            &self,
+        ) -> tokio::sync::oneshot::Receiver<anyhow::Result<russh_sftp::client::SftpSession>>
+        {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            self.sftp_tx.send(reply).ok().unwrap();
+            answer
+        }
+
+        #[cfg(unix)]
+        async fn files(&self) -> russh_sftp::client::SftpSession {
+            let answer = tokio::time::timeout(GUARD, self.asks_for_files()).await;
+            answer.unwrap().unwrap().unwrap()
         }
 
         fn types(&self, text: &str) {
@@ -3896,21 +4171,12 @@ mod ru4_tests {
     async fn files_go_on_while_a_session_waits_for_the_exit_status() {
         for then_cut in [false, true] {
             let session = Running::new().await;
-            let files = || async {
-                let (reply, answer) = tokio::sync::oneshot::channel();
-                session._sftp_tx.send(reply).ok().unwrap();
-                tokio::time::timeout(GUARD, answer)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .unwrap()
-            };
-            let first = files().await;
+            let first = session.files().await;
             let started = Instant::now();
             session.types("end");
             tokio::time::sleep(Duration::from_millis(500)).await;
             first.canonicalize("/").await.unwrap();
-            files().await.canonicalize("/").await.unwrap();
+            session.files().await.canonicalize("/").await.unwrap();
             assert!(!session.end.is_finished());
             if then_cut {
                 session.types("cut");
@@ -3918,6 +4184,111 @@ mod ru4_tests {
             assert_eq!(session.end().await, (false, then_cut));
             assert_eq!(started.elapsed() < AFTER_OUTPUT, then_cut);
         }
+    }
+
+    /// Until `is` holds.
+    async fn until(is: impl Fn() -> bool) {
+        let started = Instant::now();
+        while !is() {
+            assert!(started.elapsed() < GUARD);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// How a shell has to end. OpenSSH closes it only when it has got all that was typed, and
+    /// it would run what was pasted.
+    const HANGUP: [&str; 2] = ["hangup", "close"];
+
+    /// A session ends, and something else than the queue still uses its connection, such as
+    /// a "Download as..." that runs. The shell ends all the same.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn no_shell_outlives_its_session() {
+        let mut session = Running::new().await;
+        let download = session.files().await;
+        session.types("busy");
+        session.types(&"ls\n".repeat(8 << 10));
+        tokio::time::sleep(Duration::from_millis(100)).await; // it is on its way
+        session.lock();
+        let shell_end = session.server.shell_end.clone();
+        assert_eq!(session.end().await, (false, false));
+        until(|| *shell_end.lock().unwrap() == HANGUP).await;
+        download.canonicalize("/").await.unwrap();
+    }
+
+    /// A lock ends the shell on the server, and what was pasted into it goes nowhere. The
+    /// files of the connection go on, also one that was just being opened, and more begin.
+    /// When no file needs it any more, the connection ends. When it breaks, that is a loss.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn after_a_lock_the_shell_ends_and_files_go_on() {
+        for how in ["slow channels", "flood", "paste", "cut later"] {
+            let cut = how == "cut later";
+            // The terminal is slower than the flood: some of it is always waiting.
+            let slow = move |_: &str| {
+                if how == "flood" {
+                    pause(10);
+                }
+            };
+            let mut session = Running::with(slow).await;
+            session.needed.store(true, Ordering::SeqCst);
+            let first = session.files().await;
+            if how == "paste" {
+                // Not all of it fits.
+                session.types("busy");
+                session.types(&"y".repeat(8 << 20));
+            } else {
+                session.types(how);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let late = session.asks_for_files();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            session.lock();
+
+            late.await
+                .unwrap()
+                .unwrap()
+                .canonicalize("/")
+                .await
+                .unwrap();
+            until(|| *session.server.shell_end.lock().unwrap() == HANGUP).await;
+            let shown = session.shown.lock().unwrap().len();
+            first.canonicalize("/").await.unwrap();
+            if cut {
+                session.server.cut.notify_one();
+            } else {
+                session.files().await.canonicalize("/").await.unwrap();
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                assert!(!session.end.is_finished(), "asked, and still needed");
+                session.needed.store(false, Ordering::SeqCst);
+            }
+            assert_eq!(session.shown.lock().unwrap().len(), shown, "it is locked");
+            let started = Instant::now();
+            let over = session.server.over.clone();
+            assert_eq!(session.end().await, (cut, cut));
+            assert!(started.elapsed() < Duration::from_secs(3));
+            drop(first);
+            until(|| over.load(Ordering::SeqCst) == 1).await;
+        }
+    }
+
+    /// A server that never answers a request for a channel can keep a transfer waiting,
+    /// but not a connection that no file needs any more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_server_that_opens_no_channel_cannot_hold_the_connection() {
+        let mut session = Running::new().await;
+        session.needed.store(true, Ordering::SeqCst);
+        session.types("no channels");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _never = session.asks_for_files();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        session.lock();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(!session.end.is_finished());
+        session.needed.store(false, Ordering::SeqCst);
+        let started = Instant::now();
+        assert_eq!(session.end().await, (false, false));
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     /// Output that the server sends after the exit status is shown before it.
@@ -3946,7 +4317,7 @@ mod ru4_tests {
                 if typed {
                     session.types("ls");
                 } else {
-                    session._resize_tx.send((100, 30)).unwrap();
+                    session.resize_tx.as_ref().unwrap().send((100, 30)).unwrap();
                 }
                 let shown = session.shown.clone();
                 assert!(!session.end().await.0, "typed: {typed}");
@@ -4025,6 +4396,7 @@ mod ru4_tests {
         let start = body(here, "pub async fn start_interactive(");
         assert!(start.contains("queue::session_ended(&task_app, &reg_session_id, lost);"));
         assert!(start.contains("taken: false,"));
+        assert!(start.contains("queue::still_needed(&task_app, &reg_session_id);"));
         let end = "socket.filter(|_| !lost) {\n            give_up_after(&socket, SILENT_END);";
         assert!(start.contains(end));
         let connect = body(here, "async fn open_with_socket(");
@@ -4033,7 +4405,12 @@ mod ru4_tests {
         // Both can wait for a save of thousands of transfers, and the window must not.
         assert!(commands.contains("command(async)]\npub fn terminal_disconnect("));
         let disconnect = body(commands, "pub fn terminal_disconnect(");
-        assert!(disconnect.contains("queue::session_ended(&app, &session_id, false);"));
+        assert!(disconnect.contains("queue::tab_closed(&app, &session_id, server_id.as_deref());"));
+        // The rest goes with every tab, whatever becomes of the files.
+        assert!(!disconnect.contains("return") && !disconnect.contains("is_files_only"));
+        for end in ["stop_all_for_session(", ".stop(", ".remove("] {
+            assert!(disconnect.contains(&format!("{end}&session_id);")), "{end}");
+        }
         let resize = body(commands, "pub fn terminal_resize(");
         let taken = resize.split("registry.take(&session_id)").nth(1).unwrap();
         assert!(taken.contains("spawn(async move { crate::sftp::queue::dispatch(&app) });"));
@@ -4539,15 +4916,17 @@ mod ru4_tests {
         let (sftp_tx, _sftp_rx) = tokio::sync::mpsc::unbounded_channel();
         registry.insert(SessionHandle {
             session_id: "s1".into(),
-            server_id: "srv".into(),
-            server_name: "fixture".into(),
+            connection: Connection {
+                server_id: "srv".into(),
+                server_name: "fixture".into(),
+                started_at_ms: 0,
+                sftp_tx,
+                is_lost: Box::new(|| false),
+            },
             host: "127.0.0.1".into(),
             port: 22,
-            started_at_ms: 0,
             input_tx,
             resize_tx,
-            sftp_tx,
-            is_lost: Box::new(|| false),
             taken: true,
         });
         // The session task as `start_interactive` spawns it: it ends when the

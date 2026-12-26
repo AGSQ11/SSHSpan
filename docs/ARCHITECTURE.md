@@ -96,10 +96,10 @@ and only a folder that the user expands is asked for, on the server through the 
 reaches the trees through `sftpAfterRemoteChange()` and `sftpAfterLocalChange()`, F5 through
 `sftpRefreshLists()`, and a folder that comes with a transfer through the timer that also lists the
 folder on screen again, in each tab of the server: after a lost connection a file goes on in any of
-them. A tab without a connection lists its local side then. After a change a tree reads only what is
-open in it on the screen, and marks the rest as not read. The folder of the list is left to the
-list, or read by the tree if the user opens another one before. An answer that is older than such a
-change is neither shown nor kept in the cache.
+them, and after a lock it goes on without a tab. A tab without a connection lists its local side
+then. After a change a tree reads only what is open in it on the screen, and marks the rest as not
+read. The folder of the list is left to the list, or read by the tree if the user opens another one
+before. An answer that is older than such a change is neither shown nor kept in the cache.
 `sftp_local_list` also answers the drives of a Windows computer, from their letters alone: a look
 into a network drive could begin a sign-in.
 
@@ -338,7 +338,10 @@ What the newer commands do:
   `category_delete`, `key_set_categories`, `key_create_with_categories` and `bitwarden_save_config`
   return the same `warning` field (the change was made, its audit row was not written; for
   `bitwarden_save_config` it also carries the reasons above), and `vault_lock` returns `{ ok,
-  alreadyLocked }` (a lock of a locked vault writes no second audit row).
+  alreadyLocked }` (a lock of a locked vault writes no second audit row). `vault_status` returns `{
+  hasVault, unlocked, filesLeft, filesWaiting }`: the files that run or wait for their turn, with one
+  for each folder that is still being read, and those that wait for a lost connection. A locked page
+  gets nothing else about the transfers.
 - `server_save` returns `{ ok, id, warning }`. `warning` is `null`, or - for a server that signs in
   with a key file (`publickey`, a `pemPath`, no vault key chosen) protected by a passphrase - the
   advice a connect to it would fail with: "This key file is protected by a passphrase, which
@@ -424,7 +427,7 @@ event. These events go to the renderer:
 
 | Event | Emitted by | Payload | Renderer reaction |
 | --- | --- | --- | --- |
-| `sftp-queue` | `sftp/queue.rs` | `{ seq, all, jobs: [...] }` (the jobs that changed, or the whole list: `all`) | patches queue rows in place, once per picture however many events came, and drops those that a whole list is without; ignores what is older than the state it has |
+| `sftp-queue` | `sftp/queue.rs` | `{ seq, all, jobs: [...] }` (the jobs that changed, or the whole list: `all`) | patches queue rows in place, once per picture however many events came, and drops those that a whole list is without; ignores what is older than the state it has. Not sent while the vault is locked: the page asks with `sftp_queue_list` after the unlock |
 | `sftp-search` | `sftp_search` walk | one result or a final summary, each with a `searchId` | ignores events whose `searchId` is not the current one |
 | `sftp-edit-sync` | edit watcher, periodic check, `sftp_edit_resolve` | `{ sessionId, editId, remote }` plus `{ ok: true }`, `{ ok: false, error }`, a conflict, or `{ ok: true, reloaded: true }` | toast, or the conflict prompt |
 | `vault-locked-by-watchdog` | idle watchdog in `commands/mod.rs` | none | shows the locked state and disposes tabs |
@@ -519,10 +522,13 @@ the database path, refuses every command (`refuse_after_failed_startup`) and exi
 `UnlockThrottle` attempt lock for the whole attempt (parallel guesses meet the throttle), verifies
 the Argon2id PHC verifier (upgrading a legacy plaintext one), stores a zeroizing password, re-checks
 `VaultGeneration` and audits the unlock. A manual, tray, or watchdog lock first increments
-`VaultGeneration`, then kills SSH sessions, stops SFTP edit/keepalive state, clears SFTP handles,
-pauses the queue, clears backend assistant levels, drains MCP state and ends each MCP session at the
-endpoint it was set up with (one task per session; the secrets are unsealed on the blocking pool
-from one zeroizing copy of the password), clears the password, and audits the lock. The renderer
+`VaultGeneration`, then forgets the unsaved Quick connect servers, ends the SSH sessions
+(`end_sessions`), stops SFTP edit/keepalive state, clears SFTP handles and backend assistant levels,
+drains MCP state and ends each MCP session at the endpoint it was set up with (one task per session;
+the secrets are unsealed on the blocking pool from one zeroizing copy of the password), and clears the
+password. Only then it uses the database, which can keep it waiting: it reads the setting
+`sftpRunWhileLocked` (`runs_while_locked`), which says what becomes of the transfers (`vault_locked`,
+see [SFTP](#sftp)), and audits the lock. The renderer
 then disposes tabs when it observes the locked state. The idle auto-lock is a renderer deadline
 (last real input plus the configured minutes, 15 by default, `0` is off) with a warning 60 seconds
 before; the backend watchdog is fed by a heartbeat that is sent only after activity.
@@ -533,8 +539,10 @@ Closing the window hides it to the tray and emits `window-hidden-to-tray` once; 
 (`create_tray` failed) closing quits. Quit comes from the tray, from `app_quit`, from the updater
 handing over to an installer, or from closing a tray-less window. Every exit passes
 `RunEvent::ExitRequested`, which runs `exit_teardown`: the same path as a lock (MCP sessions,
-SFTP and edit registries and their staged copies, queue pause, password store), run once. The
-exit then waits for the MCP session DELETEs that are still running, up to
+SFTP and edit registries and their staged copies, password store), run once, also when the vault is
+locked. As `end_for_exit` it always ends all sessions and pauses the queue. The exit then waits until
+the workers of the queue have stopped, up to `EXIT_TRANSFERS_BUDGET` (half a second;
+`finish_workers`), and for the MCP session DELETEs that are still running, up to
 `EXIT_TEARDOWN_BUDGET` (2 seconds), so a hung server cannot hold the app open.
 
 ### Master-password rotation
@@ -581,7 +589,9 @@ decoded with a per-session UTF-8 carry so a character split across packets survi
 over the channel; input returns by `terminal_send`. `run_session` carries a session until it ends, and
 says whether the connection broke: the server did not close the shell, and this side did not end it.
 After the end of the output it waits two seconds for the exit status, and after the status for the rest
-of the output. A shell that ended is not a lost connection. What waits for the server (typing, the
+of the output. A shell that ended is not a lost connection. At the end the shell gets a hangup before
+its channel is closed, because something else can hold the connection, and the shell would live on and
+run what was pasted into it. What waits for the server (typing, the
 window's size, a new SFTP channel) runs beside the reading of the output, because russh stops the whole
 connection when nobody takes that. The last line, `[connection lost]` or `[connection closed]`, tells
 the page which it was. russh gives up a silent connection after 120 seconds, but not while it waits to
@@ -753,16 +763,32 @@ itself.
 A job whose session ends does not fail. `session_ended` pauses the running and waiting jobs of the
 session. When the connection was lost it also marks them (`waits`), and `dispatch` queues a marked
 job again as soon as its servers are connected (`go_on`). It runs when a session begins or ends and
-when a worker stops, so no event can be missed. Pause, a lock and every other end of a session take
-the mark away. It is not saved: a restart brings all jobs back as paused. The task of a session and
+when a worker stops, so no event can be missed. Pause and every other end of a session take the mark
+away. It is not saved: a restart brings all jobs back as paused. The task of a session and
 `terminal_disconnect`, which the page also calls for a dead tab that is closed, both end a session
-through `session_ended`; only the lock empties the registry itself and then pauses all. A worker that
+through `session_ended`; only the lock empties the registry itself (`end_sessions`). A worker that
 fails while its connection is gone waits until its session is over, and then rests like the others
 (`connection_gone`). `run_job` stops a worker within 100 ms wherever it waits (`must_stop`), but not
 in its last step: between the removal of an old file and the rename neither file would be there. When
 an attempt of an upload or a "Send to" got that far and its answer was lost (`placed`), the next one
 looks whether the file has arrived (`arrived`), before a rule judges what is there. The queue may
 look at the session registry while the job list is locked, never the other way round.
+
+A lock of the vault ends all sessions (`end_sessions`), but lets the files go on: `SessionRegistry::lock`
+moves the connection of each session that a file needs to a second map, `files_only`, and drops the
+rest of the session. Only what the queue asks looks there, so no command can find such a session.
+`run_session` then ends the shell, goes on opening file channels, and asks the queue once a second
+whether a file still needs it (`still_needed`); after a no, which also takes it out of the map, it
+ends. Whatever ended the last file, nobody has to say it. A folder that is still being read for the
+queue counts as a file (`collecting`). When `sftpRunWhileLocked` is off or the app exits,
+`vault_locked` empties the map too and calls `pause_all`, which takes the marks away. A connection that
+is lost behind the lock ends through `session_ended` like any other. Files that wait for an unsaved
+Quick connect server that the lock has forgotten fail (`give_up`). After the lock the page closes its
+tabs with `terminal_disconnect`; `tab_closed` leaves the files alone then. After the unlock the page
+has no tab for such a connection, so the end of the last tab of its server ends it too (`left_behind`).
+A tab that has lost its own connection names its server for that when it is closed. In the page the
+answer of a file command that comes behind the lock waits for the unlock (`sftpCall`): what is said of
+it can have a path in it.
 
 `sftp-queue` events can reach the page in another order than they were made in: a thread can be held
 up between its look at the jobs and the send, and Tauri runs an event of the main thread at once but
@@ -789,9 +815,10 @@ one leaves with its end (`remove_stopped`); its snapshots have `removed: true`, 
 has no line for that end, but one for all that the user removed. `sftp_queue_cancel_all` also raises a
 counter.
 `sftp_queue_add` and `sftp_server_copy` read folders before or while they queue their files, and add
-files only while that counter is what it was at the start (`enqueue_more`); otherwise they end with an
-error that says so. Retry and Resume change nothing after a `pause_all` that ran since they looked for
-live sessions (`run_again`): the vault lock ends the sessions and then pauses all.
+files only while that counter is what it was at the start and their sessions are open
+(`enqueue_more`); otherwise they end with an error that says so. Retry and Resume look for live
+sessions while the job list is locked (`run_again`). A lock of the vault needs the list too, so it
+finds the jobs that they have queued, or they find no session.
 
 #### Existing destinations
 

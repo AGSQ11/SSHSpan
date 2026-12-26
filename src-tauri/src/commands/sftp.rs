@@ -1466,7 +1466,8 @@ fn edit_stage_path(
 ///
 /// SECURITY: `terminal_connect` and `server_test` both check this; no `sftp_*`
 /// command did. Locking is the app's answer to an unattended machine, and it
-/// promises to end remote access - but an SFTP channel lives on its own russh
+/// promises to end remote access for whoever is at the screen (files that are in
+/// the queue already go on) - but an SFTP channel lives on its own russh
 /// channel, so it survived the shell teardown and every listing, download,
 /// upload and delete kept working against a "locked" vault.
 fn require_unlocked(app: &AppHandle) -> CmdResult<()> {
@@ -3294,20 +3295,28 @@ pub async fn sftp_open_for_edit(
     remote: String,
 ) -> CmdResult<serde_json::Value> {
     use tauri::Emitter;
+    let generation = crate::commands::capture_vault_generation(&app)?;
     let sftp = sftp_from_session(&app, &session_id)?;
     let app_for_events = app.clone();
     let emit: Arc<dyn Fn(serde_json::Value) + Send + Sync> = Arc::new(move |payload| {
         let _ = app_for_events.emit("sftp-edit-sync", payload);
     });
-    open_for_edit_in(
-        &app.state::<EditRegistry>(),
+    let edits = app.state::<EditRegistry>();
+    let opened = open_for_edit_in(
+        &edits,
         sftp,
-        session_id,
+        session_id.clone(),
         remote,
         edit_temp_dir(),
         emit,
     )
-    .await
+    .await?;
+    // A lock ends all edits, but this one could come after it.
+    if let Err(locked) = crate::commands::require_generation_current(&app, generation) {
+        edits.stop_all_for_session(&session_id);
+        return Err(locked);
+    }
+    Ok(opened)
 }
 
 /// [`sftp_open_for_edit`] without the `AppHandle`: the registry, the
@@ -5153,19 +5162,23 @@ pub async fn sftp_queue_add(
         }
     };
     let cancels = tfq::cancels(&app);
-    // The protected locations are resolved once for the whole batch
-    // (filesystem work, off the async runtime).
-    let sensitive = tokio::task::spawn_blocking(SensitiveLocations::current)
-        .await
-        .map_err(|e| CmdError(format!("Could not prepare the transfer: {e}")))?;
-    let preserve_ts = preserve_ts.unwrap_or(false);
     let server_name = app
         .state::<StdArc<SessionRegistry>>()
         .list()
         .into_iter()
         .find(|(id, _, _, _, _)| id == &session_id)
         .map(|(_, name, _, _, _)| name)
-        .unwrap_or_default();
+        .ok_or_else(|| CmdError("The connection has ended.".into()))?;
+    // All that a lock of the vault takes away, before anything is waited for: the files of a
+    // folder that is still being read at the lock go on like those in the list.
+    let _collecting = tfq::collecting(&app, vec![session_id.clone()]);
+    let browse = sftp_from_session(&app, &session_id);
+    // The protected locations are resolved once for the whole batch
+    // (filesystem work, off the async runtime).
+    let sensitive = tokio::task::spawn_blocking(SensitiveLocations::current)
+        .await
+        .map_err(|e| CmdError(format!("Could not prepare the transfer: {e}")))?;
+    let preserve_ts = preserve_ts.unwrap_or(false);
 
     let batch = BatchCtx {
         session_id: &session_id,
@@ -5190,7 +5203,7 @@ pub async fn sftp_queue_add(
             .map_err(CmdError)?
         }
         JobKind::Download => {
-            let sftp = sftp_from_session(&app, &session_id)?;
+            let sftp = browse?;
             let dest = dest_dir
                 .map(PathBuf::from)
                 .unwrap_or_else(crate::sftp::edit_temp_dir);
@@ -5484,13 +5497,14 @@ async fn expand_download_batch(
 
 #[tauri::command]
 pub fn sftp_queue_list(app: AppHandle) -> CmdResult<serde_json::Value> {
-    let _ = &app;
+    require_unlocked(&app)?;
     emit_queue(&app);
     Ok(serde_json::json!({ "ok": true }))
 }
 
 // The commands that change jobs take any number of them, and run on a worker thread
-// (`async`): on the main one the window would wait for the save of all the rows.
+// (`async`): on the main one the window would wait for the save of all the rows. All of them
+// refuse while the vault is locked, because the files can go on then.
 
 /// Cancel transfers that are not over. With `remove` they leave the list; without it
 /// they are listed as cancelled.
@@ -5500,6 +5514,7 @@ pub fn sftp_queue_cancel(
     job_ids: Vec<u64>,
     remove: bool,
 ) -> CmdResult<serde_json::Value> {
+    require_unlocked(&app)?;
     tfq::cancel_jobs(&app, &job_ids, remove);
     Ok(serde_json::json!({ "ok": true }))
 }
@@ -5508,6 +5523,7 @@ pub fn sftp_queue_cancel(
 /// "Send to" still finds in its folder do not come any more.
 #[tauri::command(async)]
 pub fn sftp_queue_cancel_all(app: AppHandle) -> CmdResult<serde_json::Value> {
+    require_unlocked(&app)?;
     tfq::cancel_all(&app);
     Ok(serde_json::json!({ "ok": true }))
 }
@@ -5515,6 +5531,7 @@ pub fn sftp_queue_cancel_all(app: AppHandle) -> CmdResult<serde_json::Value> {
 /// Take transfers that are over off the list.
 #[tauri::command(async)]
 pub fn sftp_queue_remove(app: AppHandle, job_ids: Vec<u64>) -> CmdResult<serde_json::Value> {
+    require_unlocked(&app)?;
     tfq::remove_jobs(&app, &job_ids);
     Ok(serde_json::json!({ "ok": true }))
 }
@@ -5535,6 +5552,7 @@ pub fn sftp_queue_retry(
 /// restarting. Distinct from cancel, which abandons the partial.
 #[tauri::command(async)]
 pub fn sftp_queue_pause(app: AppHandle, job_ids: Vec<u64>) -> CmdResult<serde_json::Value> {
+    require_unlocked(&app)?;
     tfq::pause_jobs(&app, Some(&job_ids));
     Ok(serde_json::json!({ "ok": true }))
 }
@@ -5548,6 +5566,7 @@ pub fn sftp_queue_resume(app: AppHandle, job_ids: Vec<u64>) -> CmdResult<serde_j
 
 #[tauri::command(async)]
 pub fn sftp_queue_pause_all(app: AppHandle) -> CmdResult<serde_json::Value> {
+    require_unlocked(&app)?;
     tfq::pause_all(&app);
     Ok(serde_json::json!({ "ok": true }))
 }
@@ -5566,6 +5585,7 @@ pub fn sftp_queue_set_rate_limit(
     app: AppHandle,
     bytes_per_sec: u64,
 ) -> CmdResult<serde_json::Value> {
+    require_unlocked(&app)?;
     tfq::set_rate_limit(&app, bytes_per_sec);
     Ok(serde_json::json!({ "ok": true }))
 }
@@ -5576,6 +5596,7 @@ pub fn sftp_queue_clear_finished(
     app: AppHandle,
     list: tfq::EndedList,
 ) -> CmdResult<serde_json::Value> {
+    require_unlocked(&app)?;
     q_clear(&app, list);
     Ok(serde_json::json!({ "ok": true }))
 }
@@ -5654,6 +5675,11 @@ pub(crate) async fn server_copy<R: tauri::Runtime>(
         return Err(CmdError("Target session not found.".into()));
     };
 
+    // The files are queued while the folder is still being read, also after a lock.
+    let _collecting = tfq::collecting(
+        &app,
+        vec![from_session_id.clone(), target_session_id.clone()],
+    );
     // Open a fresh channel to the source to stat + walk (mirrors expand_download).
     let sftp = crate::sftp::queue::open_transfer_channel(&app, &from_session_id)
         .await
@@ -9573,6 +9599,22 @@ mod tests {
         registry.stop_all();
         assert!(!staged_paths[2].exists());
         assert!(registry.find("edit-c").is_none());
+    }
+
+    /// A lock of the vault ends every edit. One that is still being opened then comes after
+    /// that, and does not stay either. The command needs the app, so this looks at its text.
+    #[test]
+    fn a_file_that_is_being_opened_at_a_lock_is_not_edited_behind_it() {
+        let source = include_str!("sftp.rs");
+        let open = source.split("pub async fn sftp_open_for_edit(").nth(1);
+        let open = open.unwrap().split("\n}\n").next().unwrap();
+        let steps = [
+            "let generation = crate::commands::capture_vault_generation(&app)?;",
+            ".await?;",
+            "crate::commands::require_generation_current(&app, generation)",
+            "edits.stop_all_for_session(&session_id);",
+        ];
+        assert!(steps.map(|step| open.find(step).expect(step)).is_sorted());
     }
 
     /// An `EditSync` with no baseline and no events, for registry tests.
