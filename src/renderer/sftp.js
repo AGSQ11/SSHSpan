@@ -1636,7 +1636,7 @@ function sftpUpdateStatus(tabId, side) {
 // full SSH_FXP_READDIR round trip when the directory was just seen. Never
 // trusted past a mutation: mkdir/touch/rename/delete/chmod all force a fresh
 // read of the directory they touched (refreshSftpPanel's forceFresh option -
-// see openSftpFileMenu, sftpMkdirPrompt, sftpTouchPrompt, sftpRenamePrompt,
+// see openSftpFileMenu, sftpMkdirPrompt, sftpTouchPrompt, sftpRenamer,
 // openChmodDialog); a cross-directory move (drag a remote row onto another
 // remote directory) additionally invalidates the drop target explicitly,
 // since that directory isn't the one being refreshed. The queue-completion
@@ -2190,7 +2190,7 @@ function sftpMakeRemoteList(tabId) {
     send: (names) => queueDownloads(tabId, names.map((n) => sftpJoin(tab.sftpPath, n))),
     onUp: () => sftpNavigateUp(tabId),
     onMenu: (x, y, entry) => (entry ? openSftpFileMenu(x, y, tabId, entry) : openSftpDirMenu(x, y, tabId)),
-    onRename: (entry) => sftpRenamePrompt(tabId, entry),
+    onRename: (entry) => sftpRename(tabId, 'remote', entry, tab.sftpPath),
     onDelete: (entries) => sftpRemoteDelete(sftpPick(tabId, 'remote', entries), true),
   });
   list.tbody.id = 'sftpTbody-' + tabId;
@@ -2318,8 +2318,9 @@ function openSftpTreeMenu(x, y, tabId, side, path) {
     local ? { label: 'Upload folder', icon: 'upload-cloud', disabled: !folder || !sftpUploadDir(tab), onSelect: () => sftpLocalUpload(tabId, [folder.entry.name], '', folder.dir) }
       : { label: 'Download', icon: 'download', disabled: !folder, onSelect: () => queueDownloads(tabId, [path]) },
     { label: 'New folder...', icon: 'folder-plus', onSelect: () => (local ? sftpLocalMkdirPrompt : sftpMkdirPrompt)(tabId, path) },
+    { label: 'New folder and open it...', icon: 'folder-plus', onSelect: () => (local ? sftpLocalMkdirPrompt : sftpMkdirPrompt)(tabId, path, true) },
     'sep',
-    ...(local ? [] : [{ label: 'File permissions...', icon: 'settings', disabled: !folder, onSelect: () => openChmodDialog(tabId, [path], folder.entry) }]),
+    ...(local ? [] : [{ label: 'File permissions...', icon: 'settings', disabled: !folder, onSelect: () => openChmodDialog(tabId, [path], true) }]),
     { label: 'Rename...', icon: 'pencil', key: 'F2', disabled: fixed, onSelect: () => folder.rename() },
     { label: 'Delete', icon: 'trash-2', key: 'Del', danger: true, disabled: fixed, onSelect: () => folder.remove() },
     'sep',
@@ -2569,8 +2570,9 @@ function sftpNavigateUp(tabId) {
 /// put the folder in the new one instead. Afterwards only that
 /// folder's listing is dropped, and re-listed if it is still on screen. `dir`:
 /// the folder, when it is not the one on screen now (a menu opened before).
-async function sftpMkdirPrompt(tabId, dir) {
-  sftpCreatePrompt(tabId, dir, 'New folder', 'Create a folder in', 'new-folder', (sessionId, path) => sftpCall('sftp_mkdir', { sessionId, path }), 'folder');
+/// `open`: go into the new folder.
+async function sftpMkdirPrompt(tabId, dir, open) {
+  sftpCreatePrompt(tabId, dir, open ? 'New folder and open it' : 'New folder', 'Create a folder in', 'new-folder', (sessionId, path) => sftpCall('sftp_mkdir', { sessionId, path }), 'folder', open);
 }
 
 async function sftpTouchPrompt(tabId, dir) {
@@ -2588,11 +2590,11 @@ function sftpSameSession(tabId, tab, sessionId) {
 
 /// `create(sessionId, path)` makes the folder or the file: a call with its
 /// command named in it, so scripts/check-ipc-args.js checks its arguments.
-function sftpCreatePrompt(tabId, dir, title, ask, initial, create, kind) {
+function sftpCreatePrompt(tabId, dir, title, ask, initial, create, kind, open) {
   const tab = sftpTab(tabId);
   if (!tab) return;
   dir = dir || tab.sftpPath;
-  const sessionId = tab.sessionId;
+  const { sessionId, sftpPath: was } = tab;
   promptModal(title, `${ask} ${sftpInText(dir)}:`, initial, async (name) => {
     if (!name) return;
     if (!sftpSameSession(tabId, tab, sessionId)) return;
@@ -2601,8 +2603,23 @@ function sftpCreatePrompt(tabId, dir, title, ask, initial, create, kind) {
       await create(sessionId, sftpJoin(dir, name));
       sftpLog(tabId, `Created ${what}`, 'ok');
       await sftpAfterRemoteChange(tabId, tab, { dirs: [dir] });
+      sftpShowNew(tab, 'remote', was, dir, name, open);
     } catch (e) { sftpFailed(tabId, `Could not create ${what}`, e); }
   });
+}
+
+/// `name` was made in the folder `dir` of a side: go there (`open`), or select it where the list
+/// shows that folder. Not when the user has left the folder `was`, where it was asked for.
+function sftpShowNew(tab, side, was, dir, name, open) {
+  const local = side === 'local';
+  const here = local ? tab.localPath : tab.sftpPath;
+  if (sftpTab(tab.tabId) !== tab || here !== was || (local ? tab._localNavSeq : tab._navSeq)) return;
+  if (here === dir) {
+    const list = local ? tab._localList : tab._remoteList;
+    list.select(name);
+    if (document.activeElement.closest('.sftp-toolbar')) list.wrap.focus(); // asked for in More
+  }
+  if (open) sftpGoTo(tab.tabId, side, (local ? joinPlatformPath : sftpJoin)(dir, name));
 }
 
 // ─── statvfs display ────────────────────────────────────────────────────────
@@ -2636,6 +2653,22 @@ let sftpDeleteInFlight = false;
 function sftpNameList(names, max = 3) {
   const shown = names.slice(0, max).map((n) => `"${sftpInText(n)}"`).join(', ');
   return names.length > max ? `${shown} and ${names.length - max} more` : shown;
+}
+
+/// The question before `items` ({ name, isDir, isLink }) of a side are deleted.
+function sftpDeleteQuestion(items, side) {
+  const from = side === 'local' ? 'this computer' : 'the server';
+  const folders = items.filter((i) => i.isDir).length;
+  const files = items.length - folders;
+  const last = 'This cannot be undone.';
+  if (items.length === 1) {
+    const [{ name, isDir, isLink }] = items;
+    const called = `"${sftpInText(name)}"`;
+    const what = isDir ? `folder ${called} with everything in it` : `${isLink ? 'link' : 'file'} ${called}`;
+    return `Delete the ${what} from ${from}${isLink ? ', but not what it leads to' : ''}? ${last}`;
+  }
+  const what = [files && plural(files, 'file'), folders && `${plural(folders, 'folder')} with everything in ${folders === 1 ? 'it' : 'them'}`];
+  return `Delete ${what.filter(Boolean).join(' and ')} from ${from}? ${sftpNameList(items.map((i) => i.name))}. ${last}`;
 }
 
 /// In-app delete confirmation: names the item(s), Yes / Cancel, and a
@@ -2686,12 +2719,7 @@ function sftpConfirmDelete(message, onYes, side = 'remote', byKey = false) {
 function sftpRemoteDelete({ tabId, dir, sessionId, items }, byKey) {
   const tab = sftpTab(tabId);
   const one = items.length === 1 && `"${sftpInText(items[0].name)}"`;
-  const message = !one
-    ? `Are you sure you want to delete these ${items.length} items: ${sftpNameList(items.map((i) => i.name))}?`
-    : items[0].isDir
-      ? `Are you sure you want to delete the folder ${one} and everything inside it?`
-      : `Are you sure you want to delete ${one}?`;
-  sftpConfirmDelete(message, async () => {
+  sftpConfirmDelete(sftpDeleteQuestion(items, 'remote'), async () => {
     if (!sftpSameSession(tabId, tab, sessionId)) return;
     if (sftpDeleteInFlight) { toast('A delete is already in progress - one moment.', 'info'); return; }
     sftpDeleteInFlight = true;
@@ -2723,28 +2751,56 @@ function sftpRemoteDelete({ tabId, dir, sessionId, items }, byKey) {
   }, 'remote', byKey);
 }
 
-/// Rename flow shared by the context menu's "Rename..." item and the F2
-/// keyboard shortcut (Task 7) - one code path, never duplicated.
-function sftpRenamePrompt(tabId, entry, dir) {
+/// Whether an entry is renamed in a dialog: the list spells its name out, and an input would not
+/// show what is in it.
+const sftpRenamedInDialog = (entry) => sftpSpell(entry.name) !== entry.name;
+
+/// Rename an entry of the list of a side: F2 and the menu. In its row, or in a dialog when the list
+/// does not show it in the folder `dir` any more.
+function sftpRename(tabId, side, entry, dir) {
   const tab = sftpTab(tabId);
-  if (!tab) return;
-  // The folder the item is in, taken now, or `dir` when a menu took it before:
-  // the new name is in that folder even if the tab moved on while the prompt
-  // was open.
+  const local = side === 'local';
+  const [list, here] = local ? [tab._localList, tab.localPath] : [tab._remoteList, tab.sftpPath];
+  const refuse = (name) => ((local ? tab._localEntries : tab._entries).some((e) => e.name === name) ? `${sftpInText(name)} already exists.` : '');
+  const inRow = dir === here && !sftpRenamedInDialog(entry)
+    && list.edit(entry, refuse, (local ? sftpLocalRenamer : sftpRenamer)(tabId, entry, dir));
+  if (!inRow) (local ? sftpLocalRenamePrompt : sftpRenamePrompt)(tabId, entry, dir);
+}
+
+/// How an entry on the server gets the name that is typed in its row or in the dialog; it resolves
+/// to whether the entry has it. The folder, `dir` or the one shown, the name and the session are
+/// those of now: a listing or a reconnect can come before the answer.
+function sftpRenamer(tabId, entry, dir) {
+  const tab = sftpTab(tabId);
+  const { name, isDir } = entry;
+  const { sessionId } = tab;
   dir = dir || tab.sftpPath;
-  const sessionId = tab.sessionId;
-  const fullPath = sftpJoin(dir, entry.name);
-  sftpAskNewName(entry, async (newName) => {
-    if (!sftpSameSession(tabId, tab, sessionId)) return;
+  const from = sftpJoin(dir, name);
+  return async (newName) => {
+    if (!sftpSameSession(tabId, tab, sessionId)) return false;
+    if (newName.includes('/')) { // to another folder, as by "Move to..."
+      const to = sftpUiNormalizeRemotePath(newName.startsWith('/') ? newName : sftpJoin(dir, newName)).path;
+      if (await sftpMoveRemote(tabId, [{ path: from, name, isDir, to }], sftpParent(to), { sessionId })) toast(`Moved to ${sftpInText(to)}.`, 'ok');
+      return false;
+    }
     try {
-      await sftpCall('sftp_rename', { sessionId, from: fullPath, to: sftpJoin(dir, newName) });
-      sftpLog(tabId, `Renamed ${sftpInText(fullPath)} to ${sftpInText(newName)}`, 'ok');
-      if (tab.sftpPath === dir) sftpRenameShown(tab, 'remote', entry.name, newName);
-      tab._remoteTree.rename(fullPath, newName);
-      // Its folder changed; a renamed folder's old subtree is gone.
-      await sftpAfterRemoteChange(tabId, tab, { dirs: [dir], gone: entry.isDir ? [fullPath] : [] });
-    } catch (e) { sftpFailed(tabId, `Could not rename ${sftpInText(fullPath)}`, e); }
-  });
+      await sftpCall('sftp_rename', { sessionId, from, to: sftpJoin(dir, newName) });
+    } catch (e) {
+      sftpFailed(tabId, `Could not rename ${sftpInText(from)}`, e);
+      return false;
+    }
+    sftpLog(tabId, `Renamed ${sftpInText(from)} to ${sftpInText(newName)}`, 'ok');
+    if (tab.sftpPath === dir) sftpRenameShown(tab, 'remote', name, newName);
+    tab._remoteTree.rename(from, newName);
+    // Its folder changed; a renamed folder's old subtree is gone.
+    sftpAfterRemoteChange(tabId, tab, { dirs: [dir], gone: isDir ? [from] : [] });
+    return true;
+  };
+}
+
+/// Rename in a dialog. `dir`: the folder of the entry, when it is not the one shown.
+function sftpRenamePrompt(tabId, entry, dir) {
+  if (sftpTab(tabId)) sftpAskNewName(entry, sftpRenamer(tabId, entry, dir));
 }
 
 /// Ask for the new name of an entry of either side and hand it to `rename` as
@@ -2833,6 +2889,7 @@ function openSftpDirMenu(x, y, tabId) {
     { label: 'Copy current path', icon: 'copy', onSelect: () => sftpCopyPath(dir) },
     { label: 'Upload...', icon: 'upload-cloud', disabled: !sftpUploadDir(tab), onSelect: () => sftpUploadSelected(tabId, dir) },
     { label: 'New folder...', icon: 'folder-plus', onSelect: () => sftpMkdirPrompt(tabId, dir) },
+    { label: 'New folder and open it...', icon: 'folder-plus', onSelect: () => sftpMkdirPrompt(tabId, dir, true) },
     { label: 'New file...', icon: 'file-text', onSelect: () => sftpTouchPrompt(tabId, dir) },
     { label: 'Filter...', icon: 'search', key: 'Ctrl+F', onSelect: () => tab._remoteList.openBar() },
     { label: 'Refresh', icon: 'refresh-cw', key: 'F5', onSelect: () => sftpRefreshLists(tabId) },
@@ -2920,6 +2977,16 @@ function sftpReportPickedUploads(tabId, r) {
   }
 }
 
+/// "Rename", and with dots where a dialog comes.
+const sftpRenameLabel = (entry) => (sftpRenamedInDialog(entry) ? 'Rename...' : 'Rename');
+
+/// The address of a file on the server of a tab: with the user name, never with a password.
+function sftpUrl(tab, path) {
+  const user = window.serverById(tab.serverId)?.username;
+  const at = bwAddress(tab.host, tab.port === 22 ? null : tab.port);
+  return `sftp://${user ? encodeURIComponent(user) + '@' : ''}${at}${path.split('/').map(encodeURIComponent).join('/')}`;
+}
+
 /// Right-click menu for a remote file/dir (selection-aware). Every item is
 /// about what was picked when it opened: another folder may arrive while it is
 /// open, where the same names are other files.
@@ -2934,42 +3001,45 @@ function openSftpFileMenu(x, y, tabId, entry) {
   const paths = about.map((i) => i.path);
   // The shared menu (openMenu, app.js): a role=menu the keyboard opens
   // (Shift+F10, the Menu key) and walks, Escape closes, and the focus goes
-  // back to the row (A2-50).
+  // back to the row (A2-50). In the same groups as in the local list; what
+  // cannot be done with these items is grey.
   const items = [];
   const mk = (label, icon, fn, o) => { items.push({ label, icon, onSelect: fn, ...o }); };
+  const sep = () => { items.push('sep'); };
 
+  mk('Open', 'folder-open', () => {
+    if (tab.sftpPath === dir) sftpRemoteEnter(tabId, entry, true); // as Enter does
+    else toast('The list shows another folder now, so nothing was done.', 'warn');
+  }, { key: 'Enter', disabled: multi || !(entry.isDir || entry.isLink) });
+  sep();
   mk(multi ? `Download ${about.length} items` : 'Download', 'download', () => queueDownloads(tabId, paths), { key: 'Alt+Down' });
-  if (!multi && !entry.isDir) {
-    mk('Download as...', 'download', () => sftpDownloadTo(tabId, fullPath, entry));
-    mk('Open with system app', 'pencil', () => sftpOpenForEdit(tabId, fullPath, entry.name));
-    if (tab._edits && tab._edits.has(fullPath)) mk('Stop editing', 'x', () => sftpStopEdit(tabId, fullPath));
-  }
-  // Directory-only (Task 9): sftpCalcDirSize does the round trip and patches
-  // the row's size cell in place - grouped with the other info/properties
-  // items, ahead of Rename/Delete rather than beside them.
-  if (entry.isDir) {
-    mk('Calculate size', 'hard-drive', () => sftpCalcDirSize(tabId, entry.name, dir, entry));
-  }
-  mk('File permissions...', 'settings', () => openChmodDialog(tabId, paths, entry));
-  mk(multi ? `Rename... (${sftpInText(about[0].name)} +${about.length - 1})` : 'Rename...', 'pencil', () => {
-    if (multi) { toast('Rename applies to a single item - select one.', 'info'); return; }
-    sftpRenamePrompt(tabId, entry, dir); // the same flow as F2
-  }, multi ? {} : { key: 'F2' });
+  mk('Download as...', 'download', () => sftpDownloadTo(tabId, fullPath, entry), { disabled: multi || entry.isDir });
+  mk('Open with system app', 'pencil', () => sftpOpenForEdit(tabId, fullPath, entry.name), { disabled: multi || entry.isDir });
+  if (!multi && tab._edits && tab._edits.has(fullPath)) mk('Stop editing', 'x', () => sftpStopEdit(tabId, fullPath));
+  sep();
+  mk('New folder...', 'folder-plus', () => sftpMkdirPrompt(tabId, dir));
+  mk('New folder and open it...', 'folder-plus', () => sftpMkdirPrompt(tabId, dir, true));
+  mk('New file...', 'file-text', () => sftpTouchPrompt(tabId, dir));
+  mk('Refresh', 'refresh-cw', () => sftpRefreshLists(tabId), { key: 'F5' });
+  sep();
+  mk(sftpRenameLabel(entry), 'pencil', () => sftpRename(tabId, 'remote', entry, dir), { key: 'F2', disabled: multi });
   // What a drag onto a folder does, without dragging (SC 2.5.7).
   mk(multi ? `Move ${about.length} items to...` : 'Move to...', 'move', () => sftpMoveToPrompt(tabId, entry, picked));
   mk(multi ? `Delete ${about.length} items` : 'Delete', 'trash-2', () => sftpRemoteDelete(picked), { danger: true, key: 'Del' });
-  mk('Copy path', 'copy', () => sftpCopyPath(fullPath));
-  mk('Copy URL (sftp://)', 'copy', () => {
-    const url = `sftp://${tab.host || 'host'}:${tab.port || 22}${fullPath}`;
-    copyText(url).then(ok => ok && toast('URL copied.', 'ok'));
-  });
+  sep();
+  mk(multi ? `Copy ${about.length} paths` : 'Copy path', 'copy', () => sftpCopyPath(paths.join('\n'), multi ? 'Paths copied.' : undefined));
+  mk(multi ? `Copy ${about.length} URLs` : 'Copy URL', 'copy', () => sftpCopyPath(paths.map((p) => sftpUrl(tab, p)).join('\n'), multi ? 'URLs copied.' : 'URL copied.'));
+  sep();
+  mk('File permissions...', 'settings', () => openChmodDialog(tabId, paths, about.some((i) => i.isDir)));
+  mk('Calculate size', 'hard-drive', () => sftpCalcDirSize(tabId, entry.name, dir, entry), { disabled: !entry.isDir });
+  sep();
   mk('Select all', 'check-circle', () => { if (tab.sftpPath === dir) tab._remoteList.selectAll(); }, { key: 'Ctrl+A' });
 
   // Send to → other connected SFTP tabs (download → temp → upload).
   const others = [...state.sessions.values()].filter(t =>
     t.tabId !== tabId && window.tabSessionLive(t.tabId) && sftpUploadDir(t));
   if (others.length > 0 && !multi) {
-    items.push('sep');
+    sep();
     for (const other of others) mk('Send to ' + serverInText(other.serverName), 'send', () => sftpSendTo(tabId, fullPath, other, entry));
   }
 
@@ -2984,6 +3054,7 @@ const SFTP_CHMOD_BITS = [
   ['group', 'r', 0o040], ['group', 'w', 0o020], ['group', 'x', 0o010],
   ['other', 'r', 0o004], ['other', 'w', 0o002], ['other', 'x', 0o001],
 ];
+const SFTP_MODE_TYPED = /^[0-7]{3,4}$/;
 let sftpChmodOpenSeq = 0;
 
 /// "644", or "2775" when setuid/setgid/sticky are set.
@@ -3029,7 +3100,9 @@ function sftpChmodRequests(mode, kind, recursive, scope) {
 ///     last use made the next chmod recursive without being asked);
 ///   - when a mode cannot be read, Apply stays disabled and says why, instead
 ///     of offering 644, which strips a folder's x bit.
-function openChmodDialog(tabId, paths, entry) {
+/// `folders`: whether the listing has a folder among them. Without one there is nothing to
+/// recurse into; what the server says of the paths decides, since a link can lead to a folder.
+function openChmodDialog(tabId, paths, folders) {
   const tab = sftpTab(tabId);
   if (!tab || !paths.length) return;
   const modal = document.getElementById('chmodModal');
@@ -3052,6 +3125,8 @@ function openChmodDialog(tabId, paths, entry) {
   let kinds = null;   // each path's type from its stat's type bits: 'dir' | 'file' | 'unknown'
   let special = null; // setuid/setgid/sticky as typed; null keeps each path's own
 
+  const showRecurse = (on) => { for (const n of [recurse, applyTo]) n.closest('label').hidden = !on; };
+  showRecurse(folders);
   recurse.checked = false;
   applyTo.value = 'all';
   hint.hidden = true;
@@ -3063,6 +3138,7 @@ function openChmodDialog(tabId, paths, entry) {
 
   const rwx = () => boxes.reduce((m, { mask, cb }) => (cb.checked ? m | mask : m), 0);
   const showOctal = () => {
+    hint.hidden = true;
     const specials = special !== null ? [special] : (modes || []).map((m) => m & 0o7000);
     if (boxes.some(({ cb }) => cb.indeterminate) || new Set(specials).size > 1) {
       octal.value = '';
@@ -3077,7 +3153,8 @@ function openChmodDialog(tabId, paths, entry) {
   }
   octal.oninput = () => {
     const v = octal.value.trim();
-    if (!/^[0-7]{3,4}$/.test(v)) return;
+    if (!SFTP_MODE_TYPED.test(v)) return;
+    hint.hidden = true;
     const n = parseInt(v, 8);
     for (const { mask, cb } of boxes) { cb.checked = !!(n & mask); cb.indeterminate = false; }
     special = v.length === 4 ? n & 0o7000 : 0;
@@ -3105,6 +3182,7 @@ function openChmodDialog(tabId, paths, entry) {
     // The stat's own type, not the listing's: the backend decides whether to
     // walk from the same stat (see sftpChmodRequests).
     kinds = results.map((r) => r.kind);
+    showRecurse(kinds.some((k) => k !== 'file'));
     for (const { mask, cb } of boxes) {
       const n = modes.filter((m) => m & mask).length;
       cb.checked = n === modes.length;
@@ -3129,9 +3207,18 @@ function openChmodDialog(tabId, paths, entry) {
   const xBtn = modal.querySelector('.modal-header [data-close]');
   if (xBtn) xBtn.onclick = close;
   modal.onclick = (ev) => { if (ev.target === modal) close(); };
+  modal.onkeydown = (ev) => {
+    if (ev.key === 'Enter' && ev.target.matches('input') && !ev.repeat) applyBtn.click();
+  };
 
   applyBtn.onclick = async () => {
     if (!modes) return;
+    if (octal.value.trim() && !SFTP_MODE_TYPED.test(octal.value.trim())) { // the boxes are still those of before
+      hint.textContent = 'Type three or four digits from 0 to 7.';
+      hint.hidden = false;
+      octal.focus();
+      return;
+    }
     const recursive = recurse.checked;
     const scope = applyTo.value;
     const targets = paths.map((p, i) => {
@@ -3516,7 +3603,7 @@ function sftpMakeLocalList(tabId) {
     send: (names) => sftpLocalUpload(tabId, names),
     onUp: () => localNavigateUp(tabId),
     onMenu: (x, y, entry) => openSftpLocalMenu(x, y, tabId, entry),
-    onRename: (entry) => sftpLocalRenamePrompt(tabId, entry),
+    onRename: (entry) => sftpRename(tabId, 'local', entry, tab.localPath),
     onDelete: (entries) => sftpLocalDelete(tabId, entries.map((e) => e.name), null, true),
   });
   list.tbody.id = 'sftpLocalTbody-' + tabId;
@@ -3600,28 +3687,37 @@ function openSftpLocalMenu(x, y, tabId, entry) {
   const mk = (label, icon, fn, o) => { items.push({ label, icon, onSelect: act(fn), ...o }); };
   const sep = () => { items.push('sep'); };
 
+  const refresh = () => mk('Refresh', 'refresh-cw', () => { refreshLocalPane(tabId); tab._localTree.refresh(); }, { key: 'F5' });
+  const newFolder = () => {
+    mk('New folder...', 'folder-plus', () => sftpLocalMkdirPrompt(tabId));
+    mk('New folder and open it...', 'folder-plus', () => sftpLocalMkdirPrompt(tabId, dir, true));
+  };
+
   if (entry) {
-    const names = tab.localSelected.size ? [...tab.localSelected] : [entry.name];
+    const names = tab.localSelected.size ? tab._localList.picked().map((e) => e.name) : [entry.name];
     const multi = names.length > 1;
-    if (!multi && (entry.isDir || entry.isLink)) mk('Open', 'folder-open', () => sftpLocalEnter(tabId, entry), { key: 'Enter' });
+    mk('Open', 'folder-open', () => sftpLocalEnter(tabId, entry), { key: 'Enter', disabled: multi || !(entry.isDir || entry.isLink) });
+    sep();
     // The queue expands a folder into one transfer per file (sftp_queue_add),
     // so this is the same entry for files and folders rather than two that
     // differ only in wording.
     mk(multi ? `Upload ${names.length} items` : (entry.isDir ? 'Upload folder' : 'Upload'), 'upload-cloud',
       () => sftpLocalUpload(tabId, names), { key: 'Alt+Down', disabled: !sftpUploadDir(tab) });
     sep();
-    mk(multi ? `Copy ${names.length} paths` : 'Copy path', 'copy',
-      () => sftpCopyPath(names.map(n => joinPlatformPath(tab.localPath, n)).join('\n')));
+    newFolder();
+    refresh();
     sep();
     // Local-side file management. The backend commands behind these
     // (sftp_local_rename/remove/mkdir/open_folder) are gated by the same
     // app-data + system-directory rules as the transfer paths, and every
     // destructive one confirms first.
-    if (!multi) {
-      mk('Rename...', 'pencil', () => sftpLocalRenamePrompt(tabId, entry), { key: 'F2' });
-    }
+    mk(sftpRenameLabel(entry), 'pencil', () => sftpRename(tabId, 'local', entry, dir), { key: 'F2', disabled: multi });
     mk(multi ? `Delete ${names.length} items` : 'Delete', 'trash-2',
       () => sftpLocalDelete(tabId, names, entry), { danger: true, key: 'Del' });
+    sep();
+    mk(multi ? `Copy ${names.length} paths` : 'Copy path', 'copy',
+      () => sftpCopyPath(names.map(n => joinPlatformPath(tab.localPath, n)).join('\n'), multi ? 'Paths copied.' : undefined));
+    sep();
     mk(multi ? 'Open containing folder' : (entry.isDir ? 'Open in file manager' : 'Open containing folder'),
       'folder-open', () => {
         const target = multi ? tab.localPath : joinPlatformPath(tab.localPath, entry.name);
@@ -3634,28 +3730,30 @@ function openSftpLocalMenu(x, y, tabId, entry) {
       if (!tab.localPath) { toast('Local pane has no path yet.', 'info'); return; }
       sftpCopyPath(tab.localPath);
     });
-    mk('New folder...', 'folder-plus', () => sftpLocalMkdirPrompt(tabId));
+    newFolder();
     mk('Filter...', 'search', () => tab._localList.openBar(), { key: 'Ctrl+F' });
     sep();
+    refresh();
   }
-  mk('Refresh', 'refresh-cw', () => { refreshLocalPane(tabId); tab._localTree.refresh(); }, { key: 'F5' });
 
   openMenu({ x, y }, items, { label: entry ? 'Local file ' + sftpSpell(entry.name) : 'Local folder' });
 }
 
 /// Prompt for and create a folder in the local pane (the dual-pane counterpart
-/// to the remote "New folder" button), or in the folder `dir`.
-function sftpLocalMkdirPrompt(tabId, dir) {
+/// to the remote "New folder" button), or in the folder `dir`. `open`: go into it.
+function sftpLocalMkdirPrompt(tabId, dir, open) {
   const tab = sftpTab(tabId);
-  dir = dir || (tab && tab.localPath); // the folder the prompt is about, as for a rename
+  const was = tab && tab.localPath;
+  dir = dir || was; // the folder the prompt is about, as for a rename
   if (!dir) { toast('Local pane has no path yet.', 'info'); return; }
-  promptModal('New folder', 'Folder name:', '', async (name) => {
+  promptModal(open ? 'New folder and open it' : 'New folder', 'Folder name:', '', async (name) => {
     const trimmed = (name || '').trim();
     if (!trimmed) return;
     try {
       await sftpCall('sftp_local_mkdir', { path: joinPlatformPath(dir, trimmed) });
       await sftpAfterLocalChange(tabId, dir);
       toast('Folder created.', 'ok');
+      sftpShowNew(tab, 'local', was, dir, trimmed, open);
     } catch (e) { toast(errSpelled(e), 'err'); }
   });
 }
@@ -3671,27 +3769,28 @@ async function sftpAfterLocalChange(tabId, dir, tried = [], gone = []) {
   await refreshLocalPane(tabId);
 }
 
-/// Rename one local entry (single-selection only - the backend takes one pair).
-/// F2 and the menu's Rename... are this one path. `dir`: the folder it is in, when
-/// that is not the one shown.
-function sftpLocalRenamePrompt(tabId, entry, dir) {
+/// The same as sftpRenamer for an entry on this computer.
+function sftpLocalRenamer(tabId, entry, dir) {
   const tab = sftpTab(tabId);
-  if (!tab || !entry) return;
-  // The folder the prompt is about: a slow listing may move the pane under it.
+  const { name } = entry;
   dir = dir || tab.localPath;
-  const from = entry.name;
-  sftpAskNewName(entry, async (name) => {
+  const from = joinPlatformPath(dir, name);
+  return async (newName) => {
     try {
-      await sftpCall('sftp_local_rename', {
-        from: joinPlatformPath(dir, from),
-        to: joinPlatformPath(dir, name),
-      });
-      if (tab.localPath === dir) sftpRenameShown(tab, 'local', from, name);
-      tab._localTree.rename(joinPlatformPath(dir, from), name);
-      await sftpAfterLocalChange(tabId, dir);
-      toast('Renamed.', 'ok');
-    } catch (e) { toast(errSpelled(e), 'err'); }
-  });
+      await sftpCall('sftp_local_rename', { from, to: joinPlatformPath(dir, newName) });
+    } catch (e) {
+      toast(errSpelled(e), 'err');
+      return false;
+    }
+    if (tab.localPath === dir) sftpRenameShown(tab, 'local', name, newName);
+    tab._localTree.rename(from, newName);
+    sftpAfterLocalChange(tabId, dir).then(() => toast('Renamed.', 'ok'));
+    return true;
+  };
+}
+
+function sftpLocalRenamePrompt(tabId, entry, dir) {
+  if (sftpTab(tabId) && entry) sftpAskNewName(entry, sftpLocalRenamer(tabId, entry, dir));
 }
 
 /// Delete the selected local entries, after a confirmation that names them.
@@ -3702,25 +3801,20 @@ function sftpLocalRenamePrompt(tabId, entry, dir) {
 async function sftpLocalDelete(tabId, names, entry, byKey, dir) {
   const tab = sftpTab(tabId);
   if (!tab || !names.length) return;
-  const kinds = new Map((dir ? [entry] : tab._localEntries || []).map((x) => [x.name, !!x.isDir]));
-  const anyDir = names.some((n) => (kinds.has(n) ? kinds.get(n) : entry && entry.isDir));
-  const message = names.length === 1
-    ? (anyDir
-      ? `Delete the local folder "${sftpInText(names[0])}" and everything inside it? This cannot be undone.`
-      : `Delete the local file "${sftpInText(names[0])}"? This cannot be undone.`)
-    : `Delete these ${names.length} local items (${sftpNameList(names)})? This cannot be undone.`;
+  const there = new Map((dir ? [entry] : tab._localEntries || []).map((e) => [e.name, e]));
+  const items = names.map((name) => ({ ...there.get(name), name }));
   // The folder the question is about: the pane may move while it is open.
   dir = dir || tab.localPath;
-  sftpConfirmDelete(message, async () => {
+  sftpConfirmDelete(sftpDeleteQuestion(items, 'local'), async () => {
     let ok = 0, fail = 0, lastErr = null;
     const gone = [];
-    for (const name of names) {
+    for (const { name, isDir } of items) {
       // The user or a lock closed it: the rest stays, as on the server.
       if (sftpTab(tabId) !== tab) { fail = names.length - ok; lastErr = 'The tab was closed.'; break; }
       try {
         await sftpCall('sftp_local_remove', {
           path: joinPlatformPath(dir, name),
-          isDir: !!kinds.get(name),
+          isDir: !!isDir,
         });
         gone.push(name);
         ok++;
@@ -6055,12 +6149,12 @@ function sftpRowPointerDown(ev, tabId, side) {
 }
 
 /// What an action on entries of a pane is about: { tabId, side, dir, sessionId,
-/// items: [{ path, name, isDir }] }. Taken when it begins, since a slow listing
+/// items: [{ path, name, isDir, isLink }] }. Taken when it begins, since a slow listing
 /// may put another folder in the pane before it is carried out.
 function sftpPick(tabId, side, entries) {
   const tab = sftpTab(tabId);
   const [dir, join] = side === 'remote' ? [tab.sftpPath, sftpJoin] : [tab.localPath, joinPlatformPath];
-  return { tabId, side, dir, sessionId: tab.sessionId, items: entries.map((e) => ({ path: join(dir, e.name), name: e.name, isDir: !!e.isDir })) };
+  return { tabId, side, dir, sessionId: tab.sessionId, items: entries.map((e) => ({ path: join(dir, e.name), name: e.name, isDir: !!e.isDir, isLink: !!e.isLink })) };
 }
 
 /// What a drag from row `name` of a pane carries (sftpPick): the selection when
@@ -6072,9 +6166,8 @@ function sftpDragFromRow(tabId, side, name) {
   const remote = side === 'remote';
   const entries = remote ? (tab._entryMap || new Map()) : new Map((tab._localEntries || []).map((e) => [e.name, e]));
   if (!entries.has(name) || !(remote ? tab.sftpPath : tab.localPath)) return null;
-  const selected = remote ? tab.sftpSelected : tab.localSelected;
-  const names = selected.has(name) ? [...selected] : [name];
-  return sftpPick(tabId, side, names.map((n) => entries.get(n)).filter(Boolean));
+  const picked = (remote ? tab._remoteList : tab._localList).picked();
+  return sftpPick(tabId, side, picked.some((e) => e.name === name) ? picked : [entries.get(name)]);
 }
 
 /// Where a drag of `drag` released at (x, y) would go: { side, dir, row,
@@ -6154,11 +6247,12 @@ async function sftpDropDragged(drag, target) {
   }
 }
 
-/// Move remote items into the folder `dest` (a drag onto a folder row, or
-/// Move to...). `o.ask` asks first - a drop can land on the wrong row; Move
-/// to... has the folder typed out already. Only over the session the items
-/// were listed in (`o.sessionId`): the question is modal, not frozen, and the
-/// tab can reconnect or close meanwhile.
+/// Move remote items into the folder `dest` (a drag onto a folder row, Move
+/// to..., or a path typed as a new name, which that item has as `to`). `o.ask`
+/// asks first - a drop can land on the wrong row; Move to... has the folder
+/// typed out already. Only over the session the items were listed in
+/// (`o.sessionId`): the question is modal, not frozen, and the tab can
+/// reconnect or close meanwhile. Resolves to true when all were moved.
 async function sftpMoveRemote(tabId, items, dest, o = {}) {
   const tab = sftpTab(tabId);
   if (!tab) return;
@@ -6169,7 +6263,7 @@ async function sftpMoveRemote(tabId, items, dest, o = {}) {
     toast(`"${sftpInText(into[0].name)}" cannot be moved into itself.`, 'err');
     return;
   }
-  const moves = items.map((i) => ({ ...i, to: sftpJoin(dest, i.name) })).filter((m) => m.to !== m.path);
+  const moves = items.map((i) => ({ to: sftpJoin(dest, i.name), ...i })).filter((m) => m.to !== m.path);
   if (!moves.length) return;
   if (o.ask) {
     const what = moves.length === 1 ? `"${sftpInText(moves[0].name)}"` : `${moves.length} items (${sftpNameList(moves.map((m) => m.name))})`;
@@ -6198,8 +6292,9 @@ async function sftpMoveRemote(tabId, items, dest, o = {}) {
     gone,
     trees: moves.map((m) => m.path),
   });
-  if (errors.length) toast(`${ok} moved, ${errors.length} failed: ${errors[0]}`, 'err');
+  if (errors.length) toast((moves.length > 1 ? `${ok} moved, ${errors.length} failed: ` : '') + errors[0], 'err');
   else if (ok > 1) toast(`Moved ${ok} items ${sftpIntoFolder(dest)}.`, 'ok');
+  return !errors.length;
 }
 
 /// Where a move goes, said so a look-alike cannot pass for another folder (a

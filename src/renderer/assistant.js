@@ -626,8 +626,8 @@ function aiApprovalCard(tabId, label, fill) {
   });
 }
 
-/// A new card may take the keyboard only from the panel or from <body> -
-/// never from a terminal, a dialog or a field the user is typing in.
+/// A new card or the end of a turn may take the keyboard only from the panel or
+/// from <body> - never from a terminal, a dialog or a field the user is typing in.
 function aiCardMayTakeFocus() {
   const active = document.activeElement;
   const panel = assistantPanel();
@@ -1293,7 +1293,7 @@ async function aiRunTurn(tabId) {
     aiSetThinking(tabId, s);
     if (alive() && tabId === aiActiveTabId()) {
       const input = document.getElementById('assistantInput');
-      if (input && assistantIsOpen() && !input.disabled) input.focus();
+      if (input && assistantIsOpen() && !input.disabled && aiCardMayTakeFocus()) input.focus();
     }
   }
 }

@@ -34,6 +34,8 @@ const SFTP_ROW_H_SLACK = 0.5;
 /// The narrowest and the widest column, in px. Name has a least width of its own.
 const SFTP_COLUMN_MIN = 40;
 const SFTP_COLUMN_MAX = 5000;
+/// How much room there is at least to edit a name, in px, in a list that is not narrower.
+const SFTP_EDIT_MIN = 160;
 /// What is left for Name and a scroll bar, in px, where one more column is shown.
 const SFTP_NAME_ROOM = 185;
 /// How near to the border of a title the mouse is on it, and how far it goes before a
@@ -435,7 +437,7 @@ function sftpTyping({ count, current, name, go }) {
 ///   o.onSend(entries)       Alt+Down: send the selection
 ///   o.onUp()                the way up: ".." opened, Backspace, Alt+Up, Alt+Left
 ///   o.onMenu(x, y, entry)   the menu, of an entry or (null) of the folder
-///   o.onRename(entry), o.onDelete(entries)   F2, Delete
+///   o.onRename(entry), o.onDelete(entries)   F2 (the pane calls `edit`), Delete
 ///   o.onChange()            the selection changed
 ///   o.onFilter()            the filter bar opened, closed or changed what is shown
 ///   o.covered()             whether a dialog is open: keys are not the list's
@@ -556,6 +558,7 @@ function sftpListCreate(o) {
     }
     if (now) wrap.setAttribute('aria-activedescendant', now.id);
     else wrap.removeAttribute('aria-activedescendant');
+    placeEdit();
   }
 
   /// The selection changed, not the current row.
@@ -669,6 +672,7 @@ function sftpListCreate(o) {
     titles.get('name').style.width = sized ? nameNow + 'px' : '';
     table.classList.toggle('sized', sized);
     table.style.minWidth = taken + (sized ? nameNow : name.width) + 'px';
+    placeEdit();
   }
   /// The columns, or the room for them, have changed.
   function relayout() {
@@ -802,8 +806,146 @@ function sftpListCreate(o) {
     changed: () => changed(),
   });
 
+  /// Select the entry `name` alone and bring it into view, with the keyboard on it.
+  function select(name) {
+    const i = rows.findIndex((row) => row.name === name);
+    if (i >= 0) sel.move(i);
+  }
+
+  // ── a name that is edited in its row ──
+  // The input lies over the name, in the box that scrolls, and is no part of the row: what draws
+  // the rows again, a listing, an order or a scroll, does not touch it. It goes with its row.
+  let edit = null; // { name, box, input, saving, end }
+  let cutOff = -Infinity; // when an edit ended by itself, or the last key that was typed on after it
+  /// Whether an event is the input's. A press elsewhere has ended the edit, unless it was on a title.
+  const inEdit = (ev) => !!edit && (edit.saving ? edit.box.contains(ev.target) : !thead.contains(ev.target));
+  /// Whether a press only scrolls, sorts or resizes: on a scroll bar or a title of the list, or on
+  /// a border between two parts of the page.
+  const onFrame = (ev) => {
+    const r = wrap.getBoundingClientRect();
+    return thead.contains(ev.target) || !!ev.target.closest('[role="separator"]')
+      || (ev.target === wrap && (ev.clientX >= r.left + wrap.clientWidth || ev.clientY >= r.top + wrap.clientHeight));
+  };
+  wrap.addEventListener('mousedown', (ev) => {
+    cutOff = -Infinity;
+    if (edit && onFrame(ev)) ev.preventDefault(); // the input keeps the focus
+  });
+  function placeEdit() {
+    if (!edit) return;
+    const { box, input } = edit;
+    const i = rows.findIndex((row) => row.name === edit.name);
+    if (i < 0) {
+      if (!edit.saving && edit.end()) cutOff = performance.now(); // it is gone, not renamed
+      return;
+    }
+    const tr = rowDrawn(i);
+    box.style.top = (tr ? tr.offsetTop : thead.offsetHeight + i * tbody._sftpWin.rowH) + 'px';
+    if (!tr) return;
+    const left = tr.querySelector('.sftp-name').offsetLeft - 5; // so that the text stays where it was
+    const ends = [...tr.children].map((td) => td.offsetLeft + td.offsetWidth);
+    box.style.setProperty('--left', left + 'px');
+    box.style.width = ends[0] - left + 'px';
+    // Where that is not enough, over whole cells: a part of a text beside it looks broken.
+    const end = Math.max(left + SFTP_EDIT_MIN, ends[0] + input.scrollWidth - input.clientWidth);
+    box.style.width = (ends.find((x) => x >= end) ?? end) - left + 'px';
+  }
+  /// Edit the name of `entry` in its row; false when it is not in the list. Enter saves, and so does
+  /// going elsewhere in the app; Escape does not, nor does a window or a dialog that comes to the
+  /// front.
+  ///
+  ///   refuse(name)   why the entry cannot have that name, or ''
+  ///   rename(name)   called once, with a new name; resolves to whether the entry has it
+  function startEdit(entry, refuse, rename) {
+    const was = entry.name; // an earlier rename that finishes now changes it
+    if (!rows.some((row) => row.name === was)) return false;
+    edit?.end();
+    select(was);
+    wrap.scrollLeft = 0;
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.value = was;
+    input.spellcheck = false;
+    input.autocomplete = 'off';
+    input.setAttribute('aria-label', `New name of ${was}`);
+    const box = document.createElement('div');
+    box.className = 'sftp-edit';
+    box.setAttribute('role', 'row'); // all that a grid can have in it
+    const cell = document.createElement('div');
+    cell.setAttribute('role', 'gridcell');
+    cell.appendChild(input);
+    box.appendChild(cell);
+    wrap.appendChild(box);
+    const goes = ['pointerdown', 'focusin'];
+    const leave = (ev) => {
+      if (box.contains(ev.target) || onFrame(ev) || o.covered() || ev.target.closest('#toast')) return;
+      if (wrap.offsetParent) save(false, ev.type === 'pointerdown');
+      else mine.end(); // the tab was closed, or something else is on the screen
+    };
+    const mine = edit = {
+      name: was, box, input, saving: false,
+      /// Says whether the input had the focus, which the list gets then.
+      end() {
+        for (const type of goes) document.removeEventListener(type, leave, true);
+        if (edit !== mine) return false;
+        edit = null;
+        const focused = document.activeElement === input;
+        box.remove();
+        if (focused) wrap.focus({ preventScroll: true });
+        return focused;
+      },
+    };
+    /// `stay`: with a name that is refused the user goes on in the input. `pressed`: a button of
+    /// the mouse is down. Its click comes first: the new name can move the row that it is for.
+    async function save(stay, pressed) {
+      const name = input.value;
+      if (mine.saving) return;
+      if (name === was || !name.trim()) { mine.end(); return; }
+      const why = refuse(name);
+      if (why) {
+        toast(why, 'err');
+        if (stay) input.setAttribute('aria-invalid', 'true');
+        else mine.end();
+        return;
+      }
+      mine.saving = input.readOnly = true;
+      if (pressed) {
+        await new Promise((go) => {
+          const ups = ['pointerup', 'pointercancel'];
+          const up = () => {
+            for (const type of ups) document.removeEventListener(type, up, true);
+            setTimeout(go);
+          };
+          for (const type of ups) document.addEventListener(type, up, true);
+        });
+        if (!wrap.isConnected) { mine.end(); return; } // it closed the tab
+      }
+      const done = await rename(name);
+      if (mine.end() && done) select(name);
+    }
+    for (const type of goes) document.addEventListener(type, leave, true);
+    input.addEventListener('input', () => {
+      input.removeAttribute('aria-invalid');
+      placeEdit();
+    });
+    input.addEventListener('keydown', (ev) => {
+      // The Enter that ends a composition is no Enter. WebKit tells it by its code alone.
+      if (ev.isComposing || ev.keyCode === 229) return;
+      if (ev.key === 'Tab' && mine.saving) return; // the user need not wait in it
+      if (ev.key === 'Enter' || ev.key === 'Tab') { if (!ev.repeat) save(true); }
+      else if (ev.key !== 'Escape') return;
+      else if (!mine.saving) mine.end();
+      ev.preventDefault();
+      ev.stopPropagation();
+    });
+    placeEdit();
+    input.focus({ preventScroll: true });
+    input.setSelectionRange(0, entry.isDir ? was.length : splitExt(was)[0].length);
+    return true;
+  }
+
   // ── keys ──
   function menuFor(i, x, y) {
+    if (edit && entryAt(i)?.name === edit.name) return; // it is about to have another name
     if (i >= 0) sel.menu(i);
     o.onMenu(x, y, entryAt(i));
   }
@@ -851,7 +993,14 @@ function sftpListCreate(o) {
   });
   wrap.addEventListener('keydown', (ev) => {
     // Typed ahead of a dialog that has yet to take the focus: not for the list.
-    if (o.covered()) return;
+    if (o.covered() || inEdit(ev)) return;
+    // The rest of a name whose input is gone would select a file and send it. Until a pause.
+    if (performance.now() - cutOff < SFTP_TYPED_MS) {
+      cutOff = performance.now();
+      ev.preventDefault();
+      ev.stopPropagation();
+      return;
+    }
     const char = sftpTypedChar(ev);
     const title = onTitle;
     // On a title Rename, Delete and Backspace do nothing. A key that goes to a row does.
@@ -886,6 +1035,7 @@ function sftpListCreate(o) {
     if (onTitle) goToTitle(null);
   });
   wrap.addEventListener('click', (ev) => {
+    if (inEdit(ev)) return;
     typing.stop();
     if (onTitle) goToTitle(null);
     if (border && ev.detail) { first = null; return; } // of the press on a border
@@ -901,7 +1051,7 @@ function sftpListCreate(o) {
     sel.click(i, ev);
   });
   wrap.addEventListener('dblclick', (ev) => {
-    if (border && ev.detail) return;
+    if (inEdit(ev) || (border && ev.detail)) return;
     const click = ev.detail ? first : firstClick(ev); // no count: not from a mouse
     first = null;
     const row = click && rows[rowOf(click)];
@@ -914,6 +1064,7 @@ function sftpListCreate(o) {
     o.onOpen(selected.has(row.name) ? picked() : [row], true);
   });
   wrap.addEventListener('contextmenu', (ev) => {
+    if (inEdit(ev)) return;
     ev.preventDefault(); // no webview menu anywhere in the list
     const th = ev.target.closest('th');
     if (ev.target.closest('thead')) { columnMenu({ x: ev.clientX, y: ev.clientY }, shown.find((c) => titles.get(c.key) === th)); return; }
@@ -1051,6 +1202,7 @@ function sftpListCreate(o) {
   /// Show the entries of another folder: nothing is selected, and the current
   /// row is the entry called `on`, or the first one.
   function open(next, on) {
+    if (edit?.end()) cutOff = performance.now();
     selected.clear();
     first = onTitle = null;
     all = next;
@@ -1070,7 +1222,7 @@ function sftpListCreate(o) {
   placeColumns();
   paintHead();
   return {
-    wrap, bar, says, tbody, open, update, picked, openBar, closeBar, selectAll: sel.all, relayout,
+    wrap, bar, says, tbody, open, update, picked, select, edit: startEdit, openBar, closeBar, selectAll: sel.all, relayout,
     /// The entries that are shown.
     shown: () => entries,
     /// The menu of the columns, not of one of them, from a button.

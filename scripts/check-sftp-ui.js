@@ -60,6 +60,10 @@
  * damaged values and a refused save do;
  * and the columns ("columns: ..."): their borders, their menu, the keys for them, which are
  * shown in a window of any width, the types and the icons, and what is there after a restart;
+ * and a name that is edited in its row ("rename in the row: ..."), on either side: its keys, the
+ * mouse, another window, a name that is taken, what the list does meanwhile, what ends it, and its
+ * place; with it the menus of a row, a new folder or file, the question before a delete and the
+ * permissions dialog;
  * and the folder trees ("trees: ..."), mostly on either side: what they ask for and when, that
  * they show the same place as the path box and the list, clicks that overtake an answer, the
  * keys, what the user changes in the list and in the tree, what fails, folders that come with
@@ -1616,8 +1620,6 @@ async function scenarioShownNames(browser, server) {
       for (const n of names) t.sftpSelected.add(n);
     }, [RLO, 'x.txt']);
     await rowEvent(page, 'contextmenu', RLO);
-    yes('the menu of two files: its Rename names the first, kept to itself', ((await menuItems(page)) || []).includes(`Rename... (${inText(SPELLED)} +1)`),
-      JSON.stringify(await menuItems(page)));
     await page.keyboard.press('Escape');
     await page.evaluate((b) => { window.__replies.sftp_bookmarks_list = { ok: true, bookmarks: [b] }; }, { name: RLO, remotePath: HERE, localPath: null });
     await bookmarkMenu(page);
@@ -1655,7 +1657,10 @@ async function scenarioShownNames(browser, server) {
     await says('a rename that fails', `rename failed: Permission denied (${SHOWN})`);
     await page.evaluate((d) => sftpMoveRemote('t1', [{ name: 'x.txt', path: '/home/u/x.txt', isDir: false }], d), HERE);
     await settle(page, 250);
-    await says('a move that fails', `0 moved, 1 failed: rename failed: Permission denied (${SHOWN})`);
+    await says('a move that fails', `rename failed: Permission denied (${SHOWN})`);
+    await page.evaluate((d) => sftpMoveRemote('t1', ['x.txt', 'y.txt'].map((name) => ({ name, path: '/home/u/' + name, isDir: false })), d), HERE);
+    await settle(page, 250);
+    await says('a move of two that fails', `0 moved, 2 failed: rename failed: Permission denied (${SHOWN})`);
     await refuse('sftp_remove', `remove failed: Permission denied (${HERE})`);
     await rowEvent(page, 'contextmenu', RLO);
     await clickMenuItem(page, 'Delete');
@@ -4496,7 +4501,7 @@ async function scenarioMenusKeyboard(browser, server) {
     check('the folder menu (empty space) is a menu too, focused', m2 && [m2.role, m2.focus], ['menu', 'Parent directory']);
     await page.keyboard.press('Escape');
     check('and Escape closes it', await menu(page), null);
-    for (const item of ['Rename...', 'File permissions...', 'Delete']) {
+    for (const item of ['Move to...', 'File permissions...', 'Delete']) {
       await page.click(remoteRow('notes.txt'));
       await page.keyboard.press('Shift+F10');
       await clickMenuItem(page, item);
@@ -5594,16 +5599,13 @@ const PANES = ['local', 'remote'].map((side) => {
     /// The question before a delete.
     asks: (names, isDir) => {
       const list = names.map((n) => `"${n}"`).join(', ');
-      if (local) {
-        return names.length > 1 ? `Delete these ${names.length} local items (${list})? This cannot be undone.`
-          : `Delete the local ${isDir ? `folder ${list} and everything inside it` : `file ${list}`}? This cannot be undone.`;
-      }
-      return `Are you sure you want to delete ${names.length > 1 ? `these ${names.length} items: ${list}` : isDir ? `the folder ${list} and everything inside it` : list}?`;
+      const from = local ? 'this computer' : 'the server';
+      return `Delete ${names.length > 1 ? `${names.length} files from ${from}? ${list}.` : `the ${isDir ? `folder ${list} with everything in it` : `file ${list}`} from ${from}?`} This cannot be undone.`;
     },
     send: local ? 'Upload' : 'Download',
     menuOf: (name) => (local ? 'Local file ' : 'File ') + name,
-    folderMenu: local ? ['Parent directory', 'Copy current path', 'New folder...', 'Filter...', 'Refresh']
-      : ['Parent directory', 'Copy current path', 'Upload...', 'New folder...', 'New file...', 'Filter...', 'Refresh'],
+    folderMenu: local ? ['Parent directory', 'Copy current path', 'New folder...', 'New folder and open it...', 'Filter...', 'Refresh']
+      : ['Parent directory', 'Copy current path', 'Upload...', 'New folder...', 'New folder and open it...', 'New file...', 'Filter...', 'Refresh'],
     label: local ? 'Local files' : 'Remote files',
     columns: local ? 4 : 5,
   };
@@ -5874,35 +5876,21 @@ async function scenarioListActKeys(browser, server, P) {
     await liveDisk(page);
     await page.click(P.row('file-03.txt'));
     await press(page, 'F2');
-    yes('F2 opens the rename prompt', await waitVisible(page, '#promptModal'));
-    check('with the name in it', await page.inputValue('#promptInput'), 'file-03.txt');
+    check('F2 puts the name into an input in the row', await nameNow(page, P), ['file-03.txt', 'file-03', true, false]);
     await press(page, 'Escape');
     await settle(page);
     check('Escape renames nothing, and the list has the focus again', [await P.renamed(app), (await listAt(page, P)).focus], [[], true]);
     await press(page, 'F2');
-    await waitVisible(page, '#promptModal');
-    await page.fill('#promptInput', 'file-55-b.txt');
+    await page.fill(nameBox(P), 'file-55-b.txt');
     await press(page, 'Enter');
     await settle(page);
     check('a new name renames it', await P.renamed(app), [['/home/me/file-03.txt', '/home/me/file-55-b.txt']]);
     check('and the current row follows the file to its new place', [(await listNow(page, P))[0], (await listAt(page, P)).focus], ['file-55-b.txt', true]);
     await press(page, 'Home', 'F2');
     await settle(page);
-    check('F2 on ".." does nothing', await app.openIds(), []);
-
-    // The folder a slow listing opens meanwhile is not the one renamed in.
-    await page.evaluate(() => { window.__fs.delays['/home/me/docs'] = 400; });
-    await press(page, 'ArrowDown', 'Enter', 'ArrowDown', 'F2');
-    await waitVisible(page, '#promptModal');
-    await settle(page, 600);
-    check('another folder opened under the prompt', await P.folder(page), '/home/me/docs');
-    await page.fill('#promptInput', 'late.txt');
-    await press(page, 'Enter');
-    await settle(page);
-    check('the rename is of the file it named', (await P.renamed(app)).pop(), ['/home/me/file-00.txt', '/home/me/late.txt']);
-    await page.evaluate(() => { window.__fs.delays = {}; });
-    await P.go(page, '/home/me');
+    check('F2 on ".." does nothing', [await app.openIds(), await nameNow(page, P)], [[], null]);
     await page.evaluate(() => { const t = state.sessions.get('t1'); if (t._dirCache) t._dirCache.clear(); });
+    await press(page, 'ArrowDown');
     await holdPath(page, '/home/me/docs');
     await press(page, 'Enter', 'Home', 'Shift+F10');
     await clickMenuItem(page, 'New folder...');
@@ -5923,8 +5911,7 @@ async function scenarioListActKeys(browser, server, P) {
     }, P === LOCAL ? 'sftp_local_rename' : 'sftp_rename');
     await page.click(P.row('file-10.txt'));
     await press(page, 'F2');
-    await waitVisible(page, '#promptModal');
-    await page.fill('#promptInput', 'zz.txt');
+    await page.fill(nameBox(P), 'zz.txt');
     await press(page, 'Enter');
     await page.click(P.row('file-08.txt'));
     await page.evaluate(() => window.__letRename());
@@ -6016,7 +6003,7 @@ async function scenarioListActKeys(browser, server, P) {
       const wrap = document.querySelector(s);
       const row = document.getElementById(wrap.getAttribute('aria-activedescendant') || '');
       const at = row && row.getBoundingClientRect();
-      return m ? { label: m.getAttribute('aria-label'), near: !!at && Math.abs(r.left - at.left) < 60 && r.top - at.top > 0 && r.top - at.top < 60 } : null;
+      return m ? { label: m.getAttribute('aria-label'), near: !!at && Math.abs(r.left - at.left) < 60 && Math.abs(r.top - Math.min(at.top + 12, innerHeight - r.height - 6)) < 40 } : null; // higher where the window ends
     }, P.list);
     await press(page, 'ArrowDown', 'ArrowDown', 'ArrowDown');
     for (const key of ['Shift+F10', 'ContextMenu']) {
@@ -6028,9 +6015,9 @@ async function scenarioListActKeys(browser, server, P) {
       check('Escape closes it and the list has the focus again', [await menuAt(), (await listAt(page, P)).focus], [null, true]);
     }
     await press(page, 'Shift+ArrowDown', 'Shift+F10');
-    check('it acts on the selection', (await menuItems(page) || [])[0], `${P.send} 2 items`);
+    check('it acts on the selection', (await menuItems(page) || [])[1], `${P.send} 2 items`);
     await press(page, 'Escape', 'Control+ArrowDown', 'Control+ArrowDown', 'Shift+F10');
-    check('or on the current row when that is not part of it, as a right click does', [(await menuItems(page) || [])[0], await listNow(page, P)], [P.send, ['file-04.txt', ['file-04.txt']]]);
+    check('or on the current row when that is not part of it, as a right click does', [(await menuItems(page) || [])[1], await listNow(page, P)], [P.send, ['file-04.txt', ['file-04.txt']]]);
     await press(page, 'Escape');
     await scrollList(page, P.side, 900);
     await settle(page, 80);
@@ -6502,7 +6489,7 @@ async function scenarioListClickPairs(browser, server, P) {
     await pause(page);
     await page.click(P.row('a.txt'), { button: 'right' });
     const item = await page.evaluate(() => {
-      const r = [...document.querySelectorAll('#keyConnectMenu .ctx-item')].find((b) => b.textContent.trim() === 'Copy path').getBoundingClientRect();
+      const r = [...document.querySelectorAll('#keyConnectMenu .ctx-item')].find((b) => b.textContent.trim() === 'Refresh').getBoundingClientRect();
       return { x: r.left + 20, y: r.top + r.height / 2 };
     });
     await page.mouse.dblclick(item.x, item.y);
@@ -6549,7 +6536,7 @@ async function scenarioLocalMenuStale(browser, server) {
     const { page } = app;
     await openList(page, LOCAL);
     await page.evaluate(() => { window.__fs.local['/home/me/docs'].push(window.__fs.entry('file-03.txt')); });
-    for (const item of ['Upload', 'Rename...', 'Delete']) {
+    for (const item of ['Upload', 'Rename', 'Delete']) {
       await page.evaluate(() => sftpLocalNavigate('t1', '/home/me'));
       await holdPath(page, '/home/me/docs');
       await page.click(localRow('docs'));
@@ -6558,7 +6545,8 @@ async function scenarioLocalMenuStale(browser, server) {
       await press(page, 'Shift+F10');
       await letPath(page, '/home/me/docs');
       await settle(page);
-      await clickMenuItem(page, item);
+      await clearToasts(page);
+      yes(`(set-up) the menu has "${item}"`, await clickMenuItem(page, item));
       await settle(page, 200);
       check(`"${item}" does nothing to it`, [await LOCAL.folder(page), await app.openIds(), await queueAdds(app)], ['/home/me/docs', [], []]);
       yes('and says why', (await toasts(page)).pop().includes('shows another folder now'), JSON.stringify(await toasts(page)));
@@ -6652,7 +6640,7 @@ async function scenarioRemoteStays(browser, server) {
     const pick = async (item) => { yes(`(set-up) the menu has "${item}"`, await clickMenuItem(page, item)); await settle(page, 200); };
 
     await menuOn(page, 'same.txt');
-    check('(set-up) the other folder is on screen, under the open menu', [await tabField(page, 'sftpPath'), (await menuItems(page) || [])[0]], ['/home/u/docs', 'Download']);
+    check('(set-up) the other folder is on screen, under the open menu', [await tabField(page, 'sftpPath'), (await menuItems(page) || [])[1]], ['/home/u/docs', 'Download']);
     await pick('Download');
     check('Download takes the file it was opened on', (await queueAdds(app)).map((a) => a.items.map((i) => i.remote)), [[HERE]]);
     await menuOn(page, 'same.txt');
@@ -6665,11 +6653,11 @@ async function scenarioRemoteStays(browser, server) {
     await settle(page);
     check('of it alone', (await app.calls('sftp_chmod')).map((c) => c.args.path), [HERE]);
     await menuOn(page, 'same.txt');
-    await pick('Rename...');
+    await pick('Rename');
     await page.fill('#promptInput', 'renamed.txt');
     await press(page, 'Enter');
     await settle(page);
-    check('Rename... renames it, in its folder', (await app.calls('sftp_rename')).map((c) => [c.args.from, c.args.to]), [[HERE, '/home/u/renamed.txt']]);
+    check('Rename renames it, in its folder: in the dialog, as its row is not there', (await app.calls('sftp_rename')).map((c) => [c.args.from, c.args.to]), [[HERE, '/home/u/renamed.txt']]);
     await menuOn(page, 'same.txt');
     await pick('Move to...');
     check('Move to... begins at its folder', await page.inputValue('#promptInput'), '/home/u');
@@ -6679,7 +6667,7 @@ async function scenarioRemoteStays(browser, server) {
     check('and moves it', (await app.calls('sftp_rename')).slice(1).map((c) => [c.args.from, c.args.to]), [[HERE, '/srv/same.txt']]);
     await menuOn(page, 'same.txt');
     await pick('Delete');
-    check('Delete asks about it, as the file it is', plain(await page.textContent('#deleteMessage')), 'Are you sure you want to delete "same.txt"?');
+    check('Delete asks about it, as the file it is', plain(await page.textContent('#deleteMessage')), REMOTE.asks(['same.txt']));
     await page.click('#deleteYesBtn');
     await settle(page, 200);
     check('and deletes just that', await REMOTE.removed(app), [[HERE, false]]);
@@ -6763,14 +6751,13 @@ async function scenarioRemoteStays(browser, server) {
       await page.click(remoteRow('same.txt'));
       await page.evaluate(trouble);
       await press(page, 'F2');
-      await waitVisible(page, '#promptModal');
-      await page.fill('#promptInput', 'zz.txt');
+      await page.fill(nameBox(REMOTE), 'zz.txt');
       await press(page, 'Enter');
       await settle(page, 200);
       const list = async () => [await rowNames(page), await listNow(page, REMOTE), await statusOf(page)];
       check('the list has the new name in its place, still selected and counted', await list(), [['dir', 'docs', 'z.txt', 'zz.txt'], ['zz.txt', ['zz.txt']], '1 file selected. Total size: 10 B']);
       await page.click(remoteRow('zz.txt'), { button: 'right' });
-      check('and its menu', [(await menuItems(page) || [])[0], await page.getAttribute('#keyConnectMenu', 'aria-label')], ['Download', 'File zz.txt']);
+      check('and its menu', [(await menuItems(page) || [])[1], await page.getAttribute('#keyConnectMenu', 'aria-label')], ['Download', 'File zz.txt']);
       await press(page, 'Escape');
       await page.click(REMOTE.head('name'));
       check('also when the rows are drawn again', await list(), [['zz.txt', 'z.txt', 'docs', 'dir'], ['zz.txt', ['zz.txt']], '1 file selected. Total size: 10 B']);
@@ -6993,7 +6980,7 @@ async function scenarioFilterBar(browser, server, P) {
     check('Ctrl+A selects what is shown', (await now(page))[1], fileNo(50, 59));
     await press(page, 'Delete');
     await waitVisible(page, '#deleteModal');
-    yes('Delete asks about that', /these 10 /.test(await page.textContent('#deleteMessage')), await page.textContent('#deleteMessage'));
+    yes('Delete asks about that', /Delete 10 files /.test(await page.textContent('#deleteMessage')), await page.textContent('#deleteMessage'));
     await press(page, 'Escape');
     await settle(page);
     check('Escape there leaves the bar alone', await bar(page), ['file-5', false, '10 of 64']);
@@ -7582,13 +7569,13 @@ async function scenarioKeysShown(browser, server) {
     await openDual(page);
     const menuKeys = async (sel) => { await page.click(sel, { button: 'right' }); const k = await keys(page); await press(page, 'Escape'); return k; };
     const SEND = ['Alt+Down', 'Alt+ArrowDown'], F2 = ['F2', 'F2'], DEL = ['Del', 'Delete'], F5 = ['F5', 'F5'], FIND = ['Ctrl+F', 'Control+F'];
-    check('a remote file', await menuKeys(remoteRow('a.txt')), { Download: SEND, 'Rename...': F2, Delete: DEL, 'Select all': ['Ctrl+A', 'Control+A'] });
-    check('a local folder', await menuKeys(localRow('ldir')), { Open: ['Enter', 'Enter'], 'Upload folder': SEND, 'Rename...': F2, Delete: DEL, Refresh: F5 });
+    check('a remote file', await menuKeys(remoteRow('a.txt')), { Open: ['Enter', 'Enter'], Download: SEND, Refresh: F5, Rename: F2, Delete: DEL, 'Select all': ['Ctrl+A', 'Control+A'] });
+    check('a local folder', await menuKeys(localRow('ldir')), { Open: ['Enter', 'Enter'], 'Upload folder': SEND, Refresh: F5, Rename: F2, Delete: DEL });
     check('the remote folder shown', await menuKeys(REMOTE.up), { 'Parent directory': ['Backspace', 'Backspace'], 'Filter...': FIND, Refresh: F5 });
     check('the local folder shown', await menuKeys(LOCAL.up), { 'Parent directory': ['Backspace', 'Backspace'], 'Filter...': FIND, Refresh: F5 });
     await page.click(remoteRow('a.txt'));
     await page.click(remoteRow('b.txt'), { modifiers: ['Control'] });
-    check('several files: F2 renames one only', Object.keys(await menuKeys(remoteRow('b.txt'))), ['Download 2 items', 'Delete 2 items', 'Select all']);
+    check('several files', Object.keys(await menuKeys(remoteRow('b.txt'))), ['Open', 'Download 2 items', 'Refresh', 'Rename', 'Delete 2 items', 'Select all']);
     for (const P of PANES) {
       await page.click(P.up, { button: 'right' });
       await clickMenuItem(page, 'Filter...');
@@ -7647,8 +7634,9 @@ async function scenarioRenameAsTyped(browser, server, P) {
       await rowEvent(page, 'click', from, { local: P === LOCAL });
       await page.focus(P.list);
       await press(page, 'F2');
-      await focusIs(page, 'promptInput');
-      if (to !== undefined) await page.fill('#promptInput', to);
+      const box = from === 'a.txt' ? nameBox(P) : '#promptInput'; // the others are spelled out in the list
+      if (from !== 'a.txt') await focusIs(page, 'promptInput');
+      if (to !== undefined) await page.fill(box, to);
       await press(page, 'Enter');
       await settle(page);
       return (await P.renamed(app)).slice(n);
@@ -7664,18 +7652,21 @@ async function scenarioRenameAsTyped(browser, server, P) {
     const { page } = app;
     const cmd = P === LOCAL ? 'sftp_local_rename' : 'sftp_rename';
     await openList(page, P);
-    await page.click(P.row('a.txt'));
+    await rowEvent(page, 'click', 'tail ', { local: P === LOCAL });
+    await page.focus(P.list);
     await hold(page, cmd);
     await press(page, 'F2');
     await focusIs(page, 'promptInput');
     await page.fill('#promptInput', 'b.txt');
-    await press(page, 'Enter', 'F2');
+    await press(page, 'Enter');
+    await settle(page);
+    await press(page, 'F2');
     await focusIs(page, 'promptInput');
     await letGo(page, cmd);
     await settle(page);
     await press(page, 'Enter');
     await settle(page);
-    check('confirmed as it is, it sends nothing', await P.renamed(app), [['/home/me/a.txt', '/home/me/b.txt']]);
+    check('confirmed as it is, it sends nothing', await P.renamed(app), [['/home/me/tail ', '/home/me/b.txt']]);
     check('no page errors', app.errors, []);
   });
 }
@@ -7692,8 +7683,7 @@ async function scenarioLocalRenameShown(browser, server) {
       await page.click(localRow('a.txt'));
       await page.evaluate(trouble);
       await press(page, 'F2');
-      await waitVisible(page, '#promptModal');
-      await page.fill('#promptInput', 'zz.txt');
+      await page.fill(nameBox(LOCAL), 'zz.txt');
       await press(page, 'Enter');
       await settle(page, 200);
       check('the list has the new name in its place, still selected', [await localRowNames(page), await listNow(page, LOCAL)], [['m.txt', 'z.txt', 'zz.txt'], ['zz.txt', ['zz.txt']]]);
@@ -7706,6 +7696,757 @@ async function scenarioLocalRenameShown(browser, server) {
       check('no page errors', app.errors, []);
     });
   }
+}
+
+// ─── a name edited in its row, new entries, the menus and the questions ──────
+
+/// The input for a new name in the list of a side.
+const nameBox = (P) => `${paneSel(P.side)} .sftp-edit input`;
+/// It as the user has it: its text, what is selected in it, whether it has the focus and is marked
+/// invalid. Null when there is none.
+const nameNow = (page, P) => page.evaluate((s) => {
+  const i = document.querySelector(s);
+  return i && [i.value, i.value.slice(i.selectionStart, i.selectionEnd), document.activeElement === i, i.getAttribute('aria-invalid') === 'true'];
+}, nameBox(P));
+/// Click on a row, press F2 and type.
+const typeName = async (page, P, row, text) => {
+  await page.click(P.row(row));
+  await press(page, 'F2');
+  if (text !== undefined) await page.fill(nameBox(P), text);
+};
+const NAME_TREE = { '/home/me': ['docs.d/', 'zeta/', '.bashrc', 'a.txt', 'archive.tar.gz', 'b.txt', 'm.txt'], '/home/me/docs.d': ['a.txt', 'in.txt'], '/home/me/zeta': [], '/home': ['me/'] };
+/// All but the menus and the questions begins with both lists open and a disk that changes.
+const withNames = (browser, server, P, title, fn, tree = NAME_TREE) => withFiles(browser, server, specFor(P, tree), title, async (app) => {
+  await openList(app.page, P);
+  await liveDisk(app.page);
+  await fn(app);
+  check('no page errors', app.errors, []);
+});
+
+async function scenarioRowNameKeys(browser, server, P) {
+  await withNames(browser, server, P, 'the keys', async (app) => {
+    const { page } = app;
+    for (const [row, part] of [['a.txt', 'a'], ['archive.tar.gz', 'archive.tar'], ['.bashrc', '.bashrc'], ['docs.d', 'docs.d']]) {
+      await typeName(page, P, row);
+      check(`F2 on ${row}: its name is in the row, and "${part}" is selected`, await nameNow(page, P), [row, part, true, false]);
+      check('it has a name for a screen reader, in a row of the grid', await page.evaluate((s) => {
+        const i = document.querySelector(s);
+        return [i.getAttribute('aria-label'), i.parentElement.getAttribute('role'), i.closest('.sftp-edit').getAttribute('role')];
+      }, nameBox(P)), [`New name of ${row}`, 'gridcell', 'row']);
+      await press(page, 'Escape');
+      check('Escape takes it away, and the list has the keyboard', [await nameNow(page, P), await listAt(page, P)], [null, { on: row, seen: true, selected: [row], focus: true }]);
+    }
+    check('no dialog came', await app.openIds(), []);
+
+    for (const [what, text] of [['as it was', 'a.txt'], ['empty', ''], ['only spaces', '   ']]) {
+      await typeName(page, P, 'a.txt', text);
+      await press(page, 'Enter');
+      check(`a name that is ${what}: Enter ends it`, [await nameNow(page, P), (await listAt(page, P)).focus], [null, true]);
+    }
+
+    // What the list does with these keys stays undone.
+    await typeName(page, P, 'b.txt', 'b.txt');
+    const lists = await P.lists(app);
+    await press(page, 'Control+a', 'Home', 'Shift+ArrowRight', 'ArrowDown', 'ArrowUp', 'End', 'Space', 'Backspace', 'Alt+ArrowUp', 'Alt+ArrowDown', 'Alt+ArrowLeft', 'Control+Space', 'F8', 'F2', 'ContextMenu', 'Shift+F10', 'Delete');
+    await page.keyboard.type('m');
+    check('keys of the list belong to the input', [await nameNow(page, P), await P.selected(page), await P.folder(page)], [['b.txtm', '', true, false], ['b.txt'], '/home/me']);
+    await press(page, 'Control+a');
+    check('Ctrl+A selects the name', (await nameNow(page, P))[1], 'b.txtm');
+    check('and nothing opened or was asked for', [await app.openIds(), await menuItems(page), (await P.lists(app)) - lists], [[], null, 0]);
+    await page.evaluate((s) => {
+      const key = (o) => document.querySelector(s).dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...o }));
+      key({ isComposing: true });
+      key({ keyCode: 229 });
+      key({ repeat: true });
+    }, nameBox(P));
+    check('an Enter of an input method, and a held one, are no Enter', [(await nameNow(page, P))[0], await P.renamed(app)], ['b.txtm', []]);
+    await page.evaluate(() => { window.__here = true; });
+    await press(page, 'F5', 'Control+r');
+    await settle(page);
+    check('F5 and Ctrl+R do not reload the page', await page.evaluate(() => window.__here), true);
+    check('F5 lists the folder, under the input', [(await P.lists(app)) - lists, await nameNow(page, P)], [1, ['b.txtm', 'b.txtm', true, false]]);
+
+    await page.fill(nameBox(P), 'zz.txt');
+    await press(page, 'Enter');
+    await settle(page);
+    check('Enter renames', await P.renamed(app), [['/home/me/b.txt', '/home/me/zz.txt']]);
+    check('the row is selected under its new name, where the order has it, with the keyboard on it', [await P.names(page), await listAt(page, P)],
+      [['docs.d', 'zeta', '.bashrc', 'a.txt', 'archive.tar.gz', 'm.txt', 'zz.txt'], { on: 'zz.txt', seen: true, selected: ['zz.txt'], focus: true }]);
+
+    // By the menu, over a larger selection than the row that F2 is about, and with Tab.
+    await page.click(P.row('m.txt'), { button: 'right' });
+    yes('(set-up) Rename is in the menu', await clickMenuItem(page, 'Rename'));
+    check('the menu does the same', await nameNow(page, P), ['m.txt', 'm', true, false]);
+    await page.keyboard.type('n');
+    await press(page, 'Tab');
+    await settle(page);
+    check('Tab saves too', [(await P.renamed(app)).pop(), (await listAt(page, P)).focus], [['/home/me/m.txt', '/home/me/n.txt'], true]);
+    await page.click(P.row('a.txt'));
+    await page.click(P.row('zz.txt'), { modifiers: ['Shift'] });
+    await press(page, 'F2');
+    check('F2 is about one: the row that the keyboard is on', [(await nameNow(page, P))[0], await P.selected(page)], ['zz.txt', ['zz.txt']]);
+  });
+}
+
+async function scenarioRowNameLeave(browser, server, P) {
+  await withNames(browser, server, P, 'a click elsewhere', async (app) => {
+    const { page } = app;
+    const O = P === LOCAL ? REMOTE : LOCAL;
+    for (const [what, at] of [['on another row', P.row('m.txt')], ['on the other list', O.row('x.txt')], ['on the log', '#sftpPanel-t1 .sftp-log'], ['on a button', '#sftpPanel-t1 .sftp-tb-compare']]) {
+      const n = (await P.renamed(app)).length;
+      await typeName(page, P, 'a.txt', 'new.txt');
+      await page.click(at);
+      await settle(page);
+      check(`${what} saves`, [(await P.renamed(app)).slice(n), await nameNow(page, P)], [[['/home/me/a.txt', '/home/me/new.txt']], null]);
+      if (at === P.row('m.txt')) check('and selects that row', await listAt(page, P), { on: 'm.txt', seen: true, selected: ['m.txt'], focus: true });
+      await page.evaluate((s) => { const f = window.__fs[s]['/home/me'].find((e) => e.name === 'new.txt'); f.name = 'a.txt'; }, P.side);
+      await P.refresh(page);
+    }
+    await typeName(page, P, 'a.txt', 'new.txt');
+    await press(page, 'F7'); // to the other list
+    await settle(page);
+    check('so does a key that goes elsewhere', (await P.renamed(app)).pop(), ['/home/me/a.txt', '/home/me/new.txt']);
+
+    // In the input the mouse is about the text.
+    const n = (await P.renamed(app)).length;
+    await typeName(page, P, 'b.txt', 'some text');
+    const box = await page.locator(nameBox(P)).boundingBox();
+    const y = box.y + box.height / 2;
+    await page.mouse.click(box.x + 20, y);
+    await page.mouse.dblclick(box.x + 12, y);
+    check('a double-click in the input selects a word, and opens and sends nothing', [(await nameNow(page, P)).slice(0, 3), await queueAdds(app)], [['some text', 'some', true], []]);
+    await page.mouse.click(box.x + 20, y, { button: 'right' });
+    check('a right click there opens no menu of the list', await menuItems(page), null);
+    await page.mouse.move(box.x + 8, y);
+    await page.mouse.down();
+    await page.mouse.move(box.x + 30, y + 60, { steps: 6 });
+    check('a drag from there drags no file', await page.locator('.drag-ghost').count(), 0);
+    await page.mouse.up();
+    check('and ends in the list without a click on it', [(await nameNow(page, P)).slice(0, 1), await P.selected(page), (await P.renamed(app)).length - n], [['some text'], ['b.txt'], 0]);
+  });
+
+  await withNames(browser, server, P, 'the window goes to the back, and a dialog comes', async (app) => {
+    const { page } = app;
+    await typeName(page, P, 'a.txt', 'half');
+    // As a webview does it: the focused element stays the focused one. Playwright keeps its
+    // pages focused, so a real one cannot be had here.
+    await page.evaluate((s) => {
+      const [i, tell] = [document.querySelector(s), (at, type, bubbles) => at.dispatchEvent(new FocusEvent(type, { bubbles }))];
+      tell(i, 'blur'); tell(i, 'focusout', true); tell(window, 'blur');
+      tell(window, 'focus'); tell(i, 'focus'); tell(i, 'focusin', true);
+    }, nameBox(P));
+    await page.keyboard.type('-done');
+    check('after Alt+Tab and back the user types on', [await nameNow(page, P), await P.renamed(app)], [['half-done', '', true, false], []]);
+    await page.evaluate(() => { confirmModal('A question', 'It came by itself.', 'OK'); });
+    await focusIs(page, 'confirmCancelBtn');
+    check('(set-up) a dialog has the focus', await page.evaluate(() => !!document.activeElement.closest('#confirmModal')), true);
+    await press(page, 'Enter');
+    await settle(page);
+    check('after a dialog too', [await nameNow(page, P), await P.renamed(app)], [['half-done', '', true, false], []]);
+  });
+
+  await withNames(browser, server, P, 'the assistant answers meanwhile', async (app) => {
+    const { page } = app;
+    await page.evaluate(() => {
+      window.__replies.assistant_chat = () => new Promise((r) => { window.__say = () => r({ text: 'Done.' }); });
+      assistantToggle();
+    });
+    await focusIs(page, 'assistantInput');
+    await page.fill('#assistantInput', 'a question');
+    await press(page, 'Enter');
+    await settle(page);
+    await page.click(P.row('a.txt'), { position: { x: 60, y: 10 } }); // the panel covers the rest
+    await press(page, 'F2');
+    await page.fill(nameBox(P), 'half');
+    await page.evaluate(() => window.__say());
+    await settle(page);
+    yes('(set-up) the answer is there', (await page.textContent('#assistantPanel')).includes('Done.'));
+    await page.keyboard.type('-done');
+    check('the input keeps the focus, and nothing is sent', [await nameNow(page, P), await P.renamed(app)], [['half-done', '', true, false], []]);
+  });
+
+  await withNames(browser, server, P, 'a right click on the row itself', async (app) => {
+    const { page } = app;
+    await typeName(page, P, 'a.txt', 'new.txt');
+    const row = await page.locator(P.row('a.txt')).boundingBox();
+    await page.mouse.click(row.x + row.width - 40, row.y + row.height / 2, { button: 'right' });
+    await settle(page);
+    check('it saves, and opens no menu about the old name', [await P.renamed(app), await menuItems(page)], [[['/home/me/a.txt', '/home/me/new.txt']], null]);
+  });
+}
+
+async function scenarioRowNameTaken(browser, server, P) {
+  await withNames(browser, server, P, 'a name that is taken', async (app) => {
+    const { page } = app;
+    const SAYS = `${inText('b.txt')} already exists.`;
+    await page.evaluate(() => { window.__fs.local['/home/me'] ||= []; });
+    await typeName(page, P, 'a.txt', 'b.txt');
+    await press(page, 'Enter');
+    check('Enter keeps the input, marked invalid, with the text', await nameNow(page, P), ['b.txt', '', true, true]);
+    check('and a message says why, as an alert', await page.evaluate(() => [...document.querySelectorAll('#toast .toast-item')].map((t) => [t.querySelector('.toast-text').textContent, t.getAttribute('role')])), [[SAYS, 'alert']]);
+    await page.click('#toast .toast-dismiss');
+    check('the message can be closed', [(await nameNow(page, P)).slice(0, 1), await P.renamed(app)], [['b.txt'], []]);
+    await page.click(nameBox(P));
+    await press(page, 'End');
+    await page.keyboard.type('2');
+    check('typing takes the mark away', (await nameNow(page, P)).slice(0, 1).concat((await nameNow(page, P))[3]), ['b.txt2', false]);
+    await page.fill(nameBox(P), 'b.txt');
+    await clearToasts(page);
+    await page.click(P.row('m.txt'));
+    check('a click elsewhere says the same, and the old name is there', [await toasts(page), await nameNow(page, P), (await P.names(page)).includes('a.txt')], [[SAYS], null, true]);
+    check('nothing was sent', await P.renamed(app), []);
+    // A hidden file has its name too.
+    await page.click('#sftpPanel-t1 .sftp-tb-hidden');
+    await settle(page);
+    await typeName(page, P, 'a.txt', '.bashrc');
+    await press(page, 'Enter');
+    check('a name that a hidden file has is taken', [(await nameNow(page, P))[3], await P.renamed(app)], [true, []]);
+  });
+}
+
+async function scenarioRowNameStays(browser, server, P) {
+  /// What of the input must not change, and whether it lies on the name of its row.
+  const at = (page, row) => page.evaluate(({ s, r }) => {
+    const i = document.querySelector(s);
+    const [box, tr] = [i, document.querySelector(r)].map((n) => n && n.getBoundingClientRect());
+    return [i.value, i.selectionStart, i.selectionEnd, document.activeElement === i, i === window.__input, !!tr && Math.abs(box.top - tr.top) < 1];
+  }, { s: nameBox(P), r: P.row(row) });
+  const mark = (page) => page.evaluate((s) => { window.__input = document.querySelector(s); window.__input.setSelectionRange(1, 3); }, nameBox(P));
+  const KEPT = ['text', 1, 3, true, true, true];
+
+  await withNames(browser, server, P, 'a listing, an order and a width', async (app) => {
+    const { page } = app;
+    await typeName(page, P, 'b.txt', 'text');
+    await mark(page);
+    const grow = (name) => page.evaluate(({ s, n }) => { window.__fs[s]['/home/me'].push(window.__fs.entry(n)); }, { s: P.side, n: name });
+    await grow('aa.txt');
+    await press(page, 'F5');
+    await settle(page);
+    check('F5 finds a file above the row: the input stays on it', [await at(page, 'b.txt'), (await P.names(page)).includes('aa.txt')], [KEPT, true]);
+    await grow('ab.txt');
+    await P.refresh(page);
+    check('a listing by itself too', [await at(page, 'b.txt'), (await P.names(page)).includes('ab.txt')], [KEPT, true]);
+    for (const key of ['size', 'name']) {
+      await page.click(P.head(key));
+      check(`a click on a title: the order is by ${key}`, [await page.getAttribute(P.head(key), 'aria-sort'), await at(page, 'b.txt')], ['ascending', KEPT]);
+    }
+    const drag = async (what, sized, border) => {
+      const width = async () => (await page.locator(sized).boundingBox()).width;
+      const [x, y, was] = [...await border(), await width()];
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + (P === LOCAL ? 60 : -60), y, { steps: 5 });
+      await page.mouse.up();
+      await settle(page);
+      yes(`(set-up) ${what} changes a width`, Math.abs(await width() - was) > 20);
+      check(what, await at(page, 'b.txt'), KEPT);
+    };
+    await drag('a drag of the border of a column', P.head('name'), async () => { const b = await page.locator(P.head('name')).boundingBox(); return [b.x + b.width - 1, b.y + b.height / 2]; });
+    await drag('a drag of the border between the lists', P.list, async () => { const b = await page.locator('#sftpSplitter-t1').boundingBox(); return [b.x + b.width / 2, b.y + b.height / 2]; });
+    await page.setViewportSize({ width: 900, height: 600 });
+    await settle(page);
+    check('another size of the window', await at(page, 'b.txt'), KEPT);
+    await press(page, 'Enter');
+    await settle(page);
+    check('it is the file that F2 was pressed on that has the name', await P.renamed(app), [['/home/me/b.txt', '/home/me/text']]);
+  });
+
+  await withNames(browser, server, P, 'a long folder that scrolls', async (app) => {
+    const { page } = app;
+    await typeName(page, P, 'file-0003.txt', 'text');
+    await mark(page);
+    await scrollList(page, P.side, 9000);
+    await settle(page);
+    check('(set-up) its row is not drawn any more', await page.locator(P.row('file-0003.txt')).count(), 0);
+    check('the input has its text and the focus', (await at(page, 'file-0003.txt')).slice(0, 5), KEPT.slice(0, 5));
+    await page.keyboard.type('Q');
+    check('typing brings it into view, not under the titles', await page.evaluate((s) => {
+      const i = document.querySelector(s);
+      const r = i.getBoundingClientRect();
+      return [i.value, document.elementFromPoint(r.left + 20, r.top + 4) === i, document.elementFromPoint(r.left + 20, r.bottom - 4) === i];
+    }, nameBox(P)), ['tQt', true, true]);
+    await page.fill(nameBox(P), 'text');
+    await mark(page);
+    await P.refresh(page);
+    await scrollList(page, P.side, 0);
+    await settle(page);
+    check('back there it lies on its row', await at(page, 'file-0003.txt'), KEPT);
+    // Playwright hides the scroll bars, so there is none for its mouse.
+    await page.evaluate((s) => {
+      const list = document.querySelector(s);
+      const r = list.getBoundingClientRect();
+      for (const type of ['pointerdown', 'pointerup', 'click']) list.dispatchEvent(new PointerEvent(type, { bubbles: true, clientX: r.right, clientY: r.top + 60 }));
+    }, P.list);
+    await settle(page);
+    check('a press on the scroll bar of the list is no click elsewhere', [await at(page, 'file-0003.txt'), await P.renamed(app)], [KEPT, []]);
+    await page.fill(nameBox(P), 'zz-last.txt');
+    await press(page, 'Enter');
+    await settle(page, 300);
+    check('the new name is far below: the list goes there', await listAt(page, P), { on: 'zz-last.txt', seen: true, selected: ['zz-last.txt'], focus: true });
+  }, { '/home/me': Array.from({ length: 900 }, (_, i) => `file-${String(i).padStart(4, '0')}.txt`), '/home': ['me/'] });
+}
+
+async function scenarioRowNameEnds(browser, server, P) {
+  const ends = async (app, what, n = 0) => check(`${what}: the input is gone and nothing was sent`, [await nameNow(app.page, P), (await P.renamed(app)).length, await toasts(app.page)], [null, n, []]);
+  await withNames(browser, server, P, 'another folder, and a file that is gone', async (app) => {
+    const { page } = app;
+    await holdPath(page, '/home/me/docs.d');
+    await page.dblclick(P.row('docs.d'));
+    await typeName(page, P, 'a.txt', 'new.txt');
+    await letPath(page, '/home/me/docs.d');
+    await settle(page);
+    check('(set-up) the folder opened late', await P.folder(page), '/home/me/docs.d');
+    await ends(app, 'another folder, with a file of the same name');
+    check('the list has the keyboard', (await listAt(page, P)).focus, true);
+    const typedOn = async (dir) => {
+      const was = await listAt(page, P);
+      await page.keyboard.type('m');
+      await press(page, 'Enter', 'Backspace');
+      check('what the user types on is not for the list', [await listAt(page, P), await queueAdds(app), await P.folder(page)], [was, [], dir]);
+    };
+    await typedOn('/home/me/docs.d');
+    await settle(page, 1100);
+    await page.keyboard.type('i');
+    check('after a pause it is', (await listAt(page, P)).on, 'in.txt');
+    await P.go(page, '/home/me');
+    await typeName(page, P, 'a.txt', 'new.txt');
+    await page.evaluate((s) => { window.__fs[s]['/home/me'].splice(3, 1); }, P.side);
+    await P.refresh(page);
+    await ends(app, 'a file that is gone');
+    await typedOn('/home/me');
+    await typeName(page, P, 'b.txt', 'new.txt');
+    await press(page, 'Control+,');
+    yes('(set-up) the settings are on the screen, by the keyboard', await waitVisible(page, '#view-settings'));
+    await page.click('#view-settings', { position: { x: 5, y: 5 } });
+    await ends(app, 'a click where the list is not on the screen');
+    await page.evaluate(() => switchView('connect'));
+    await typeName(page, P, 'b.txt', 'new.txt');
+    await page.evaluate(() => closeSessionTab('t1', { skipConfirm: true }));
+    await page.mouse.click(700, 400);
+    await settle(page);
+    await ends(app, 'a closed tab');
+  });
+
+  await withNames(browser, server, P, 'the lock', async (app) => {
+    const { page } = app;
+    await typeName(page, P, 'a.txt', 'new.txt');
+    await page.evaluate(() => lockNow());
+    await settle(page, 300);
+    yes('(set-up) the vault is locked', !(await page.evaluate(() => state.unlocked)));
+    await page.mouse.click(700, 400);
+    check('the lock: nothing was sent', [await nameNow(page, P), await P.renamed(app)], [null, []]);
+  });
+  await withNames(browser, server, P, 'the lock while a button of the mouse is down', async (app) => {
+    const { page } = app;
+    await typeName(page, P, 'a.txt', 'new.txt');
+    await page.hover(P.row('m.txt'));
+    await page.mouse.down();
+    await page.evaluate(() => lockNow());
+    await settle(page, 300);
+    await page.mouse.up();
+    await settle(page);
+    check('nothing was sent', [await page.evaluate(() => state.unlocked), await P.renamed(app)], [false, []]);
+  });
+
+  if (P === LOCAL) return;
+  await withNames(browser, server, P, 'the connection', async (app) => {
+    const { page } = app;
+    await typeName(page, P, 'a.txt', 'new.txt');
+    await page.evaluate(() => { const t = state.sessions.get('t1'); window.onSessionClosed('t1'); Object.assign(t, { sessionId: 'sess-new', ended: false, sftpReady: true, mode: 'sftp' }); activateSessionSurface('t1'); return refreshSftpPanel('t1'); });
+    await settle(page);
+    yes('(set-up) connected again, with the same files', (await P.names(page)).includes('a.txt'));
+    check('a lost connection: the input is gone and nothing was sent', [await nameNow(page, P), await P.renamed(app)], [null, []]);
+  });
+}
+
+async function scenarioRowNameAnswer(browser, server, P) {
+  const cmd = P === LOCAL ? 'sftp_local_rename' : 'sftp_rename';
+  await withNames(browser, server, P, 'a slow answer', async (app) => {
+    const { page } = app;
+    await hold(page, cmd);
+    await typeName(page, P, 'a.txt', 'zz.txt');
+    await press(page, 'Enter', 'Enter', 'Escape', 'x', 'Delete');
+    check('until the answer comes the new name is there and cannot be changed', [await nameNow(page, P), await page.evaluate((s) => document.querySelector(s).readOnly, nameBox(P))], [['zz.txt', '', true, false], true]);
+    // The server has done it, and a listing says so before the answer does.
+    await page.evaluate(({ s, c }) => { window.__replies[c] = { ok: true }; window.__fs[s]['/home/me'].find((e) => e.name === 'a.txt').name = 'zz.txt'; }, { s: P.side, c: cmd });
+    await P.refresh(page);
+    check('(set-up) one call', (await P.renamed(app)).length, 1);
+    await letGo(page, cmd);
+    await settle(page);
+    check('then the row is selected under its new name', [await nameNow(page, P), await listAt(page, P)], [null, { on: 'zz.txt', seen: true, selected: ['zz.txt'], focus: true }]);
+  });
+
+  await withNames(browser, server, P, 'the next name before the answer', async (app) => {
+    const { page } = app;
+    await hold(page, cmd);
+    await typeName(page, P, 'a.txt', 'zz.txt');
+    await press(page, 'Enter', 'Tab');
+    check('Tab leaves an input that waits', await page.evaluate(() => [!!document.querySelector('.sftp-edit'), !!document.activeElement.closest('.sftp-edit')]), [true, false]);
+    await typeName(page, P, 'b.txt', 'bb.txt');
+    await letGo(page, cmd);
+    await settle(page);
+    yes('(set-up) the first file has its name', (await P.names(page)).includes('zz.txt'));
+    await press(page, 'Delete', 'ArrowUp');
+    check('the answer leaves the next input alone, and its keys', [await nameNow(page, P), (await listAt(page, P)).selected, await app.openIds()], [['bb.txt', '', true, false], ['b.txt'], []]);
+    await press(page, 'Enter');
+    await settle(page);
+    check('which is saved too', await P.renamed(app), [['/home/me/a.txt', '/home/me/zz.txt'], ['/home/me/b.txt', '/home/me/bb.txt']]);
+  });
+
+  await withNames(browser, server, P, 'an answer that says no', async (app) => {
+    const { page } = app;
+    await page.evaluate((c) => { window.__replies[c] = { $reject: 'rename failed: Permission denied' }; }, cmd);
+    await typeName(page, P, 'a.txt', 'zz.txt');
+    await press(page, 'Enter');
+    await settle(page);
+    check('the old name is there again, with the keyboard on it', [await nameNow(page, P), await listAt(page, P)], [null, { on: 'a.txt', seen: true, selected: ['a.txt'], focus: true }]);
+    check('and a message says why', await toasts(page), ['rename failed: Permission denied']);
+    if (P === REMOTE) check('and the log', (await logOf(page)).at(-1), `Could not rename ${inText('/home/me/a.txt')}: rename failed: Permission denied`);
+  });
+}
+
+async function scenarioRowNameDialog(browser, server, P) {
+  const ODD = ['a\u202Eb.txt', 'end ', 'a\u200Bb'];
+  await withNames(browser, server, P, 'names that keep the dialog', async (app) => {
+    const { page } = app;
+    for (const name of ODD) {
+      await rowEvent(page, 'click', name, { local: P === LOCAL });
+      await page.focus(P.list);
+      await press(page, 'F2');
+      await focusIs(page, 'promptInput');
+      check(`${JSON.stringify(name)}: F2 asks in the dialog`, [await app.open('promptModal'), await nameNow(page, P)], [true, null]);
+      await press(page, 'Escape');
+      await settle(page);
+      await rowEvent(page, 'contextmenu', name, { local: P === LOCAL });
+      yes('and the menu says so with its dots', (await menuItems(page)).includes('Rename...'));
+      await press(page, 'Escape');
+    }
+    await rowEvent(page, 'contextmenu', '~', { local: P === LOCAL });
+    yes('a name that is only flagged does not', (await menuItems(page)).includes('Rename'));
+  }, { '/home/me': [...ODD, '~'], '/home': ['me/'] });
+
+  await withNames(browser, server, P, 'a path as a name', async (app) => {
+    const { page } = app;
+    await typeName(page, P, 'a.txt', 'zeta/moved.txt');
+    if (P === LOCAL) {
+      await page.evaluate(() => { window.__replies.sftp_local_rename = { $reject: 'A new name cannot have a path in it.' }; });
+      await press(page, 'Enter');
+      await settle(page);
+      check('is refused here', [await toasts(page), (await P.names(page)).includes('a.txt')], [['A new name cannot have a path in it.'], true]);
+      return;
+    }
+    await page.evaluate(() => { window.__replies.sftp_rename = (a) => { const fs = window.__fs; const from = fs.remote['/home/me']; from.splice(from.findIndex((e) => a.from.endsWith('/' + e.name)), 1); return { ok: true }; }; });
+    await press(page, 'Enter');
+    await settle(page);
+    check('moves the file on the server', await P.renamed(app), [['/home/me/a.txt', '/home/me/zeta/moved.txt']]);
+    check('it is not in this folder any more, and the log says where it is', [(await P.names(page)).filter((n) => /a\.txt|moved/.test(n)), (await logOf(page)).at(-1)],
+      [[], `Moved ${inText('/home/me/a.txt')} to ${inText('/home/me/zeta/moved.txt')}`]);
+    check('so does a message', await toasts(page), [`Moved to ${inText('/home/me/zeta/moved.txt')}.`]);
+    check('the list has the keyboard', (await listAt(page, P)).focus, true);
+    for (const [text, to] of [['../b.txt', '/home/b.txt'], ['/srv/b.txt', '/srv/b.txt']]) {
+      await typeName(page, P, text === '../b.txt' ? 'b.txt' : 'm.txt', text);
+      await press(page, 'Enter');
+      await settle(page);
+      check(`${text} is a path too`, (await P.renamed(app)).pop()[1], to);
+    }
+    await clearToasts(page);
+    await page.evaluate(() => { window.__replies.sftp_rename = { $reject: 'Rename failed: No such file' }; });
+    await typeName(page, P, 'archive.tar.gz', 'nowhere/a.gz');
+    await press(page, 'Enter');
+    await settle(page);
+    check('one that does not work says why, and nothing else', [await toasts(page), (await P.names(page)).includes('archive.tar.gz')], [['Rename failed: No such file'], true]);
+  });
+}
+
+/// The input is on the name, and never wider than the list.
+async function scenarioRowNameWidth(browser, server, P) {
+  const LONG = 'a-very-long-name-' + 'of-a-file-'.repeat(20) + '.txt';
+  const shape = (page, row) => page.evaluate(({ s, w, r }) => {
+    const [i, list, name, col] = [s, w, r + ' .sftp-name', r + ' td'].map((q) => document.querySelector(q).getBoundingClientRect());
+    const text = getComputedStyle(document.querySelector(s));
+    return { width: Math.round(i.width), column: Math.round(col.right - i.left), inList: i.left >= list.left && i.right <= list.left + document.querySelector(w).clientWidth + 0.5,
+      onText: Math.abs(i.left + parseFloat(text.borderLeftWidth) + parseFloat(text.paddingLeft) - name.left) < 1.5, sameSize: text.fontSize };
+  }, { s: nameBox(P), w: P.list, r: P.row(row) });
+  await withNames(browser, server, P, 'its place and its width', async (app) => {
+    const { page } = app;
+    await page.setViewportSize({ width: 1100, height: 720 });
+    await typeName(page, P, 'a.txt');
+    const short = await shape(page, 'a.txt');
+    check('a short name: as wide as the column, its text where the name was', [short.width === short.column, short.inList, short.onText, short.sameSize], [true, true, true, '13px']);
+    await page.fill(nameBox(P), 'x'.repeat(45));
+    const longer = await shape(page, 'a.txt');
+    yes('it grows with the text', longer.width > short.width && longer.inList, JSON.stringify(longer));
+    await press(page, 'Escape');
+    await typeName(page, P, LONG);
+    const long = await shape(page, LONG);
+    yes('a long name: wider than the column, not than the list', long.width > long.column && long.inList, JSON.stringify(long));
+    await press(page, 'Escape');
+    await narrowPane(page, P);
+    await page.click(P.row('a.txt'));
+    yes('(set-up) a narrow list is scrolled sideways', await page.evaluate((s) => { const w = document.querySelector(s); w.scrollLeft = 80; return w.scrollLeft > 20; }, P.list));
+    await press(page, 'F2');
+    const narrow = await shape(page, 'a.txt');
+    yes('a narrow list: still wide enough to type, and inside', narrow.width >= 120 && narrow.inList, JSON.stringify(narrow));
+    check('the titles stay over it', await page.evaluate(({ s, h }) => {
+      const input = document.querySelector(s);
+      const head = document.querySelector(h).getBoundingClientRect();
+      input.closest('.sftp-tablewrap').scrollTop += input.getBoundingClientRect().top - head.top;
+      const r = input.getBoundingClientRect();
+      return [Math.abs(r.top - head.top) < 1, document.elementFromPoint(r.left + 20, head.top + 11).closest('th, input').tagName];
+    }, { s: nameBox(P), h: P.head('name') }), [true, 'TH']);
+  }, { '/home/me': ['a.txt', LONG, ...MANY(40)], '/home': ['me/'] });
+}
+
+/// The open menu: its items in groups, those that cannot be used in brackets.
+const menuGroups = (page) => page.evaluate(() => {
+  const groups = [[]];
+  for (const n of document.getElementById('keyConnectMenu').children) {
+    if (n.matches('.ctx-sep')) groups.push([]);
+    else groups.at(-1).push(n.disabled ? `(${n.textContent.trim()})` : n.textContent.trim());
+  }
+  return groups;
+});
+async function scenarioRowMenus(browser, server) {
+  const LINK = { name: 'current', isDir: false, isLink: true, size: 0, modifiedMs: 1700000000000, permissions: 0o120777, uid: 0, gid: 0 };
+  const files = ['docs/', LINK, 'a.txt', 'b.txt'];
+  await withFiles(browser, server, { remote: { '/home/u': files, '/home/u/docs': [] }, local: { '/home/me': files, '/home/me/docs': [] } }, 'the items of a row', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    await openDual(page);
+    const open = async (P, ...names) => {
+      for (const n of names) await page.click(P.row(n), n === names[0] ? {} : { modifiers: ['Control'] });
+      await page.click(P.row(names[0]), { button: 'right' });
+      const groups = await menuGroups(page);
+      await press(page, 'Escape');
+      return groups;
+    };
+    const NEW = ['New folder...', 'New folder and open it...', 'New file...', 'Refresh'];
+    check('a file on the server', await open(REMOTE, 'a.txt'), [['(Open)'], ['Download', 'Download as...', 'Open with system app'], NEW, ['Rename', 'Move to...', 'Delete'],
+      ['Copy path', 'Copy URL'], ['File permissions...', '(Calculate size)'], ['Select all']]);
+    check('a folder there', await open(REMOTE, 'docs'), [['Open'], ['Download', '(Download as...)', '(Open with system app)'], NEW, ['Rename', 'Move to...', 'Delete'],
+      ['Copy path', 'Copy URL'], ['File permissions...', 'Calculate size'], ['Select all']]);
+    check('a link there', (await open(REMOTE, 'current')).slice(0, 2), [['Open'], ['Download', 'Download as...', 'Open with system app']]);
+    check('several there', await open(REMOTE, 'a.txt', 'b.txt', 'docs'), [['(Open)'], ['Download 3 items', '(Download as...)', '(Open with system app)'], NEW, ['(Rename)', 'Move 3 items to...', 'Delete 3 items'],
+      ['Copy 3 paths', 'Copy 3 URLs'], ['File permissions...', '(Calculate size)'], ['Select all']]);
+    const HERE = ['New folder...', 'New folder and open it...', 'Refresh'];
+    check('a file on this computer', await open(LOCAL, 'a.txt'), [['(Open)'], ['Upload'], HERE, ['Rename', 'Delete'], ['Copy path'], ['Open containing folder']]);
+    check('a folder here', await open(LOCAL, 'docs'), [['Open'], ['Upload folder'], HERE, ['Rename', 'Delete'], ['Copy path'], ['Open in file manager']]);
+    check('several here', await open(LOCAL, 'a.txt', 'docs'), [['(Open)'], ['Upload 2 items'], HERE, ['(Rename)', 'Delete 2 items'], ['Copy 2 paths'], ['Open containing folder']]);
+
+    // Open does what Enter does, in the folder that the menu was opened in.
+    await page.click(REMOTE.row('docs'));
+    await page.click(REMOTE.row('docs'), { button: 'right' });
+    await clickMenuItem(page, 'Open');
+    await settle(page);
+    check('Open opens the folder', await tabField(page, 'sftpPath'), '/home/u/docs');
+    check('no page errors', app.errors, []);
+  });
+
+  await withFiles(browser, server, { remote: { '/home/u': files }, local: { '/home/me': files } }, 'the menu in a low window', async (app) => {
+    const { page } = app;
+    for (const [width, height, scrolls] of [[1100, 720, false], [880, 560, true]]) {
+      await page.setViewportSize({ width, height });
+      if (height === 720) await openFilesTab(page);
+      await page.evaluate(() => { state.sessions.get('t1')._edits = new Set(['/home/u/a.txt']); });
+      await page.click(REMOTE.row('b.txt'), { button: 'right' });
+      await press(page, 'Escape');
+      await page.click(REMOTE.row('a.txt'), { button: 'right' });
+      const at = await page.evaluate(() => {
+        const m = document.getElementById('keyConnectMenu');
+        const r = m.getBoundingClientRect();
+        const last = m.lastElementChild;
+        const whole = m.scrollHeight <= m.clientHeight;
+        last.scrollIntoView({ block: 'nearest' });
+        const b = last.getBoundingClientRect();
+        return [r.top >= 0 && r.bottom <= innerHeight, !whole, b.bottom <= r.bottom];
+      });
+      check(`${width}x${height}: it is in the window, ${scrolls ? 'scrolls' : 'whole'}, and its last item can be reached`, at, [true, scrolls, true]);
+      await press(page, 'Escape');
+    }
+    check('no page errors', app.errors, []);
+  });
+}
+
+async function scenarioCopyPlaces(browser, server) {
+  const names = ['b #1.txt', 'a?.txt', '\u00FCber 100%.txt'];
+  await withFiles(browser, server, { remote: { '/home/u': names }, local: { '/home/me': names } }, 'Copy path and Copy URL', async (app) => {
+    const { page } = app;
+    await page.evaluate(() => { window.__copied = []; navigator.clipboard.writeText = async (t) => { window.__copied.push(t); }; });
+    await openFilesTab(page, { tab: { host: 'web.example.com', port: 2222, serverId: 's1' } });
+    await openDual(page);
+    const copy = async (P, item) => {
+      await page.click(P.row(names[0]), { button: 'right' });
+      await clearToasts(page);
+      yes(`(set-up) the menu has "${item}"`, await clickMenuItem(page, item));
+      await settle(page);
+      return page.evaluate(() => window.__copied.pop());
+    };
+    const user = await page.evaluate(() => { const s = state.servers.find((x) => x.id === 's1'); Object.assign(s, { username: 'me@corp', password: 'secret' }); return s.username; });
+    check('(set-up) a user name that has to be encoded', user, 'me@corp');
+    check('one URL: with the user and another port, all of it encoded', await copy(REMOTE, 'Copy URL'), 'sftp://me%40corp@web.example.com:2222/home/u/b%20%231.txt');
+    check('the message', await toasts(page), ['URL copied.']);
+    await page.evaluate(() => { Object.assign(state.sessions.get('t1'), { host: 'fd00::1', port: 22 }); state.servers.find((x) => x.id === 's1').username = ''; });
+    check('an IPv6 address, the usual port and no user', await copy(REMOTE, 'Copy URL'), 'sftp://[fd00::1]/home/u/b%20%231.txt');
+    for (const P of [REMOTE, LOCAL]) {
+      for (const n of names) await page.click(P.row(n), n === names[0] ? {} : { modifiers: ['Control'] });
+      const dir = P === LOCAL ? '/home/me/' : '/home/u/';
+      check(`${P.side}: several paths, one per line, in the order of the list`, await copy(P, 'Copy 3 paths'), ['a?.txt', 'b #1.txt', '\u00FCber 100%.txt'].map((n) => dir + n).join('\n'));
+      check('the message', await toasts(page), ['Paths copied.']);
+    }
+    await clearToasts(page);
+    await page.click(REMOTE.row(names[1]));
+    await page.click(REMOTE.row(names[2]), { modifiers: ['Control'] });
+    await page.click(REMOTE.row(names[1]), { button: 'right' });
+    await clickMenuItem(page, 'Copy 2 URLs');
+    check('several URLs too', await page.evaluate(() => window.__copied.pop()), 'sftp://[fd00::1]/home/u/a%3F.txt\nsftp://[fd00::1]/home/u/%C3%BCber%20100%25.txt');
+    check('the message', await toasts(page), ['URLs copied.']);
+    check('no page errors', app.errors, []);
+  });
+}
+
+/// A new folder or file is selected; "and open it" goes into the folder.
+async function scenarioNewEntry(browser, server, P) {
+  const cmd = P === LOCAL ? 'sftp_local_mkdir' : 'sftp_mkdir';
+  await withNames(browser, server, P, 'a new folder', async (app) => {
+    const { page } = app;
+    await page.evaluate(({ s, c }) => { window.__replies[c] = (a) => { const fs = window.__fs; const i = a.path.lastIndexOf('/'); fs[s][a.path.slice(0, i)].push(fs.entry(a.path.slice(i + 1) + '/')); fs[s][a.path] = []; return { ok: true }; }; }, { s: P.side, c: cmd });
+    const make = async (from, item, name) => {
+      await page.click(from, { button: 'right' });
+      yes(`(set-up) the menu has "${item}"`, await clickMenuItem(page, item));
+      await sayName(page, name);
+    };
+    await make(P.row('file-02.txt'), 'New folder...', 'made');
+    check('it is selected and in view, with the keyboard on it', [await P.made(app), await listAt(page, P)], [['/home/me/made'], { on: 'made', seen: true, selected: ['made'], focus: true }]);
+    await scrollList(page, P.side, 9999);
+    await make(P.row('file-39.txt'), 'New folder...', 'far');
+    check('also when the list was scrolled', await listAt(page, P), { on: 'far', seen: true, selected: ['far'], focus: true });
+    await make(P.up, 'New folder and open it...', 'opened');
+    check('"and open it" goes there', [(await P.made(app)).pop(), await P.folder(page), await listRows(page, P)], ['/home/me/opened', '/home/me/opened', ['..', '(empty)']]);
+    await press(page, 'Backspace');
+    await settle(page);
+    await page.evaluate((c) => { window.__replies[c] = { $reject: 'docs already exists.' }; }, cmd);
+    await make(P.row('file-02.txt'), 'New folder and open it...', 'docs');
+    check('one that cannot be made is said, and the list stays', [(await toasts(page)).pop(), await P.folder(page)], ['docs already exists.', '/home/me']);
+
+    // The user is elsewhere when the answer comes.
+    await page.evaluate(({ s, c }) => { window.__replies[c] = (a) => { window.__fs[s][a.path] = []; return { ok: true }; }; }, { s: P.side, c: cmd });
+    await hold(page, cmd);
+    await make(P.row('file-02.txt'), 'New folder and open it...', 'late');
+    await P.go(page, '/home');
+    await letGo(page, cmd);
+    await settle(page, 200);
+    check('the user who went elsewhere meanwhile stays there', await P.folder(page), '/home');
+    await P.go(page, '/home/me');
+    await hold(page, cmd);
+    await make(P.row('file-02.txt'), 'New folder and open it...', 'later');
+    await holdPath(page, '/home');
+    await page.focus(P.list);
+    await press(page, 'Backspace');
+    await letGo(page, cmd);
+    await settle(page);
+    await letPath(page, '/home');
+    await settle(page, 200);
+    check('also one whose folder is still on its way', await P.folder(page), '/home');
+
+    await page.click(node(P, '/home/me'), { button: 'right' });
+    yes('the tree has it too', await clickMenuItem(page, 'New folder and open it...'));
+    await sayName(page, 'by-tree');
+    check('and goes there', await P.folder(page), '/home/me/by-tree');
+  }, { '/home/me': ['docs/', ...MANY(40)], '/home': ['me/'], '/': ['home/'] });
+
+  if (P === LOCAL) return;
+  await withNames(browser, server, P, 'a new file', async (app) => {
+    const { page } = app;
+    await page.click(P.row('a.txt'), { button: 'right' });
+    await clickMenuItem(page, 'New file...');
+    await sayName(page, 'x.conf');
+    check('it is selected, with the keyboard on it', await listAt(page, P), { on: 'x.conf', seen: true, selected: ['x.conf'], focus: true });
+    await page.click(tool('more'));
+    await clickMenuItem(page, 'New folder on the server...');
+    await sayName(page, 'by-more');
+    check('so is a folder that was asked for in More', await listAt(page, P), { on: 'by-more', seen: true, selected: ['by-more'], focus: true });
+  });
+}
+
+/// The question before a delete counts files and folders and says where they are.
+async function scenarioDeleteAsks(browser, server, P) {
+  const LINK = { name: 'e-link', isDir: false, isLink: true, size: 0, modifiedMs: 1700000000000, permissions: 0o120777, uid: 0, gid: 0 };
+  await withFiles(browser, server, specFor(P, { '/home/me': ['d1/', 'd2/', LINK, 'f1', 'f2', 'f3'], '/home': ['me/'] }), 'the question before a delete', async (app) => {
+    const { page } = app;
+    await openList(page, P);
+    const from = P === LOCAL ? 'this computer' : 'the server';
+    for (const [names, says] of [
+      [['f1'], `Delete the file "f1" from ${from}?`],
+      [['d1'], `Delete the folder "d1" with everything in it from ${from}?`],
+      [['e-link'], `Delete the link "e-link" from ${from}, but not what it leads to?`],
+      [['f1', 'f2'], `Delete 2 files from ${from}? "f1", "f2".`],
+      [['d1', 'f1'], `Delete 1 file and 1 folder with everything in it from ${from}? "d1", "f1".`],
+      [['d1', 'd2', 'e-link', 'f1', 'f2'], `Delete 3 files and 2 folders with everything in them from ${from}? "d1", "d2", "e-link" and 2 more.`],
+    ]) {
+      for (const n of names) await page.click(P.row(n), n === names[0] ? {} : { modifiers: ['Control'] });
+      await press(page, 'Delete');
+      await waitVisible(page, '#deleteModal');
+      check(names.join(', '), plain(await page.textContent('#deleteMessage')), says + ' This cannot be undone.');
+      await press(page, 'Escape');
+      await settle(page, 60);
+    }
+    check('no page errors', app.errors, []);
+  });
+}
+
+/// The permissions dialog: Enter, Escape, and "Recurse" only for folders.
+async function scenarioChmodKeys(browser, server) {
+  const modes = { '/home/u/d': 0o40755, '/home/u/a': 0o100644, '/home/u/b': 0o100644, '/home/u/odd': 0o644, '/home/u/link': 0o40755 };
+  const LINK = { name: 'link', isDir: false, isLink: true, size: 0, modifiedMs: 1700000000000, permissions: 0o120777, uid: 0, gid: 0 };
+  await withFiles(browser, server, { remote: { '/home/u': ['d/', LINK, 'a', 'b', 'odd'] }, local: HOME_ONLY, modes }, 'the keys and Recurse', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    const open = async (...names) => {
+      for (const n of names) await page.click(REMOTE.row(n), n === names[0] ? {} : { modifiers: ['Control'] });
+      await page.click(REMOTE.row(names[0]), { button: 'right' });
+      await clickMenuItem(page, 'File permissions...');
+      await focusIs(page, 'chmodOctal');
+      await soon('(set-up) the dialog is ready', () => page.isEnabled('#chmodApplyBtn'), true);
+    };
+    const sent = async () => (await argsOf(app, 'sftp_chmod')).map((a) => [a.path, a.mode.toString(8), a.recursive]);
+    const recurse = async () => [await page.isVisible('#chmodModal label:has(#chmodRecurse)'), await page.isVisible('#chmodApplyTo')];
+    await open('a');
+    check('a file: no Recurse', await recurse(), [false, false]);
+    await page.fill('#chmodOctal', '600');
+    await press(page, 'Enter');
+    await settle(page);
+    check('Enter in the number field applies', [await sent(), await app.openIds()], [[['/home/u/a', '600', false]], []]);
+    await open('a');
+    await page.fill('#chmodOctal', '755');
+    await press(page, 'Escape');
+    await settle(page);
+    check('Escape does not', [(await sent()).length, await app.openIds()], [1, []]);
+    await open('a');
+    await page.focus('#chmod-group-w');
+    await press(page, 'Space', 'Enter');
+    await settle(page);
+    check('Enter on a box applies', [(await sent()).pop(), await app.openIds()], [['/home/u/a', '664', false], []]);
+    await open('a');
+    await page.fill('#chmodOctal', '64');
+    await press(page, 'Enter');
+    await settle(page);
+    check('half a number is not applied', [(await sent()).length, await page.isVisible('#chmodHint'), await page.textContent('#chmodHint')], [2, true, 'Type three or four digits from 0 to 7.']);
+    await page.fill('#chmodOctal', '640');
+    check('and the hint goes with a whole one', await page.isVisible('#chmodHint'), false);
+    await press(page, 'Escape');
+    await settle(page);
+    for (const [what, names, want] of [['a folder', ['d'], true], ['a file and a folder', ['a', 'd'], true], ['two files', ['a', 'b'], false],
+      ['a link to a folder', ['link'], true], ['what the server does not tell the type of', ['odd'], true]]) {
+      await open(...names);
+      check(`${what}: ${want ? '' : 'no '}Recurse`, await recurse(), [want, want]);
+      await page.focus('#chmodCancelBtn');
+      const n = (await sent()).length;
+      await press(page, 'Enter');
+      await settle(page, 60);
+      check('Enter on Cancel is Cancel', [(await sent()).length - n, await app.openIds()], [0, []]);
+    }
+    check('no page errors', app.errors, []);
+  });
 }
 
 /// After a folder chosen in the drop-down of the path box the keyboard is in the
@@ -7822,7 +8563,7 @@ async function scenarioRemoteLinks(browser, server) {
     check('in a larger selection it goes along, and nothing is opened', [(await REMOTE.sent(app)).pop().sort(), await tabField(page, 'sftpPath')],
       [['/home/me/a.txt', '/home/me/current', '/home/me/docs'], '/home/me']);
     await page.click(remoteRow('current'), { button: 'right' });
-    check('its menu has no Open', (await menuItems(page)).filter((l) => l === 'Open'), []);
+    check('its menu has Open, which cannot be used for several', (await menuGroups(page))[0], ['(Open)']);
     await press(page, 'Escape');
     check('no page errors', app.errors, []);
   });
@@ -11105,7 +11846,7 @@ async function scenarioLogActions(browser, server) {
       ['sftp_mkdir', answered((t) => { sftpMkdirPrompt(t); }, 'new'), 'create folder /home/u/new', NO],
       ['sftp_touch', answered((t) => { sftpTouchPrompt(t); }, 'new.txt'), 'create file /home/u/new.txt', NO],
       ['sftp_rename', answered((t) => { sftpRenamePrompt(t, state.sessions.get(t)._entryMap.get('src')); }, 'lib'), 'rename /home/u/src', NO],
-      ['sftp_rename', run((t) => sftpMoveRemote(t, [{ name: 'src', path: '/home/u/src', isDir: true }], '/home/u/docs')), 'move /home/u/src', `0 moved, 1 failed: ${NO}`],
+      ['sftp_rename', run((t) => sftpMoveRemote(t, [{ name: 'src', path: '/home/u/src', isDir: true }], '/home/u/docs')), 'move /home/u/src', NO],
       ['sftp_dir_size', run((t) => { sftpCalcDirSize(t, 'docs'); }), 'get the size of /home/u/docs', `Size failed for "${inText('docs')}": ${NO}`],
       ['sftp_open_for_edit', run((t) => { sftpOpenForEdit(t, '/home/u/file-01.txt', 'file-01.txt'); }), 'open /home/u/file-01.txt for editing', NO],
       ['sftp_close_edit', run((t) => { sftpStopEdit(t, '/home/u/file-01.txt'); }), 'stop editing /home/u/file-01.txt', NO],
@@ -13530,7 +14271,7 @@ async function scenarioOffline(browser, server) {
       check('what More has for the server is off', await offItems(page), ['Upload files...', 'New folder on the server...', 'New file on the server...']);
       await press(page, 'Escape');
       await page.click(inRow('local', 'b.txt'), { button: 'right' });
-      check('so is the Upload of a local file', await offItems(page), ['Upload']);
+      check('so is the Upload of a local file', await offItems(page), ['Open', 'Upload']);
       await press(page, 'Escape');
       await afterScheduledTimers(page, 200);
       check('all of that asked only this computer for a folder', await sentSince(app, from), ['sftp_local_list']);
@@ -13581,7 +14322,8 @@ async function scenarioOffline(browser, server) {
       await clearToasts(page);
     };
     for (const [where, open, labels, says = 'Not connected.'] of [
-      ['a file', file, ['Download', 'Download as...', 'Open with system app', 'Rename...', 'Send to ' + inText('db-1')]],
+      ['a file', file, ['Download', 'Download as...', 'Open with system app', 'Send to ' + inText('db-1')]],
+      ['a file', file, ['Rename']],
       ['a file', file, ['File permissions...'], `Could not read the current permissions of ${inText('/home/u/a.txt')}: Not connected.`],
       ['a file', file, ['Move to...', 'Delete'], CHANGED],
       ['a folder', folder, ['Calculate size'], null],
@@ -13602,16 +14344,29 @@ async function scenarioOffline(browser, server) {
         await again();
       }
     }
-    for (const [what, key] of [['a new name', 'F2'], ['a delete', 'Delete']]) {
-      await page.click(inRow('remote', 'a.txt'));
-      await press(page, key);
-      yes(`(set-up) ${key} asks`, await page.isVisible('#promptModal') || await page.isVisible('#deleteModal'));
-      await cut(page);
-      const from = (await app.calls()).length;
-      await answer();
-      await soon(`${what}, answered when the connection has ended, is not carried out`, async () => [await said(), await sentHere(from)], [[CHANGED], []]);
-      await again();
-    }
+    await page.click(inRow('remote', 'a.txt'));
+    await press(page, 'Delete');
+    yes('(set-up) Delete asks', await page.isVisible('#deleteModal'));
+    await cut(page);
+    const cutAt = (await app.calls()).length;
+    await answer();
+    await soon('a delete, answered when the connection has ended, is not carried out', async () => [await said(), await sentHere(cutAt)], [[CHANGED], []]);
+    await again();
+    await page.click(inRow('remote', 'a.txt'));
+    await press(page, 'F2');
+    await page.keyboard.type('new');
+    yes('(set-up) a new name is typed', await page.isVisible('.sftp-edit input'));
+    const renames = await app.count('sftp_rename');
+    await cut(page);
+    await soon('its input goes with the connection, and nothing is renamed', async () => [await page.isVisible('.sftp-edit input'), await said(), (await app.count('sftp_rename')) - renames], [false, [], 0]);
+    await again();
+    await page.evaluate(() => sftpRenamePrompt(state.activeTabId, { name: 'a.txt' }));
+    await focusIs(page, 'promptInput');
+    await page.fill('#promptInput', 'new.txt');
+    await cut(page);
+    await press(page, 'Enter');
+    await soon('nor by the dialog, which stays', async () => [await said(), (await app.count('sftp_rename')) - renames], [[CHANGED], 0]);
+    await again();
     // "Send to", when it is the other server that is gone.
     await file();
     await cut(page, db);
@@ -13656,8 +14411,7 @@ async function scenarioLocalAlone(browser, server) {
       await soon('and come back', local, HOME_L);
       await page.click(inRow('local', 'b.txt'));
       await press(page, 'F2');
-      yes('(set-up) F2 asks for a name', await waitVisible(page, '#promptModal'));
-      await page.fill('#promptInput', 'c.txt');
+      await page.fill('.sftp-local .sftp-edit input:visible', 'c.txt');
       await press(page, 'Enter');
       await soon('a file is renamed', local, ['/home/me', 'Documents,.hidden,c.txt']);
       await page.click(inRow('local', 'c.txt'));
@@ -13846,7 +14600,7 @@ async function scenarioLine(browser, server) {
         await page.focus(listOf('remote'));
       }
       for (const [what, open, there] of [
-        ['a new name is asked for', async () => { await page.click(inRow('remote', 'a.txt')); await press(page, 'F2'); }, () => focusIs(page, 'promptInput')],
+        ['the name of a new folder is asked for', async () => { await page.click(inRow('remote', 'a.txt'), { button: 'right' }); await clickMenuItem(page, 'New folder...'); }, () => focusIs(page, 'promptInput')],
         ['a delete is asked about', async () => { await page.click(inRow('remote', 'a.txt')); await press(page, 'Delete'); }, () => focusIs(page, 'deleteCancelBtn')],
         ['the menu of a remote file is open', () => page.click(inRow('remote', 'a.txt'), { button: 'right' }), async () => (await menuItems(page)) !== null],
         // The click beside its controls takes the focus from its search.
@@ -16860,8 +17614,8 @@ async function scenarioTreeKeys(browser, server, P) {
     await waitVisible(page, '#keyConnectMenu');
     const box = await page.locator('#keyConnectMenu').boundingBox();
     yes('Shift+F10 opens the menu, at the row', box.x < x && Math.abs(box.y - (await centre(page, node(P, '/home/me/docs'))).y) < 3, JSON.stringify(box));
-    const items = P === LOCAL ? ['Open', 'Upload folder', 'New folder...', 'Rename...', 'Delete', 'Copy path', 'Open in file manager']
-      : ['Open', 'Download', 'New folder...', 'File permissions...', 'Rename...', 'Delete', 'Copy path'];
+    const items = P === LOCAL ? ['Open', 'Upload folder', 'New folder...', 'New folder and open it...', 'Rename...', 'Delete', 'Copy path', 'Open in file manager']
+      : ['Open', 'Download', 'New folder...', 'New folder and open it...', 'File permissions...', 'Rename...', 'Delete', 'Copy path'];
     check('with what can be done with one folder', await menuItems(page), items);
     await press(page, 'Escape');
     check('Escape goes back to the tree', [await focus(), await onNode(page, P)], [true, '/home/me/docs']);
@@ -16930,7 +17684,9 @@ async function scenarioTreeChanges(browser, server, P) {
     check('a folder deleted in the list goes, with the one listing of the list', [await asked(), (await rows()).slice(3)], [['/home/me'], ['    v me *', '      > docs ?', '      v src _', '        > app ?', '        > lib ?', '        > test ?', '    > zoe ?']]);
     await page.click(P.row('src'));
     await press(page, 'F2');
-    await sayName(page, 'code');
+    await page.fill(nameBox(P), 'code');
+    await press(page, 'Enter');
+    await settle(page, 250);
     check('one that is renamed keeps its place, what is open in it, and the keyboard', [await asked(), (await rows()).slice(3)], [['/home/me'], ['    v me *', '      v code _', '        > app ?', '        > lib ?', '        > test ?', '      > docs ?', '    > zoe ?']]);
   });
 
@@ -18040,7 +18796,7 @@ async function scenarioLockLateAnswers(browser, server) {
     ['Download as that fails', 'sftp_download', { $reject: DENIED }, as, [`Could not download ${inText('/home/u/secret')}: ${DENIED}`]],
     ['a delete', 'sftp_remove', { ok: true }, del, [`Deleted "${A}".`]],
     ['a delete that fails', 'sftp_remove', { $reject: DENIED }, del, [`0 deleted, 1 failed. ${DENIED}`]],
-    ['a move that fails', 'sftp_rename', { $reject: DENIED }, move, [`0 moved, 1 failed: ${DENIED}`]],
+    ['a move that fails', 'sftp_rename', { $reject: DENIED }, move, [DENIED]],
     ['the size of a folder', 'sftp_dir_size', { ok: true, bytes: 5000, files: 3, dirs: 1 }, size, [`Size of ${inText('/home/u/secret')}: 4.9 KB in 3 files and 1 folder`]],
     ['the size of a folder that fails', 'sftp_dir_size', { $reject: DENIED }, size, [`Size failed for "${SECRET}": ${DENIED}`]],
     ['a file that is opened for editing', 'sftp_open_for_edit', { $reject: 'Vault was locked while the operation was in progress.' }, edit, [`Could not open ${inText('/home/u/a.txt')} for editing: Vault was locked while the operation was in progress.`]],
@@ -18235,6 +18991,19 @@ const SCENARIOS = [
   ['keys: the menus and tooltips name them', scenarioKeysShown],
   ['rename: the name as typed, or nothing', onBoth(scenarioRenameAsTyped)],
   ['local list: a rename whose listing fails', scenarioLocalRenameShown],
+  ['rename in the row: the keys', onBoth(scenarioRowNameKeys)],
+  ['rename in the row: the mouse, another window and a dialog', onBoth(scenarioRowNameLeave)],
+  ['rename in the row: a name that is taken', onBoth(scenarioRowNameTaken)],
+  ['rename in the row: what the list does meanwhile', onBoth(scenarioRowNameStays)],
+  ['rename in the row: what ends it', onBoth(scenarioRowNameEnds)],
+  ['rename in the row: the answer is slow, or no', onBoth(scenarioRowNameAnswer)],
+  ['rename in the row: names for the dialog, and a path', onBoth(scenarioRowNameDialog)],
+  ['rename in the row: its place and its width', onBoth(scenarioRowNameWidth)],
+  ['menus of a row: groups, grey items, a low window', scenarioRowMenus],
+  ['menus of a row: Copy path and Copy URL', scenarioCopyPlaces],
+  ['a new folder or file is selected, or opened', onBoth(scenarioNewEntry)],
+  ['the question before a delete', onBoth(scenarioDeleteAsks)],
+  ['permissions: the keys and Recurse', scenarioChmodKeys],
   ['remote path: the focus after a choice in its drop-down', scenarioPathFocus],
   ['file-exists dialog: the answers of a file are a named group', scenarioExistsGroups],
   ['local list: ways up from odd places', scenarioLocalUpOdd],

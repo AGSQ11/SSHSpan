@@ -694,7 +694,7 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   | Enter, Alt+Right | open the folder or send the selection, open the folder only |
   | Alt+Down | send the selection |
   | Backspace, Alt+Left, Alt+Up | parent folder |
-  | F2, Delete, Menu or Shift+F10 | rename, delete (always asks), menu |
+  | F2, Delete, Menu or Shift+F10 | rename in the row, delete (always asks), menu |
   | Ctrl+F | filter bar of the list; Escape closes it |
   | F3 | search this folder and its subfolders |
   | F5 | refresh |
@@ -711,12 +711,17 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   and in every tab when the one file is out of view. It leaves a row alone that only has the frame,
   while in a file list it takes that one when nothing is selected. In a folder tree the letters, the
   arrows, Home, End and Page Up/Down move and open nothing. Right and Left expand and close a
-  folder, Enter or Space opens it, and F2, Delete and the menu work as in a file list. On a Mac, Cmd
-  works as Ctrl. In a text field these letters keep their usual meaning, and in the terminal the
-  keys go to the shell.
+  folder, Enter or Space opens it, F2 asks for the new name in a dialog, and Delete and the menu work
+  as in a file list. On a Mac, Cmd works as Ctrl. In a text field these letters keep their usual
+  meaning, and in the terminal the keys go to the shell.
 - **Filter bar** - Ctrl+F opens a bar under the list. It shows only the names that contain the text,
   or with Invert only the others, and counts them ("3 of 40"). It stays with its text when you open
   another folder. What it hides is not selected, sent or deleted.
+- **Rename in the row** - F2 or Rename in the menu makes the name an input, on both sides. Of a file
+  the part before the last dot is selected. Enter or a click elsewhere saves, Escape does not.
+  Sorting, scrolling and changing a width leave the input open. A name that is taken is marked, and a
+  rename, a move and a new file are refused when the name is taken. On the server a path as the new
+  name moves the file. A name that the list spells out is edited in a dialog.
 - **Files that already exist** - no upload, download or "Send to" replaces a file unless you chose
   so, also inside folders and also when the file appears during the transfer. The dialog offers
   Overwrite, "If newer", "If size differs", "If newer or size differs", Skip (the preselected
@@ -756,7 +761,8 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   with a message. "Keep file times" in More keeps the modification time of uploads and downloads
   (not of "Send to").
 - **File permissions** - chmod dialog with an owner/group/other read/write/execute grid,
-  live octal sync, recursion (symlinks are skipped), and files/directories/all targeting.
+  live octal sync, and for folders recursion (symlinks are skipped) with files/directories/all
+  targeting. Enter applies, Escape cancels.
 - **Recursive remote search** - case-insensitive search across the current directory tree, up to ten
   folder levels down (deeper folders are skipped without a message), with live-streaming results;
   click a result to jump to its folder.
@@ -764,15 +770,17 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   the local pane is open) and returns to it in one click.
 - **File-manager ergonomics** - multi-select (Ctrl-click, Shift-click, Ctrl+A), sortable columns, a
   Hidden button that shows or hides dotfiles in both lists of every tab (shown until you hide them),
-  context menu (download, move to..., delete, chmod, new file, copy path, copy `sftp://` URL),
-  "Upload files..." in More, which opens a native multi-file picker and reports each file,
-  double-click to open or enqueue. A file name with control, invisible or text-direction characters
-  is shown spelled out and flagged, and so is a name that shows nothing (blank, mark or format
-  characters only), a name made only of dots, spaces or look-alikes of dots, and the name `~`;
-  single-character emoji, symbols and punctuation are not flagged (an emoji written with a variation
-  selector or a zero-width joiner is spelled out and flagged). Search says why it stopped when it
-  hit a cap (500 matches, 200,000 entries scanned or 2 minutes), and "Send to" says "Queued" when a
-  file is only queued.
+  the same groups in the menus of both lists (open, download or upload, new folder, new folder and
+  open it, rename, delete, copy path; on the server also new file, move to..., copy `sftp://` URL
+  and chmod; what cannot be done is grey, and a new folder or file is selected), a question before a
+  delete that counts the files and folders and says on which side they are, "Upload files..." in
+  More, which opens a native multi-file picker and reports each file, double-click to open or
+  enqueue. A file name with control, invisible or text-direction characters is shown spelled out and
+  flagged, and so is a name that shows nothing (blank, mark or format characters only), a name made
+  only of dots, spaces or look-alikes of dots, and the name `~`; single-character emoji, symbols and
+  punctuation are not flagged (an emoji written with a variation selector or a zero-width joiner is
+  spelled out and flagged). Search says why it stopped when it hit a cap (500 matches, 200,000
+  entries scanned or 2 minutes), and "Send to" says "Queued" when a file is only queued.
 - **Refresh with F5** - lists the remote folder again, and the local one when its pane is open, and
   the folders that you have open in the trees. In a focused terminal F5 goes to the shell. A slow
   folder shows "Loading..." over the old rows, an empty one says so, and one that cannot be opened

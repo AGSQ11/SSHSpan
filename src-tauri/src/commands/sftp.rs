@@ -1729,11 +1729,17 @@ pub async fn sftp_mkdir(
 
 /// Create the remote folder `path` ([`sftp_mkdir`]). Like every remote error
 /// here, a failure is said once through [`describe_sftp_error`]: a bare SFTP
-/// failure used to read "mkdir failed: Failure: Failure".
+/// failure used to read "mkdir failed: Failure: Failure". That is all that a server
+/// says of a name that is taken, so then the name is looked at.
 async fn remote_mkdir(sftp: &russh_sftp::client::SftpSession, path: &str) -> CmdResult<()> {
-    sftp.create_dir(path)
-        .await
-        .map_err(|e| describe_sftp_error("mkdir", e))
+    use russh_sftp::client::error::Error::Status;
+    match sftp.create_dir(path).await {
+        Ok(()) => Ok(()),
+        Err(Status(_)) if matches!(remote_entry(sftp, path).await, Ok(Some(_))) => {
+            Err(already_exists(path))
+        }
+        Err(e) => Err(describe_sftp_error("mkdir", e)),
+    }
 }
 
 #[tauri::command]
@@ -1940,12 +1946,14 @@ pub async fn sftp_rename(
 async fn remote_name_is_free(sftp: &russh_sftp::client::SftpSession, path: &str) -> CmdResult<()> {
     match remote_entry(sftp, path).await {
         Ok(None) => Ok(()),
-        Ok(Some(_)) => {
-            let name = path.rsplit('/').find(|n| !n.is_empty()).unwrap_or(path);
-            Err(CmdError(format!("{name} already exists.")))
-        }
+        Ok(Some(_)) => Err(already_exists(path)),
         Err(why) => Err(CmdError(why)),
     }
+}
+
+fn already_exists(path: &str) -> CmdError {
+    let name = path.rsplit('/').find(|n| !n.is_empty()).unwrap_or(path);
+    CmdError(format!("{name} already exists."))
 }
 
 /// Rename the remote `from` to `to` ([`sftp_rename`]), if nothing is there. OpenSSH refuses a
@@ -6476,7 +6484,7 @@ pub async fn sftp_local_mkdir(app: AppHandle, path: String) -> CmdResult<serde_j
     .await
 }
 
-/// Rename or move a LOCAL file/directory. Both endpoints are validated, so a
+/// Rename a LOCAL file/directory in its folder. Both endpoints are validated, so a
 /// rename cannot be used to move a file INTO the app data directory either.
 /// Async, with the path checks and the rename on the blocking pool: file
 /// I/O - a slow or network drive included - ran on the main thread.
@@ -6504,6 +6512,9 @@ fn local_rename_with(
     checked: &dyn Fn(),
 ) -> CmdResult<serde_json::Value> {
     let (src, dst) = validate_local_rename_with(from, to, sensitive)?;
+    if src.parent() != dst.parent() {
+        return Err("A new name cannot have a path in it.".into());
+    }
     let _names = lock_local_names();
     if src.symlink_metadata().is_err() {
         return Err(CmdError(format!("Not found: {}", src.display())));
@@ -14129,12 +14140,14 @@ mod tests {
     #[tokio::test]
     async fn rw_b5_remote_errors_name_the_status_once() {
         let (sftp, fx) = crate::sftp::testkit::serve().await;
-        fx.mkdir("/exists");
         fx.write("/a", b"a");
         fx.write("/full/kept", b"k");
         fx.knobs.lock().unwrap().remove_refused = vec!["/full/kept".into()];
         let errors = [
-            ("mkdir", remote_mkdir(&sftp, "/exists").await.unwrap_err().0),
+            (
+                "mkdir",
+                remote_mkdir(&sftp, "/missing/new").await.unwrap_err().0,
+            ),
             (
                 "rename",
                 remote_rename(&sftp, "/a", "/missing/b")
@@ -14259,6 +14272,20 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn a_new_remote_folder_says_that_its_name_is_taken() {
+        let (sftp, fx, taken) = taken_names().await;
+        for path in taken {
+            let refused = remote_mkdir(&sftp, path).await.unwrap_err().0;
+            let name = path.rsplit('/').next().unwrap();
+            assert_eq!(refused, format!("{name} already exists."));
+        }
+        taken_names_are_untouched(&fx);
+        remote_mkdir(&sftp, "/d/free").await.unwrap();
+        assert!(fx.path("/d/free").is_dir());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_local_rename_replaces_nothing() {
         let local = LocalDir::new();
@@ -14274,9 +14301,14 @@ mod tests {
             let refused = refused.unwrap_err().0;
             assert!(refused.starts_with("Already exists"), "{to}: {refused}");
         }
+        // A name with a path in it would move the file.
+        let refused = local_rename_with(&at("a"), &at("folder/a"), &sensitive, &|| {});
+        assert_eq!(
+            refused.unwrap_err().0,
+            "A new name cannot have a path in it."
+        );
         // In a file there is no name to check.
-        let refused = local_rename_with(&at("a"), &at("file/x"), &sensitive, &|| {});
-        let refused = refused.unwrap_err().0;
+        let refused = local_name_is_free(&base.join("file/x")).unwrap_err().0;
         assert!(refused.starts_with("Could not check"), "{refused}");
         assert_eq!(std::fs::read_to_string(at("a")).unwrap(), "a");
         assert_eq!(std::fs::read_to_string(at("file")).unwrap(), "kept");

@@ -139,6 +139,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stay until the new ones are there.
 - **An empty folder says so.** A folder with only hidden items gives their number, and a filter that
   matches nothing says that.
+- **Rename in the row.** F2, or Rename in the menu, makes the name an input, in both file lists. The
+  name of a folder is selected, and of a file the part before the last dot. Enter or a click
+  elsewhere saves, and Escape gives up. A refresh, sorting, a wider column, or a change to another
+  window takes nothing of what you typed. If the name is taken, the input stays and is marked. Then
+  the file is selected under its new name, also when the order has moved it. On the server you can
+  type a path, such as "old/a.txt": it moves the file. Names with characters that do not show still
+  open a dialog, and so do the trees.
+- **The menus of both file lists are complete, and in the same order.** New in the menu of a file or
+  folder: Open, New folder, "New folder and open it" and Refresh, and on the server New file. What
+  cannot be done with the selected items is grey. Copy path and Copy URL take all selected items, one
+  per line. A high menu uses the height of the window before it scrolls.
+- **"New folder and open it"** goes into the folder that it makes. It is also in the menu beside the
+  files and in the trees. After "New folder" and "New file" the new one is selected.
 - **Both file lists work with the keyboard.** The arrow keys, Home, End, Page Up and Page Down
   move, with Shift they select a range, and with Ctrl they move without selecting; Ctrl+Space then
   adds or removes a row, and Ctrl+A selects all. Enter opens a folder or sends what is selected to
@@ -235,6 +248,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   then the owner, then the permissions. A column that you ticked stays, and so does the one that the
   list is sorted by, unless you untick it. If you had hidden permissions and owner, they stay
   hidden, and Type is hidden on the remote side too.
+- **The question before a delete says more:** how many files and how many folders, that everything in
+  the folders goes too, whether it is on the server or on this computer, and that it cannot be undone.
+- **Copy URL has the user name**, and the characters of the path that a URL cannot have are encoded.
+  An IPv6 address is in brackets, and port 22 is left out.
+- **"Recurse" is in the permissions dialog only when there is a folder.**
 - **The free space is what your account can use**, as `df` shows it. It included the part that a
   server keeps for root. It is under the remote list, and the total is in its tooltip.
 - **Typing in the remote file list no longer filters it.** It now goes to the next name that begins
@@ -301,6 +319,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   leads nowhere. A rename on this computer replaced such a link. All of them now say "<name> already
   exists", or that the name could not be checked, and change nothing.
 - **A link that leads nowhere can be renamed on this computer.** It said "Not found".
+- **A path as the new name of a file on this computer is refused.** It moved the file without a word.
+- **"New folder" on the server says when the name is taken.** It said "Failure (code 4)".
+- **The end of an answer of the assistant no longer takes the keyboard** from where you type.
+- **Enter applies the permissions dialog.** It did nothing. Half a number, such as 64, is not applied
+  any more: Apply took the boxes of before.
+- **What you send, move or delete by the menu or by dragging goes in the order of the list**, not in
+  that of your clicks.
 - **An overwrite keeps the permissions of the file it replaces.** A 755 script became 644. The owner
   and group are kept too where the server allows it; otherwise the transfer succeeds and its row
   says what was not kept. "Download as..." keeps the permissions of the local file.

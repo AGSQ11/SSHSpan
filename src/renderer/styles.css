@@ -1599,8 +1599,8 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
   display: flex;
   flex-direction: column;
   color: var(--text);
-  /* A vault with many hosts in one category would otherwise run off screen. */
-  max-height: min(70vh, 460px);
+  /* The window less the edges that positionCtxMenuAt leaves; more items scroll. */
+  max-height: calc(100vh - 12px);
   overflow-y: auto;
 }
 .ctx-item {
@@ -1836,7 +1836,7 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
   container: sftp-pane / inline-size;
 }
 @container sftp-pane (max-width: 16.25rem) { .sftp-panetitle { display: none; } }
-.sftp-tablewrap { overflow: auto; flex: 1 1 161px; min-height: 0; } /* six rows, before a tree gives way */
+.sftp-tablewrap { overflow: auto; flex: 1 1 161px; min-height: 0; position: relative; } /* six rows, before a tree gives way */
 /* The folder tree above a list (sftp-list.js): four whole rows, seven in a high window, or
    what the user has chosen (sftp.js sets --tree-rows). Where the room is short it gives way
    first, before the log, so that the list keeps six rows, and it goes where it has less than
@@ -1999,6 +1999,17 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
   .sftp-filterbar .icon-btn { width: 20px; }
   .sftp-filterbar input[type="text"] { padding: 3px 6px; }
 }
+/* A name that is edited in its row (sftp-list.js startEdit): over the name, as wide as the text
+   needs, and never wider than the list. Under the column titles. */
+.sftp-tablewrap:has(> .sftp-edit) { scroll-padding-top: 24px; } /* typing brings it into view below them */
+.sftp-edit { position: absolute; left: var(--left); height: 23px; max-width: calc(100% - var(--left)); }
+.sftp-edit input {
+  display: block; height: 23px; padding: 0 4px 2px; border-color: var(--accent); border-radius: 3px;
+  background: var(--panel-3); font-size: 13px;
+}
+.sftp-edit input:focus { background: var(--panel-3); box-shadow: 0 0 0 1px var(--accent); }
+.sftp-edit input[aria-invalid] { border-color: var(--danger); box-shadow: 0 0 0 1px var(--danger); }
+.sftp-edit input:read-only { border-color: var(--line-strong); box-shadow: none; color: var(--text-dim); cursor: progress; }
 .sftp-entry:hover, .sftp-up:hover, .sftp-node:hover { background: var(--hover); }
 .sftp-entry.selected, .sftp-node.here { background: rgba(var(--accent-rgb), 0.24); }
 .sftp-entry.selected td { color: var(--text); }
