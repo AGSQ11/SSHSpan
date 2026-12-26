@@ -180,6 +180,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of the file browser show the keys, and the README lists them. On a Mac, Cmd works as Ctrl.
 - **F7 goes to the other file list, and F6 to the path boxes in turn.** Both work in Files, and in
   Split when the focus is not in the terminal.
+- **Compare lines up both lists.** Equal names stand on one line on both sides, with a blank row
+  where a side has none, and both lists scroll together. Only what differs has a mark: `+` only
+  here, `>` newer, `<` older, `≠` different, and the line under each list counts them. By time, up
+  to a minute counts as the same, and files of the same time are compared by size. Of folders and
+  links only the name counts. The lists are in the order of the names meanwhile; your own order
+  comes back when Compare goes off. In More, "Hide identical files" leaves only what is not the
+  same, also after a restart, and "Select what differs" selects what is newer, different or only
+  there in the list used last, but not what is older. Without "Keep file times" a file just sent
+  counts as newer where it arrived.
+- **Synchronized browsing offers to create a missing folder**, or to open the other one without
+  Sync. It used to switch itself off.
 - **".." is the first row of a folder**, on both sides. Enter or a double-click on it goes up. It is
   not an entry, so it is never counted, selected, dragged, sent or filtered away. After going up,
   also from the path box, the list shows the folder you came from.
@@ -275,9 +286,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the local list could not. The Hidden button now changes both lists in all tabs and is saved.
   It is the same setting as "Show hidden files in the file browser". If you turned that off before,
   it stays off.
-- **The comparison counts and marks only what the two lists show**, with the Hidden button and the
-  filter bars. It writes its line to the activity log when you switch it on or change it, not at every
-  refresh.
+- **The comparison counts and marks only what the two lists show**, with the Hidden button. A filter
+  bar filters both lists while they are compared. Identical files have no colour, and the counts are
+  under the lists, not in the activity log, which has a line only when you switch the comparison on
+  or change it.
 - **Enter and a double-click send everything selected**, folders included. They sent one file. One
   selected folder still opens, and a double-click on a row that is not selected acts on that row
   alone.
@@ -477,8 +489,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Synchronized browsing is on only while both sides are in step.** Choosing a folder above in the
   path moved one side alone; now both go up. When only one side goes to another folder, by a typed
   path, a recent folder, a bookmark or a search result, it is switched off, with a message.
+- **Synchronized browsing keeps both sides together.** When the local folder was slow and you went
+  on meanwhile, or when it could not be read, the two sides ended in folders that do not belong
+  together. Now both change at the same moment, or neither does.
 - **Tab leaves the remote list with one press.** Each file was a stop.
-- **A click beside the files clears the selection in the remote list**, as in the local one.
+- **A click beside the files clears the selection in the remote list**, as in the local one. With
+  Ctrl, Cmd or Shift it changes nothing, for you may have missed a row.
 - **Escape closes the filter and nothing else.** It left Maximize as well.
 - **A filter stays when the folder is listed again.** A finished transfer took it off, also while you
   were typing.

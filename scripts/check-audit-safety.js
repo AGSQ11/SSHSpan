@@ -223,6 +223,18 @@ async function scenarioConfirmContract(browser, server) {
     check('handlers from an earlier question do not answer the next one',
       await settled(page, () => window.__e, null, 800), true);
 
+    // A second yes (opts.other) has a button and an answer of its own.
+    const buttons = () => page.locator('#confirmModal footer button:visible').allTextContents();
+    await page.evaluate(() => { window.__other = confirmModal('Two ways', 'which one?', 'Go', { other: 'Go alone' }); });
+    yes('a question with two ways to say yes', await waitVisible(page, '#confirmModal'));
+    check('has a third button, and Cancel has the focus', [await buttons(), await focusIs(page, 'confirmCancelBtn')], [['Cancel', 'Go alone', 'Go'], true]);
+    await page.click('#confirmOtherBtn');
+    check('its answer is told from the yes', await settled(page, () => window.__other, null, 800), 'other');
+    await page.evaluate(() => { window.__plain = confirmModal('One way', 'again', 'Go'); });
+    yes('the next question', await waitVisible(page, '#confirmModal'));
+    check('has two again', await buttons(), ['Cancel', 'Go']);
+    await answerConfirm(page, 'cancel');
+
     // If something hides the dialog without answering it, that must neither
     // wedge every later question nor leave its caller waiting for ever.
     await page.evaluate(() => {

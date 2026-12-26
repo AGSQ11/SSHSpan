@@ -71,7 +71,11 @@
  * room, their switch and their border;
  * and the question about a file whose name is taken ("the question: ..."): every way to send
  * queues at once, what the dialog says and can answer, which keys and clicks it takes and
- * when, "Ask later", when it does not come by itself, a lock, and its room in every window.
+ * when, "Ask later", when it does not come by itself, a lock, and its room in every window;
+ * and the two lists compared ("compare: ..."): equal names on one line, blank rows that stand
+ * for no file, one place for both when they scroll, also in a webview that scrolls a list back
+ * when it is drawn again, what changes the lists meanwhile, identical files that are hidden, the
+ * choice of what differs, and the question of synchronized browsing about a missing folder.
  *
  * Run with `npm run test:sftp`. Needs playwright (see check-renderer-ui.js);
  * without it this skips with exit 0. `--only <text>` runs the scenarios whose
@@ -218,7 +222,8 @@ const clickMenuItem = (page, label) => page.evaluate((l) => {
 }, label);
 /// The items of More, as they read at first.
 const MORE = ['Upload files...', 'New folder on the server...', 'New file on the server...', 'Keep file times when files are transferred',
-  'Columns... of the remote list', 'Speed limit... in Settings', 'Search keys, servers and actions...'];
+  'Columns... of the remote list', 'Hide identical files while comparing',
+  'Select what differs in the remote list, but not what is older', 'Speed limit... in Settings', 'Search keys, servers and actions...'];
 const moreItems = async (page) => { await page.click('#sftpPanel-t1 .sftp-tb-more'); return menuItems(page); };
 /// Choose an item of More; false when there is no such item.
 const chooseMore = async (page, label) => { await moreItems(page); return clickMenuItem(page, label); };
@@ -1331,12 +1336,12 @@ async function scenarioLogNames(browser, server) {
     check('synchronized browsing: the two folders it starts in, spelled out - the Windows one name by name - each kept to itself',
       await lines(page, 'Synchronized browsing on'),
       [`Synchronized browsing on: ${inText('C:\\Users\\me\\<U+202E>dl\\<U+A4F8><U+A4F8>')} with ${inText(SHOWN)}`]);
-    // A folder with no mirror on this computer: the remote side goes in, and
-    // synchronized browsing stops.
+    // A folder with no mirror on this computer: it is made after a question.
     yes('(set-up) the folder is listed, to double-click', await rowEvent(page, 'dblclick', LISU));
+    await answerConfirm(page, 'ok');
     await settle(page, 250);
-    check('and when it stops, the folder with no mirror kept to itself', await lines(page, 'Synchronized browsing off'),
-      [`Synchronized browsing off: there is no local folder "${inText('<U+A4F8><U+A4F8>')}"`]);
+    check('and the folder that it makes, kept to itself', (await lines(page, 'Created folder')).slice(1),
+      [`Created folder ${inText('C:\\Users\\me\\<U+202E>dl\\<U+A4F8><U+A4F8>\\<U+A4F8><U+A4F8>')}`]);
     // A failed transfer with no remote path is named by its local one, spelled
     // out name by name as well.
     await emitJobs(page, [JOB(1, 'f.txt', 'failed', { remotePath: '', localPath: LOCAL + '\\f.txt', error: 'gone', endedAt: 1 })]);
@@ -1481,13 +1486,14 @@ async function scenarioShownNames(browser, server) {
       return tr ? tr.children[1].title : null;
     }, RLO), `List failed: Permission denied (${SHOWN}/old)`);
 
-    // A folder with no mirror on this computer: synchronized browsing pauses.
+    // A folder with no mirror on this computer: a question.
     await openDual(page);
     await page.evaluate(() => sftpSyncToggle('t1'));
     await rowEvent(page, 'dblclick', RLO);
     await settle(page, 250);
-    yes('synchronized browsing paused: the folder with no mirror kept to itself',
-      await toasted(page, `local "${inText(SPELLED)}" doesn't exist - sync paused for this level`), JSON.stringify(await toasts(page)));
+    yes('synchronized browsing asks: the folder with no mirror kept to itself',
+      (await question(page)).startsWith(`There is no folder ${inText('/home/me/' + SPELLED)} on this computer. `), await question(page));
+    await page.keyboard.press('Escape');
     await noOverride(page);
     check('no page errors', app.errors, []);
   });
@@ -5714,6 +5720,7 @@ async function scenarioListUpRow(browser, server, P) {
     check('with synchronized browsing both sides go up', [await O.folder(page), await listNow(page, P)], ['/srv/w', ['d-250', []]]);
     await P.go(page, '/data');
     check('into another folder the list starts at its top', [await listNow(page, P), await scrollOf(page, P.side)], [['w', []], 0]);
+    await page.evaluate(() => sftpSyncToggle('t1')); // the other side has no such folder
     await press(page, 'Enter');
     await settle(page, 250);
     check('also when the last one was scrolled', [await listNow(page, P), await scrollOf(page, P.side)], [['..', []], 0]);
@@ -6881,22 +6888,23 @@ async function scenarioCompareShown(browser, server) {
     await page.focus(REMOTE.list);
     await press(page, 'Control+o');
     await settle(page);
-    check('switched on, it counts both lists, once', await counted(page), ['Comparing the two lists by size: 1 only local, 2 only remote, 2 different, 1 the same']);
+    check('switched on, the log says so, once', await counted(page), ['Comparing the two lists by size']);
     for (let i = 0; i < 3; i++) { await press(page, 'F5'); await settle(page, 200); }
     check('a refresh writes no more lines', (await counted(page)).length, 1);
-    check('and keeps the marks', (await marks(page)).remote, { '.env': 'diff', '.only': 'only', 'app.css': 'diff', 'app.js': 'same', 'new.js': 'only' });
+    check('and keeps the marks', (await marks(page)).remote, { '.env': 'diff', '.only': 'only', 'app.css': 'diff', 'app.js': null, 'new.js': 'only' });
 
     await page.click('#sftpPanel-t1 .sftp-toolbar .sftp-tb-hidden');
     await filterBy(page, REMOTE, '.js');
     await filterBy(page, LOCAL, '.js');
-    check('hidden files and filters change the marks at once, with the bars open', await marks(page), { local: { 'app.js': 'same', 'old.js': 'only' }, remote: { 'app.js': 'same', 'new.js': 'only' } });
+    check('hidden files and filters change the marks at once, with the bars open', await marks(page), { local: { 'app.js': null, 'old.js': 'only' }, remote: { 'app.js': null, 'new.js': 'only' } });
     check('without a line in the log', (await counted(page)).length, 1);
     await page.focus(REMOTE.list);
     await press(page, 'Control+o');
     await settle(page);
-    check('another mode counts what is shown', (await counted(page)).slice(1), ['Comparing the two lists by time: 1 only local, 1 only remote, 0 different, 1 the same']);
+    check('and so for another mode', (await counted(page)).slice(1), ['Comparing the two lists by time']);
     await press(page, 'Escape');
-    check('a filter that is closed brings its rows back marked', (await marks(page)).remote, { 'app.css': 'only', 'app.js': 'same', 'new.js': 'only' });
+    await page.click('#sftpLocalPane-t1 .sftp-filterbar .icon-btn');
+    check('filters that are closed bring their rows back marked', (await marks(page)).remote, { 'app.css': 'diff', 'app.js': null, 'new.js': 'only' });
     await press(page, 'Control+o');
     await settle(page);
     check('switched off nothing is counted or marked', [(await counted(page)).length, Object.values((await marks(page)).remote)], [2, [null, null, null]]);
@@ -8201,8 +8209,8 @@ async function scenarioRemoteLinks(browser, server) {
     await settle(page, 250);
     await enter(page, 'other');
     await settle(page, 250);
-    check('without such a folder on this computer only the remote side goes', await paths(page), ['/home/me/other', '/home/me']);
-    yes('and the pause is said', (await toasts(page)).some((t) => /sync paused/.test(t)), JSON.stringify(await toasts(page)));
+    check('without such a folder on this computer it asks, and neither side goes', [await paths(page), !!(await question(page))], [['/home/me', '/home/me'], true]);
+    await press(page, 'Escape');
     check('no page errors', app.errors, []);
   });
 }
@@ -8446,8 +8454,8 @@ async function scenarioLocalLinks(browser, server) {
     await page.click(localRow('current'));
     await press(page, 'Enter');
     await settle(page, 250);
-    check('with no such folder on the server only this side goes', await paths(), ['/home/me/current', '/home/u']);
-    yes('and the pause is said', (await toasts(page)).some((t) => /sync paused/.test(t)), JSON.stringify(await toasts(page)));
+    check('with no such folder on the server it asks, and neither side goes', [await paths(), !!(await question(page))], [['/home/me', '/home/u'], true]);
+    await press(page, 'Escape');
     check('no page errors', app.errors, []);
   });
 
@@ -11401,7 +11409,7 @@ async function scenarioLogActions(browser, server) {
     await refuse('settings_set');
     await logs(page, 'a folder that cannot be remembered', () => page.dblclick('.sftp-remote tr[data-name="docs"]'), [['Opened /home/u/docs: 1 file. Total size: 10 B', ''], [`Could not remember the folder: ${NO}`, 'error']]);
     await logs(page, 'a comparison that cannot be saved goes off again', () => page.click(tool('compare')),
-      [['Comparing the two lists by size: 45 only local, 1 only remote, 0 different, 0 the same', ''], ['Could not save the comparison setting. Comparison off again', 'error']]);
+      [['Comparing the two lists by size', ''], ['Could not save the comparison setting. Comparison off again', 'error']]);
     await refuse('sftp_server_copy');
     await connect(page, DB);
     await page.evaluate((t) => activateSessionTab(t), tabId);
@@ -11477,14 +11485,14 @@ async function scenarioStateLooks(browser, server) {
     await soon('and switched off it does not, with the mouse still on it', async () => [await isOn(page, 'hidden'), (await ground('.sftp-tb-hidden')) === on], [false, false]);
     await page.click(tool('hidden'));
 
-    const row = '.sftp-remote tr[data-name="file-05.txt"]';
+    const row = '.sftp-remote tr[data-name="docs"]'; // on this side only, as src is
     await page.click(row + ':visible');
     await page.mouse.move(700, 5);
     const plain = await ground(row);
     check('(set-up) a selected row', [await page.evaluate((s) => document.querySelector(s).className.includes('selected'), row), plain], [true, 'rgba(110, 168, 255, 0.24)']);
     await page.click(tool('compare'));
     await soon('compared, it still has the colour of the selection, and the others that of the comparison', () => page.evaluate((s) => {
-      const [is, other] = [s, s.replace('05', '06')].map((x) => document.querySelector(x));
+      const [is, other] = [s, s.replace('docs', 'src')].map((x) => document.querySelector(x));
       return [/sftp-cmp-/.test(is.className), getComputedStyle(is).backgroundColor, /sftp-cmp-/.test(other.className), getComputedStyle(other).backgroundColor === getComputedStyle(is).backgroundColor];
     }, row), [true, plain, true, false]);
   });
@@ -13895,7 +13903,7 @@ async function scenarioOffline(browser, server) {
       check('a file dragged in from the desktop is not invited', await page.isVisible('.sftp-drop-hint'), false);
       await fromDesktop(page, 'drop', x, y);
       await page.click(tool('more'));
-      check('what More has for the server is off', await offItems(page), ['Upload files...', 'New folder on the server...', 'New file on the server...']);
+      check('what More has for the server, and for two lists, is off', await offItems(page), ['Upload files...', 'New folder on the server...', 'New file on the server...', 'Select what differs in the local list, but not what is older']);
       await press(page, 'Escape');
       await page.click(inRow('local', 'b.txt'), { button: 'right' });
       check('so is the Upload of a local file', await offItems(page), ['Open', 'Upload']);
@@ -19583,6 +19591,812 @@ async function scenarioQuestionRoom(browser, server) {
   });
 }
 
+// ─── the two lists compared ─────────────────────────────────────────────────
+
+/// Entries for a comparison: a file with its size and its time, in minutes from a fixed one; a
+/// folder; a link.
+const CF = (name, size = 10, min = 0, o) => Object.assign({ name, isDir: false, isLink: false, size, modifiedMs: 1700000000000 + min * 60000, permissions: 0o100644, uid: 1000, gid: 1000 }, o);
+const CD = (name, min) => CF(name, 0, min, { isDir: true, permissions: 0o40755 });
+const CL = (name, size = 9) => CF(name, size, 0, { isLink: true, permissions: 0o120777 });
+/// The two lists on screen line by line, "local | remote": the name and the sign of an entry, "-"
+/// for a blank row, "(empty)" for the text of an empty list.
+const linesOf = (page) => page.evaluate(() => {
+  const rows = (id) => [...document.querySelectorAll(`#${id}-${state.activeTabId} tr:not(.sftp-winspacer)`)].map((r) => (r.matches('.sftp-blank') ? '-' : r.matches('.sftp-up') ? '..'
+    : r.matches('.sftp-emptyrow') ? '(empty)' : [r.dataset.name, r.querySelector('.sftp-mark')?.textContent].filter(Boolean).join(' ')));
+  const [l, r] = [rows('sftpLocalTbody'), rows('sftpTbody')];
+  return Array.from({ length: Math.max(l.length, r.length) }, (_, i) => `${l[i] ?? ''} | ${r[i] ?? ''}`);
+});
+const compare = async (page, times = 1) => { for (let i = 0; i < times; i++) await page.click('#sftpPanel-t1 .sftp-tb-compare'); await settle(page, 60); };
+/// How the drawn rows of the two lists stand to each other: how far apart equal names are, at
+/// most, in px; where each is scrolled to and how far each can be; and whether each has rows
+/// where it is looked at.
+const besideOf = (page) => page.evaluate(() => {
+  const lists = ['sftpLocalTbody-t1', 'sftpTbody-t1'].map((id) => document.getElementById(id));
+  const wraps = lists.map((t) => t.closest('.sftp-tablewrap'));
+  const tops = lists.map((t) => new Map([...t.querySelectorAll('tr.sftp-entry')].map((r) => [r.dataset.name, r.getBoundingClientRect().top])));
+  const same = [...tops[0]].filter(([name]) => tops[1].has(name)).map(([name, y]) => Math.abs(y - tops[1].get(name)));
+  const covered = wraps.map((w, i) => {
+    const box = w.getBoundingClientRect();
+    return [0.2, 0.8].every((part) => {
+      const y = box.top + w.clientHeight * part;
+      return [...lists[i].children].some((r) => { const at = r.getBoundingClientRect(); return !r.matches('.sftp-winspacer') && at.top <= y && at.bottom >= y; });
+    });
+  });
+  return { apart: same.length ? Math.max(...same) : 'no name on both', at: wraps.map((w) => Math.round(w.scrollTop)), most: wraps.map((w) => Math.round(w.scrollHeight - w.clientHeight)), covered };
+});
+const SIDE_BY_SIDE = (at, most) => ({ apart: 0, at: [at, at], most: [most, most], covered: [true, true] });
+
+/// Which names stand on one line, and what is said of them.
+async function scenarioCompareLines(browser, server) {
+  const spec = {
+    local: { '/home/me': [CD('docs'), CD('src', 60), CD('conf'), CL('current', 9), CL('lnk'), CF('README.md', 100), CF('app.js', 500, 10), CF('app.css', 80, -30), CF('cut.log', 5, 0.98), CF('Makefile', 7),
+      CF('no-time', 3, 0, { modifiedMs: null }), CF('image10.png'), CF('image2.png'), CF('size.bin', 1), CF('old.txt', 4)], '/': [CD('home'), CF('same.txt')] },
+    remote: { '/home/u': [CD('docs', 500), CD('src'), CF('conf', 3), CL('current', 12), CF('lnk', 4), CF('README.md', 100), CF('app.js', 500), CF('app.css', 90), CF('cut.log', 5), CF('makefile', 7), CF('Makefile', 7),
+      CF('no-time', 3, 700), CF('image10.png'), CF('image2.png'), CF('size.bin', 2), CF('new.txt', 4)], '/home': [CF('same.txt'), CD('u')] },
+  };
+  await withFiles(browser, server, spec, 'equal names stand on one line', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    await openDual(page);
+    const [before, says] = [await linesOf(page), await statusOf(page)];
+    await compare(page);
+    check('by size: a line for each name, folders and links first, a blank row beside a name of one side, a sign on what differs', await linesOf(page), [
+      '.. | ..', 'conf \u2260 | conf \u2260', 'current | current', 'docs | docs', 'lnk | lnk', 'src | src',
+      'app.css \u2260 | app.css \u2260', 'app.js | app.js', 'cut.log | cut.log', 'image2.png | image2.png', 'image10.png | image10.png',
+      'Makefile | Makefile', '- | makefile +', '- | new.txt +', 'no-time | no-time', 'old.txt + | -', 'README.md | README.md', 'size.bin \u2260 | size.bin \u2260']);
+    check('the status lines say what the signs mean, and how many there are', [await statusOf(page, LOCAL), await statusOf(page)],
+      ['By size: + 1 only here, \u2260 3 different, 7 identical', 'By size: + 2 only here, \u2260 3 different, 7 identical']);
+    check('a mark has its word for assistive tools, and as a tooltip', await page.evaluate(() => ['size.bin', 'new.txt'].map((n) => {
+      const m = document.querySelector(`#sftpTbody-t1 tr[data-name="${n}"] .sftp-mark`);
+      return [m.getAttribute('role'), m.getAttribute('aria-label'), m.title];
+    })), [['img', 'different', 'different'], ['img', 'only here', 'only here']]);
+    await compare(page);
+    check('by time: which one is newer; a minute more or less is nothing, and of an equal or unknown time the size tells', (await linesOf(page)).filter((l) => /[<>\u2260+]/.test(l)), [
+      'conf \u2260 | conf \u2260', 'app.css < | app.css >', 'app.js > | app.js <', '- | makefile +', '- | new.txt +', 'old.txt + | -', 'size.bin \u2260 | size.bin \u2260']);
+    check('and the status line', await statusOf(page), 'By time: + 2 only here, > 1 newer, < 1 older, \u2260 2 different, 6 identical');
+    await compare(page);
+    check('switched off, each list is as it was', [await linesOf(page), await statusOf(page)], [before, says]);
+    check('no page errors', app.errors, []);
+  });
+
+  await withFiles(browser, server, spec, 'the way up on one side only', async (app) => {
+    const { page } = app;
+    await openFilesTab(page, { tab: { sftpPath: '/home' } });
+    await openDual(page);
+    await LOCAL.go(page, '/');
+    await settle(page);
+    await compare(page);
+    check('the line of ".." is blank on the other', await linesOf(page), ['- | ..', 'home + | -', '- | u +', 'same.txt | same.txt']);
+    await page.focus(LOCAL.list);
+    check('where the keyboard begins at the first entry', (await listAt(page, LOCAL)).on, 'home');
+    check('no page errors', app.errors, []);
+  });
+
+  await withFiles(browser, server, { local: { '/home/me': [] }, remote: { '/home/u': [CF('a.txt'), CF('b.txt')], '/home/u/x': [], '/home': ['u/'] } }, 'an empty folder', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    await openDual(page);
+    await compare(page);
+    check('says that it is empty, with no blank rows', [await linesOf(page), await page.textContent(LOCAL.tbody + ' .sftp-emptyrow')], [['.. | ..', '(empty) | a.txt +', ' | b.txt +'], 'This folder is empty.']);
+    check('no page errors', app.errors, []);
+  });
+}
+
+/// A blank row stands for no file.
+async function scenarioCompareBlank(browser, server, P) {
+  const O = PANES.find((o) => o !== P);
+  const only = (n) => Array.from({ length: 4 }, (_, i) => CF(`${n}-${i}.txt`));
+  const spec = specFor(P, { '/home/me': [CD('a-dir'), CF('b.txt'), CF('m.txt'), CF('y.txt')], '/home/me/a-dir': [], '/home': ['me/'] },
+    { [P.otherHome]: [...only('a'), CF('b.txt', 11), ...only('c'), CF('y.txt'), ...only('z')], '/home': ['me/', 'u/'] });
+  await withFiles(browser, server, spec, 'blank rows', async (app) => {
+    const { page } = app;
+    await emulateWindowsDragDrop(page);
+    await openList(page, P);
+    await page.keyboard.press('Control+o');
+    await settle(page);
+    // .., a-dir, a-0..3, b, c-0..3, m, y, z-0..3: 17 lines, 4 names here.
+    const blank = (n) => `${P.tbody} tr.sftp-blank >> nth=${n} >> td`;
+    check('(set-up) the blank rows', [await page.locator(P.tbody + ' tr').count(), await page.locator(P.tbody + ' tr.sftp-blank').count()], [17, 12]);
+    const walk = async (...keys) => { const seen = []; for (const k of keys) { await press(page, k); seen.push((await listAt(page, P)).on); } return seen; };
+    check('the arrow keys pass over them, both ways', await walk('Home', 'ArrowDown', 'ArrowDown', 'ArrowDown', 'ArrowDown', 'ArrowDown', 'ArrowUp', 'ArrowUp'),
+      ['..', 'a-dir', 'b.txt', 'm.txt', 'y.txt', 'y.txt', 'm.txt', 'b.txt']);
+    check('End, Home and the page keys end on a name', await walk('End', 'PageUp', 'PageDown', 'Home'), ['y.txt', '..', 'y.txt', '..']);
+    check('typing goes to a name of this list', await walk('z', 'Home', 'm'), ['..', '..', 'm.txt']);
+    await page.click(P.row('b.txt'));
+    await press(page, 'Shift+ArrowDown', 'Shift+ArrowDown');
+    check('a range has the names in it', await listNow(page, P), ['y.txt', ['b.txt', 'm.txt', 'y.txt']]);
+    check('and the status line counts them', await statusOf(page, P), '3 files selected. Total size: 30 B');
+    await press(page, 'Shift+Home');
+    check('a range up to the way up ends below it', await listNow(page, P), ['a-dir', ['a-dir', 'b.txt']]);
+    await press(page, 'Control+a');
+    check('Ctrl+A selects what this list has', (await listAt(page, P)).selected, ['a-dir', 'b.txt', 'm.txt', 'y.txt']);
+    await page.click(blank(1));
+    check('a click on one is one beside the rows', (await listAt(page, P)).selected, []);
+    await page.click(P.row('b.txt'));
+    await page.click(P.row('y.txt'), { modifiers: ['Control'] });
+    for (const key of ['Control', 'Shift']) await page.click(blank(1), { modifiers: [key] });
+    check('with Ctrl or Shift it is a miss, and the selection stays', (await listAt(page, P)).selected, ['b.txt', 'y.txt']);
+    await page.dblclick(blank(1));
+    await settle(page, 200);
+    check('a double-click opens and sends nothing', [await P.folder(page), await queueAdds(app)], ['/home/me', []]);
+    await page.click(blank(5), { button: 'right' });
+    check('a right click opens the menu of the folder', await menuItems(page), P.folderMenu);
+    await press(page, 'Escape');
+    await mouseDrag(page, blank(5), O.row('b.txt'));
+    await settle(page, 250);
+    check('it cannot be dragged', await queueAdds(app), []);
+    await mouseDrag(page, O.row('c-1.txt'), blank(6));
+    await settle(page, 300);
+    check('a file dropped on it goes to the folder shown', await O.pairs(app), [[[`${P.otherHome}/c-1.txt`, '/home/me/c-1.txt']]]);
+    await page.click(P.row('m.txt'));
+    await press(page, 'Enter');
+    await settle(page, 300);
+    check('Enter sends the file of this list', (await P.sent(app)).pop(), ['/home/me/m.txt']);
+    check('assistive tools have the number of the line, the same on both sides, and no blank row', await page.evaluate(([a, b]) => [a, b].map((t) => {
+      const [x, y] = ['b.txt', 'y.txt'].map((n) => document.querySelector(`${t} tr[data-name="${n}"]`).getAttribute('aria-rowindex'));
+      return [x, y, document.querySelector(t).closest('[role="grid"]').getAttribute('aria-rowcount'), [...document.querySelectorAll(t + ' tr.sftp-blank')].every((r) => r.ariaHidden === 'true' && !r.id && !r.hasAttribute('data-name'))];
+    }), [P.tbody, O.tbody]), [['8', '14', '18', true], ['8', '14', '18', true]]);
+    check('no page errors', app.errors, []);
+  });
+}
+
+/// The two scroll as one, whatever their heights are.
+async function scenarioCompareScroll(_browser, server) {
+  const many = (skip) => Array.from({ length: 900 }, (_, i) => i).filter((i) => i % 10 !== skip).map((i) => CF(`f-${String(i).padStart(3, '0')}.txt`));
+  const spec = { local: { '/home/me': many(3) }, remote: { '/home/u': many(7) } };
+  const browser = await chromium.launch({ ignoreDefaultArgs: ['--hide-scrollbars'] });
+  try {
+    for (const [zoom, mode] of [[1, 'sftp'], [1.5, 'sftp'], [1.5, 'split']]) {
+      const zoomed = { newPage: (o) => browser.newPage({ ...o, deviceScaleFactor: zoom }), newContext: (o) => browser.newContext({ ...o, deviceScaleFactor: zoom }) };
+      await withFiles(zoomed, server, spec, `scrolling at ${zoom * 100}% in ${mode === 'split' ? 'Split' : 'Files'}`, async (app) => {
+        const { page } = app;
+        await page.setViewportSize({ width: Math.round(1500 / zoom), height: Math.round(1000 / zoom) });
+        await openFilesTab(page, { tab: { mode } });
+        await openDual(page);
+        await compare(page);
+        const wheel = async (P, by) => { await page.hover(P.list); await page.mouse.wheel(0, by); await settle(page, 200); return besideOf(page); };
+        const { most: [end] } = await besideOf(page);
+        check('the wheel over either list moves both', [await wheel(LOCAL, 3333), await wheel(REMOTE, 4000)], [SIDE_BY_SIDE(3333, end), SIDE_BY_SIDE(7333, end)]);
+        await page.focus(LOCAL.list);
+        await press(page, 'End');
+        await settle(page, 200);
+        check('so does the keyboard', await besideOf(page), SIDE_BY_SIDE(end, end));
+        await REMOTE.refresh(page);
+        await LOCAL.refresh(page);
+        await settle(page, 200);
+        check('and a refresh leaves them there', await besideOf(page), SIDE_BY_SIDE(end, end));
+        await page.focus(REMOTE.list);
+        await press(page, 'Control+f'); // the remote list is lower now
+        await narrowPane(page, LOCAL);  // and the local one has a scroll bar below
+        await settle(page, 200);
+        for (const P of PANES) {
+          await wheel(P, -1e6);
+          const at = await wheel(P, 1e6);
+          check(`lists of different heights end at the same line, scrolled over the ${P.side} one`, [at.apart, at.at[0] === at.at[1], at.at[0] === at.most[0], at.covered], [0, true, true, [true, true]]);
+        }
+        await compare(page, 2);
+        await wheel(REMOTE, -1e6);
+        await wheel(LOCAL, 1e6);
+        check('switched off each scrolls by itself', [await scrollOf(page, 'remote'), (await scrollOf(page, 'local')) > 0], [0, true]);
+        check('no page errors', app.errors, []);
+      });
+    }
+  } finally { await browser.close(); }
+}
+
+/// The next listing of a local folder is there at once, which tells that it can be opened. Only
+/// the one after that, which is to be shown, can be held (holdPath).
+const firstTells = (page, path) => page.evaluate((p) => {
+  const real = window.__replies.sftp_local_list;
+  let n = 0;
+  window.__replies.sftp_local_list = (a) => (a.path === p && !n++ ? { ok: true, path: p, home: '/home/me', entries: [] } : real(a));
+}, path);
+
+/// It goes on by itself after whatever changes the lists.
+async function scenarioCompareGoesOn(browser, server) {
+  const spec = {
+    local: { '/home/me': [CD('sub'), CF('a.txt'), CF('b.txt'), CF('.env', 1)], '/home/me/sub': [CF('in.txt')], '/home': ['me/'] },
+    remote: { '/home/u': [CD('sub'), CF('b.txt', 11), CF('c.txt'), CF('.env', 2)], '/home/u/sub': [CF('in.txt'), CF('new.txt')], '/home': ['u/'] },
+  };
+  const FIRST = ['.. | ..', 'sub | sub', '.env \u2260 | .env \u2260', 'a.txt + | -', 'b.txt \u2260 | b.txt \u2260', '- | c.txt +'];
+  await withFiles(browser, server, spec, 'what changes the lists', async (app) => {
+    const { page } = app;
+    await liveDisk(page);
+    await openFilesTab(page);
+    await openDual(page);
+    await compare(page);
+    check('(set-up) compared', await linesOf(page), FIRST);
+    await relist(page, LOCAL, '/home/me', { add: [CF('c.txt')] });
+    await press(page, 'F5');
+    await settle(page, 200);
+    check('F5', (await linesOf(page)).slice(3), ['a.txt + | -', 'b.txt \u2260 | b.txt \u2260', 'c.txt | c.txt']);
+    await page.click('#sftpPanel-t1 .sftp-tb-hidden');
+    await settle(page);
+    check('the Hidden switch', (await linesOf(page))[2], 'a.txt + | -');
+    await filterBy(page, REMOTE, 'b');
+    check('a filter bar leaves its names out of both lists, so that none seems to be missing', await linesOf(page), ['.. | ..', 'sub | sub', 'b.txt \u2260 | b.txt \u2260']);
+    check('and the other list says that some are not shown', await statusOf(page, LOCAL), 'By size: \u2260 1 different. Not shown: 3');
+    await press(page, 'Control+a', 'Delete');
+    await press(page, 'x', 'y');
+    check('a name that no list has', [await linesOf(page), await page.textContent(LOCAL.tbody + ' .sftp-emptyrow')],
+      [['.. | ..', '(empty) | (empty)'], 'The filter of the other list leaves out every name here.']);
+    await press(page, 'Escape');
+    await page.click(LOCAL.row('a.txt'));
+    await press(page, 'F2');
+    await page.keyboard.type('d');
+    await press(page, 'Enter');
+    await settle(page, 250);
+    check('a rename in the row: it goes to its line, still selected', [(await linesOf(page)).slice(2), (await listAt(page, LOCAL)).selected], [['b.txt \u2260 | b.txt \u2260', 'c.txt | c.txt', 'd.txt + | -'], ['d.txt']]);
+    await page.dblclick(REMOTE.row('sub'));
+    await settle(page, 250);
+    check('a folder opened on one side', await linesOf(page), ['.. | ..', 'sub + | -', 'b.txt + | -', 'c.txt + | -', 'd.txt + | -', '- | in.txt +', '- | new.txt +']);
+    await page.click(LOCAL.head('size'));
+    check('the order stays that of the names, which a message says', [(await linesOf(page)).length, (await toasts(page)).pop(), await page.getAttribute(LOCAL.head('name'), 'aria-sort')],
+      [7, 'Compared lists are in the order of their names. Switch Compare off to sort them another way.', 'ascending']);
+    check('no page errors', app.errors, []);
+  });
+
+  const IN_SUB = ['.. | ..', 'in.txt | in.txt', '- | new.txt +'];
+  await withFiles(browser, server, spec, 'a slow local folder', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    await openDual(page);
+    await compare(page);
+    const both = async () => [await pathOf(page, 'local'), await pathOf(page, 'remote'), await linesOf(page)];
+    await holdPath(page, '/home/me/sub');
+    await page.dblclick(LOCAL.row('sub'));
+    await REMOTE.refresh(page);
+    await settle(page, 200);
+    check('until it is there the lists stay compared, also when the other one is read again', await both(), ['/home/me', '/home/u', FIRST]);
+    await letPath(page, '/home/me/sub');
+    await settle(page, 200);
+    check('then with the folder shown on the other side', (await both()).slice(0, 2), ['/home/me/sub', '/home/u']);
+    await page.evaluate(() => localNavigateUp('t1'));
+    await settle(page, 200);
+    const go = (path, localPath) => page.evaluate((to) => { refreshSftpPanel('t1', to); }, { path, localPath });
+    await holdPath(page, '/home/me/sub');
+    await go('/home/u/sub', '/home/me/sub'); // as a bookmark does
+    await settle(page);
+    await go('/home');
+    await settle(page);
+    await letPath(page, '/home/me/sub');
+    await settle(page, 200);
+    check('a bookmark whose local folder comes late does not take the server side back', await pathOf(page, 'remote'), '/home');
+    await go('/home/u', '/home/me');
+    await settle(page, 200);
+    await page.click('#sftpPanel-t1 .sftp-tb-sync');
+    const uncached = () => page.evaluate(() => sftpCacheInvalidateAll(state.sessions.get('t1')));
+    const slow = (path) => firstTells(page, path);
+    for (const [when, first, then, meanwhile] of [['before', '/home/me/sub', '/home', ['/home/me', '/home/u']], ['after', '/home', '/home/me/sub', ['/home', '/home']]]) {
+      await slow('/home/me/sub');
+      await uncached();
+      await holdPath(page, first, then);
+      await page.dblclick(REMOTE.row('sub'));
+      await settle(page, 250);
+      check('with synchronized browsing neither side goes before both can', await both(), ['/home/me', '/home/u', FIRST]);
+      await press(page, 'Backspace');
+      await letPath(page, first);
+      await settle(page, 250);
+      check(`the user goes up meanwhile, and the local folder comes ${when} that one: it is not shown`, (await both()).slice(0, 2), meanwhile);
+      await letPath(page, then);
+      await settle(page, 250);
+      check('the folder chosen last counts, for both', (await both()).slice(0, 2), ['/home', '/home']);
+      await go('/home/u', '/home/me');
+      await settle(page, 200);
+    }
+    // Every picture on the way in and out: the one folder or the other, never something between.
+    await page.evaluate(() => {
+      const real = window.__replies.sftp_local_list;
+      window.__replies.sftp_local_list = async (a) => { const r = await real(a); await new Promise((go) => setTimeout(go, 40)); return r; };
+      const rows = (id) => [...document.querySelectorAll(`#${id} tr`)].map((r) => (r.dataset.name || (r.matches('.sftp-blank') ? '-' : '..')) + (r.querySelector('.sftp-mark')?.textContent || '')).join();
+      const seen = window.__pictures = new Set();
+      const look = () => { seen.add(`${rows('sftpLocalTbody-t1')} | ${rows('sftpTbody-t1')}`); requestAnimationFrame(look); };
+      look();
+    });
+    await press(page, 'Home', 'ArrowDown', 'Enter');
+    await settle(page, 300);
+    check('both are there', await both(), ['/home/me/sub', '/home/u/sub', IN_SUB]);
+    await press(page, 'Backspace');
+    await settle(page, 300);
+    check('and back', await both(), ['/home/me', '/home/u', FIRST]);
+    check('they changed in one picture each time', await page.evaluate(() => [...window.__pictures].length), 2);
+    await page.evaluate(() => { window.__fs.local['/home'] = 'Permission denied'; const real = window.__replies.sftp_local_list; window.__replies.sftp_local_list = (a) => (a.path === '/home' ? Promise.reject('Permission denied') : real(a)); });
+    await press(page, 'Backspace');
+    await settle(page, 300);
+    check('up to a folder that one side cannot read: both stay', [await both(), (await toasts(page)).pop()], [['/home/me', '/home/u', FIRST], `Could not open ${inText('/home')}: Permission denied`]);
+    check('no page errors', app.errors, []);
+  });
+
+  const late = (home) => ({ [home]: ['sub/', 'zz/'], [home + '/sub']: [], [home + '/zz']: [], '/home': ['me/', 'u/'], '/srv': [] });
+  const two = { local: late('/home/me'), remote: late('/home/u') };
+  await withFiles(browser, server, two, 'the folder chosen last counts, whatever answers first', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    await openDual(page);
+    const both = async () => [await pathOf(page, 'local'), await pathOf(page, 'remote'), await pressed(page, 'sync')];
+    const start = async () => {
+      await page.evaluate(() => { sftpCacheInvalidateAll(state.sessions.get('t1')); return refreshSftpPanel('t1', { path: '/home/u', localPath: '/home/me' }); });
+      await page.evaluate(() => sftpCacheInvalidateAll(state.sessions.get('t1')));
+      if (!await pressed(page, 'sync')) await page.click(tool('sync'));
+      check('(set-up) in step', await both(), ['/home/me', '/home/u', true]);
+    };
+    const come = async (path) => { await letPath(page, path); await settle(page, 200); };
+    for (const P of PANES) {
+      await start();
+      await holdPath(page, '/home/me/sub', '/home/me/zz');
+      await page.dblclick(P.row('sub'));
+      await settle(page);
+      await page.dblclick(LOCAL.row('zz'));
+      check(`"sub" in the ${P.side} list, then "zz" in the local one: both sides say that they are busy`, await busyLater(page), { remote: [true, true], local: [true, true] });
+      await come('/home/me/sub');
+      await come('/home/me/zz');
+      check('and both end in "zz"', await both(), ['/home/me/zz', '/home/u/zz', true]);
+    }
+    const OFF = 'Synchronized browsing is off: only the remote side went to another folder.';
+    for (const [answers, error] of [['is there', undefined], ['cannot be read', 'Permission denied']]) {
+      await start();
+      await firstTells(page, '/home/me/sub');
+      await holdPath(page, '/home/me/sub');
+      await page.dblclick(REMOTE.row('sub'));
+      await settle(page);
+      await typePath(page, '/srv');
+      await settle(page, 200);
+      await page.evaluate((e) => { window.__fs.errors['/home/me/sub'] = e; }, error);
+      await come('/home/me/sub');
+      check(`a folder of the server alone, and then the local one of before ${answers}: it is not shown, nor told of`, [await both(), (await toasts(page)).pop()], [['/home/me', '/srv', false], OFF]);
+    }
+    await start();
+    await holdPath(page, '/srv', '/home');
+    await LOCAL.typePath(page, '/srv');
+    await settle(page);
+    await page.focus(REMOTE.list);
+    await press(page, 'Backspace');
+    await come('/srv');
+    check('a local folder, and then the way up of both: neither has moved', await both(), ['/home/me', '/home/u', true]);
+    await come('/home');
+    check('and then both, still in step', await both(), ['/home', '/home', true]);
+    check('no page errors', app.errors, []);
+  });
+  await withCuts(browser, server, 'the connection ends while both are on their way', async (app) => {
+    const { page } = app;
+    const both = () => page.evaluate(() => { const t = state.sessions.get(state.activeTabId); return [t.localPath, t.sftpPath]; });
+    await connect(page);
+    await page.click(tool('sync'));
+    await firstTells(page, '/home/me/sub');
+    await holdPath(page, '/home/me/sub');
+    await page.dblclick(inRow('remote', 'sub'));
+    await settle(page);
+    await cut(page);
+    await letPath(page, '/home/me/sub');
+    await settle(page, 200);
+    check('neither goes', await both(), ['/home/me', '/home/u']);
+    await page.click(RECONNECT);
+    await soon('nor when it is there again', async () => [await both(), await page.locator(inRow('remote', 'sub')).count()], [['/home/me', '/home/u'], 1]);
+  }, { spec: two });
+
+  for (const [mode, by] of [['size', 'size'], ['mtime', 'time']]) {
+    await withSessions(browser, server, `after a restart, by ${by}`, async (app) => {
+      const { page } = app;
+      await connect(page);
+      await soon('the saved mode is on, and the lists are compared', async () => [await isOn(page, 'compare'), (await page.textContent('.sftp-remote:visible .sftp-status-text')).startsWith(`By ${by}: `), await page.locator('tr.sftp-blank').count() > 0], [true, true, true]);
+    }, { settings: { sftpCmpMode: mode } });
+  }
+}
+
+/// Files that are the same can be hidden.
+async function scenarioCompareHide(browser, server) {
+  const spec = {
+    local: { '/home/me': [CD('sub'), CF('a.txt'), CF('b.txt'), CF('s-1.txt'), CF('s-2.txt')] },
+    remote: { '/home/u': [CD('sub'), CF('b.txt', 11), CF('s-1.txt'), CF('s-2.txt')] },
+  };
+  const ITEM = 'Hide identical files while comparing';
+  let kept;
+  await withFiles(browser, server, spec, 'identical files', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    await openDual(page);
+    await moreItems(page);
+    check('while nothing is compared the item is off', await page.evaluate((l) => [...document.querySelectorAll('#keyConnectMenu .ctx-item')].filter((b) => b.textContent.trim() === l).map((b) => b.disabled), ITEM), [true]);
+    await press(page, 'Escape');
+    await compare(page);
+    await page.click(LOCAL.row('b.txt'));
+    await page.click(LOCAL.row('s-1.txt'), { modifiers: ['Control'] });
+    yes('More hides them', await chooseMore(page, ITEM));
+    await settle(page);
+    check('folders stay, and what differs', await linesOf(page), ['.. | ..', 'sub | sub', 'a.txt + | -', 'b.txt \u2260 | b.txt \u2260']);
+    check('what is hidden is not selected', (await listAt(page, LOCAL)).selected, ['b.txt']);
+    await page.focus(REMOTE.list);
+    await press(page, 'Control+a');
+    check('nor by Ctrl+A', (await listAt(page, REMOTE)).selected, ['b.txt', 'sub']);
+    check('the status line counts it with what is not shown', await page.evaluate(() => { state.sessions.get('t1').localSelected.clear(); sftpUpdateStatus('t1', 'local'); return document.querySelector('#sftpLocalPane-t1 .sftp-status-text').textContent; }),
+      'By size: + 1 only here, \u2260 1 different, 2 identical hidden');
+    check('its tooltip has it too, and that folders are compared by name', (await page.getAttribute('#sftpLocalPane-t1 .sftp-status-text', 'title')).split('\n').slice(0, 2),
+      ['By size: + 1 only here, \u2260 1 different, 2 identical hidden', 'Folders are compared by name only: open one to compare what is in it.']);
+    await filterBy(page, LOCAL, 's');
+    check('with a filter the two are told apart', await statusOf(page, LOCAL), 'By size: no differences, 2 identical hidden. Not shown: 2');
+    await press(page, '-');
+    check('and an empty list says why it is empty', [await linesOf(page), await page.textContent(LOCAL.tbody + ' .sftp-emptyrow')],
+      [['.. | ..', '(empty) | (empty)'], 'No differences among the names that the filter shows. Identical files are hidden.']);
+    await press(page, 'Escape');
+    await relist(page, REMOTE, '/home/u', { without: ['b.txt'], add: [CF('b.txt'), CF('a.txt')] });
+    await press(page, 'F5');
+    await settle(page, 200);
+    check('a file that becomes the same goes too', await linesOf(page), ['.. | ..', 'sub | sub']);
+    for (const [P, dir] of [[LOCAL, '/home/me'], [REMOTE, '/home/u']]) await relist(page, P, dir, { without: ['sub'] });
+    await press(page, 'F5');
+    await settle(page, 200);
+    check('all the same, and hidden', [await linesOf(page), await page.textContent(LOCAL.tbody + ' .sftp-emptyrow')], [['.. | ..', '(empty) | (empty)'], 'No differences here. Identical files are hidden.']);
+    for (const [P, dir] of [[LOCAL, '/home/me'], [REMOTE, '/home/u']]) await relist(page, P, dir, { add: [CD('sub')] });
+    await press(page, 'F5');
+    await settle(page, 200);
+    kept = await keptLayout(page);
+    yes('and back', await chooseMore(page, 'Show identical files while comparing'));
+    await settle(page);
+    check('all are there again', (await linesOf(page)).length, 6);
+    check('no page errors', app.errors, []);
+  });
+  await withFiles(browser, server, { ...spec, app: { settings: { ...kept, sftpDualPane: '1' } } }, 'identical files after a restart', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    await settle(page, 200);
+    check('they are hidden again', await linesOf(page), ['.. | ..', 'sub | sub', 'a.txt + | -', 'b.txt \u2260 | b.txt \u2260']);
+    check('no page errors', app.errors, []);
+  });
+}
+
+/// Select what differs, in the list used last.
+async function scenarioCompareSelect(browser, server) {
+  const files = (o) => [CD('both'), CF('same.txt'), CF('conf', 7), CF('early.txt', 10, o), CF('late.txt', 10, -o), CF('size.txt', 10 + o)];
+  const spec = { local: { '/home/me': [...files(5), CD('mine'), CF('mine.txt')] }, remote: { '/home/u': [...files(0), CF('theirs.txt'), CL('theirs-too')] } };
+  await withFiles(browser, server, spec, 'select what differs', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    await openDual(page);
+    await moreItems(page);
+    const item = (side) => `Select what differs in the ${side} list, but not what is older`;
+    const off = () => page.evaluate(() => [...document.querySelectorAll('#keyConnectMenu .ctx-item')].filter((b) => b.textContent.includes('Select what differs')).map((b) => b.disabled));
+    check('while nothing is compared the item is off', await off(), [true]);
+    await press(page, 'Escape');
+    await compare(page, 2);
+    await page.focus(LOCAL.list);
+    yes('More selects', await chooseMore(page, item('local')));
+    check('what is newer, different or only here: not what is older or the same, nor a folder of both', [(await listAt(page, LOCAL)).selected, (await listAt(page, REMOTE)).selected], [['early.txt', 'mine', 'mine.txt', 'size.txt'], []]);
+    check('with the keyboard in the list, on the first of them, to send them', [(await listAt(page, LOCAL)).focus, (await listAt(page, LOCAL)).on, await statusOf(page, LOCAL)], [true, 'mine', '3 files and 1 folder selected. Total size: 35 B']);
+    await press(page, 'Enter');
+    await settle(page);
+    check('which Enter does', [(await LOCAL.sent(app)).flat().map((f) => f.split('/').pop()).sort(), await LOCAL.folder(page)], [['early.txt', 'mine', 'mine.txt', 'size.txt'], '/home/me']);
+    await page.focus(REMOTE.list);
+    yes('the other list has its own', await chooseMore(page, item('remote')));
+    check('with what is newer there', (await listAt(page, REMOTE)).selected, ['late.txt', 'size.txt', 'theirs-too', 'theirs.txt']);
+    check('no page errors', app.errors, []);
+  });
+}
+
+/// A webview sends a scroll event for a list that was only drawn again (WebKit), and one after
+/// another for a list that was taken along.
+async function scenarioCompareLead(browser, server) {
+  const many = (skip) => MANY(120).filter((_, i) => i % 10 !== skip);
+  const spec = {
+    local: { '/home/me': ['sub/', ...many(3)], '/home/me/sub': many(5), '/home': ['me/'] },
+    remote: { '/home/u': ['sub/', ...many(7)], '/home/u/sub': many(2), '/home/u/none': [], '/home': ['u/'] },
+  };
+  for (const resets of [false, true]) {
+    await withFiles(browser, server, spec, resets ? 'a webview that scrolls back when rows are replaced' : 'scroll events that are not of the user', async (app) => {
+      const { page } = app;
+      await openFilesTab(page);
+      await openDual(page);
+      if (resets) await emulateScrollReset(page);
+      await compare(page);
+      await page.click('#sftpPanel-t1 .sftp-tb-sync');
+      const tops = async () => [await scrollOf(page, 'local'), await scrollOf(page, 'remote')];
+      const down = async () => { await page.hover(REMOTE.list); await page.mouse.wheel(0, 900); await settle(page, 200); };
+      await page.focus(REMOTE.list);
+      await down();
+      check('(set-up) both are scrolled', await tops(), [900, 900]);
+      await page.evaluate((s) => { document.querySelector(s).dispatchEvent(new Event('scroll')); }, LOCAL.list);
+      await page.evaluate(([l, r]) => { document.querySelector(r).scrollTop = 0; document.querySelector(l).dispatchEvent(new Event('scroll')); }, [LOCAL.list, REMOTE.list]);
+      await settle(page);
+      check('an event of the list that has not moved leads nowhere', await tops(), [0, 0]);
+      await down();
+      await page.evaluate(([l, r]) => { document.querySelector(r).scrollTop = 1000; for (let i = 0; i < 2; i++) document.querySelector(l).dispatchEvent(new Event('scroll')); }, [LOCAL.list, REMOTE.list]);
+      await settle(page);
+      check('nor do two', await tops(), [1000, 1000]);
+      await page.focus(REMOTE.list);
+      await page.keyboard.type('sub');
+      await down();
+      await press(page, 'Enter');
+      await settle(page, 300);
+      check('a folder opens at its top', [await pathOf(page, 'local'), ...await tops()], ['/home/me/sub', 0, 0]);
+      await down();
+      await press(page, 'Backspace');
+      await settle(page, 300);
+      const { on, seen } = await listAt(page, REMOTE);
+      check('the way up is on the folder one came from, in view', [await pathOf(page, 'local'), on, seen, (await besideOf(page)).apart], ['/home/me', 'sub', true, 0]);
+      await down();
+      await filterBy(page, REMOTE, '1');
+      await settle(page, 200);
+      check('a filter shows its first match', await tops(), [0, 0]);
+      await press(page, 'Escape');
+      await page.click('#sftpPanel-t1 .sftp-tb-sync');
+      await page.evaluate(() => refreshSftpPanel('t1', { path: '/home/u/none' }));
+      await settle(page, 200);
+      await page.hover(LOCAL.list);
+      await page.mouse.wheel(0, 700);
+      await settle(page, 200);
+      check('(set-up) beside an empty folder', await tops(), [700, 0]);
+      await relist(page, REMOTE, '/home/u/none', { add: MANY(120).slice(0, 40).map((n) => CF(n)) });
+      await REMOTE.refresh(page);
+      await settle(page, 250);
+      check('files that come into it stand on their lines', [await tops(), (await besideOf(page)).apart], [[700, 700], 0]);
+      check('no page errors', app.errors, []);
+    });
+  }
+}
+
+/// It needs both sides. A tab without one of them shows its lists as they are, and goes on later.
+async function scenarioCompareNeeds(browser, server) {
+  const spec = { local: { '/home/me': [CD('sub'), CF('a.txt'), CF('b.txt')] }, remote: { '/home/u': [CD('sub'), CF('b.txt'), CF('c.txt')] } };
+  await withCuts(browser, server, 'one side is missing', async (app) => {
+    const { page } = app;
+    const LINES = ['.. | ..', 'sub | sub', 'a.txt + | -', 'b.txt | b.txt', '- | c.txt +'];
+    const HIDDEN = LINES.filter((l) => !l.startsWith('b.txt'));
+    const now = async () => [await isOn(page, 'compare'), await linesOf(page)];
+    const first = await connect(page);
+    await page.click(tool('compare'));
+    await soon('(set-up) compared', now, [true, LINES]);
+    await page.click(tool('local'));
+    check('the local side is closed: the remote list is as it was', [await isOn(page, 'compare'), await page.$$eval('.sftp-remote .sftp-tablewrap:visible tbody tr', (rows) => rows.map((r) => r.dataset.name || '..'))], [false, ['..', 'sub', 'b.txt', 'c.txt']]);
+    await page.click(tool('compare'));
+    check('and Compare says what it needs', [(await toasts(page)).pop(), await isOn(page, 'compare')], ['Open the local files first (Local): comparing needs both lists.', false]);
+    await page.click(tool('local'));
+    await soon('open again it goes on', now, [true, LINES]);
+
+    await connect(page, DB);
+    await soon('another tab begins with it', now, [true, LINES]);
+    await page.click(tool('more'));
+    yes('(set-up) More hides what is identical', await clickMenuItem(page, 'Hide identical files while comparing'));
+    await soon('which this tab does', now, [true, HIDDEN]);
+    await page.click(chip(first) + ' .term-tab-name');
+    await soon('and so does the first one when it is shown', now, [true, HIDDEN]);
+
+    await cut(page);
+    await soon('the connection ends: the local list is as it is on the disk', now, [true, ['.. | (empty)', 'sub | ', 'a.txt | ', 'b.txt | ']]);
+    check('and so is what is said of it', await page.textContent('.sftp-local:visible .sftp-status-text'), '2 files and 1 folder. Total size: 20 B');
+    await page.click(RECONNECT);
+    await soon('connected again it goes on', now, [true, HIDDEN]);
+  }, { spec });
+}
+
+/// Files come, and one asks, while the lists are compared.
+async function scenarioCompareTransfers(browser, server) {
+  const line = async (page, name) => (await linesOf(page)).filter((l) => l.includes(name));
+  await withQueue(browser, server, 'a name that is edited meanwhile', ['a.txt', 'x.txt'], async (app) => {
+    const { page } = app;
+    await page.click(tool('compare'));
+    await page.click(inRow('local', 'x.txt'));
+    await press(page, 'F2');
+    await page.keyboard.type('half');
+    // b.txt was put on the server by somebody else: its line comes above that of the input.
+    await page.evaluate(() => { window.__fs.remote['/home/u'].push(window.__fs.entry('b.txt')); });
+    await upload(page, 'more.txt', 'a.txt');
+    await soon('a file that is sent, and what else is new, stand on their lines', () => line(page, 'b.txt'), ['- | b.txt +']);
+    check('the file sent is the same on both sides', await line(page, 'more.txt'), ['more.txt | more.txt']);
+    await mayCome(page);
+    check('the input has gone with its row, with its text and the keyboard', await page.evaluate(() => {
+      const i = document.activeElement;
+      return [i.value, i.closest('.sftp-edit').offsetTop - document.querySelector('.sftp-local tr[data-name="x.txt"]').offsetTop];
+    }), ['half.txt', 0]);
+    check('and the question about the other file waits', [await waitLine(page), await askedOf(page)], ['1 file waits for your answer', null]);
+    await press(page, 'Escape');
+    await soon('until the name is done', () => askedOf(page), 'a.txt');
+  });
+
+  await withQueue(browser, server, 'a name that is edited while its file becomes identical', ['a.txt'], async (app) => {
+    const { page } = app;
+    await page.click(tool('compare'));
+    await page.click(tool('more'));
+    await clickMenuItem(page, 'Hide identical files while comparing');
+    await upload(page, 'more.txt');
+    await page.click(inRow('local', 'more.txt'));
+    await press(page, 'F2');
+    await page.keyboard.type('half');
+    await page.evaluate(() => window.__release('more.txt'));
+    await soon('identical files are hidden, but not that one', () => line(page, 'more.txt'), ['more.txt | more.txt']);
+    check('and nothing of the text is lost', await page.evaluate(() => document.activeElement.value), 'half.txt');
+    await press(page, 'Escape', 'F5');
+    await soon('until the name is done', () => line(page, 'more.txt'), []);
+  }, { held: ['more.txt'] });
+
+  await withQueue(browser, server, 'a file that is hidden once it was sent', ['a.txt', 'b.txt'], async (app) => {
+    const { page } = app;
+    await page.evaluate(() => { window.__backend.settings.sftpConflictUpload = 'overwrite'; window.__fs.local['/home'] = [window.__fs.entry('me/')]; });
+    await page.click(tool('compare'));
+    await page.click(tool('more'));
+    await clickMenuItem(page, 'Hide identical files while comparing');
+    const on = () => page.evaluate(() => document.getElementById(document.activeElement.getAttribute('aria-activedescendant'))?.dataset.name);
+    const send = async (name, next) => {
+      await page.click(inRow('local', name));
+      await press(page, 'Enter');
+      await soon(`${name} goes, and the keyboard is on the next one`, async () => [await line(page, name), await on()], [[], next]);
+    };
+    const pause = () => settle(page, 1100); // what is typed on after an edit that is no more
+    await send('a.txt', 'b.txt');
+    await press(page, 'F2');
+    await page.keyboard.type('new-one');
+    await press(page, 'Enter');
+    await pause();
+    check('F2 and a name do not rename that one, which nobody chose, nor send another', [await app.count('sftp_local_rename'), await app.count('sftp_queue_add'), await on()], [0, 1, 'b.txt']);
+    await press(page, 'Delete');
+    check('nor does Delete ask about it', await app.open('deleteModal'), false);
+    await press(page, 'ArrowDown', 'ArrowUp', 'F2');
+    check('one that the keyboard was put on is edited', await page.evaluate(() => document.activeElement.value), 'b.txt');
+    await press(page, 'Escape', 'Delete');
+    yes('and deleted', await waitVisible(page, '#deleteModal'));
+    await press(page, 'Escape');
+    await send('b.txt', 'more.txt');
+    await press(page, 'Backspace');
+    await soon('(set-up) the folder above', on, 'me');
+    await press(page, 'F2');
+    check('nor does it last in another folder', await page.evaluate(() => document.activeElement.value), 'me');
+  });
+
+  // Two questions: of synchronized browsing, and of the queue.
+  const at = (page) => page.evaluate(() => [state.sessions.get(state.activeTabId).localPath, modalStack.map((m) => m.node.id).join()]);
+  await withQueue(browser, server, 'synchronized browsing asks first', ['a.txt'], async (app) => {
+    const { page } = app;
+    await page.click(tool('sync'));
+    await page.dblclick(inRow('remote', 'docs'));
+    await soon('(set-up) it asks', () => at(page), ['/home/me', 'confirmModal']);
+    await upload(page, 'a.txt');
+    await mayCome(page);
+    check('the question about a file does not come over it', await at(page), ['/home/me', 'confirmModal']);
+    await press(page, 'Escape');
+    await soon('but after it', () => at(page), ['/home/me', 'conflictModal']);
+    await asksOf(page, 'a.txt');
+    await press(page, 'Escape');
+    check('the keyboard is back in the list', [await at(page), await focusOf(page)], [['/home/me', ''], 'remote list']);
+  });
+  await withQueue(browser, server, 'the queue asks first', ['a.txt'], async (app) => {
+    const { page } = app;
+    await page.evaluate(() => { window.__replies.sftp_local_mkdir = (a) => { window.__fs.local[a.path] = []; return { ok: true }; }; });
+    await page.click(tool('sync'));
+    const both = async () => {
+      await holdPath(page, '/home/me/docs');
+      await page.dblclick(inRow('remote', 'docs'));
+      await upload(page, 'a.txt');
+      await asksOf(page, 'a.txt');
+      await letPath(page, '/home/me/docs');
+      await soon('both ask, and the newer question has the keyboard', async () => [await at(page), await focusOf(page)], [['/home/me', 'conflictModal,confirmModal'], 'confirmCancelBtn']);
+    };
+    await both();
+    await press(page, 'Escape');
+    check('Escape answers that one alone', [await at(page), await page.evaluate(() => document.activeElement.value)], [['/home/me', 'conflictModal'], 'skip']);
+    await emptyQueue(page);
+    await both();
+    await page.click('#confirmOkBtn');
+    await soon('and a yes opens the folder behind the other one', () => at(page), ['/home/me/docs', 'conflictModal']);
+  });
+}
+
+/// Synchronized browsing leads to a folder that the other side does not have.
+async function scenarioSyncMissing(browser, server, P) {
+  const O = PANES.find((o) => o !== P);
+  const H = P.otherHome;
+  const spec = specFor(P, { '/home/me': ['here/', 'file/', 'x.txt'], '/home/me/here': ['in.txt'], '/home/me/file': [], '/home': ['me/'] }, { [H]: ['file', 'y.txt'], '/home': ['me/', 'u/'] });
+  const make = P === LOCAL ? 'sftp_mkdir' : 'sftp_local_mkdir';
+  const at = async (page) => [await P.folder(page), await O.folder(page), await pressed(page, 'sync')];
+  await withFiles(browser, server, spec, 'a folder that is missing on the other side', async (app) => {
+    const { page } = app;
+    await page.evaluate(([cmd, side]) => {
+      window.__replies[cmd] = (a) => {
+        const i = a.path.lastIndexOf('/');
+        window.__fs[side][a.path.slice(0, i)].push(window.__fs.entry(a.path.slice(i + 1) + '/'));
+        window.__fs[side][a.path] = [];
+        return { ok: true };
+      };
+    }, [make, O.side]);
+    await openList(page, P);
+    await page.click('#sftpPanel-t1 .sftp-tb-sync');
+    const open = async (name) => { await page.dblclick(P.row(name)); await settle(page, 200); };
+    await open('here');
+    check('it asks, and neither side has moved', [await at(page), await question(page), await page.locator('#confirmModal footer button:visible').allTextContents()], [['/home/me', H, true],
+      `There is no folder ${inText(H + '/here')} on ${P === LOCAL ? 'the server' : 'this computer'}. Create it and open it on both sides?`, ['Cancel', 'Open without Sync', 'Create folder']]);
+    await press(page, 'Enter');
+    await settle(page, 200);
+    check('Enter is no: both sides stay, still in step, and nothing is made', [await at(page), await question(page), await app.count(make)], [['/home/me', H, true], null, 0]);
+    await open('here');
+    await answerConfirm(page, 'ok');
+    await settle(page, 300);
+    check('yes makes it, once, and opens it on both sides', [await at(page), (await app.calls(make)).map((c) => c.args.path)], [['/home/me/here', H + '/here', true], [H + '/here']]);
+    check('which the log says', (await logOf(page)).includes(`Created folder ${inText(H + '/here')}`), true);
+    await press(page, 'Backspace');
+    await settle(page, 250);
+    check('and it is there on the way back', [await at(page), (await O.names(page)).includes('here')], [['/home/me', H, true], true]);
+    await open('file');
+    check('a file of that name: no question, a message, and both stay', [await at(page), await question(page), (await toasts(page)).pop().startsWith(`Could not open ${inText(H + '/file')}: `), await app.count(make)], [['/home/me', H, true], null, true, 1]);
+    await page.evaluate(([cmd, side, h]) => { window.__replies[cmd] = { $reject: 'Permission denied' }; delete window.__fs[side][h + '/here']; window.__fs[side][h] = window.__fs[side][h].filter((e) => e.name !== 'here'); return sftpRefreshLists('t1'); }, [make, O.side, H]);
+    await settle(page, 250);
+    await open('here');
+    await answerConfirm(page, 'ok');
+    await settle(page, 250);
+    check('one that cannot be made: the reason, and both stay', [await at(page), (await toasts(page)).pop()], [['/home/me', H, true], 'Permission denied']);
+    await open('here');
+    await page.evaluate(() => document.getElementById('confirmOtherBtn').dispatchEvent(new MouseEvent('click', { detail: 2 })));
+    yes('the second click of a double-click is no answer', await question(page));
+    await page.click('#confirmOtherBtn');
+    await settle(page, 250);
+    check('without Sync: opened on this side alone, nothing is made, and Sync is off', [await at(page), await app.count(make), (await logOf(page)).includes('Synchronized browsing off')], [['/home/me/here', H, false], 2, true]);
+    check('no page errors', app.errors, []);
+  });
+
+  const G = O.otherHome;
+  const there = { [P.side]: { [G]: ['new/', 'sub/'], [G + '/new']: [], [G + '/sub']: [] }, [O.side]: { [H]: ['sub/'], [H + '/sub']: [] } };
+  const now = (page) => page.evaluate((l) => { const t = state.sessions.get(state.activeTabId); return [...(l ? [t.localPath, t.sftpPath] : [t.sftpPath, t.localPath]), sftpSyncIsOn(t.tabId)]; }, P === LOCAL);
+  const isAsked = (page) => soon('(set-up) it asks', async () => !!await question(page), true);
+  await withCuts(browser, server, 'what can happen before the folder is made', async (app) => {
+    const { page } = app;
+    for (const button of ['#confirmOkBtn', '#confirmOtherBtn', '#confirmCancelBtn']) {
+      await connect(page);
+      await page.click(tool('sync'));
+      await page.dblclick(inRow(P.side, 'new'));
+      await isAsked(page);
+      await cut(page);
+      await page.click(button);
+      await settle(page, 200);
+      check(`the connection ends during the question, then ${button}: nothing is made, and both stay`, [await app.count(make), (await now(page)).slice(0, 2)], [0, [G, H]]);
+    }
+
+    const first = await connect(page);
+    await page.click(tool('sync'));
+    await holdPath(page, '/home/me/new'); // it is looked for on this computer first
+    await page.dblclick(inRow(P.side, 'new'));
+    await settle(page);
+    await connect(page, DB);
+    await letPath(page, '/home/me/new');
+    await settle(page, 250);
+    check('another tab is in front by then: no question about the one behind it', await question(page), null);
+    await page.click(chip(first) + ' .term-tab-name');
+    await settle(page);
+    check('where both have stayed', await now(page), [G, H, true]);
+
+    await page.evaluate((cmd) => { window.__replies[cmd] = () => new Promise((made) => { window.__made = () => made({ ok: true }); }); }, make);
+    await page.dblclick(inRow(P.side, 'new'));
+    await isAsked(page);
+    await page.click('#confirmOkBtn');
+    await settle(page);
+    await page.dblclick(inRow(P.side, 'sub'));
+    await settle(page, 200);
+    await page.evaluate(([side, path]) => { window.__fs[side][path] = []; window.__made(); }, [O.side, H + '/new']);
+    await settle(page, 250);
+    check('another folder is opened while it is made: that one counts', [await app.count(make), await now(page)], [1, [G + '/sub', H + '/sub', true]]);
+  }, { spec: there });
+
+  // One side cannot read the folder that both have: neither goes, whichever it is and wherever it was opened.
+  const both = { [P.side]: { '/home/me': ['shut/'], '/home/me/shut': [] }, [O.side]: { [H]: ['shut/'], [H + '/shut']: [] } };
+  for (const shut of PANES) {
+    await withFiles(browser, server, both, `a folder that cannot be read on the ${shut.side} side`, async (app) => {
+      const { page } = app;
+      await openList(page, P);
+      const path = (shut === P ? '/home/me' : H) + '/shut';
+      await page.evaluate(([cmd, p]) => { const real = window.__replies[cmd]; window.__replies[cmd] = (a) => (a.path === p ? Promise.reject('Permission denied') : real(a)); }, [shut === LOCAL ? 'sftp_local_list' : 'sftp_list_dir', path]);
+      await page.click('#sftpPanel-t1 .sftp-tb-sync');
+      await page.dblclick(P.row('shut'));
+      await settle(page, 250);
+      const no = [['/home/me', H, true], null, `Could not open ${inText(path)}: Permission denied`];
+      check('no question, the reason, and both stay', [await at(page), await question(page), (await toasts(page)).pop()], no);
+      if (P === LOCAL && shut === LOCAL) {
+        await relist(page, REMOTE, H, { without: ['shut'] });
+        await REMOTE.refresh(page);
+        await clearToasts(page);
+        await page.dblclick(P.row('shut'));
+        await settle(page, 250);
+        check('nor is a folder offered for one that cannot be opened', [await at(page), await question(page), (await toasts(page)).pop()], no);
+      }
+      check('no page errors', app.errors, []);
+    });
+  }
+}
+
 const SCENARIOS = [
   ['navigation: transactional, sequenced, path box, dot segments (A3-04 A3-09 A3-15 A3-16)', scenarioNavigation],
   ['selection: only what is on screen in this folder (A3-05)', scenarioSelection],
@@ -19808,6 +20622,16 @@ const SCENARIOS = [
   ['the question: the list of transfers', scenarioQuestionRows],
   ['the question: names', scenarioQuestionNames],
   ['the question: its room', scenarioQuestionRoom],
+  ['compare: equal names on one line', scenarioCompareLines],
+  ['compare: a blank row is no file', onBoth(scenarioCompareBlank)],
+  ['compare: both lists scroll as one', scenarioCompareScroll],
+  ['compare: it goes on by itself', scenarioCompareGoesOn],
+  ['compare: a list that is drawn again does not lead', scenarioCompareLead],
+  ['compare: identical files can be hidden', scenarioCompareHide],
+  ['compare: what differs can be selected', scenarioCompareSelect],
+  ['compare: it needs both sides', scenarioCompareNeeds],
+  ['compare: while files are transferred', scenarioCompareTransfers],
+  ['compare: synchronized browsing, and a folder that is missing', onBoth(scenarioSyncMissing)],
 ];
 
 (async () => {

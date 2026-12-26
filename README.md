@@ -646,7 +646,8 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   transfers are only paused. Disconnect ends the session of the tab, its shell included, and asks
   first. The question counts the transfers that pause and the open edits that end with it, also when
   you close the tab or restart its session. What is needed less often is under More: upload, new
-  folder and file, the file times, the columns, the speed limit and the command palette.
+  folder and file, the file times, the columns, what to hide or select while comparing, the speed
+  limit and the command palette.
 - **Path boxes** - each side shows its folder in a box: type a path, or open the drop-down with the
   folders above and up to 20 recent folders of this tab. Of a long path the end is in view.
 - **A folder tree above each list** - click a folder to open it: tree, path box and list always show
@@ -660,8 +661,9 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   server is empty, and after Reconnect it begins with the way to the folder again. The Trees button
   shows or hides both, and their lower edge makes them higher or lower. They are off at first in
   Split and in windows up to 640 px high, and where the room is short the lists come first.
-- **Status lines** - under each list: how many files, folders and links it shows or you selected, the
-  size of the files, and how many entries the Hidden button or the filter bar leaves out.
+- **Status lines** - under each list: how many files, folders and links it shows or you selected,
+  the size of the files, and how many entries the Hidden button or the filter bar leaves out; or,
+  while comparing, what differs.
 - **Room for the files** - with the queue empty each side shows 15 whole rows in the smallest window
   (880x560) and 17 at the default size (1100x720), with transfers listed 9 and 11. Without the
   folder trees it is 21 and 15 at the default size. In Split it is 7 and 11, with transfers 3 and 5.
@@ -771,12 +773,21 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   this off.
 - **Folders** - folder uploads create the remote directories first; folder downloads skip symlinks
   and cap depth and entry counts.
-- **Compare & synchronized browsing** - diff the local and remote panes and keep them in step. The
-  comparison is of what the two lists show: a file that the filter bar of one side hides counts as
-  missing there. With synchronized browsing on, opening a folder or going up moves both sides. When
-  one side goes elsewhere, by a typed path, a recent folder or the folder tree, it is switched off,
-  with a message. "Keep file times" in More keeps the modification time of uploads and downloads
-  (not of "Send to").
+- **Compare & synchronized browsing** - with Compare on, equal names stand on one line on both
+  sides, with a blank row where a side has none, and both lists scroll together. Only what differs
+  has a mark: `+` only here, `>` newer, `<` older, `≠` different. The line under each list says what
+  the signs mean and counts them. By size compares the sizes, by time also the times, where up to a
+  minute counts as the same. Of folders and links only the name counts: open a folder to compare
+  what is in it. Meanwhile the lists are in the order of the names, and the filter bar of one side
+  filters both. In More, "Select what differs" selects what is newer, different or only there in the
+  list used last, but not what is older, and "Hide identical files" leaves only what is not the
+  same. This and the mode are kept after a restart. To compare by time after a transfer, switch
+  "Keep file times" on: without it a file just sent counts as newer where it arrived. With
+  synchronized browsing on, opening a folder or going up moves both sides, or neither when one side
+  cannot. If the other side does not have the folder, SSHSpan asks whether to create it or to open
+  it without Sync. When one side goes elsewhere, by a typed path, a recent folder or the folder
+  tree, it is switched off, with a message. "Keep file times" in More keeps the modification time of
+  uploads and downloads (not of "Send to").
 - **File permissions** - chmod dialog with an owner/group/other read/write/execute grid,
   live octal sync, and for folders recursion (symlinks are skipped) with files/directories/all
   targeting. Enter applies, Escape cancels.

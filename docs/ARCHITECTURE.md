@@ -68,7 +68,7 @@ can use normal development tooling.
 | --- | --- | --- |
 | `src/renderer/app.js` | boot, routing, vault gate and auto-lock, keys, categories, deploy sheet, servers and connect, Quick connect, the PMXSpan link dialogs and actions, settings (Integrations included), Bitwarden, backups, audit view, dialogs, menus, palette, updater | every renderer module; Tauri core/event APIs |
 | `src/renderer/sftp.js` | remote/local browser with its toolbar, path boxes, folder trees, status lines, splitters and pointer drag and drop, the layout that is remembered, what it shows without a connection, the folders last used on each server, names as shown, the activity log, queue UI, the question about a file that exists, the edit-conflict prompt, chmod, search, bookmarks | `app.js` (menus, dialogs, `beginPointerDrag`), SFTP commands/events |
-| `src/renderer/sftp-list.js` | the rows and the columns of a file list: their widths, order and menu, sorting, the filter bar, the selection, the current row, typing to a name, keys and clicks, the ".." row, the input for a new name in a row, and the windowed drawing of long lists; and `sftpTreeCreate`, the folder tree above it. It calls no backend and knows no tab. Both panes use it, and the list of transfers uses `sftpSelecting` of it, which is what clicks and keys do to a selection; what opening, renaming or deleting an entry means, what a column shows and the Hidden switch are in `sftp.js` | loaded just before `sftp.js`, whose name cell and icons it uses |
+| `src/renderer/sftp-list.js` | the rows and the columns of a file list: their widths, order and menu, sorting, the filter bar, the selection, the current row, typing to a name, keys and clicks, the ".." row, the input for a new name in a row, and the windowed drawing of long lists; `sftpListsBeside`, which lines up two lists that are compared and scrolls them as one; and `sftpTreeCreate`, the folder tree above a list. It calls no backend and knows no tab. Both panes use it, and the list of transfers uses `sftpSelecting` of it, which is what clicks and keys do to a selection; what opening, renaming or deleting an entry means, what a column shows and the Hidden switch are in `sftp.js` | loaded just before `sftp.js`, whose name cell and icons it uses |
 | `src/renderer/terminal.js` | xterm lifecycle, terminal input/output, links, paste, fit and tab records | vendored xterm/addons, terminal commands |
 | `src/renderer/assistant.js` | per-tab conversation, provider loop, built-in tools, approval cards | terminal state, assistant commands, `mcp.js` |
 | `src/renderer/mcp.js` | MCP server/settings/tool registry UI | MCP commands, assistant tool merge |
@@ -104,8 +104,9 @@ before. An answer that is older than such a change is neither shown nor kept in 
 into a network drive could begin a sign-in.
 
 The layout of Files and Split is one setting, `sftpLayout`: a JSON object with the borders (`size`),
-the parts that are switched on or off (`closed`; without a value the trees go by the window), the
-columns of each list (`columns`) and its order (`sort`), without paths or server names.
+the parts that are switched on or off (`closed`; without a value the trees go by the window; `same`
+is about the identical files of compared lists), the columns of each list (`columns`) and its order
+(`sort`), without paths or server names.
 `sftpReadLayout()` in `sftp.js` checks each value by itself, and a value that is damaged or not
 known counts as never set; the next save leaves it out, also one of a newer version. Rust checks
 only that it is an object of at most 4096 bytes. `sftpPaintBorders()` writes the borders as CSS

@@ -137,7 +137,8 @@ function sftpTitle(b, title, key) {
 ///   size     the borders: { local, terminal }, a share in percent; { queue }, the
 ///            height in px, and { queueMost }, the share in percent that this was where it
 ///            was set; { log, splitLog }, the lines it shows; { trees }, the rows
-///   closed   the parts that are switched off: { log, splitLog, trees, splitTrees, queue }
+///   closed   the parts that are switched off: { log, splitLog, trees, splitTrees, queue }, and
+///            { same }, the identical files of compared lists
 ///   columns  { local, remote }, the `layout` of each list (sftpListCreate)
 ///   sort     { local, remote }, the order in which a new tab begins
 let sftpLayout; // set at the end of this file, and again by sftpApplyLayout
@@ -154,7 +155,7 @@ function sftpReadLayout() {
   const isSize = (v) => typeof v === 'number' && v > 0 && v < 10000;
   const layout = {
     size: pick(part(from, 'size'), (k, v) => SFTP_LAYOUT_SIZES.includes(k) && isSize(v)),
-    closed: pick(part(from, 'closed'), (k, v) => ['log', 'splitLog', 'trees', 'splitTrees', 'queue'].includes(k) && typeof v === 'boolean'),
+    closed: pick(part(from, 'closed'), (k, v) => ['log', 'splitLog', 'trees', 'splitTrees', 'queue', 'same'].includes(k) && typeof v === 'boolean'),
     columns: {}, sort: {},
   };
   for (const [side, columns] of [['local', SFTP_LOCAL_COLUMNS], ['remote', SFTP_REMOTE_COLUMNS]]) {
@@ -1042,6 +1043,8 @@ function buildSftpPanel(tabId) {
   remoteStatus.appendChild(fsInfo);
   remotePane.append(remoteBox.head, sftpMakeTree(tabId, 'remote'), remoteList.wrap, remoteList.bar, remoteStatus, remoteList.says, sftpMakeBusySign());
 
+  tab._beside = sftpListsBeside(localList, remoteList);
+
   // The side used last: its title is lit (styles.css), and Filter, Ctrl+F and
   // Ctrl+A act on its list (sftpListInUse) when the focus is in neither.
   const use = (side) => {
@@ -1168,6 +1171,7 @@ function openSftpMoreMenu(tabId, anchor) {
   if (!tab) return;
   const disabled = !tab.sftpReady;
   const list = sftpListInUse(tab);
+  const side = list === tab._localList ? 'local' : 'remote';
   openMenu(anchor, [
     { label: 'Upload files...', icon: 'upload-cloud', disabled: !sftpUploadDir(tab), onSelect: () => sftpUploadSelected(tabId) },
     { label: 'New folder on the server...', icon: 'folder-plus', disabled, onSelect: () => sftpMkdirPrompt(tabId) },
@@ -1175,7 +1179,11 @@ function openSftpMoreMenu(tabId, anchor) {
     'sep',
     { label: tab.sftpPreserveTs ? 'Do not keep file times' : 'Keep file times', sub: 'when files are transferred', icon: 'history',
       onSelect: () => sftpPreserveTsToggle(tabId) },
-    { label: 'Columns...', sub: `of the ${list === tab._localList ? 'local' : 'remote'} list`, icon: 'columns-2', onSelect: () => list.openColumns(anchor) },
+    { label: 'Columns...', sub: `of the ${side} list`, icon: 'columns-2', onSelect: () => list.openColumns(anchor) },
+    { label: sftpLayout.closed.same ? 'Show identical files' : 'Hide identical files', sub: 'while comparing', icon: 'compare', disabled: !tab.compare,
+      onSelect: () => sftpToggleSame(tabId) },
+    { label: 'Select what differs', sub: `in the ${side} list, but not what is older`, icon: 'check-circle', disabled: !list.kinds(),
+      onSelect: () => { list.selectMarked(); list.wrap.focus(); } },
     { label: 'Speed limit...', sub: 'in Settings', icon: 'settings', onSelect: sftpOpenSpeedLimit },
     'sep',
     { label: 'Search keys, servers and actions...', icon: 'search', key: 'Ctrl+K', onSelect: () => openPalette() },
@@ -1632,8 +1640,27 @@ function sftpUpdateStatus(tabId, side) {
     text._of = all;
     const left = all.length - shown.length;
     text._says = [shown.length && sftpCountText(shown, ''), left && `Not shown: ${left}`].filter(Boolean).join('. ') || 'Empty folder';
+    text._legend = sftpCompareLegend(tab, list.kinds(), left);
   }
   say(text._says);
+  if (!text._legend) return;
+  text.replaceChildren(...text._legend);
+  text.title = `${text.textContent}\nFolders are compared by name only: open one to compare what is in it.\n${text.title}`;
+}
+
+/// For the status line of a compared list, in place of the counts of the folder: what the signs
+/// of its rows mean, and how many there are. Null while the lists are not compared.
+function sftpCompareLegend(tab, kinds, left) {
+  if (!kinds) return null;
+  const parts = Object.entries(SFTP_MARKS).filter(([kind]) => kinds[kind]).flatMap(([kind, [sign, word]]) => {
+    const part = document.createElement('span');
+    part.className = 'sftp-says-' + kind;
+    part.textContent = `${sign} ${kinds[kind]} ${word}`;
+    return [', ', part];
+  });
+  const same = kinds.hidden ? `, ${kinds.hidden} identical hidden` : kinds.same ? `, ${kinds.same} identical` : '';
+  const rest = left > kinds.hidden ? `. Not shown: ${left - kinds.hidden}` : '';
+  return [`By ${tab.compare === 'size' ? 'size' : 'time'}: `, ...(parts.length ? parts.slice(1) : ['no differences']), same + rest];
 }
 
 // ─── directory listing cache (Task 6) ───────────────────────────────────────
@@ -1819,7 +1846,7 @@ function sftpForgetPendingListings(tab) {
     tab._remoteList.open([], null);
     tab._remoteTree.clear();
   }
-  sftpCmpAfterRefresh(tab.tabId);
+  sftpCompare(tab.tabId);
   // The local side can move on alone, and the two are not in step any more. The line
   // comes before the one that says why the connection ended (onSessionClosed, app.js):
   // a low window shows only the last.
@@ -1891,9 +1918,9 @@ function sftpStartGone(tabId, folder, e, start) {
 
 /// List a remote folder and show it: the tab's current one, or `opts.path` to
 /// navigate. `opts.localPath` also moves the local pane once the remote side
-/// has succeeded (bookmarks, synchronized browsing); otherwise the open local
-/// pane is listed again then, unless `opts.remoteOnly`. Resolves true when the
-/// listing was applied.
+/// has succeeded (bookmarks, synchronized browsing), both in one picture; otherwise
+/// the open local pane is listed again then, unless `opts.remoteOnly`. Resolves true
+/// when the listing was applied.
 ///
 /// Every remote navigation goes through here, and it is a transaction: the
 /// tab's folder changes only once the new listing has ARRIVED, and only the
@@ -1920,6 +1947,7 @@ async function refreshSftpPanel(tabId, opts = {}) {
     if (tab._refreshSeq) tab._refreshAfterNav = true; // that refresh is about to be dropped
     tab._navSeq = seq;
     tab._navTurn = (tab._navTurn || 0) + 1; // see sftpRemoteEnter
+    if (opts.localPath !== undefined && tab._localNavSeq) tab._localSeq++; // that one is of an older request
   } else {
     tab._refreshSeq = seq;
   }
@@ -1996,7 +2024,15 @@ async function sftpShowListing(tabId, tab, opts, seq) {
     if (tab.dualPane && !tab._localLoaded && !opts.remoteOnly) refreshLocalPane(tabId);
     return false;
   }
-  if (seq !== tab._listSeq || sftpTab(tabId) !== tab || tab.sessionId !== sessionId) return false;
+  const current = () => seq === tab._listSeq && sftpTab(tabId) === tab && tab.sessionId === sessionId;
+  if (!current()) return false;
+  // The local side first and this one at once after it, in the same picture: until then both show
+  // folders that belong together. With synchronized browsing neither goes without the other.
+  const both = tab.dualPane && opts.localPath !== undefined;
+  if (both) {
+    const went = await sftpLocalNavigate(tabId, opts.localPath, current);
+    if (!current() || (!went && sftpSyncIsOn(tabId))) return false;
+  }
   const from = tab.sftpPath;
   // A folder that the user opened, or the first one. A refresh writes nothing.
   const opened = opts.path || !tab._entries;
@@ -2013,9 +2049,8 @@ async function sftpShowListing(tabId, tab, opts, seq) {
   tab._remoteTree.show(canonicalPath, sftpFoldersIn(entries), ['/']);
   applySftpDualChrome(tabId);
   if (tab.dualPane) {
-    if (opts.localPath !== undefined) sftpLocalNavigate(tabId, opts.localPath);
-    else if (!opts.remoteOnly) refreshLocalPane(tabId);
-  } else if (opts.localPath !== undefined) {
+    if (!both && !opts.remoteOnly) refreshLocalPane(tabId);
+  } else if (!both && opts.localPath !== undefined) {
     // Listed when the local pane opens - as a first load, so a folder that
     // is gone by then falls back to home with a message (refreshLocalPane).
     // Until then it shows no rows: those of the folder before are other files.
@@ -2025,7 +2060,6 @@ async function sftpShowListing(tabId, tab, opts, seq) {
     tab._localList.open(tab._localEntries, null);
     tab._localBox.show();
   }
-  if (typeof sftpCmpAfterRefresh === 'function') sftpCmpAfterRefresh(tabId);
   updateFsInfo(tabId);
   return true;
 }
@@ -2143,8 +2177,7 @@ function sftpMakeList(tabId, side, { enter, send, entries, ...o }) {
   const tab = sftpTabState(sftpTab(tabId));
   const sendAll = (picked) => send(picked.map((e) => e.name));
   const list = sftpListCreate({
-    // The comparison's tint, for rows drawn after it ran (sftpCmpRun).
-    rowClass: (e) => (!e.isDir && tab._sftpCmpClasses && tab._sftpCmpClasses[side].get(e.name)) || '',
+    inUse: () => sftpListInUse(tab) === list,
     covered: sftpDialogOpen,
     // One folder or link alone is opened, anything else is sent, a folder in a
     // larger selection too.
@@ -2157,7 +2190,7 @@ function sftpMakeList(tabId, side, { enter, send, entries, ...o }) {
     onLayout: sftpKeepLayout, // a tab in the background takes it over when it is shown
     onSort: () => { sftpLayout.sort[side] = { ...o.sort }; sftpKeepLayout(); },
     onChange: () => sftpUpdateStatus(tabId, side),
-    onFilter: () => { sftpCmpAfterRefresh(tabId); sftpPaintToolbar(tabId); },
+    onFilter: () => sftpPaintToolbar(tabId),
     /// Why the folder shows no row, the filter bar aside.
     emptyText: () => {
       if (side === 'remote' && !tab.sftpReady) return 'Not connected.';
@@ -2171,7 +2204,6 @@ function sftpMakeList(tabId, side, { enter, send, entries, ...o }) {
   /// is on screen: its current row must stay in view.
   list.relist = sftpPlacer(list.wrap, () => {
     if (entries()) list.update(sftpListed(entries()));
-    sftpCmpAfterRefresh(tabId);
   });
   // Dragged to the other pane, or onto a remote folder, by the pointer.
   list.wrap.addEventListener('pointerdown', (ev) => sftpRowPointerDown(ev, tabId, side));
@@ -3441,6 +3473,7 @@ function applySftpDualChrome(tabId) {
   const splitter = document.getElementById('sftpSplitter-' + tabId);
   if (localPane) localPane.hidden = !tab.dualPane;
   if (splitter) splitter.hidden = !tab.dualPane;
+  sftpCompare(tabId);
   sftpPaintToolbar(tabId);
 }
 
@@ -3459,7 +3492,7 @@ function toggleDualPane(tabId, opts = {}) {
     applySftpDualChrome(tabId);
     if (on) listed = refreshLocalPane(tabId);
     // The saved comparison mode applies, and is worked out, when both panes show.
-    if (typeof sftpCmpApplyPersisted === 'function') sftpCmpApplyPersisted(tabId);
+    sftpCmpApplyPersisted(tabId);
   };
   const on = !tab.dualPane;
   show(on);
@@ -3478,14 +3511,15 @@ function toggleDualPane(tabId, opts = {}) {
 /// current folder) and only once that worked makes it the pane's folder and
 /// renders it - the same transaction as the remote side (refreshSftpPanel).
 /// Resolves true when applied, false when a newer listing of this pane
-/// overtook it; throws when it failed, with nothing changed (callers decide
-/// what to say).
+/// overtook it, or when `wanted()` says that the request for both sides that it
+/// is a part of does not count any more; throws when it failed, with nothing
+/// changed (callers decide what to say).
 ///
 /// As on the remote side, a plain refresh (no `path`) never overtakes a local
 /// navigation still waiting for its listing - a remote refresh in dual mode
 /// re-lists this pane and used to undo the double-click that way. It is held
 /// and runs once the navigation has settled.
-async function sftpUiLocalLoad(tabId, path) {
+async function sftpUiLocalLoad(tabId, path, wanted = () => true) {
   const tab = sftpTab(tabId);
   if (!tab) return false;
   if (path === undefined && tab._localNavSeq) {
@@ -3493,11 +3527,11 @@ async function sftpUiLocalLoad(tabId, path) {
     return false;
   }
   // The newest listing, for a download that waits for the pane's first folder.
-  return tab._localListing = sftpLocalLoadNow(tabId, tab, path);
+  return tab._localListing = sftpLocalLoadNow(tabId, tab, path, wanted);
 }
 
 /// sftpUiLocalLoad for a listing that is not held.
-async function sftpLocalLoadNow(tabId, tab, path) {
+async function sftpLocalLoadNow(tabId, tab, path, wanted) {
   const navigating = path !== undefined;
   const seq = tab._localSeq = (tab._localSeq || 0) + 1;
   if (navigating) {
@@ -3508,7 +3542,7 @@ async function sftpLocalLoadNow(tabId, tab, path) {
   }
   sftpBusyBegin(tab, 'local', seq);
   try {
-    return await sftpLocalShowListing(tabId, tab, path, seq);
+    return await sftpLocalShowListing(tabId, tab, path, seq, wanted);
   } finally {
     if (tab._localRefreshSeq === seq) tab._localRefreshSeq = 0;
     if (tab._localNavSeq === seq) {
@@ -3523,7 +3557,7 @@ async function sftpLocalLoadNow(tabId, tab, path) {
 }
 
 /// One listing request of sftpUiLocalLoad (request number `seq`).
-async function sftpLocalShowListing(tabId, tab, path, seq) {
+async function sftpLocalShowListing(tabId, tab, path, seq, wanted) {
   sftpTabState(tab);
   const tbody = document.getElementById('sftpLocalTbody-' + tabId);
   if (!tbody) return false;
@@ -3532,10 +3566,10 @@ async function sftpLocalShowListing(tabId, tab, path, seq) {
   try {
     r = await sftpCall('sftp_local_list', { path: target });
   } catch (e) {
-    if (seq !== tab._localSeq || sftpTab(tabId) !== tab) return false;
+    if (seq !== tab._localSeq || sftpTab(tabId) !== tab || !wanted()) return false;
     throw e;
   }
-  if (seq !== tab._localSeq || sftpTab(tabId) !== tab) return false;
+  if (seq !== tab._localSeq || sftpTab(tabId) !== tab || !wanted()) return false;
   const resolved = r.path || target;
   const from = tab.localPath;
   // Not when the path changed while the pane was closed (a bookmark's folder).
@@ -3555,9 +3589,7 @@ async function sftpLocalShowListing(tabId, tab, path, seq) {
   if (sameFolder) tab._localList.update(listed);
   else tab._localList.open(listed, sftpLocalParent(from) === resolved ? sftpLocalName(from) : null);
   tab._localTree.show(resolved, sftpFoldersIn(tab._localEntries), r.drives || []);
-  // Re-run directory comparison with the fresh local entries (no-op when the
-  // pane is closed or comparison is off).
-  if (typeof sftpCmpAfterRefresh === 'function') sftpCmpAfterRefresh(tabId);
+  sftpCompare(tabId);
   return true;
 }
 
@@ -3571,9 +3603,9 @@ function sftpLocalFolderInText(path) {
 /// Open, Up, Home, a typed path, synchronized browsing) goes through here: the
 /// old refresh silently fell back to the home folder on ANY error, so a click
 /// on an unreadable folder looked ignored and lost the user's place.
-async function sftpLocalNavigate(tabId, path) {
+async function sftpLocalNavigate(tabId, path, wanted) {
   try {
-    return await sftpUiLocalLoad(tabId, path);
+    return await sftpUiLocalLoad(tabId, path, wanted);
   } catch (e) {
     sftpListingFailed(tabId, sftpLocalFolderInText(path), e);
     return false;
@@ -3635,12 +3667,16 @@ async function sftpLocalEnter(tabId, entry, maySend) {
   const moved = () => sftpTab(tabId) !== tab || tab.localPath !== dir || tab._localEnterSeq !== turn
     || [tab._localNavSeq, tab._navSeq].some((seq, i) => seq && seq !== begun[i]);
   try {
-    // With synchronized browsing the remote side goes along, so what the link
-    // leads to has to be known first. A remote folder chosen meanwhile is the
-    // newer request, also while it is still being looked for on this side.
+    // With synchronized browsing the remote side goes along. A link can lead to a
+    // file, and for a folder that is missing there the user is asked: then it has to
+    // be known first whether this one can be opened. Else the request for both goes
+    // out at once, or an older one would win meanwhile. A remote folder chosen
+    // meanwhile is the newer request, also while it is still being looked for on this
+    // side.
     const remoteTurn = tab._navTurn;
-    if (entry.isLink && sftpSyncActive(tabId)) await sftpCall('sftp_local_list', { path });
-    if (moved() || tab._navTurn !== remoteTurn || sftpSyncLocalNav(tabId, entry.name)) return;
+    const there = (tab._entries || []).some((e) => e.name === entry.name);
+    if (sftpSyncActive(tabId) && (entry.isLink || !there)) await sftpCall('sftp_local_list', { path });
+    if (moved() || tab._navTurn !== remoteTurn || await sftpSyncLocalNav(tabId, entry.name, moved)) return;
     await sftpUiLocalLoad(tabId, path);
   } catch (e) {
     if (moved()) return;
@@ -6240,33 +6276,42 @@ function sftpMoveToPrompt(tabId, entry, picked = sftpDragFromRow(tabId, 'remote'
   });
 }
 
-// ─── directory comparison ───────────────────────────────────────────────────
+// ─── comparing the two lists ────────────────────────────────────────────────
 //
-// FileZilla-parity directory comparison: tint rows in both panes to show which
-// files exist on only one side (yellow) or differ between sides (red), in two
-// modes - by file size or by modification time. Self-contained section; hooks
-// in refreshSftpPanel / refreshLocalPane call sftpCmpAfterRefresh guarded with
-// typeof checks, so merging with parallel work stays clean.
+// While a tab compares (tab.compare, 'size' or 'mtime'), its lists stand side by side with
+// equal names on one line (sftpListsBeside), and a file that differs has a mark. The tab begins
+// with the mode used last, the setting sftpCmpMode; '' is off.
 
-// mtime comparison tolerance in ms - two files whose mtimes differ by less
-// than this are considered identical (clock skew + FAT-style 2s granularity).
-const sftpCmpMtimeToleranceMs = 60 * 1000;
+/// Times that are no further apart are the same: a server may leave out the seconds.
+const SFTP_SAME_TIME_MS = 60 * 1000;
 
-// Per-tab comparison mode: null (off) | 'size' | 'mtime'. Global preference
-// persisted via settings key "sftpCmpMode"; applied per tab on demand.
-const sftpCmpTabs = new Map(); // tabId -> 'size' | 'mtime'
-
-function sftpCmpModeOf(tabId) {
-  return sftpCmpTabs.get(tabId) || null;
+/// What the entry `e` is beside the one of the same name on the other side (SFTP_MARKS). Of
+/// folders and links only the name counts: the time of a folder is that of the last change of
+/// its list of names, and what a link leads to is not known.
+function sftpKindBySize(e, other) {
+  if (!other) return 'only';
+  if (e.isLink || other.isLink || (e.isDir && other.isDir)) return '';
+  return !e.isDir && !other.isDir && e.size === other.size ? 'same' : 'diff';
+}
+/// The same by time. The size tells of files with the same time, or when a side does not know one.
+function sftpKindByTime(e, other) {
+  const kind = sftpKindBySize(e, other);
+  if (!['same', 'diff'].includes(kind) || e.isDir || other.isDir || !e.modifiedMs || !other.modifiedMs) return kind;
+  const later = e.modifiedMs - other.modifiedMs;
+  return Math.abs(later) <= SFTP_SAME_TIME_MS ? kind : later > 0 ? 'newer' : 'older';
 }
 
-function sftpCmpPersistedMode() {
-  const v = state.settings?.sftpCmpMode;
-  return v === 'size' || v === 'mtime' ? v : null;
+const sftpCmpModeOf = (tabId) => sftpTab(tabId)?.compare || null;
+
+/// Compare the lists of a tab from now on, or no more, as `tab.compare` has it: not before both
+/// are there.
+function sftpCompare(tabId) {
+  const tab = sftpTab(tabId);
+  const now = tab.compare && tab.dualPane && tab._entries && tab._localLoaded;
+  tab._beside?.(now ? { kind: tab.compare === 'size' ? sftpKindBySize : sftpKindByTime, hideSame: !!sftpLayout.closed.same } : null);
 }
 
-/// Cycle the active tab's comparison mode: off → size → mtime → off.
-/// Also exposed as window.sftpCmpToggle(tabId) for toolbar wiring.
+/// Off, by size, by time, off: the button and Ctrl+O.
 async function sftpCmpToggle(tabId) {
   const tab = sftpTab(tabId);
   if (!tab) return;
@@ -6274,129 +6319,47 @@ async function sftpCmpToggle(tabId) {
     toast('Open the local files first (Local): comparing needs both lists.', 'info');
     return;
   }
-  const cur = sftpCmpModeOf(tabId);
-  const next = cur === null ? 'size' : cur === 'size' ? 'mtime' : null;
+  const was = tab.compare;
+  const next = !was ? 'size' : was === 'size' ? 'mtime' : null;
   const show = (mode) => {
-    if (mode) sftpCmpTabs.set(tabId, mode);
-    else sftpCmpTabs.delete(tabId);
+    tab.compare = mode;
     sftpPaintToolbar(tabId);
-    if (mode) sftpCmpRun(tabId);
-    else sftpCmpClear(tabId);
+    sftpCompare(tabId);
   };
   show(next);
-  // Once, here: a line for every refresh filled the log.
   const says = (mode) => (mode ? `Comparing the two lists by ${mode === 'size' ? 'size' : 'time'}` : 'Comparison off');
-  sftpLog(tabId, says(next) + (next && tab._sftpCmpCounts ? `: ${tab._sftpCmpCounts}` : ''));
-  // Persist the last-used mode ('' when turned off from mtime → default off).
-  // A mode the backend refuses to keep is taken back off the screen, with its
-  // message, like every other setting saved from here (sftpSaveSetting) - the
-  // panes no longer show a comparison the next session would not.
+  sftpLog(tabId, says(next));
+  // One that cannot be saved is taken back, with a message (sftpSaveSetting).
   sftpSaveSetting('sftpCmpMode', next || '', () => {
-    if (sftpTab(tabId) !== tab || sftpCmpModeOf(tabId) !== next) return;
-    show(cur);
-    sftpLog(tabId, `Could not save the comparison setting. ${says(cur)} again`, 'error');
+    if (sftpTab(tabId) !== tab || tab.compare !== next) return;
+    show(was);
+    sftpLog(tabId, `Could not save the comparison setting. ${says(was)} again`, 'error');
   });
 }
 
-/// Apply the persisted mode to a tab when both its sides show: when its panel is
-/// built (buildSftpPanel), and when the local pane opens (toggleDualPane).
+/// The saved mode, for a tab whose two sides show: when its panel is built, and when the local
+/// side opens (toggleDualPane).
 function sftpCmpApplyPersisted(tabId) {
   const tab = sftpTab(tabId);
-  if (!tab || !tab.dualPane) { sftpCmpTabs.delete(tabId); return; }
-  const persisted = sftpCmpPersistedMode();
-  if (persisted) sftpCmpTabs.set(tabId, persisted);
-  else sftpCmpTabs.delete(tabId);
+  const saved = state.settings?.sftpCmpMode;
+  tab.compare = tab.dualPane && ['size', 'mtime'].includes(saved) ? saved : null;
   sftpPaintToolbar(tabId);
-  if (persisted) sftpCmpRun(tabId);
-  else sftpCmpClear(tabId);
+  sftpCompare(tabId);
 }
 
-/// Hook invoked (guarded, idempotent) after every remote/local refresh, and
-/// when a filter bar or the Hidden switch changed what is shown. No-op when the
-/// pane is closed or comparison is off for this tab.
-function sftpCmpAfterRefresh(tabId) {
-  const tab = sftpTab(tabId);
-  if (!tab || !tab.dualPane) return;
-  if (!sftpCmpModeOf(tabId)) return;
-  sftpCmpRun(tabId);
-}
-
-/// Compare the files that the two lists show, as the Hidden switch and the
-/// filter bars have them, and tint their rows. A file that only one list shows
-/// counts as being on that side only. Directories stay neutral.
-function sftpCmpRun(tabId) {
-  const tab = sftpTab(tabId);
-  if (!tab || !tab.dualPane) return;
-  const mode = sftpCmpModeOf(tabId);
-  if (!mode) return;
-  const remoteTbody = document.getElementById('sftpTbody-' + tabId);
-  const localTbody = document.getElementById('sftpLocalTbody-' + tabId);
-  if (!remoteTbody || !localTbody) return;
-  if (!tab._entries) { sftpCmpClear(tabId); return; } // no connection, or nothing listed yet
-
-  const remote = tab._remoteList.shown().filter(e => !e.isDir);
-  const local = tab._localList.shown().filter(e => !e.isDir);
-  const remoteByName = new Map(remote.map(e => [e.name, e]));
-  const localByName = new Map(local.map(e => [e.name, e]));
-
-  const cls = { remote: new Map(), local: new Map() }; // name → class
-  let onlyLocal = 0, onlyRemote = 0, differ = 0, same = 0;
-  for (const e of local) {
-    if (!remoteByName.has(e.name)) { cls.local.set(e.name, 'sftp-cmp-only'); onlyLocal++; continue; }
-    const r = remoteByName.get(e.name);
-    let diff;
-    if (mode === 'size') diff = (e.size || 0) !== (r.size || 0);
-    else diff = Math.abs((e.modifiedMs || 0) - (r.modifiedMs || 0)) > sftpCmpMtimeToleranceMs;
-    if (diff) { cls.local.set(e.name, 'sftp-cmp-diff'); cls.remote.set(e.name, 'sftp-cmp-diff'); differ++; }
-    else { cls.local.set(e.name, 'sftp-cmp-same'); cls.remote.set(e.name, 'sftp-cmp-same'); same++; }
-  }
-  for (const e of remote) {
-    if (localByName.has(e.name)) continue;
-    cls.remote.set(e.name, 'sftp-cmp-only'); onlyRemote++;
-  }
-
-  sftpCmpPaint(remoteTbody, cls.remote);
-  sftpCmpPaint(localTbody, cls.local);
-  // Stash the maps on the tab: the lists rebuild rows on every scroll, and
-  // re-apply the tint from here (sftpMakeList) - without it, rows mounted after
-  // a scroll came up untinted while the still-mounted ones kept theirs (a
-  // contradictory half-tinted view).
-  tab._sftpCmpClasses = cls;
-  tab._sftpCmpCounts = `${onlyLocal} only local, ${onlyRemote} only remote, ${differ} different, ${same} the same`;
-}
-
-/// Remove all comparison classes from both panes (mode turned off).
-function sftpCmpClear(tabId) {
-  const tab = sftpTab(tabId);
-  if (tab) tab._sftpCmpClasses = tab._sftpCmpCounts = null; // stop future scroll-rebuilds re-tinting
-  const remoteTbody = document.getElementById('sftpTbody-' + tabId);
-  const localTbody = document.getElementById('sftpLocalTbody-' + tabId);
-  if (remoteTbody) for (const tr of remoteTbody.querySelectorAll('.sftp-cmp-only, .sftp-cmp-diff, .sftp-cmp-same')) {
-    tr.classList.remove('sftp-cmp-only', 'sftp-cmp-diff', 'sftp-cmp-same');
-  }
-  if (localTbody) for (const tr of localTbody.querySelectorAll('.sftp-cmp-only, .sftp-cmp-diff, .sftp-cmp-same')) {
-    tr.classList.remove('sftp-cmp-only', 'sftp-cmp-diff', 'sftp-cmp-same');
-  }
-}
-
-/// Apply a name→class map to one pane's rows (files only; dirs stay neutral).
-function sftpCmpPaint(tbody, map) {
-  for (const tr of tbody.querySelectorAll('.sftp-entry')) {
-    tr.classList.remove('sftp-cmp-only', 'sftp-cmp-diff', 'sftp-cmp-same');
-    if (tr.dataset.isdir === '1') continue;
-    const c = map.get(tr.dataset.name);
-    if (c) tr.classList.add(c);
-  }
+/// Hide the identical files of compared lists, or show them. A tab in the background takes it
+/// over when it is shown (applySftpDualChrome).
+function sftpToggleSame(tabId) {
+  sftpLayout.closed.same = !sftpLayout.closed.same;
+  sftpKeepLayout();
+  sftpCompare(tabId);
 }
 
 // ─── synchronized browsing ──────────────────────────────────────────────────
 //
-// FileZilla-parity synchronized browsing: when enabled with the dual pane
-// open, navigating into a directory (or up) on one side mirrors the other.
-// The anchor is the local↔remote path pair at the moment sync is enabled -
-// mirroring is structural (same subdir name / one level up), not an absolute
-// path mapping. If the mirrored directory doesn't exist, sync is suspended
-// with a toast until the two sides realign at a shared level.
+// While it is on, a folder that is opened on one side opens on the other too, and so does the way
+// up: by the name of the folder from where the two sides are, not by a mapping of paths. For a
+// folder that one side does not have, it asks whether to make it (sftpSyncMake).
 
 const sftpSyncTabs = new Set(); // tabIds with synchronized browsing ON
 
@@ -6429,54 +6392,70 @@ async function sftpSyncToggle(tabId) {
 }
 
 /// True if sync should mirror this tab right now (pane open, both sides
-/// loaded, sync enabled, not suspended).
+/// loaded, sync enabled).
 function sftpSyncActive(tabId) {
   const tab = sftpTab(tabId);
   return !!(tab && tab.dualPane && sftpSyncTabs.has(tabId) && tab.localPath && tab.sftpPath);
 }
 
-/// Suspend sync for this tab and explain why (missing mirror directory).
-function sftpSyncSuspend(tabId, side, name) {
-  if (!sftpSyncTabs.delete(tabId)) return;
-  toast(`${side} "${sftpInText(name)}" doesn't exist - sync paused for this level`, 'warn');
-  sftpLog(tabId, `Synchronized browsing off: there is no ${side} folder "${sftpInText(name)}"`);
-  sftpPaintToolbar(tabId);
-}
-
-/// Open the remote folder `to.path` and, with it, `to.localPath`, both called
-/// `name`. The local target is checked first; the remote side always navigates
-/// (it is where the double-click happened) and the local side follows only
-/// while sync is still on - and neither moves unless the remote listing arrives
-/// (refreshSftpPanel's localPath option), or when the user went elsewhere
-/// meanwhile (`overtaken`).
-function sftpSyncRemoteNav(tabId, name, to, overtaken) {
-  sftpCall('sftp_local_list', { path: to.localPath })
-    .then(() => {
-      if (overtaken()) return;
-      refreshSftpPanel(tabId, sftpSyncIsOn(tabId) ? to : { path: to.path }); // may have been toggled off mid-flight
-    })
-    .catch(() => {
-      if (overtaken()) return;
-      // Local mirror missing: remote still navigates, sync suspends.
-      refreshSftpPanel(tabId, { path: to.path });
-      sftpSyncSuspend(tabId, 'local', name);
-    });
-}
-
-/// Local dblclick into subdir `name`. Returns true when sync handled the
-/// navigation. Remote existence is checked against the cached listing of
-/// the current remote directory.
-function sftpSyncLocalNav(tabId, name) {
-  if (!sftpSyncActive(tabId)) return false;
+/// With synchronized browsing a folder was opened that `side` does not have: ask whether to make
+/// it, `path`. True once it is there, or synchronized browsing was switched off for it. Else both
+/// sides stay where they are. No question comes when the user has gone to another tab or view by
+/// then: it would seem to be about the server that is in front.
+async function sftpSyncMake(tabId, side, path) {
   const tab = sftpTab(tabId);
-  const remoteHasDir = (tab._entries || []).some(e => e.isDir && e.name === name);
-  const targetLocal = joinPlatformPath(tab.localPath, name);
-  if (!remoteHasDir) {
-    sftpLocalNavigate(tabId, targetLocal);
-    sftpSyncSuspend(tabId, 'remote', name);
+  if (!sftpPanelInView(tab)) return false;
+  const local = side === 'local';
+  const { sessionId } = tab;
+  const dir = local ? tab.localPath : tab.sftpPath;
+  const folder = local ? sftpLocalInText(path) : sftpInText(path);
+  const go = await confirmModal('Create the folder?', `There is no folder ${folder} on ${local ? 'this computer' : 'the server'}. Create it and open it on both sides?`,
+    'Create folder', { danger: false, other: 'Open without Sync' });
+  if (!go || !sftpSameSession(tabId, tab, sessionId)) return false;
+  if (go === 'other') {
+    if (sftpSyncIsOn(tabId)) sftpSyncToggle(tabId);
     return true;
   }
-  refreshSftpPanel(tabId, { path: sftpJoin(tab.sftpPath, name), localPath: targetLocal });
+  try {
+    await (local ? sftpCall('sftp_local_mkdir', { path }) : sftpCall('sftp_mkdir', { sessionId, path }));
+  } catch (e) {
+    sftpFailed(tabId, `Could not create folder ${folder}`, e);
+    return false;
+  }
+  sftpLog(tabId, `Created folder ${folder}`, 'ok');
+  if (!local) sftpCacheInvalidate(tab, dir);
+  (local ? tab._localTree : tab._remoteTree).changed(dir);
+  return true;
+}
+
+/// Open the remote folder `to.path` and, with it, `to.localPath`, both called `name`. The local
+/// one is looked for first. Neither side moves unless both can, nor when the user went elsewhere
+/// meanwhile (`overtaken`).
+async function sftpSyncRemoteNav(tabId, name, to, overtaken) {
+  const tab = sftpTab(tabId);
+  try {
+    await sftpCall('sftp_local_list', { path: to.localPath });
+  } catch (e) {
+    if (overtaken()) return;
+    if (tab._localEntries.some((x) => x.name === name)) { // it is there: a file, or not to be read
+      sftpListingFailed(tabId, sftpLocalInText(to.localPath), e);
+      return;
+    }
+    if (!(await sftpSyncMake(tabId, 'local', to.localPath))) return;
+  }
+  if (!overtaken()) refreshSftpPanel(tabId, sftpSyncIsOn(tabId) ? to : { path: to.path }); // it may have been switched off
+}
+
+/// The folder `name` of the local list is opened: with synchronized browsing the remote one of that
+/// name too, which is looked for in the remote list. False when the local side is to go alone.
+async function sftpSyncLocalNav(tabId, name, overtaken) {
+  if (!sftpSyncActive(tabId)) return false;
+  const tab = sftpTab(tabId);
+  const [path, localPath] = [sftpJoin(tab.sftpPath, name), joinPlatformPath(tab.localPath, name)];
+  if (!(tab._entries || []).some((e) => e.name === name) && !(await sftpSyncMake(tabId, 'remote', path))) return true;
+  if (overtaken()) return true;
+  if (!sftpSyncIsOn(tabId)) return false;
+  refreshSftpPanel(tabId, { path, localPath });
   return true;
 }
 

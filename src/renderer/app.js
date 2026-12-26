@@ -2113,7 +2113,8 @@ let confirmPending = null;
 ///   - Cancel, Escape, a backdrop click and a vault lock all answer "no", and
 ///     the answer is given exactly once.
 /// opts.danger: false for a confirmation that is not destructive (the button is
-/// then the primary colour instead of red).
+/// then the primary colour instead of red). opts.other: a second yes, the text of a
+/// button of its own, whose answer is 'other'.
 function confirmModal(title, message, okLabel, opts) {
   if (confirmPending) {
     if (!el('confirmModal').hidden) return Promise.resolve(false);
@@ -2125,6 +2126,9 @@ function confirmModal(title, message, okLabel, opts) {
     const modal = el('confirmModal');
     const okBtn = el('confirmOkBtn');
     const cancelBtn = el('confirmCancelBtn');
+    const otherBtn = el('confirmOtherBtn');
+    otherBtn.textContent = (opts && opts.other) || '';
+    otherBtn.hidden = !otherBtn.textContent;
     el('confirmTitle').textContent = title;
     el('confirmMessage').textContent = message || '';
     okBtn.textContent = okLabel || 'Confirm';
@@ -2137,6 +2141,7 @@ function confirmModal(title, message, okLabel, opts) {
       unregisterModalCloser(modal);
       modal.hidden = true;
       okBtn.removeEventListener('click', onOk);
+      otherBtn.removeEventListener('click', onOther);
       cancelBtn.removeEventListener('click', onCancel);
       modal.removeEventListener('click', onBackdrop);
       resolve(answer);
@@ -2148,6 +2153,7 @@ function confirmModal(title, message, okLabel, opts) {
     // single click (detail 1) and the keyboard (detail 0) answer as always. No
     // timing guard: none is needed.
     const onOk = (ev) => { if (ev && ev.detail > 1) return; settle(true); };
+    const onOther = (ev) => { if (ev.detail > 1) return; settle('other'); };
     const onCancel = () => settle(false);
     const focusSafe = () => (opts && opts.focusOk ? okBtn : cancelBtn).focus();
     const onBackdrop = (ev) => {
@@ -2156,6 +2162,7 @@ function confirmModal(title, message, okLabel, opts) {
       else settle(false);
     };
     okBtn.addEventListener('click', onOk);
+    otherBtn.addEventListener('click', onOther);
     cancelBtn.addEventListener('click', onCancel);
     modal.addEventListener('click', onBackdrop);
     confirmPending = settle;

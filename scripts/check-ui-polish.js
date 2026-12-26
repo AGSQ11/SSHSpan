@@ -420,7 +420,7 @@ const painted = (page, sel) => page.evaluate((s) => {
 /// The file lists and what is around them, in each state a row can have.
 async function scenarioFilesContrast(browser, server) {
   const F = (name, size, more) => Object.assign({ name, isDir: false, isLink: false, size, modifiedMs: 1700000000000, permissions: 0o100644, uid: 0, gid: 0 }, more);
-  const entries = (n) => [F('docs', 0, { isDir: true }), F('a.txt', n), F('b.txt', n), F('c.txt', 1)];
+  const entries = (n) => [F('docs', 0, { isDir: true }), F('a.txt', n), F('b.txt', n), F('new.txt', 1, { modifiedMs: 1700000000000 + n * 60000 }), F('old.txt', 1, { modifiedMs: 1700000000000 - n * 60000 })];
   const replies = {
     sftp_open: { ok: true, cwd: '/srv' }, sftp_list_dir: { ok: true, path: '/srv', entries: [...entries(10), F('d.txt', 1)] }, sftp_local_list: { ok: true, path: '/home/me', home: '/home/me', entries: entries(20) },
     sftp_fs_info: { ok: true, supported: true, availBytes: 1e9, totalBytes: 2e9, readOnly: false },
@@ -457,11 +457,17 @@ async function scenarioFilesContrast(browser, server) {
       ['the path', '.sftp-remote .sftp-path'], ['the title of the side used last', '.sftp-remote .sftp-panetitle'], ['the title of the other side', '.sftp-local .sftp-panetitle'], ['the activity log', '.sftp-log'],
       ['its line of a success', '.sftp-log .log-ok'], ['its line of a failure', '.sftp-log .log-error'],
       ['a button that is off', '.sftp-tb-compare'], ['a button that is on', '.sftp-tb-hidden']]) await reaches(what, sel);
-    await page.click('.sftp-tb-compare');
-    for (const [name, kind] of [['a.txt', 'diff'], ['b.txt', 'diff'], ['c.txt', 'same'], ['d.txt', 'only']]) {
-      check(`(set-up) ${name} is compared`, await page.evaluate((s) => document.querySelector(s).className.match(/sftp-cmp-(\w+)/)[1], row(name)), kind);
-      await cells(`of a file that is ${{ diff: 'different', same: 'the same', only: 'on one side only' }[kind]}${name === 'a.txt' ? ', selected' : ''}`, name);
+    // The remote side has the times +10 and -10, the local one +20 and -20, all in minutes.
+    for (const [by, files] of [['size', [['a.txt', 'diff'], ['b.txt', 'diff'], ['d.txt', 'only']]], ['time', [['new.txt', 'older'], ['old.txt', 'newer']]]]) {
+      await page.click('.sftp-tb-compare');
+      for (const [name, kind] of files) {
+        check(`(set-up) ${name} is compared by ${by}`, await page.evaluate((s) => document.querySelector(s).className.match(/sftp-cmp-(\w+)/)[1], row(name)), kind);
+        const what = `of a file that is ${{ diff: 'different', newer: 'newer', older: 'older', only: 'on one side only' }[kind]}${name === 'a.txt' ? ', selected' : ''}`;
+        await cells(what, name);
+        await reaches(`the sign ${what}`, row(name) + ' .sftp-mark');
+      }
     }
+    for (const [kind, word] of [['newer', 'newer'], ['diff', 'different']]) await reaches(`the status line, of the files that are ${word}`, `.sftp-local .sftp-says-${kind}`);
     check('no page errors', app.errors, []);
   });
 }

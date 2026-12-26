@@ -1896,8 +1896,9 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
   padding: 0 8px; vertical-align: baseline; line-height: 21px; color: var(--text-dim); font-variant-numeric: tabular-nums;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-/* The row that leads up shows a name only; it stands as high as the others. */
-.sftp-up td:empty::before { content: '\a0'; }
+/* The row that leads up shows a name only, and a blank one nothing; both stand as high as the
+   others. */
+:is(.sftp-up, .sftp-blank) td:empty::before { content: '\a0'; }
 .sftp-table td:first-child { color: var(--text); font-size: 13px; }
 .sftp-table td.sftp-permcell { font-family: var(--mono); font-size: 11px; }
 .sftp-entry, .sftp-up, .sftp-node { cursor: pointer; -webkit-user-select: none; user-select: none; }
@@ -2353,34 +2354,21 @@ body.pointer-dragging, body.pointer-dragging * { cursor: grabbing !important; -w
   overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
 }
 
-/* ─── directory comparison tints ───────────────────────────────────────
-   FileZilla-style: yellow = only on this side, red = differs between
-   sides, green = identical. Subtle background tint + thin left border,
-   consistent with .sftp-entry.selected. */
-.sftp-entry.sftp-cmp-only {
-  background: rgba(var(--warn-rgb), 0.10);
-  box-shadow: inset 3px 0 var(--warn);
-}
-.sftp-entry.sftp-cmp-only td:first-child { color: var(--warn); }
-.sftp-entry.sftp-cmp-diff {
-  background: rgba(var(--danger-rgb), 0.10);
-  box-shadow: inset 3px 0 var(--danger);
-}
-.sftp-entry.sftp-cmp-diff td:first-child { color: var(--danger); }
-.sftp-entry.sftp-cmp-same {
-  background: rgba(var(--ok-rgb), 0.07);
-  box-shadow: inset 3px 0 var(--ok);
-}
-.sftp-entry.sftp-cmp-only:hover,
-.sftp-entry.sftp-cmp-diff:hover,
-.sftp-entry.sftp-cmp-same:hover { filter: brightness(1.25); }
-/* Selected rows keep their selection styling visible on top of tints. */
-.sftp-entry.sftp-cmp-only.selected,
-.sftp-entry.sftp-cmp-diff.selected,
-.sftp-entry.sftp-cmp-same.selected {
-  background: rgba(var(--accent-rgb), 0.24);
-}
-.sftp-entry.sftp-cmp-diff.selected td:first-child { color: #f78b95; } /* --danger, lighter: 4.5:1 there too */
+/* ─── two lists that are compared (sftp-list.js sftpListsBeside) ───────
+   A row that differs has a ground, a border at its left and a sign at the end of the name:
+   yellow only here, red different, green newer. The older one has the sign alone. */
+.sftp-mark { margin-left: auto; flex: none; font-weight: 700; color: var(--text-dim); }
+.sftp-entry.sftp-cmp-only { --mark: var(--warn); --mark-rgb: var(--warn-rgb); }
+.sftp-entry.sftp-cmp-diff { --mark: var(--danger); --mark-rgb: var(--danger-rgb); }
+.sftp-entry.sftp-cmp-newer { --mark: var(--ok); --mark-rgb: var(--ok-rgb); }
+.sftp-entry:is(.sftp-cmp-only, .sftp-cmp-diff, .sftp-cmp-newer) { box-shadow: inset 3px 0 var(--mark); }
+.sftp-entry:is(.sftp-cmp-only, .sftp-cmp-diff, .sftp-cmp-newer) :is(td:first-child, .sftp-mark) { color: var(--mark); }
+.sftp-entry:is(.sftp-cmp-only, .sftp-cmp-diff, .sftp-cmp-newer):not(.selected) { background: rgba(var(--mark-rgb), 0.10); }
+.sftp-entry:is(.sftp-cmp-only, .sftp-cmp-diff, .sftp-cmp-newer):hover { filter: brightness(1.25); }
+.sftp-entry.sftp-cmp-diff.selected { --mark: #f78b95; } /* --danger, lighter: 4.5:1 there too */
+.sftp-says-only { color: var(--warn); }
+.sftp-says-diff { color: var(--danger); }
+.sftp-says-newer { color: var(--ok); }
 
 /* ==========================================================================
    UX refactor: nav counts, vault control, palette, selection bar, deploy
