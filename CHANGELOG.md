@@ -295,6 +295,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first byte and again at the end. Such a file stays, and the transfer is listed as failed with the
   reason, also after a restart. "Replace the existing file" on its row asks once and replaces it.
   Skip on a folder now keeps its existing files and adds the others.
+- **A rename, a move and a new file are refused when the name is taken.** On a server whose rename
+  replaces, unlike that of OpenSSH, a file with the new name was lost without a question. "New file"
+  could empty a file when the server did not say what is there, and it wrote through a link that
+  leads nowhere. A rename on this computer replaced such a link. All of them now say "<name> already
+  exists", or that the name could not be checked, and change nothing.
+- **A link that leads nowhere can be renamed on this computer.** It said "Not found".
 - **An overwrite keeps the permissions of the file it replaces.** A 755 script became 644. The owner
   and group are kept too where the server allows it; otherwise the transfer succeeds and its row
   says what was not kept. "Download as..." keeps the permissions of the local file.

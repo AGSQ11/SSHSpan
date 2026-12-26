@@ -1936,12 +1936,27 @@ pub async fn sftp_rename(
     Ok(serde_json::json!({ "ok": true }))
 }
 
-/// Rename the remote `from` to `to` ([`sftp_rename`]).
+/// Refuse the remote `path` when something is there, also when that is not known.
+async fn remote_name_is_free(sftp: &russh_sftp::client::SftpSession, path: &str) -> CmdResult<()> {
+    match remote_entry(sftp, path).await {
+        Ok(None) => Ok(()),
+        Ok(Some(_)) => {
+            let name = path.rsplit('/').find(|n| !n.is_empty()).unwrap_or(path);
+            Err(CmdError(format!("{name} already exists.")))
+        }
+        Err(why) => Err(CmdError(why)),
+    }
+}
+
+/// Rename the remote `from` to `to` ([`sftp_rename`]), if nothing is there. OpenSSH refuses a
+/// name that is taken by itself, but on other servers a RENAME replaces what is there. What
+/// comes to `to` between the check and the RENAME such a server still replaces.
 async fn remote_rename(
     sftp: &russh_sftp::client::SftpSession,
     from: &str,
     to: &str,
 ) -> CmdResult<()> {
+    remote_name_is_free(sftp, to).await?;
     sftp.rename(from, to)
         .await
         .map_err(|e| describe_sftp_error("rename", e))
@@ -6434,6 +6449,17 @@ fn lock_local_names() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Refuse the local `path` when something is there, also when that is not known. A link that
+/// leads nowhere is something: `exists` says no to it.
+fn local_name_is_free(path: &std::path::Path) -> CmdResult<()> {
+    let shown = path.display();
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(CmdError(format!("Already exists: {shown}"))),
+        Err(e) => Err(CmdError(format!("Could not check {shown}: {e}"))),
+    }
+}
+
 /// Create a directory on the LOCAL filesystem (dual-pane counterpart to
 /// `sftp_mkdir`, which only ever creates remote directories). Async, with
 /// the path checks and the mkdir on the blocking pool: file I/O -
@@ -6443,9 +6469,7 @@ pub async fn sftp_local_mkdir(app: AppHandle, path: String) -> CmdResult<serde_j
     super::run_blocking(move || {
         let dir = validate_local_mutation(&app, &path)?;
         let _names = lock_local_names();
-        if dir.exists() {
-            return Err(CmdError(format!("Already exists: {}", dir.display())));
-        }
+        local_name_is_free(&dir)?;
         std::fs::create_dir(&dir).map_err(|e| CmdError(format!("Could not create folder: {e}")))?;
         Ok(serde_json::json!({ "ok": true }))
     })
@@ -6481,12 +6505,10 @@ fn local_rename_with(
 ) -> CmdResult<serde_json::Value> {
     let (src, dst) = validate_local_rename_with(from, to, sensitive)?;
     let _names = lock_local_names();
-    if !src.exists() {
+    if src.symlink_metadata().is_err() {
         return Err(CmdError(format!("Not found: {}", src.display())));
     }
-    if dst.exists() {
-        return Err(CmdError(format!("Already exists: {}", dst.display())));
-    }
+    local_name_is_free(&dst)?;
     checked();
     std::fs::rename(&src, &dst).map_err(|e| CmdError(format!("Rename failed: {e}")))?;
     Ok(serde_json::json!({ "ok": true }))
@@ -6732,8 +6754,7 @@ async fn chmod_path(
 
 // ─── new empty file ────────────────────────────────────────────────────────
 
-/// Create an empty remote file (fails if it already exists is NOT enforced -
-/// opening with TRUNCATE on an existing path would wipe it, so we stat first).
+/// Create an empty remote file, never in the place of something.
 #[tauri::command]
 pub async fn sftp_touch(
     app: AppHandle,
@@ -6741,17 +6762,25 @@ pub async fn sftp_touch(
     path: String,
 ) -> CmdResult<serde_json::Value> {
     let sftp = sftp_from_session(&app, &session_id)?;
-    if sftp.metadata(&path).await.is_ok() {
-        return Err(CmdError(format!("{path} already exists.").into()));
-    }
+    remote_touch(&sftp, &path).await?;
+    Ok(serde_json::json!({ "ok": true, "path": path }))
+}
+
+/// Create the empty remote file `path` ([`sftp_touch`]). The server refuses a name that is
+/// taken too (EXCLUDE): a file that comes after the check is not emptied.
+async fn remote_touch(sftp: &russh_sftp::client::SftpSession, path: &str) -> CmdResult<()> {
+    use russh_sftp::protocol::OpenFlags;
+    remote_name_is_free(sftp, path).await?;
     let f = sftp
-        .create(&path)
+        .open_with_flags(
+            path,
+            OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+        )
         .await
         .map_err(|e| describe_sftp_error("create", e))?;
     f.close()
         .await
-        .map_err(|e| describe_sftp_io_error("close", e))?;
-    Ok(serde_json::json!({ "ok": true, "path": path }))
+        .map_err(|e| describe_sftp_io_error("close", e))
 }
 
 // ─── filesystem usage (statvfs@openssh.com) ───────────────────────────────
@@ -14102,14 +14131,16 @@ mod tests {
         let (sftp, fx) = crate::sftp::testkit::serve().await;
         fx.mkdir("/exists");
         fx.write("/a", b"a");
-        fx.write("/b", b"b");
         fx.write("/full/kept", b"k");
         fx.knobs.lock().unwrap().remove_refused = vec!["/full/kept".into()];
         let errors = [
             ("mkdir", remote_mkdir(&sftp, "/exists").await.unwrap_err().0),
             (
                 "rename",
-                remote_rename(&sftp, "/a", "/b").await.unwrap_err().0,
+                remote_rename(&sftp, "/a", "/missing/b")
+                    .await
+                    .unwrap_err()
+                    .0,
             ),
             (
                 "remove",
@@ -14133,6 +14164,127 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ── A rename, a move or a new file replaces nothing ────────────────
+
+    /// A server whose RENAME replaces, with everything that can be at a name: a file, an
+    /// empty folder, a link that leads nowhere and one that leads to a file.
+    #[cfg(unix)]
+    async fn taken_names() -> (
+        russh_sftp::client::SftpSession,
+        crate::sftp::testkit::Fixture,
+        [&'static str; 4],
+    ) {
+        let (sftp, fx) = crate::sftp::testkit::serve().await;
+        fx.knobs.lock().unwrap().rename_refuses_existing = false;
+        fx.write("/a", b"a");
+        fx.write("/d/file", b"kept");
+        fx.mkdir("/d/folder");
+        fx.symlink("nowhere", "/d/dangling");
+        fx.symlink("file", "/d/link");
+        (sftp, fx, ["/d/file", "/d/folder", "/d/dangling", "/d/link"])
+    }
+
+    /// What is at each of the names, and that nothing else came.
+    #[cfg(unix)]
+    fn taken_names_are_untouched(fx: &crate::sftp::testkit::Fixture) {
+        assert_eq!(fx.read("/d/file"), b"kept");
+        assert!(fx.path("/d/folder").is_dir());
+        let leads_to = |link| std::fs::read_link(fx.path(link)).unwrap();
+        assert_eq!(leads_to("/d/dangling"), std::path::Path::new("nowhere"));
+        assert_eq!(leads_to("/d/link"), std::path::Path::new("file"));
+        assert_eq!(std::fs::read_dir(fx.path("/d")).unwrap().count(), 4);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_remote_rename_replaces_nothing_on_a_server_whose_rename_does() {
+        let (sftp, fx, taken) = taken_names().await;
+        fx.mkdir("/folder");
+        for from in ["/a", "/folder"] {
+            for to in taken {
+                let refused = remote_rename(&sftp, from, to).await;
+                let name = to.rsplit('/').next().unwrap();
+                assert_eq!(
+                    refused.unwrap_err().0,
+                    format!("{name} already exists."),
+                    "{from} to {to}"
+                );
+                assert!(fx.exists(from), "{from} to {to}");
+                taken_names_are_untouched(&fx);
+            }
+        }
+        // Not checked is not free.
+        fx.knobs.lock().unwrap().lstat_refused = vec!["/d/file".into()];
+        let refused = remote_rename(&sftp, "/a", "/d/file").await.unwrap_err().0;
+        assert!(refused.contains("could not be checked"), "{refused}");
+        assert_eq!(
+            (fx.read("/a"), fx.read("/d/file")),
+            (b"a".into(), b"kept".into())
+        );
+        assert!(!fx.ops().iter().any(|op| op.contains("rename")));
+
+        remote_rename(&sftp, "/a", "/d/free").await.unwrap();
+        assert_eq!(fx.read("/d/free"), b"a");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_new_remote_file_replaces_nothing() {
+        let (sftp, fx, taken) = taken_names().await;
+        for path in taken {
+            let refused = remote_touch(&sftp, path).await.unwrap_err().0;
+            let name = path.rsplit('/').next().unwrap();
+            assert_eq!(refused, format!("{name} already exists."));
+            taken_names_are_untouched(&fx);
+        }
+        // The server does not say what is there: that file was emptied.
+        {
+            let mut knobs = fx.knobs.lock().unwrap();
+            knobs.lstat_refused = vec!["/d/file".into()];
+            knobs.stat_refused = vec!["/d/file".into()];
+        }
+        let refused = remote_touch(&sftp, "/d/file").await.unwrap_err().0;
+        assert!(refused.contains("could not be checked"), "{refused}");
+        taken_names_are_untouched(&fx);
+
+        // It comes between the check and the OPEN.
+        fx.knobs.lock().unwrap().swap_for_link_on_open = Some(("/late".into(), "a".into()));
+        assert!(remote_touch(&sftp, "/late").await.is_err());
+        assert_eq!(fx.read("/a"), b"a");
+
+        remote_touch(&sftp, "/d/free").await.unwrap();
+        assert_eq!(fx.read("/d/free"), b"");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_local_rename_replaces_nothing() {
+        let local = LocalDir::new();
+        let base = canonical(&local);
+        let sensitive = sensitive_fixture(&base);
+        let at = |name: &str| base.join(name).display().to_string();
+        std::fs::write(at("a"), "a").unwrap();
+        std::fs::write(at("file"), "kept").unwrap();
+        std::fs::create_dir(at("folder")).unwrap();
+        std::os::unix::fs::symlink("nowhere", at("dangling")).unwrap();
+        for to in ["file", "folder", "dangling"] {
+            let refused = local_rename_with(&at("a"), &at(to), &sensitive, &|| {});
+            let refused = refused.unwrap_err().0;
+            assert!(refused.starts_with("Already exists"), "{to}: {refused}");
+        }
+        // In a file there is no name to check.
+        let refused = local_rename_with(&at("a"), &at("file/x"), &sensitive, &|| {});
+        let refused = refused.unwrap_err().0;
+        assert!(refused.starts_with("Could not check"), "{refused}");
+        assert_eq!(std::fs::read_to_string(at("a")).unwrap(), "a");
+        assert_eq!(std::fs::read_to_string(at("file")).unwrap(), "kept");
+        assert!(std::fs::read_link(at("dangling")).is_ok());
+
+        // A link that leads nowhere has a name like any other.
+        local_rename_with(&at("dangling"), &at("free"), &sensitive, &|| {}).unwrap();
+        assert!(std::fs::read_link(at("free")).is_ok());
     }
 
     // ── A remote file of unknown size is hashed to its end ─────────────

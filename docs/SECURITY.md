@@ -605,6 +605,11 @@ choice nothing is replaced, so a missed check can make a transfer fail but canno
   on this computer the name is first claimed with an exclusive create. posix-rename, which replaces
   what is there, is sent only when the user chose to replace the file and the second check found no
   link and no folder in its place. For the save of an edited file the check before the upload decides.
+- **Rename, move and new file.** They replace nothing on either side, and there is no question that
+  allows it. Both sides look at the new name first, also at a link that leads nowhere, and a check
+  that fails is an error. A new file on the server is also opened with an exclusive create. A server
+  whose RENAME replaces, unlike OpenSSH's, can still lose a file that turns up between the check and
+  the rename, and so can this computer when another program puts it there.
 - **What an answer covers.** An answer for a folder covers the files in it. An unknown action word
   is refused. Transfers saved by an older version have no choice and replace nothing. Two queued
   transfers to one path run one after the other. SSHSpan cannot see that two saved servers are one
