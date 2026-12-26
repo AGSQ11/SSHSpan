@@ -120,6 +120,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   some of them. A file that you send in another way does not start them. Whether an existing file is
   replaced is still decided when the turn of a file comes, by the choice that the settings had when
   you added it.
+- **"Download as..." is a transfer like the others.** It is in the list with its progress, can be
+  paused, resumed and cancelled, waits for a lost connection and goes on after it, keeps the time of
+  the file with "Keep file times", and obeys the speed limit. A file that the save dialog has asked
+  about is replaced without another question, but only if it is still the same file. If it has
+  changed, or another one or a link is there, SSHSpan asks. It now waits its turn behind the files
+  that are queued already, and "Transfers finished" is its message too. "Download as..." now opens a
+  channel of its own on the server, as Download does.
 - **SSHSpan asks about a file that exists when its turn comes.** Uploads, downloads and "Send to"
   start at once, without a question before. A file whose name is taken waits in the queue, and the
   others go on. That holds for the files inside a folder too, and for a file that appears during the
@@ -362,8 +369,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   says what was not kept. "Download as..." keeps the permissions of the local file.
 - **Overwriting a link updates the file it leads to.** The link was replaced by a plain file. This
   happens only when the dialog said that the target is a link and where it leads. An "Overwrite" in
-  Settings or for the other files does not cover a link, and SSHSpan asks. "Download as..." onto a
-  link is refused, because the save dialog does not say that it is one.
+  Settings or for the other files does not cover a link, and SSHSpan asks. So it does for "Download
+  as..." onto a link, because the save dialog does not say that it is one.
 - **Your own `<name>.part` is left alone.** A transfer of `<name>`, "Download as..." included,
   deleted it.
 - **A failed SHA-256 check no longer costs the old file.** The check ran after the old file was

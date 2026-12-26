@@ -4233,7 +4233,7 @@ mod ru4_tests {
     const HANGUP: [&str; 2] = ["hangup", "close"];
 
     /// A session ends, and something else than the queue still uses its connection, such as
-    /// a "Download as..." that runs. The shell ends all the same.
+    /// the delete of a folder that runs. The shell ends all the same.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn no_shell_outlives_its_session() {

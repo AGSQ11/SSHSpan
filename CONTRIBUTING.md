@@ -176,8 +176,8 @@ and say so; `test:assistant` refuses to run.
 - `npm run test:sftp` (`check-sftp-ui.js`): the file browser - navigation, selection, both file
   lists (keyboard, typing to a name, the filter bar, hidden files, "..", sorting, sending the
   selection, links, 20,000 files), the panel's keys and where they are named, the transfers (their
-  order, what an event changes, clicks and focus while rows move, several at once, counts, the
-  message at the end, long paths), the question about a file that exists, chmod, shortcuts, drops, edit conflicts (one question
+  order, what an event changes, clicks and focus while rows move, several at once, Pause and Resume,
+  "Add to queue", "Download as...", counts, the message at the end, long paths), the question about a file that exists, chmod, shortcuts, drops, edit conflicts (one question
   per file, vault locks and closed tabs), the layout at 880x560, 1100x720 and 1600x1000 (the More menu, the transfer
   panel's height, the splitters, table cells), the layout that is remembered, the columns, the folder trees, spelled-out names, pointer-based drag and drop with
   its menu alternatives, one `sftp_open` per tab, settings that revert, listings refreshed after a

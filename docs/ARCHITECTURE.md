@@ -755,9 +755,9 @@ Two jobs with one destination have one name for their `.part`. They never run at
 (`next_jobs`), and when one has opened its `.part`, every other job in the list that had one there
 loses it and starts over (`part_opened`). The rows of those jobs are saved before the first byte is
 written. A row has bytes only when its job has a `.part`: `job_from_row` takes bytes for the sign of
-one, because rows of older versions do not say it. "Download as..." is no job, and takes the `.part`
-of one just before it replaces it (`local_part_taken`). `written` says which files are one: the same
-saved server and the same path, without regard to case, "//" and "/./". Links are not resolved.
+one, because rows of older versions do not say it. `written` says which files are one: the same
+saved server and the same path, without regard to case, "//" and "/./". Links are not resolved, but
+a download has the resolved path of its folder, also that of "Download as...".
 
 `rename_over` replaces a file in one step where the server offers posix-rename@openssh.com, so the
 file is there all the time (OpenSSH for Windows does it in one step from version 8.6). SFTP itself
@@ -915,6 +915,12 @@ has the rows that it changed.
   rule becomes `ask`. After a restart a number counts only among rows with the same direction and
   servers (`part_transfers`), because an older version can write another job into such a row and
   leaves the number.
+
+"Download as..." (`sftp_download`, `download_as`) adds one job with `ask`, whatever the settings say.
+The save dialog has asked about a file that is there. So when the target has the grant of that dialog,
+the job begins as it is after "Overwrite" for this one file: with that file as it was then
+(`QueuedItem::agreed`) in its `question`, and never `changed`. `check_answer` compares it at the turn
+of the job, a link is not agreed to, and the row in the table says `ask`.
 
 `rename` as a setting, for the rest or without a name takes the first free "name (n)" when the turn
 of the file comes (`free_name`), while the job list is locked (`move_job`), so two jobs never take

@@ -392,7 +392,7 @@ impl From<String> for Stop {
     }
 }
 
-/// For "Download as...", which cannot ask again.
+/// For a file that is opened for editing: nobody is asked about its local copy.
 impl std::fmt::Display for Stop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let taken = match self {
@@ -975,6 +975,17 @@ pub(crate) fn local_target(
         None => None,
     };
     Target::choose(path, on_exists, source, found)
+}
+
+/// The file at `path` that the user has agreed to replace, if he has just said so in the save
+/// dialog ([`QueuedItem::agreed`]). `None`: the name is free, or it is a link, which the dialog
+/// does not say. `Err`: a folder or a special file.
+pub(crate) fn agreed_to_replace(path: &str) -> Result<Option<Taken>, String> {
+    match local_target(path, OnExists::Ask, SizeTime::default()) {
+        Ok(_) => Ok(None),
+        Err(Stop::Taken(there)) => Ok(Some(*there).filter(|t| t.there.link_to.is_none())),
+        Err(Stop::Error(error)) => Err(error),
+    }
 }
 
 /// The file a link leads to, for a download whose user was asked about that
@@ -2434,13 +2445,6 @@ fn part_opened<R: tauri::Runtime>(app: &tauri::AppHandle<R>, job_id: u64, source
     persist_jobs(app, &taken);
 }
 
-/// [`part_opened`] for a file on this computer that is not downloaded by the queue. That
-/// one deletes its `.part` when it ends, but not when the app is killed.
-pub fn local_part_taken<R: tauri::Runtime>(app: &tauri::AppHandle<R>, local: &str) {
-    let files = written(None, local);
-    change_jobs(app, None, |j| j.part_taken(&files));
-}
-
 /// Whether another job that is not over writes one of the files of `job`.
 fn is_spoken_for(jobs: &[TransferJob], job: &TransferJob) -> bool {
     let files = job.writes();
@@ -2614,6 +2618,8 @@ pub struct QueuedItem {
     pub target: Option<ServerCopyTarget>,
     /// What becomes of a destination that already exists (see [`choice_in_settings`]).
     pub on_exists: OnExists,
+    /// The file there that the user has agreed to replace already, and no other one.
+    pub(crate) agreed: Option<Taken>,
     /// Keep the source mtime on the destination (default false): the remote
     /// file's on an upload / server-copy target leg, the local file's on a
     /// download.
@@ -2646,6 +2652,7 @@ impl QueuedItem {
             size,
             target: None,
             on_exists: OnExists::Ask,
+            agreed: None,
             preserve_ts: None,
         }
     }
@@ -2695,9 +2702,16 @@ pub fn enqueue_more<R: tauri::Runtime>(
     let registry = app.state::<Arc<SessionRegistry>>();
     let server_ids = endpoint_server_ids(&items, |session| registry.server_id_of(session));
     let mut jobs = Vec::new();
-    for (item, (server_id, target_server_id)) in items.into_iter().zip(server_ids) {
+    for (mut item, (server_id, target_server_id)) in items.into_iter().zip(server_ids) {
         let id = q.next_id.fetch_add(1, Ordering::SeqCst);
+        let agreed = item.agreed.take();
         let mut job = new_job(id, item, server_id, target_server_id, verify);
+        if let Some(about) = agreed {
+            // As after "Overwrite" for this one file: whatever else is there is asked about.
+            let id = q.next_question.fetch_add(1, Ordering::SeqCst);
+            job.question = Some(Question { id, about });
+            job.on_exists = OnExists::Overwrite;
+        }
         let [file, _] = job.writes();
         if collection.names.lock().unwrap().insert(file) {
             job.batch = *collection.batch.get_or_init(|| id);
@@ -3136,7 +3150,7 @@ where
     TF: std::future::Future<Output = ()>,
 {
     use tokio::io::AsyncReadExt;
-    // Unwrap russh-sftp read failures the same way download_to does, so a bare
+    // Unwrap russh-sftp read failures the same way download_to_hashed does, so a bare
     // server SSH_FX_FAILURE surfaces as a truthful single-layer message in the
     // queue row instead of the doubled "Failure: Failure". The helper prefixes
     // "download failed: ", which reads oddly on upload/write legs, so strip it.
@@ -3528,7 +3542,7 @@ async fn run_server_copy<RT: tauri::Runtime>(
     // Drop guard: removed on success, failure, cancel, and panic alike.
     let _guard = StageGuard(stage.clone());
 
-    // Stat first (same order as download_to): the size clamp below relies on
+    // Stat first (same order as download_to_hashed): the size clamp below relies on
     // it, and a readable error here beats a failed first read.
     let (sftp, md) = match judged {
         Some(source) => source,
@@ -3667,7 +3681,7 @@ async fn run_server_copy<RT: tauri::Runtime>(
             .await
             .map_err(|e| format!("local flush failed: {e}"))?;
         drop(lf);
-        // Tolerant close, same as download_to: a FAILURE reply to CLOSE after a
+        // Tolerant close, same as download_to_hashed: a FAILURE reply to CLOSE after a
         // fully-copied read handle means the data already landed.
         if let Err(e) = rf.close().await {
             log::warn!("[sshspan-sftp] close after copy of {source_remote}: {e}");
@@ -3739,7 +3753,7 @@ async fn run_server_copy<RT: tauri::Runtime>(
     };
     // Tolerant close: a FAILURE reply to CLOSE after a fully-written .part
     // (e.g. a server that reports "No such file" for the handle) does not mean
-    // the data is missing - leg-1 read-close and download_to already treat this
+    // the data is missing - leg-1 read-close and download_to_hashed already treat this
     // as benign. Verify the .part actually landed (size matches what we wrote)
     // before trusting it for the rename, so we never rename an empty file.
     if let Err(e) = rf.close().await {
@@ -5648,7 +5662,7 @@ mod tests {
         // What a lock of the vault takes away it has before it waits for anything.
         let first_wait = at(".await");
         assert!(at("let collecting = tfq::collecting(&app, ") < first_wait);
-        assert!(at("sftp_from_session(") < first_wait && at(".list()") < first_wait);
+        assert!(at("sftp_from_session(") < first_wait && at("server_name_of(") < first_wait);
     }
 
     /// The text of the function that begins with `head`.
@@ -12610,8 +12624,6 @@ mod tests {
         assert_eq!(*events.lock().unwrap(), [(false, vec![2, 3, 4])]);
         part_opened(app, 1, version);
         assert_eq!(events.lock().unwrap().len(), 1, "nothing was taken");
-        local_part_taken(app, "/remote/a");
-        assert_eq!(without(), [2, 3, 4, 8]);
 
         let next = rig.started_again();
         restore_pending(next.app.handle());
@@ -12620,49 +12632,211 @@ mod tests {
         let has: Vec<_> = jobs.iter().map(|j| (j.id, j.resume.is_some())).collect();
         assert_eq!(
             has,
-            [(1, true), (3, false), (6, true), (7, true), (8, false)]
+            [(1, true), (3, false), (6, true), (7, true), (8, true)]
         );
     }
 
-    /// "Download as..." is no job. It takes the partial file of one with the same
-    /// destination, but only when it replaces it: when it fails before that, the job still
-    /// goes on from there.
+    #[cfg(unix)]
+    impl Rig {
+        /// "Download as..." for the file `remote`, to `local` in the folder of the rig. `granted`:
+        /// the save dialog has given that name.
+        async fn save_as(&self, remote: &str, local: &str, granted: bool) -> Result<(), String> {
+            let sftp = crate::sftp::testkit::connect(&self.fx).await;
+            let local = self.dir.join(local).display().to_string();
+            let app = self.app.handle();
+            let session = "s1".to_string();
+            let run = crate::commands::sftp::download_as;
+            let answer = run(app, &sftp, session, remote, local, true, granted).await;
+            let answer = answer.map_err(|e| e.0)?;
+            assert_eq!((&answer["ok"], &answer["added"]), (&true.into(), &1.into()));
+            assert_eq!(answer["paused"], false);
+            Ok(())
+        }
+    }
+
+    /// "Download as..." is a transfer like any other: it is queued at once, and can be paused,
+    /// resumed and cancelled. What cannot be downloaded, or replaced, is refused before that.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_download_as_takes_a_partial_file_only_when_it_replaces_it() {
-        let [a, _] = two_versions();
-        for (remote, taken) in [("/none", false), ("/a", true)] {
-            let rig = Rig::new().await;
-            rig.connect("s1");
-            rig.fail(true);
-            rig.share(JobKind::Download, "s1", "a", &a);
-            rig.until(&["0 failed"]).await;
-            let local = rig.dir.join("shared").display().to_string();
-            let part = std::path::PathBuf::from(part_path(&local));
-            let begun = std::fs::read(&part).unwrap();
-            assert!(begun == a[..begun.len()] && !begun.is_empty());
-            let sftp = crate::sftp::testkit::connect(&rig.fx).await;
-            // As `sftp_download` does it. Before the first byte is written, the job knows.
-            let begins = || {
-                assert!(std::fs::read(&part).unwrap() == begun);
-                local_part_taken(rig.app.handle(), &local);
-            };
-            let ended = crate::commands::sftp::download_to(&sftp, remote, &local, begins).await;
-            assert!(ended.is_err(), "{remote}");
-            assert_eq!(part.exists(), !taken, "{remote}");
-            rig.fail(false);
-            rig.fx.knobs.lock().unwrap().bytes_read = 0;
-            retry_jobs(rig.app.handle(), &[0]);
-            rig.until(&["0 done"]).await;
-            assert!(rig.shared(JobKind::Download) == a);
-            let read = rig.fx.knobs.lock().unwrap().bytes_read;
-            let went_on = read < a.len() as u64;
-            assert_eq!(went_on, !taken, "{remote}: read {read}");
+    async fn download_as_is_a_transfer() {
+        let rig = Rig::new().await;
+        let app = rig.app.handle();
+        rig.connect("s1");
+        rig.fx.write("/a", &noise(1, HALF_WAY));
+        set_local_mtime(&rig.fx.path("/a"), 1_600_000_000).unwrap();
+        set_rate_limit(app, HALF_WAY as u64); // about a second
+        rig.save_as("/a", "b.bin", true).await.unwrap();
+        rig.save_as("/a", "c.bin", true).await.unwrap();
+        rig.until_job(|j| j.bytes_done > 0).await;
+        pause_all(app);
+        rig.until_count("2 paused").await;
+        cancel_jobs(app, &[1], false);
+        set_rate_limit(app, 0);
+        resume_all(app);
+        rig.until(&["0 done", "1 cancelled"]).await;
+        let b = rig.dir.join("b.bin");
+        assert!(std::fs::read(&b).unwrap() == noise(1, HALF_WAY));
+        assert!(!std::path::Path::new(&part_path(&b.display().to_string())).exists());
+        let time = SizeTime::of_local(&std::fs::metadata(&b).unwrap()).secs;
+        assert_eq!(time, Some(1_600_000_000), "the time of the file is kept");
+        assert!(!rig.dir.join("c.bin").exists());
+
+        rig.fx.mkdir("/d");
+        std::fs::create_dir(rig.dir.join("here")).unwrap();
+        for (path, name) in [
+            (rig.fx.path("/pipe"), "/pipe"),
+            (rig.dir.join("tube"), "tube"),
+        ] {
+            let made = std::process::Command::new("mkfifo").arg(path).status();
+            assert!(made.unwrap().success(), "{name}");
         }
+        for (remote, local, why) in [
+            ("/d", "d", "is a folder, not a file"),
+            ("/pipe", "p", "is not a regular file"),
+            ("/none", "n", "stat failed"),
+            ("/a", "here", "is a folder on this computer"),
+            ("/a", "tube", "is not a regular file"),
+        ] {
+            for granted in [true, false] {
+                let err = rig.save_as(remote, local, granted).await.unwrap_err();
+                assert!(err.contains(why), "{remote} {local}: {err}");
+            }
+        }
+        assert_eq!(rig.listed().len(), 2);
+        // The target is checked before anything is waited for, whoever has given it.
         let code = include_str!("../commands/sftp.rs");
         let command = body(code, "pub async fn sftp_download(");
-        assert!(command.contains("|| tfq::local_part_taken(&app, &local);"));
-        assert!(command.contains("download_to(&sftp, &remote, &local, begins)"));
+        let at = |text| command.find(text).expect(text);
+        assert!(at("sftp_from_session(") < at("consume(&local)"));
+        assert!(at("consume(&local)") < at("check_download_target(&local, granted,"));
+        assert!(at("check_download_target(") < at("download_as("));
+        assert!(at("download_as(") < at(".await"));
+        // The file there is looked at while it is the one of the dialog: the server can be slow.
+        let act = body(code, "pub(crate) async fn download_as<");
+        let at = |text| act.find(text).expect(text);
+        assert!(at("agreed_to_replace(") < at("file_to_download("));
+    }
+
+    /// The save dialog has asked about one file. That one is replaced without a question, whatever
+    /// the settings say, but no other: not one that has changed or turned up since, not what a
+    /// link leads to, and none after a restart, which forgets what the user was shown. The page can
+    /// also name a target without the dialog, and that replaces nothing.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_answer_of_the_save_dialog_is_for_that_file_only() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        type Act = fn(&std::path::Path);
+        let old: Act = |to| {
+            std::fs::write(to, b"old").unwrap();
+            std::fs::set_permissions(to, PermissionsExt::from_mode(0o600)).unwrap();
+        };
+        let nothing: Act = |_| ();
+        let link: Act = |to| {
+            std::fs::write(to.with_file_name("other"), b"old").unwrap();
+            symlink("other", to).unwrap();
+        };
+        let longer: Act = |to| std::fs::write(to, b"theirs").unwrap();
+        let later: Act = |to| set_local_mtime(to, 1_500_000_000).unwrap();
+        let link_later: Act = |to| {
+            std::fs::rename(to, to.with_file_name("other")).unwrap();
+            symlink("other", to).unwrap();
+        };
+        for (what, before, meanwhile, granted, asks) in [
+            ("the same file", old, nothing, true, false),
+            ("a free name", nothing, nothing, true, false),
+            ("another size", old, longer, true, true),
+            ("another time", old, later, true, true),
+            ("one that turns up", nothing, old, true, true),
+            ("a link", link, nothing, true, true),
+            ("a link by then", old, link_later, true, true),
+            ("without the dialog", old, nothing, false, true),
+        ] {
+            for setting in ["skip", "overwrite"] {
+                let rig = Rig::new().await;
+                let db = &rig.app.state::<crate::AppState>().db;
+                db.set_config("setting.sftpConflictDownload", setting)
+                    .unwrap();
+                rig.connect("s1");
+                rig.fx.write("/a", b"new content");
+                let to = rig.dir.join("a");
+                before(&to);
+                rig.fill("s1").await; // its turn comes later
+                rig.save_as("/a", "a", granted).await.unwrap();
+                meanwhile(&to);
+                let was = std::fs::read(&to).ok();
+                rig.stall(false);
+                rig.settled().await;
+                let end = if asks { "4 asking" } else { "4 done" };
+                assert_eq!(rig.listed()[4], end, "{what}, {setting}");
+                if asks {
+                    assert_eq!(std::fs::read(&to).ok(), was, "{what}");
+                    let changed = &rig.questions()[0].1["changed"];
+                    // Only then the user hears that it is not the file of the dialog.
+                    let since = matches!(what, "another size" | "another time");
+                    assert_eq!(*changed, since, "{what}");
+                } else {
+                    assert_eq!(std::fs::read(&to).unwrap(), b"new content", "{what}");
+                    let mode = std::fs::metadata(&to).unwrap().permissions().mode() & 0o777;
+                    assert!(was.is_none() || mode == 0o600, "{what}: {mode:o}");
+                }
+            }
+        }
+
+        // The question that follows is like all others.
+        let rig = Rig::new().await;
+        rig.connect("s1");
+        rig.fx.write("/a", b"new content");
+        old(&rig.dir.join("a"));
+        rig.fill("s1").await;
+        rig.save_as("/a", "a", true).await.unwrap();
+        pause_all(rig.app.handle());
+        rig.until_count("5 paused").await;
+        rig.app.state::<TransferQueue>().finish_save();
+        let next = rig.started_again();
+        assert_eq!(restore_pending(next.app.handle()), 5);
+        next.stall(false);
+        next.connect("s2");
+        resume_jobs(next.app.handle(), Some(&[4]));
+        next.until_count("4 paused, 1 asking").await;
+        assert_eq!(std::fs::read(rig.dir.join("a")).unwrap(), b"old");
+        next.answer(4, OnExists::Overwrite, None, false).unwrap();
+        next.until_count("4 paused, 1 done").await;
+        assert_eq!(std::fs::read(rig.dir.join("a")).unwrap(), b"new content");
+    }
+
+    /// Two transfers write one file, and one of them was given the folder by a link to it. They
+    /// have one path, so they never run together and share no partial file, and the second one
+    /// asks about what the first one has put there.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn download_as_and_download_know_one_file() {
+        for saved_first in [true, false] {
+            let rig = Rig::new().await;
+            let app = rig.app.handle();
+            std::os::unix::fs::symlink(".", rig.dir.join("way")).unwrap();
+            rig.connect("s1");
+            rig.fx.write("/b", &noise(2, HALF_WAY));
+            set_rate_limit(app, HALF_WAY as u64); // about a second
+            if saved_first {
+                rig.save_as("/b", "way/shared", true).await.unwrap();
+            }
+            rig.share(JobKind::Download, "s1", "a", &noise(1, HALF_WAY));
+            if !saved_first {
+                rig.save_as("/b", "way/shared", true).await.unwrap();
+            }
+            {
+                let q = app.state::<TransferQueue>();
+                let jobs = q.jobs.lock().unwrap();
+                assert_eq!(jobs[0].local_path, jobs[1].local_path);
+            }
+            rig.until_job(|j| j.bytes_done > 0).await;
+            assert_eq!(rig.count(), "1 active, 1 queued");
+            set_rate_limit(app, 0);
+            rig.until(&["0 done", "1 asking"]).await;
+            let first = if saved_first { 2 } else { 1 };
+            assert!(rig.shared(JobKind::Download) == noise(first, HALF_WAY));
+            assert!(!rig.dir.join("shared.sshspan-part").exists());
+        }
     }
 
     /// A "Send to" counts its bytes from the first leg on, when it has no partial file yet,

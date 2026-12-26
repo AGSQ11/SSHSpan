@@ -41,7 +41,8 @@
  * and the table of transfers ("transfers: ..."): its order, what an event changes,
  * clicks and focus while rows move, the counts, the message at the end, long paths,
  * that it fits in every window, and work with several transfers at once: selecting,
- * the menu, Delete, Cancel all and Retry all;
+ * the menu, Delete, Cancel all and Retry all; the switch for all of them, files that are
+ * only added, and "Download as...";
  * and the files of a server whose connection ends, comes back or is only being made
  * ("connection: ..."): "Open files", the line with Reconnect, that nothing goes to the
  * server without a session, the local side, the focus, and the last folders of a
@@ -1661,13 +1662,14 @@ async function scenarioShownNames(browser, server) {
     yes('the folder it goes to, spelled out and kept to itself in its toast', await toasted(page, `1 download(s) \u2192 ${inText(DL_SHOWN)}`), JSON.stringify(await toasts(page)));
     await page.evaluate((p) => {
       window.__replies.system_pick_save_path = { canceled: false, path: p };
-      window.__replies.sftp_download = { ok: true };
-    }, DL + '\\x.txt');
+      window.__replies.sftp_download = { ok: true, added: 1, paused: false };
+    }, DL + '\\y.txt');
     await page.evaluate(() => sftpDownloadTo('t1', '/home/u/x.txt', { name: 'x.txt', size: 1 }));
     await settle(page);
-    yes('Download as...: where the file went', await toasted(page, `Downloaded to ${inText(DL_SHOWN + '\\x.txt')}`), JSON.stringify(await toasts(page)));
+    yes('Download as...: where the file goes', await toasted(page, `1 download(s) \u2192 ${inText(DL_SHOWN + '\\y.txt')}`), JSON.stringify(await toasts(page)));
+    await emitJobs(page, [JOB(1, 'x.txt', 'done', { localPath: DL + '\\y.txt', size: 1, startedAt: 1, endedAt: 2 })]);
     check('and in the log, where it is said with its end', (await logOf(page)).slice(1),
-      [`Download started: ${inText('/home/u/x.txt')}`, `Download finished: ${inText('/home/u/x.txt')}, 1 B in 0:01, saved as ${inText(DL_SHOWN + '\\x.txt')}`]);
+      [`Download finished: ${inText('/home/u/x.txt')}, 1 B in 0:01, saved as ${inText(DL_SHOWN + '\\y.txt')}`]);
     // A picked file the backend walked and left out without a word: the
     // reason written here names its path.
     await page.evaluate((p) => {
@@ -10930,14 +10932,10 @@ async function scenarioLogTransfers(browser, server) {
       ['paused', 'failed'].map((state, i) => LOGGED(20 + i, 'old', state, { sessionId: 'old', error: 'Not replaced: /home/u/old already exists.' }))), []);
     await logs(page, 'a name is text: markup, a direction override, look-alike dots, a line break', tell(LOGGED(30, '\uA4F8\uA4F8/<img src=x>\u202E\n.txt', 'active', { startedAt: T })), [['Upload started: /home/me/<U+A4F8><U+A4F8>/<img src=x><U+202E>\\n.txt', '']]);
 
-    const saveAs = (reply) => () => page.evaluate((r) => {
-      window.__replies.system_pick_save_path = { canceled: false, path: '/data/x.bin' };
-      window.__replies.sftp_download = r;
-      return sftpDownloadTo(state.activeTabId, '/home/u/x.bin', { name: 'x.bin', size: 2048 });
-    }, reply);
-    const X = ['Download started: /home/u/x.bin', ''];
-    await logs(page, 'Download as... has the same lines, and says where the file went', saveAs({ ok: true }), [X, ['Download finished: /home/u/x.bin, 2.0 KB in 0:01, saved as /data/x.bin', 'ok']]);
-    await logs(page, 'and a red one when it fails', saveAs({ $reject: 'open failed: No such file' }), [X, ['Download failed: /home/u/x.bin - open failed: No such file', 'error']]);
+    const saved = (id, localPath) => tell(LOGGED(id, 'x.bin', 'done', { ...end, kind: 'download', localPath }));
+    await logs(page, 'a download that has got another name here says it', saved(31, '/data/x (1).bin'), [['Download finished: /home/u/x.bin, 41.2 KB in 0:01, saved as /data/x (1).bin', 'ok']]);
+    await logs(page, 'also on Windows', saved(32, 'C:\\data\\y.bin'), [['Download finished: /home/u/x.bin, 41.2 KB in 0:01, saved as C:\\data\\y.bin', 'ok']]);
+    await logs(page, 'one with the same name does not', saved(33, 'C:\\data\\x.bin'), [['Download finished: /home/u/x.bin, 41.2 KB in 0:01', 'ok']]);
     yes('all of them are on screen, one element for each', await logOnScreen(page));
 
     await page.click(modeBtn('split'));
@@ -12832,6 +12830,12 @@ const runTransfers = async (page, held = []) => {
     const name = (path) => path.split('/').pop();
     R.sftp_queue_add = (a) => add(a.direction, a.sessionId, null, a.items.map((i) => (
       a.direction === 'upload' ? { localPath: i.local, remotePath: i.remote } : { remotePath: i.remote, localPath: `${a.destDir}/${name(i.remote)}` })), a.paused);
+    /// The save dialog has asked about the file that is there: that one is replaced.
+    R.sftp_download = (a) => {
+      const old = find('local', a.local);
+      const agreed = old && old.linkTo == null ? { choice: 'overwrite', shown: { size: old.size, modifiedMs: old.modifiedMs, linkTo: null } } : { choice: 'ask' };
+      return add('download', a.sessionId, null, [{ remotePath: a.remote, localPath: a.local, ...agreed }]);
+    };
     R.sftp_server_copy = (a) => add('serverCopy', a.fromSessionId, a.targetSessionId, [{ localPath: '', remotePath: a.remote, targetRemotePath: `${a.targetDir}/${name(a.remote)}` }]);
     const count = (...states) => queue.jobs.filter((j) => states.includes(j.state)).length;
     R.vault_status = () => ({ hasVault: true, unlocked: window.__backend.unlocked, filesLeft: count('active', 'queued'), filesWaiting: queue.jobs.filter((j) => j.waits).length, filesAsking: count('asking') });
@@ -13915,6 +13919,51 @@ async function scenarioTransferAdded(browser, server) {
     await drawn(page);
     check('until that has ended', await waitRows(page), [`f1 | ${APART} |  | Reconnect (off), Cancel`]);
   });
+}
+
+/// "Download as..." is a transfer like any other: what the log says of it, and when it is done,
+/// comes from the queue. The page only asks for the name.
+async function scenarioTransferSaveAs(browser, server) {
+  const spec = { remote: { '/home/u': ['docs/', 'a.txt', 'b.txt', 'c.txt'] }, local: { '/home/me': ['old.txt'] } };
+  await withQueue(browser, server, 'to a name of the save dialog', [], async (app) => {
+    const { page } = app;
+    const saveAs = (name, reply) => async () => {
+      await page.evaluate((r) => { window.__replies.system_pick_save_path = r; }, typeof reply === 'string' ? { canceled: false, path: reply } : reply);
+      await clearToasts(page);
+      await page.click(inRow('remote', name), { button: 'right' });
+      yes('(set-up) the menu', await clickMenuItem(page, 'Download as...'));
+    };
+    const sent = async () => (await argsOf(app, 'sftp_download')).at(-1);
+    const A = { sessionId: 'conn-1', remote: '/home/u/a.txt', local: '/home/me/new.txt', preserveTs: false };
+    await logs(page, 'the log says it when it starts', saveAs('a.txt', A.local), [['Download started: /home/u/a.txt', '']]);
+    check('it is one of the transfers, and the message is that of Download', [await sent(), await waitRows(page), await toasts(page)],
+      [A, ['a.txt | Starting | 0% | Pause, Cancel'], [`1 download(s) \u2192 ${inText(A.local)}`]]);
+    await clearToasts(page);
+    await logs(page, 'its end, with the name that it has here', () => page.evaluate(() => window.__release('new.txt')), [['Download finished: /home/u/a.txt, 10 B in 0:01, saved as /home/me/new.txt', 'ok']]);
+    check('and there is one message for that', await toasts(page), ['Transfers finished: 1 file.']);
+    await logs(page, 'under its own name the line has no other', saveAs('b.txt', '/home/me/b.txt'), [['Download started: /home/u/b.txt', ''], ['Download finished: /home/u/b.txt, 10 B in 0:01', 'ok']]);
+    await page.evaluate(() => { state.sessions.get(state.activeTabId).sftpPreserveTs = true; });
+    await logs(page, 'the save dialog has asked about a file that is there: nobody asks again', saveAs('c.txt', '/home/me/old.txt'),
+      [['Download started: /home/u/c.txt', ''], ['Download finished: /home/u/c.txt, 10 B in 0:01, saved as /home/me/old.txt', 'ok']]);
+    check('and with "Keep file times" on it is asked for that', [await askedOf(page), (await sent()).preserveTs], [null, true]);
+
+    const n = await app.count('sftp_download');
+    await logs(page, 'Cancel in the dialog: nothing', saveAs('a.txt', { canceled: true }), []);
+    check('is sent or said', [await app.count('sftp_download'), await toasts(page)], [n, []]);
+    await hold(page, 'system_pick_save_path');
+    await saveAs('a.txt', '/home/me/late.txt')();
+    await page.evaluate(() => closeSessionTab(state.activeTabId, { skipConfirm: true }));
+    await letGo(page, 'system_pick_save_path');
+    await soon('the tab closes while the dialog is open: a message says what did not come', async () => [await toasts(page), await app.count('sftp_download')], [[`Could not queue "${inText('a.txt')}": The connection has ended.`], n]);
+    await connect(page);
+    const WHY = '/home/me/docs is a folder on this computer, so a file cannot replace it.';
+    await page.evaluate((why) => { window.__replies.sftp_download = { $reject: why }; }, WHY);
+    await logs(page, 'refused', saveAs('a.txt', '/home/me/docs'), [[`Not queued: ${WHY}`, 'error']]);
+    check('with the reason', await toasts(page), [WHY]);
+    await page.evaluate(() => { window.__replies.sftp_download = { ok: true, added: 1, paused: true }; });
+    await saveAs('a.txt', '/home/me/a.txt')();
+    await soon('Pause all has caught it', () => toasts(page), ['1 file added to the queue. Resume all starts it.']);
+  }, { spec, held: ['new.txt'] });
 }
 
 // ─── the files of a server: opened at once, without a connection, and back ──
@@ -15179,7 +15228,7 @@ async function scenarioLineInLog(browser, server) {
     await clickMenuItem(page, 'Download as...');
     await cut(page);
     await logs(page, 'a connection that ends while a file is asked for: the failure is in the log of its tab', () => letGo(page, 'system_pick_save_path'),
-      [['Download started: /home/u/a.txt', ''], [`Download failed: /home/u/a.txt - ${WHY}`, 'error']]);
+      [['Not queued: The connection has ended.', 'error']]);
     const old = await page.evaluate(() => state.sessions.get(state.activeTabId).lastSessionId);
     await page.click(RECONNECT);
     await showsPlace(page, '(set-up) connected again', ['sftp', null, HOME_L, HOME_R]);
@@ -18601,8 +18650,8 @@ async function scenarioLockLateAnswers(browser, server) {
     ['the picker is still open', 'system_pick_files', { canceled: false, paths: ['/home/me/a.txt', '/home/me/b.txt'] }, pick, [`Could not queue "${A}", "${inText('b.txt')}": ${ENDED}`]],
     ['a "Send to"', 'sftp_server_copy', { ok: true }, send, [`Queued ${SECRET} for sending to ${inText('host-t2')} - see Transfers.`]],
     ['a "Send to" of which a part is missing', 'sftp_server_copy', { $reject: `The rest of /home/u/secret is not sent. ${ENDED}` }, send, [`Could not send ${inText('/home/u/secret')} to ${inText('host-t2')}: The rest of /home/u/secret is not sent. ${ENDED}`]],
-    ['Download as', 'sftp_download', { ok: true }, as, [`Downloaded to ${inText('/home/me/secret')}`]],
-    ['Download as that fails', 'sftp_download', { $reject: DENIED }, as, [`Could not download ${inText('/home/u/secret')}: ${DENIED}`]],
+    ['Download as', 'sftp_download', { ok: true, added: 1, paused: false }, as, [`1 download(s) \u2192 ${inText('/home/me/secret')}`]],
+    ['Download as that fails', 'sftp_download', { $reject: DENIED }, as, [`Could not queue "${SECRET}": ${DENIED}`]],
     ['a delete', 'sftp_remove', { ok: true }, del, [`Deleted "${A}".`]],
     ['a delete that fails', 'sftp_remove', { $reject: DENIED }, del, [`0 deleted, 1 failed. ${DENIED}`]],
     ['a move that fails', 'sftp_rename', { $reject: DENIED }, move, [DENIED]],
@@ -20727,6 +20776,7 @@ const SCENARIOS = [
   ['transfers: the switch while a file still stops', scenarioTransferSwitch],
   ['transfers: Add to queue', onBoth(scenarioTransferAdd)],
   ['transfers: what is added waits', scenarioTransferAdded],
+  ['transfers: Download as...', scenarioTransferSaveAs],
   ['connection: Reconnect goes back to the same place', scenarioReconnect],
   ['connection: without one nothing reaches the server', scenarioOffline],
   ['connection: the local side works without one', scenarioLocalAlone],

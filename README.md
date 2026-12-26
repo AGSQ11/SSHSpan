@@ -472,8 +472,8 @@ those two shots no longer match a view you can navigate to.
 - **Right-click any key -> "Use this key to connect..."** - pick a saved server (its username
   + your clicked key) or create a new server pre-filled with that key.
 - **Vault-gated**: locking the vault closes every live session; only files in the queue go on, and a
-  command of the file browser that already runs, such as "Download as..." (a lock you start in the
-  window asks first when it ends something).
+  command of the file browser that already runs, such as the delete of a folder (a lock you start in
+  the window asks first when it ends something).
 - Test button per server (open -> authenticate -> close, with latency); it asks for a password
   when none is saved.
 - **Connect lifecycle** - connecting times out after 20 seconds and authentication after 30 (time
@@ -742,7 +742,9 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   differs", Rename with the next free number or a name of your own, or Skip, which is selected at
   first. A tick box does the same for the other files that you added together with this one, if they
   exist too; with Rename they get a number, such as "name (1)". If the existing file has changed
-  since the question, SSHSpan asks again before it replaces that file.
+  since the question, SSHSpan asks again before it replaces that file. For "Download as..." the save
+  dialog has asked already. SSHSpan asks again only when that file has changed by then (its size or
+  time), when a file or a link has appeared there, or when SSHSpan was restarted and a file is there.
 - **Ask later** - with "Ask later" or Escape the files stay in the queue. The line under the
   transfers says how many wait and opens the questions again, and "Answer..." on a row opens that of
   its file. After a restart these files are paused, and ask again when you resume them. The dialog
@@ -752,7 +754,8 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   (auto)" keeps both files: a folder that is there already is merged, and the files in it that exist
   get a number. SSHSpan still asks when an answer does not say what to do: about a link, except with
   Skip or Rename, and with the "if" choices when a date or size is not known. The answer counts as it
-  was when you added the files, also if they start days later.
+  was when you added the files, also if they start days later. "Download as..." does not use it,
+  because you name that file yourself.
 - **What an overwrite keeps** - the old file's permissions, and its owner where the server allows
   it. A link stays a link: its target is replaced only when the dialog said that it is a link.
 - **Send only what changed** - the three "if" choices compare each file when its turn comes, also

@@ -229,8 +229,8 @@ watchdog and every exit:
    a folder that is still being read, so none goes on by itself after the unlock;
 10. append `vault.lock` best-effort, with the number of connections that stay open and of their files.
 
-A command of the file browser that already runs, such as "Download as..." or the delete of a folder,
-goes to its end over its connection, whatever the setting says. No new one can start.
+A command of the file browser that already runs, such as the delete of a folder, goes to its end
+over its connection, whatever the setting says. No new one can start.
 
 After the renderer observes the lock, it closes dialogs, wipes password and import fields,
 destroys terminal tabs (discarding terminal scrollback), and clears each tab's assistant
@@ -665,9 +665,11 @@ can make a transfer ask or fail but cannot destroy a file.
   and not on Windows; a refusal there is logged, not shown. ACLs and hard links are not kept.
 - **SHA-256 checking**, when it is on, compares the partial file with its source before the rename.
   A mismatch deletes only the partial file.
-- **"Download as..."** follows the same rules, with the save dialog's question as the choice. That
-  question does not cover a link or a file that turns up during the download, so both stay and the
-  download fails with the reason.
+- **"Download as..."** follows the same rules, and never the settings. The save dialog's question is
+  the answer for the file that was there then (its size and time). If that file has changed by the
+  turn of the download, if one turned up, or if it is a link, the queue asks. After a restart it
+  asks about any file there. A target that the page names without the save dialog replaces nothing
+  by itself.
 
 The page sends the answer, and names the question by its own number, so an answer that comes late
 counts for no other question. The backend enforces it but cannot tell whether a person gave it, so a
@@ -706,7 +708,8 @@ from them stay allowed. A path picked in a save dialog - for "Download as..." an
 exports (a public key, the audit log's CSV) - is held to the same write deny-list as a typed path:
 a dialog pick exempts nothing from the list. The text exports also need the pick
 (`system_write_text_file` writes only to a path chosen in a save dialog this session, once), while
-a "Download as..." target without one is accepted under the same list.
+a "Download as..." target without one is accepted under the same list, but if a file is there, the
+user is asked about it.
 `~/.config/user-dirs.dirs` and `user-dirs.locale` are on the deny-list too, for typed and picked
 paths alike: a download over `user-dirs.dirs` could point the Downloads folder, where every save
 dialog opens, at a folder of the attacker's choosing. So are the file-type handler files the opener

@@ -1970,7 +1970,8 @@ async fn remote_rename(
         .map_err(|e| describe_sftp_error("rename", e))
 }
 
-/// "Download as...": one remote file to a local path.
+/// "Download as...": one remote file to a local path, as a transfer in the queue. The answer
+/// is that of [`sftp_queue_add`].
 ///
 /// A6-02 (PARTIAL). The renderer picks `local` in the native save dialog
 /// (`system_pick_save_path`), which registers the path in the
@@ -2001,16 +2002,123 @@ pub async fn sftp_download(
     session_id: String,
     remote: String,
     local: String,
+    preserve_ts: Option<bool>, // keep the source mtime
 ) -> CmdResult<serde_json::Value> {
     let sftp = sftp_from_session(&app, &session_id)?;
     let granted = app.state::<super::DialogPathStore>().consume(&local);
     check_download_target(&local, granted, &SensitiveLocations::current())?;
-    let begins = || tfq::local_part_taken(&app, &local);
-    download_to(&sftp, &remote, &local, begins).await?;
-    Ok(serde_json::json!({ "ok": true, "local": local }))
+    let preserve_ts = preserve_ts.unwrap_or(false);
+    download_as(
+        &app,
+        &sftp,
+        session_id,
+        &remote,
+        local,
+        preserve_ts,
+        granted,
+    )
+    .await
 }
 
-/// Download `remote` into local path `local`, robust against SFTP servers
+/// What [`sftp_download`] does when its target is allowed. For any runtime, so that a test can
+/// run it. `granted`: the user has picked the target in the save dialog, which asks about a file
+/// that is there. So that very file may be replaced, but not a link, not a file that has changed
+/// by the turn of this one, and none after a restart: the queue asks about all others. It does
+/// not follow the settings, whose "Skip" would swallow a file that the user has named himself.
+pub(crate) async fn download_as<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    sftp: &russh_sftp::client::SftpSession,
+    session_id: String,
+    remote: &str,
+    local: String,
+    preserve_ts: bool,
+    granted: bool,
+) -> CmdResult<serde_json::Value> {
+    let ctx = ItemCtx {
+        server_name: server_name_of(app, &session_id)?,
+        on_exists: OnExists::Ask,
+        preserve_ts,
+        session_id: session_id.clone(),
+    };
+    let collecting = tfq::collecting(app, vec![session_id], false);
+    // Before the server is asked, which can take a while: it must be the file that the dialog
+    // has asked about.
+    let (local, agreed) = super::run_blocking(move || {
+        let local = std::path::Path::new(&local);
+        // As Download spells it: two transfers to one file must know that ([`tfq::written`]).
+        let path = match (local.parent(), local.file_name()) {
+            (Some(dir), Some(name)) => resolved_local_path(dir).join(name),
+            _ => local.to_path_buf(),
+        };
+        let agreed = tfq::agreed_to_replace(&path.display().to_string()).map_err(CmdError)?;
+        Ok((path, agreed))
+    })
+    .await?;
+    let md = file_to_download(sftp, remote).await?;
+    let mut item = ctx.download(remote, local, md.size.unwrap_or(0));
+    item.agreed = agreed.filter(|_| granted);
+    tfq::enqueue_more(app, vec![item], &collecting).map_err(CmdError)?;
+    Ok(serde_json::json!({ "ok": true, "added": 1, "paused": collecting.holds() }))
+}
+
+/// The name of the server of a session, for its transfers.
+fn server_name_of<R: tauri::Runtime>(app: &AppHandle<R>, session_id: &str) -> CmdResult<String> {
+    app.state::<StdArc<SessionRegistry>>()
+        .list()
+        .into_iter()
+        .find(|(id, _, _, _, _)| id == session_id)
+        .map(|(_, name, _, _, _)| name)
+        .ok_or_else(|| CmdError("The connection has ended.".into()))
+}
+
+/// What STAT says of `remote`, which has to be a file. A folder, or a pipe, socket or device
+/// (opening a pipe for reading blocks the server until a writer appears), is refused from its
+/// type before anything is opened - on a server that leaves the type bits out, after asking
+/// (see [`picked_root_kind`]).
+async fn file_to_download(
+    sftp: &russh_sftp::client::SftpSession,
+    remote: &str,
+) -> Result<russh_sftp::protocol::FileAttributes, CmdError> {
+    let md = sftp
+        .metadata(remote)
+        .await
+        .map_err(|e| describe_sftp_error("stat", e))?;
+    match picked_root_kind(sftp, remote, &md).await {
+        EntryKind::Dir => {
+            Err(CmdError(format!(
+                "{remote} is a folder, not a file - download folders with Download, which copies everything in them."
+            )))
+        }
+        EntryKind::Other => {
+            Err(CmdError(format!(
+                "{remote} is not a regular file (a pipe, socket or device), so it cannot be downloaded."
+            )))
+        }
+        // Never opened on a guess: it could be a folder, or a pipe whose
+        // read blocks the server.
+        EntryKind::Unknown => {
+            Err(CmdError(format!(
+                "Could not tell whether {remote} is a file or a folder (the server does not say), so it was not downloaded."
+            )))
+        }
+        EntryKind::File | EntryKind::Symlink => Ok(md),
+    }
+}
+
+/// What [`download_to_hashed`] fetched.
+struct Downloaded {
+    /// SHA-256 of the bytes written - computed while writing them, so a change
+    /// made to the local file right after the rename is not mistaken for them.
+    sha256: String,
+    /// The remote file as the STAT the download was based on saw it.
+    stamp: RemoteStamp,
+    /// Its permission bits (`st_mode & 0o7777`).
+    mode: Option<u32>,
+}
+
+/// Download `remote` into local path `local`, the copy of an edit session, and
+/// say what was downloaded. A server that reports no size is read to its end
+/// (it used to give an empty file). Robust against SFTP servers
 /// that answer a read crossing EOF with SSH_FX_FAILURE instead of a short
 /// read (seen in the wild on some sftp-server bridges/gateways; reproduced
 /// against the dev-sshd fixture in EOF-FAILURE mode - the exact
@@ -2026,79 +2134,19 @@ pub async fn sftp_download(
 ///    so the transfer is treated as complete (logged, not failed).
 ///
 /// The bytes are staged in `<local>.sshspan-part` and renamed over `local`
-/// only once the whole file is in (A7-34), like the queue does. This used to write
-/// straight to `local` after unlinking whatever was there, so a failure part
-/// way - a dropped connection after the user confirmed "replace" in the save
-/// dialog - left a truncated file where the original had been. Any failure now
-/// deletes the partial and leaves `local` exactly as it was. (The edit-staging
-/// flow shares this function; its names are fresh, so it just gains the
-/// atomic finish.) The staged copy is fsynced before that rename, so a crash
-/// right after it cannot leave an empty or partial file under the final name.
-///
-/// Only a file is downloaded: a folder, or a pipe, socket or device (opening
-/// a pipe for reading blocks the server until a writer appears), is refused
-/// from its type before anything is opened - on a server that leaves the
-/// type bits out, after asking (see [`picked_root_kind`]).
-///
-/// `begins` is called when the partial file is about to be replaced. One that is there
-/// can be that of a transfer in the queue, which goes on from it if this never gets so far.
-pub async fn download_to(
-    sftp: &russh_sftp::client::SftpSession,
-    remote: &str,
-    local: &str,
-    begins: impl FnOnce(),
-) -> Result<(), CmdError> {
-    download_to_hashed(sftp, remote, local, begins)
-        .await
-        .map(drop)
-}
-
-/// What [`download_to_hashed`] fetched.
-struct Downloaded {
-    /// SHA-256 of the bytes written - computed while writing them, so a change
-    /// made to the local file right after the rename is not mistaken for them.
-    sha256: String,
-    /// The remote file as the STAT the download was based on saw it.
-    stamp: RemoteStamp,
-    /// Its permission bits (`st_mode & 0o7777`).
-    mode: Option<u32>,
-}
-
-/// [`download_to`], also returning what was downloaded. A server that reports
-/// no size is read to its end (it used to give an empty file).
+/// only once the whole file is in (A7-34), like the queue does. Any failure
+/// deletes the partial and leaves `local` exactly as it was. The staged copy
+/// is fsynced before that rename, so a crash right after it cannot leave an
+/// empty or partial file under the final name.
 async fn download_to_hashed(
     sftp: &russh_sftp::client::SftpSession,
     remote: &str,
     local: &str,
-    begins: impl FnOnce(),
 ) -> Result<Downloaded, CmdError> {
     use sha2::{Digest, Sha256};
     use tokio::io::AsyncReadExt;
 
-    let md = sftp
-        .metadata(remote)
-        .await
-        .map_err(|e| describe_sftp_error("stat", e))?;
-    match picked_root_kind(sftp, remote, &md).await {
-        EntryKind::Dir => {
-            return Err(CmdError(format!(
-                "{remote} is a folder, not a file - download folders with Download, which copies everything in them."
-            )))
-        }
-        EntryKind::Other => {
-            return Err(CmdError(format!(
-                "{remote} is not a regular file (a pipe, socket or device), so it cannot be downloaded."
-            )))
-        }
-        // Never opened on a guess: it could be a folder, or a pipe whose
-        // read blocks the server.
-        EntryKind::Unknown => {
-            return Err(CmdError(format!(
-                "Could not tell whether {remote} is a file or a folder (the server does not say), so it was not downloaded."
-            )))
-        }
-        EntryKind::File | EntryKind::Symlink => {}
-    }
+    let md = file_to_download(sftp, remote).await?;
     // Unknown size: read to the end (`u64::MAX` = no clamp, no completeness
     // check), like the queue does.
     let size = md.size.unwrap_or(u64::MAX);
@@ -2109,14 +2157,12 @@ async fn download_to_hashed(
         .await
         .map_err(|e| describe_sftp_error("open", e))?;
     let part = tfq::part_path(local);
-    // The queue's rules for what is there. The save dialog asked about a file
-    // that existed then, so it is replaced and its permissions are kept. It did
-    // not say that the file is a link, and it did not ask about a file that
-    // turns up during the download.
+    // The queue's rules for what is there: the copy from before is replaced and its
+    // permissions are kept, but not a link, and not a file that turns up during the
+    // download.
     let dest = tfq::local_target(local, OnExists::Overwrite, tfq::SizeTime::default())
         .map_err(|e| CmdError(e.to_string()))?
         .ok_or_else(|| CmdError(format!("{local} was not replaced.")))?;
-    begins();
     // Removes the partial on every early exit; disarmed after the rename.
     let mut part_guard = PartFileGuard(Some(PathBuf::from(&part)));
     // Replace-without-following, not File::create: see create_transfer_file.
@@ -2190,7 +2236,7 @@ async fn download_to_hashed(
 }
 
 /// Deletes a staged `.part` file when dropped unless disarmed (set to `None`):
-/// every error path out of [`download_to`] leaves nothing behind.
+/// every error path out of [`download_to_hashed`] leaves nothing behind.
 struct PartFileGuard(Option<PathBuf>);
 
 impl Drop for PartFileGuard {
@@ -3268,7 +3314,7 @@ impl EditSync {
                     });
                 }
                 let local = self.staged.path().display().to_string();
-                let downloaded = download_to_hashed(&self.sftp, &self.target, &local, || ())
+                let downloaded = download_to_hashed(&self.sftp, &self.target, &local)
                     .await
                     .map_err(|e| e.0)?;
                 #[cfg(test)]
@@ -3576,7 +3622,7 @@ async fn stage_for_edit(
         .canonicalize(remote)
         .await
         .unwrap_or_else(|_| remote.to_string());
-    let downloaded = download_to_hashed(sftp, remote, &local.display().to_string(), || ())
+    let downloaded = download_to_hashed(sftp, remote, &local.display().to_string())
         .await
         .map_err(|e| e.0)?;
     Ok(StagedEdit {
@@ -4653,6 +4699,7 @@ impl ItemCtx {
             size,
             target: None,
             on_exists: self.on_exists,
+            agreed: None,
             // Honoured for downloads too: the queue stamps the remote mtime
             // onto the finished file (A7-36).
             preserve_ts: Some(self.preserve_ts),
@@ -5121,13 +5168,7 @@ pub async fn sftp_queue_add(
             )))
         }
     };
-    let server_name = app
-        .state::<StdArc<SessionRegistry>>()
-        .list()
-        .into_iter()
-        .find(|(id, _, _, _, _)| id == &session_id)
-        .map(|(_, name, _, _, _)| name)
-        .ok_or_else(|| CmdError("The connection has ended.".into()))?;
+    let server_name = server_name_of(&app, &session_id)?;
     // All that a lock of the vault takes away, before anything is waited for: the files of a
     // folder that is still being read at the lock go on like those in the list.
     let hold = paused.unwrap_or(false);
@@ -5721,6 +5762,7 @@ pub(crate) async fn server_copy<R: tauri::Runtime>(
             remote_path: remote,
             size: 0, // stat'd by the worker on a fresh channel
             on_exists,
+            agreed: None,
             preserve_ts: None, // preserve not threaded through Send to (yet)
             target: Some(tfq::ServerCopyTarget {
                 session_id: target_session_id,
@@ -5862,6 +5904,7 @@ fn expand_server_copy<'a>(
                     remote_path: child_remote,
                     size: md.size.unwrap_or(0),
                     on_exists,
+                    agreed: None,
                     preserve_ts: None,
                     target: Some(tfq::ServerCopyTarget {
                         session_id: target_session_id.clone(),
@@ -6850,7 +6893,7 @@ pub async fn sftp_dir_size(
 /// both the source and destination legs on their own channels).
 ///
 /// Reads are clamped to the file's stated size in 256 KiB chunks - the same
-/// clamp [`download_to`] uses - so the final read never crosses EOF (some
+/// clamp [`download_to_hashed`] uses - so the final read never crosses EOF (some
 /// SFTP servers answer an over-read with SSH_FX_FAILURE instead of a short
 /// read, which would otherwise fail a hash on the very last chunk). A server
 /// that states no size gets the file read to its end - in the same chunks,
@@ -6900,7 +6943,7 @@ pub(crate) async fn remote_sha256(
         hasher.update(&buf[..n]);
         done += n as u64;
     }
-    // Same tolerant-close reasoning as `download_to`: the hash is already
+    // Same tolerant-close reasoning as `download_to_hashed`: the hash is already
     // computed from the bytes actually read, so a CLOSE failure on an
     // otherwise-complete read is a warning, not a failure.
     if let Err(e) = remote_file.close().await {
@@ -7593,6 +7636,7 @@ mod tests {
             size: 1,
             target: None,
             on_exists: OnExists::Ask,
+            agreed: None,
             preserve_ts: None,
         }
     }
@@ -10232,7 +10276,7 @@ mod tests {
         assert_eq!(events[0]["cancelled"], true);
     }
 
-    // ─── "Download as..." must not destroy what it replaces (A7-34) ──────────
+    // ─── the download of an edited file must not destroy what it replaces (A7-34) ───
 
     /// A scratch local directory, removed on drop.
     #[cfg(unix)]
@@ -10255,14 +10299,15 @@ mod tests {
         }
     }
 
-    /// [`super::download_to`] beside an empty queue.
+    /// [`super::download_to_hashed`], without what it says of the file.
     #[cfg(unix)]
     async fn download_to(
         sftp: &russh_sftp::client::SftpSession,
         remote: &str,
         local: &str,
     ) -> Result<(), CmdError> {
-        super::download_to(sftp, remote, local, || ()).await
+        let done = super::download_to_hashed(sftp, remote, local).await;
+        done.map(drop)
     }
 
     /// The scenario of the finding: the user picks an EXISTING file in the save
@@ -10332,11 +10377,11 @@ mod tests {
         assert!(!std::path::Path::new(&tfq::part_path(&dest)).exists());
     }
 
-    /// "Download as..." over a file keeps that file's permissions, and the
+    /// A download over a file keeps that file's permissions, and the
     /// user's own `<name>.part` beside it, as the queue does.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_download_as_keeps_the_old_permissions_and_a_users_part_file() {
+    async fn a_download_to_edit_keeps_the_old_permissions_and_a_users_part_file() {
         use std::os::unix::fs::PermissionsExt;
         let (sftp, fx) = crate::sftp::testkit::serve().await;
         fx.write("/run.sh", b"new");
@@ -10362,7 +10407,7 @@ mod tests {
     /// both stay as they are.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_download_as_replaces_only_what_the_save_dialog_asked_about() {
+    async fn a_download_to_edit_replaces_no_link_and_nothing_that_turns_up() {
         let (sftp, fx) = crate::sftp::testkit::serve().await;
         fx.write("/big.bin", &vec![7u8; 3 * 1024 * 1024]);
         let local = LocalDir::new();
@@ -11411,7 +11456,7 @@ mod tests {
         assert!(root.join("t").join("d").is_dir());
     }
 
-    /// "Download as..." and the edit flow need a FILE: a folder is refused
+    /// "Download as..." and the edit flow ([`file_to_download`]) need a FILE: a folder is refused
     /// with a plain message (typed and untyped server alike) instead of a
     /// failed read, and a file on an untyped server still downloads.
     #[cfg(unix)]

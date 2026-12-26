@@ -4051,24 +4051,23 @@ function fmtSftpTime(ms) {
   return Number.isNaN(d.getTime()) ? '-' : d.toLocaleString();
 }
 
+/// "Download as...": one file to a path of the save dialog, which asks when a file is there.
 async function sftpDownloadTo(tabId, fullPath, entry) {
   const tab = sftpTab(tabId);
   if (!tab) return;
   if (!tab.sftpReady) { toast('Not connected.', 'err'); return; } // before any question
-  // Not in the queue. The log has the same lines for it (sftpLogJob).
-  const job = { kind: 'download', sessionId: tab.sessionId, serverId: tab.serverId, remotePath: fullPath, size: entry.isLink ? null : entry.size };
   try {
     const pick = await sftpCall('system_pick_save_path', { title: 'Save remote file', defaultName: entry.name });
     if (pick.canceled) return;
-    Object.assign(job, { state: 'active', startedAt: Date.now(), localPath: pick.path });
-    sftpLogJob(job);
-    await sftpCall('sftp_download', { sessionId: tab.sessionId, remote: fullPath, local: pick.path });
-    sftpLogJob({ ...job, state: 'done', endedAt: Date.now() });
-    toast('Downloaded to ' + sftpLocalInText(pick.path), 'ok');
-  } catch (e) {
-    sftpLogJob({ ...job, state: 'failed', error: errText(e), endedAt: Date.now() });
-    sftpSayWhy(tabId, `Could not download ${sftpInText(fullPath)}`, e);
-  }
+    if (sftpTab(tabId) !== tab || !tab.sessionId) throw SFTP_ENDED; // while the dialog was open
+    const r = await sftpCall('sftp_download', {
+      sessionId: tab.sessionId,
+      remote: fullPath,
+      local: pick.path,
+      preserveTs: !!tab.sftpPreserveTs,
+    });
+    toast(r.paused ? sftpAddedText(r) : `${r.added} download(s) → ${sftpLocalInText(pick.path)}`, 'ok');
+  } catch (e) { sftpNotQueued(tabId, [entry.name], e); }
 }
 
 async function sftpOpenForEdit(tabId, fullPath, name) {
@@ -4639,7 +4638,9 @@ function sftpLogJob(j, was = {}) {
   else if (sftpQueueSkipped(j)) say(`skipped: ${file} - ${note.replace('Skipped - ', '')}`);
   else {
     const size = j.size == null ? '' : `, ${formatSftpSize(j.size)}`;
-    const as = j.id === undefined ? `, saved as ${sftpLocalInText(j.localPath)}` : ''; // Download as...
+    // "Download as...", and what got a number: the line has the path on the server only.
+    const renamed = j.kind === 'download' && sftpLocalName(j.localPath) !== j.remotePath.split('/').pop();
+    const as = renamed ? `, saved as ${sftpLocalInText(j.localPath)}` : '';
     say(`finished: ${file}${size} in ${sftpJobTime(j)}${as}${note && ` - ${note}`}`, 'ok');
   }
 }
