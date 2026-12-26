@@ -623,23 +623,35 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   dropped on the remote side upload, remote items dropped on the local side download, and Escape
   cancels. The menus offer the same without dragging (Move to..., Download, Upload).
 - **One line of buttons** - icons in groups, with labels where there is room. A pressed button means
-  on: Log, Local, Queue, Filter, Hidden, Compare, Sync, Search. Pause becomes Resume when transfers
-  are only paused. Disconnect ends the session of the tab, its shell included, and asks first. The
-  question counts the transfers that pause and the open edits that end with it, also when you close
-  the tab or restart its session. What is needed less often is under More: upload, new folder and
-  file, the file times, the columns, the speed limit and the command palette.
+  on: Log, Trees, Local, Queue, Filter, Hidden, Compare, Sync, Search. Pause becomes Resume when
+  transfers are only paused. Disconnect ends the session of the tab, its shell included, and asks
+  first. The question counts the transfers that pause and the open edits that end with it, also when
+  you close the tab or restart its session. What is needed less often is under More: upload, new
+  folder and file, the file times, the columns, the speed limit and the command palette.
 - **Path boxes** - each side shows its folder in a box: type a path, or open the drop-down with the
   folders above and up to 20 recent folders of this tab. Of a long path the end is in view.
+- **A folder tree above each list** - click a folder to open it: tree, path box and list always show
+  the same place. The arrow of a folder expands it, and the list stays where it is. A double-click
+  does both. At first the tree has only the way to the folder of the list. SSHSpan reads another
+  folder when you open or expand it, not before, and one that was not read yet is pale. F5 reads
+  again what you have open there. On Windows the local tree begins with the drives. The menu has
+  download or upload, new folder, file permissions, rename and delete. You can drop files on a
+  folder in the tree, from the other list, from your OS or inside the server side, and a folder that
+  arrives with them shows there. Links are not in the trees. Without a connection the tree of the
+  server is empty, and after Reconnect it begins with the way to the folder again. The Trees button
+  shows or hides both, and their lower edge makes them higher or lower. They are off at first in
+  Split and in windows up to 640 px high, and where the room is short the lists come first.
 - **Status lines** - under each list: how many files, folders and links it shows or you selected, the
   size of the files, and how many entries the Hidden button or the filter bar leaves out.
 - **Room for the files** - with the queue empty each side shows 15 whole rows in the smallest window
-  (880x560) and 21 at the default size (1100x720), with transfers listed 9 and 15. In Split it is 7
-  and 11, with transfers 3 and 5. Of the transfers themselves you then see 5 whole rows, and in
-  Split 2 or 3. The transfer panel is only one line until the first job, then takes at most 35% of
-  the file area by default. Its top edge resizes it, by pointer or with the arrow keys, up to 70%,
-  and the Queue button closes it; the file list always keeps its minimum height. The lower edge of
-  the activity log resizes the log in the same way, line by line. Both splitters (between the two
-  sides, and between files and terminal in Split) are separators the arrow keys move.
+  (880x560) and 17 at the default size (1100x720), with transfers listed 9 and 11. Without the
+  folder trees it is 21 and 15 at the default size. In Split it is 7 and 11, with transfers 3 and 5.
+  Of the transfers themselves you then see 5 whole rows, and in Split 2 or 3. The transfer panel is
+  only one line until the first job, then takes at most 35% of the file area by default. Its top
+  edge resizes it, by pointer or with the arrow keys, up to 70%, and the Queue button closes it; the
+  file list always keeps its minimum height. The lower edge of the activity log resizes the log in
+  the same way, line by line. Both splitters (between the two sides, and between files and terminal
+  in Split) are separators the arrow keys move.
 - **Your columns** - drag the border of a column title to change its width, or double-click it to fit
   the content. Right-click on the titles to show, hide and move columns: Size, Type, Modified, and on
   the remote side Permissions and Owner. Name is always there and wide enough to read; a list that is
@@ -647,11 +659,11 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   there is room. The column that the list is sorted by shows even without room, until you sort by
   another one or untick it. "Default columns" in the same menu brings back the first state. Each
   side has its own columns.
-- **The layout stays as you made it** - all these borders, the columns, what you switched off with
-  Log, Local and Queue, and the column that each side is sorted by are the same after a restart. In a
-  smaller window a size gives way, so that the lists stay of use, and it comes back when there is
-  room again. Every tab has the same borders and columns; a new tab starts with the sort order that
-  you chose last.
+- **The layout stays as you made it** - all these borders, the columns, what you switched on or off
+  with Log, Trees, Local and Queue, and the column that each side is sorted by are the same after a
+  restart. In a smaller window a size gives way, so that the lists stay of use, and it comes back
+  when there is room again. Every tab has the same borders and columns; a new tab starts with the
+  sort order that you chose last.
 - **Both lists from the keyboard** - Enter or a double-click opens a folder, and sends everything
   selected to the other side, folders included. The ".." row on top goes to the parent folder and
   shows the folder you came from. Column titles sort a list, names with their numbers in order
@@ -677,12 +689,15 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   | Ctrl+Y | synchronized browsing on or off |
   | Ctrl+P | pause all transfers, or resume all when none runs or waits |
 
-  The keys from the letters down to Menu, and F8, work in the list that has the focus. In the list of
-  transfers the same keys move, select and open the menu. Delete there removes the selected rows
+  The keys from the letters down to Menu, and F8, work in the list that has the focus. In the list
+  of transfers the same keys move, select and open the menu. Delete there removes the selected rows
   from the list. In the queue it asks first when there is more than one or when the file has begun,
   and in every tab when the one file is out of view. It leaves a row alone that only has the frame,
-  while in a file list it takes that one when nothing is selected. On a Mac, Cmd works as Ctrl. In a
-  text field these letters keep their usual meaning, and in the terminal the keys go to the shell.
+  while in a file list it takes that one when nothing is selected. In a folder tree the letters, the
+  arrows, Home, End and Page Up/Down move and open nothing. Right and Left expand and close a
+  folder, Enter or Space opens it, and F2, Delete and the menu work as in a file list. On a Mac, Cmd
+  works as Ctrl. In a text field these letters keep their usual meaning, and in the terminal the
+  keys go to the shell.
 - **Filter bar** - Ctrl+F opens a bar under the list. It shows only the names that contain the text,
   or with Invert only the others, and counts them ("3 of 40"). It stays with its text when you open
   another folder. What it hides is not selected, sent or deleted.
@@ -717,8 +732,9 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
 - **Compare & synchronized browsing** - diff the local and remote panes and keep them in step. The
   comparison is of what the two lists show: a file that the filter bar of one side hides counts as
   missing there. With synchronized browsing on, opening a folder or going up moves both sides. When
-  one side goes elsewhere, by a typed path or a recent folder, it is switched off, with a message.
-  "Keep file times" in More keeps the modification time of uploads and downloads (not of "Send to").
+  one side goes elsewhere, by a typed path, a recent folder or the folder tree, it is switched off,
+  with a message. "Keep file times" in More keeps the modification time of uploads and downloads
+  (not of "Send to").
 - **File permissions** - chmod dialog with an owner/group/other read/write/execute grid,
   live octal sync, recursion (symlinks are skipped), and files/directories/all targeting.
 - **Recursive remote search** - case-insensitive search across the current directory tree, up to ten
@@ -737,9 +753,10 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   selector or a zero-width joiner is spelled out and flagged). Search says why it stopped when it
   hit a cap (500 matches, 200,000 entries scanned or 2 minutes), and "Send to" says "Queued" when a
   file is only queued.
-- **Refresh with F5** - lists the remote folder again, and the local one when its pane is open. In
-  a focused terminal F5 goes to the shell. A slow folder shows "Loading..." over the old rows, an
-  empty one says so, and one that cannot be opened is named in a message and in the activity log.
+- **Refresh with F5** - lists the remote folder again, and the local one when its pane is open, and
+  the folders that you have open in the trees. In a focused terminal F5 goes to the shell. A slow
+  folder shows "Loading..." over the old rows, an empty one says so, and one that cannot be opened
+  is named in a message and in the activity log.
 - **Edit in your editor** - open a remote file in the system editor; saves upload to a fresh
   temporary remote name and rename into place, so a save that fails before the swap leaves the
   remote file untouched (if the swap itself fails, the message names the temporary file that holds

@@ -67,8 +67,8 @@ can use normal development tooling.
 | Module | Purpose | Important dependencies |
 | --- | --- | --- |
 | `src/renderer/app.js` | boot, routing, vault gate and auto-lock, keys, categories, deploy sheet, servers and connect, Quick connect, the PMXSpan link dialogs and actions, settings (Integrations included), Bitwarden, backups, audit view, dialogs, menus, palette, updater | every renderer module; Tauri core/event APIs |
-| `src/renderer/sftp.js` | remote/local browser with its toolbar, path boxes, status lines, splitters and pointer drag and drop, the layout that is remembered, what it shows without a connection, the folders last used on each server, names as shown, the activity log, queue UI, overwrite and edit-conflict prompts, chmod, search, bookmarks | `app.js` (menus, dialogs, `beginPointerDrag`), SFTP commands/events |
-| `src/renderer/sftp-list.js` | the rows and the columns of a file list: their widths, order and menu, sorting, the filter bar, the selection, the current row, typing to a name, keys and clicks, the ".." row, and the windowed drawing of long lists. It calls no backend and knows no tab. Both panes use it, and the list of transfers uses `sftpSelecting` of it, which is what clicks and keys do to a selection; what opening, renaming or deleting an entry means, what a column shows and the Hidden switch are in `sftp.js` | loaded just before `sftp.js`, whose name cell and icons it uses |
+| `src/renderer/sftp.js` | remote/local browser with its toolbar, path boxes, folder trees, status lines, splitters and pointer drag and drop, the layout that is remembered, what it shows without a connection, the folders last used on each server, names as shown, the activity log, queue UI, overwrite and edit-conflict prompts, chmod, search, bookmarks | `app.js` (menus, dialogs, `beginPointerDrag`), SFTP commands/events |
+| `src/renderer/sftp-list.js` | the rows and the columns of a file list: their widths, order and menu, sorting, the filter bar, the selection, the current row, typing to a name, keys and clicks, the ".." row, and the windowed drawing of long lists; and `sftpTreeCreate`, the folder tree above it. It calls no backend and knows no tab. Both panes use it, and the list of transfers uses `sftpSelecting` of it, which is what clicks and keys do to a selection; what opening, renaming or deleting an entry means, what a column shows and the Hidden switch are in `sftp.js` | loaded just before `sftp.js`, whose name cell and icons it uses |
 | `src/renderer/terminal.js` | xterm lifecycle, terminal input/output, links, paste, fit and tab records | vendored xterm/addons, terminal commands |
 | `src/renderer/assistant.js` | per-tab conversation, provider loop, built-in tools, approval cards | terminal state, assistant commands, `mcp.js` |
 | `src/renderer/mcp.js` | MCP server/settings/tool registry UI | MCP commands, assistant tool merge |
@@ -86,18 +86,32 @@ servers open as a drawer.
 
 A batch of small files changes the page many times a second, so two things keep the layout cheap.
 The activity log (`sftpPaintLog()` in `sftp.js`) and the queue are drawn once per picture, however
-many events came. And `.sftp-body` must not be a size container: each text that changes in it would
-then lay out all of it again.
+many events came. And neither `.sftp-body` nor `.sftp-panes` may be a size container: each text that
+changes in it, or each arrow key in a list, would then lay out all of it again. So `sftp.js` hides
+the folder trees where they have no room (`.low`), and no container query does.
+
+The folder trees read nothing by themselves. `show()` gives a tree each listing that its list shows,
+and only a folder that the user expands is asked for, on the server through the cache of listings
+(`sftpReadFolders()`). A folder is opened by `sftpGoTo()`, as by a typed path. What the user changes
+reaches the trees through `sftpAfterRemoteChange()` and `sftpAfterLocalChange()`, F5 through
+`sftpRefreshLists()`, and a folder that comes with a transfer through the timer that also lists the
+folder on screen again, in each tab of the server: after a lost connection a file goes on in any of
+them. A tab without a connection lists its local side then. After a change a tree reads only what is
+open in it on the screen, and marks the rest as not read. The folder of the list is left to the
+list, or read by the tree if the user opens another one before. An answer that is older than such a
+change is neither shown nor kept in the cache.
+`sftp_local_list` also answers the drives of a Windows computer, from their letters alone: a look
+into a network drive could begin a sign-in.
 
 The layout of Files and Split is one setting, `sftpLayout`: a JSON object with the borders (`size`),
-the parts that are switched off (`closed`), the columns of each list (`columns`) and its order
-(`sort`), without paths or server names. `sftpReadLayout()` in `sftp.js` checks each value by
-itself, and a value that is damaged or not known counts as never set; the next save leaves it out,
-also one of a newer version. Rust checks only that it is an object of at most 4096 bytes.
-`sftpPaintBorders()` writes the borders as CSS variables on `#sftpBody` for all tabs, and
-`styles.css` takes of them what fits in the window.
-The local side, hidden files, the comparison and "Keep file times" keep the settings of their own
-that they had (`sftpDualPane`, `sftpShowHidden`, `sftpCmpMode`, `sftpPreserveTs`). The older
+the parts that are switched on or off (`closed`; without a value the trees go by the window), the
+columns of each list (`columns`) and its order (`sort`), without paths or server names.
+`sftpReadLayout()` in `sftp.js` checks each value by itself, and a value that is damaged or not
+known counts as never set; the next save leaves it out, also one of a newer version. Rust checks
+only that it is an object of at most 4096 bytes. `sftpPaintBorders()` writes the borders as CSS
+variables on `#sftpBody` for all tabs, and `styles.css` takes of them what fits in the window. The
+local side, hidden files, the comparison and "Keep file times" keep the settings of their own that
+they had (`sftpDualPane`, `sftpShowHidden`, `sftpCmpMode`, `sftpPreserveTs`). The older
 `sftpShowOwnerCols` is only read, as long as `sftpLayout` has no columns.
 
 `sftp-list.js` decides which columns a list shows and how wide they are; `styles.css` has no rule

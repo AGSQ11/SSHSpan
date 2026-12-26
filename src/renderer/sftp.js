@@ -127,13 +127,13 @@ function sftpTitle(b, title, key) {
 ///
 ///   size     the borders: { local, terminal }, a share in percent; { queue }, the
 ///            height in px, and { queueMost }, the share in percent that this was where it
-///            was set; { log, splitLog }, the lines it shows
-///   closed   the parts that are switched off: { log, splitLog, queue }
+///            was set; { log, splitLog }, the lines it shows; { trees }, the rows
+///   closed   the parts that are switched off: { log, splitLog, trees, splitTrees, queue }
 ///   columns  { local, remote }, the `layout` of each list (sftpListCreate)
 ///   sort     { local, remote }, the order in which a new tab begins
 let sftpLayout; // set at the end of this file, and again by sftpApplyLayout
 
-const SFTP_LAYOUT_SIZES = ['local', 'terminal', 'queue', 'queueMost', 'log', 'splitLog'];
+const SFTP_LAYOUT_SIZES = ['local', 'terminal', 'queue', 'queueMost', 'log', 'splitLog', 'trees'];
 
 /// Read it from the settings, value by value: one that is damaged, or that this version
 /// does not know, counts as never set, and is gone with the next save.
@@ -145,7 +145,7 @@ function sftpReadLayout() {
   const isSize = (v) => typeof v === 'number' && v > 0 && v < 10000;
   const layout = {
     size: pick(part(from, 'size'), (k, v) => SFTP_LAYOUT_SIZES.includes(k) && isSize(v)),
-    closed: pick(part(from, 'closed'), (k, v) => ['log', 'splitLog', 'queue'].includes(k) && typeof v === 'boolean'),
+    closed: pick(part(from, 'closed'), (k, v) => ['log', 'splitLog', 'trees', 'splitTrees', 'queue'].includes(k) && typeof v === 'boolean'),
     columns: {}, sort: {},
   };
   for (const [side, columns] of [['local', SFTP_LOCAL_COLUMNS], ['remote', SFTP_REMOTE_COLUMNS]]) {
@@ -192,7 +192,7 @@ function sftpApplyLayout() {
     tab._localList.relayout();
     tab._remoteList.relayout();
     sftpPaintLog(tabId);
-    sftpPaintToolbar(tabId);
+    applySftpDualChrome(tabId);
   }
   renderQueuePanel();
 }
@@ -207,6 +207,7 @@ function sftpPaintBorders() {
   set('--local-pct', size.local && sftpFitLocal(size.local).toFixed(2) + '%');
   set('--log-lines', size.log);
   set('--split-log-lines', size.splitLog);
+  set('--tree-rows', size.trees);
   set('--q-h', size.queue && size.queue + 'px');
   set('--q-cap', size.queueMost && `max(35%, ${Math.min(size.queueMost, SFTP_QUEUE_MAX_SHARE * 100)}%)`);
   sftpApplySplit();
@@ -403,49 +404,68 @@ function sftpMakeLog(tabId) {
   return view;
 }
 
-/// The border below the log. It goes from line to line, so that no line is cut.
-function sftpMakeLogHandle(tabId) {
+/// A border below a part that shows whole lines, over its lower edge, dragged or moved with
+/// Up and Down. It goes from line to line, so that no line is cut.
+///
+///   o.className, o.title, o.label, o.controls   the element
+///   o.unit, o.height        what one line is called, and its height in px
+///   o.least, o.now(), o.most()   how many there can be, are, and are at most
+///   o.keep(n)               the user wants `n`
+function sftpMakeLinesHandle(o) {
   const handle = document.createElement('div');
-  handle.className = 'sftp-loghandle';
-  handle.title = 'Drag to resize the activity log';
+  handle.className = o.className;
+  handle.title = o.title;
   handle.setAttribute('role', 'separator');
   handle.setAttribute('aria-orientation', 'horizontal');
-  handle.setAttribute('aria-label', 'Resize the activity log');
-  handle.setAttribute('aria-controls', 'sftpLog-' + tabId);
+  handle.setAttribute('aria-label', o.label);
+  handle.setAttribute('aria-controls', o.controls);
   handle.tabIndex = 0;
-  const lines = () => sftpLogLines(document.getElementById('sftpLog-' + tabId));
-  /// As many as there is room for: the lists keep six rows, or what they have.
-  const most = () => {
-    const panes = document.querySelector(`#sftpPanel-${tabId} .sftp-paneswrap`);
-    const spare = panes.getBoundingClientRect().height - parseFloat(getComputedStyle(panes).flexBasis);
-    return lines() + Math.max(0, Math.floor(spare / SFTP_LOG_LINE));
-  };
   const paint = () => {
-    const n = lines();
-    for (const [k, v] of [['min', 1], ['max', most()], ['now', n]]) handle.setAttribute('aria-value' + k, String(v));
-    handle.setAttribute('aria-valuetext', plural(n, 'line'));
+    const n = o.now();
+    for (const [k, v] of [['min', o.least], ['max', o.most()], ['now', n]]) handle.setAttribute('aria-value' + k, String(v));
+    handle.setAttribute('aria-valuetext', plural(n, o.unit));
   };
   const set = (n) => {
-    const to = Math.max(1, Math.min(most(), Math.round(n)));
-    if (to === lines()) return; // a height that does not fit now is kept
-    sftpLayout.size[sftpLogName(sftpTab(tabId))] = to;
-    sftpPaintBorders();
-    sftpPaintLog(tabId); // the newest line stays in view
+    const to = Math.max(o.least, Math.min(o.most(), Math.round(n)));
+    if (to === o.now()) return; // a height that does not fit now is kept
+    o.keep(to);
     sftpKeepLayout();
     paint();
   };
   handle.addEventListener('focus', paint);
   handle.addEventListener('pointerdown', (ev) => {
-    const [y, n] = [ev.clientY, lines()];
-    sftpFollowPointer(handle, ev, (e) => set(n + (e.clientY - y) / SFTP_LOG_LINE));
+    const [y, n] = [ev.clientY, o.now()];
+    sftpFollowPointer(handle, ev, (e) => set(n + (e.clientY - y) / o.height));
   });
   handle.addEventListener('keydown', (ev) => {
     const by = { ArrowUp: -1, ArrowDown: 1 }[ev.key];
     if (!by) return;
     ev.preventDefault();
-    set(lines() + by);
+    set(o.now() + by);
   });
   return handle;
+}
+
+/// How much room the lists of a tab have beyond six rows, which they keep, in px
+/// (styles.css).
+function sftpSpareRoom(tabId) {
+  const panes = document.querySelector(`#sftpPanel-${tabId} .sftp-paneswrap`);
+  return panes.getBoundingClientRect().height - parseFloat(getComputedStyle(panes).flexBasis);
+}
+
+/// The border below the log.
+function sftpMakeLogHandle(tabId) {
+  const now = () => sftpLogLines(document.getElementById('sftpLog-' + tabId));
+  return sftpMakeLinesHandle({
+    className: 'sftp-loghandle', title: 'Drag to resize the activity log', label: 'Resize the activity log', controls: 'sftpLog-' + tabId,
+    unit: 'line', height: SFTP_LOG_LINE, least: 1, now,
+    most: () => now() + Math.max(0, Math.floor(sftpSpareRoom(tabId) / SFTP_LOG_LINE)),
+    keep: (n) => {
+      sftpLayout.size[sftpLogName(sftpTab(tabId))] = n;
+      sftpPaintBorders();
+      sftpPaintLog(tabId); // the newest line stays in view
+    },
+  });
 }
 
 function sftpToggleLog(tabId) {
@@ -772,6 +792,7 @@ function showSshForTab(tabId) {
 const sftpToolbarGroups = (tabId) => [
   [
     ['log', 'panel-log', 'Log', 'Activity log', '', () => sftpToggleLog(tabId)],
+    ['trees', 'panel-trees', 'Trees', 'Folder trees, on both sides', '', () => sftpToggleTrees(tabId)],
     ['local', 'panel-local', 'Local', 'Local files', '', () => toggleDualPane(tabId)],
     ['queue', 'panel-queue', 'Queue', 'Transfers', '', sftpToggleQueue],
   ], [
@@ -829,6 +850,7 @@ function sftpPaintToolbar(tabId) {
   const jobs = [...queueJobs.values()];
   const on = {
     log: sftpLogIsOpen(tab),
+    trees: sftpTreesAreOpen(tab),
     local: !!tab.dualPane,
     queue: jobs.length > 0 && !sftpQueueIsClosed(),
     filter: !!sftpOpenFilters(tab).length,
@@ -988,7 +1010,7 @@ function buildSftpPanel(tabId) {
   localBox.input.id = 'sftpLocalPath-' + tabId;
   const localList = sftpMakeLocalList(tabId);
   const localStatus = sftpMakeStatusLine();
-  localPane.append(localBox.head, localList.wrap, localList.bar, localStatus, localList.says, sftpMakeBusySign());
+  localPane.append(localBox.head, sftpMakeTree(tabId, 'local'), localList.wrap, localList.bar, localStatus, localList.says, sftpMakeBusySign());
 
   const remotePane = document.createElement('div');
   remotePane.className = 'sftp-pane sftp-remote';
@@ -1000,7 +1022,7 @@ function buildSftpPanel(tabId) {
   fsInfo.className = 'sftp-fsinfo';
   fsInfo.id = 'sftpFsInfo-' + tabId;
   remoteStatus.appendChild(fsInfo);
-  remotePane.append(remoteBox.head, remoteList.wrap, remoteList.bar, remoteStatus, remoteList.says, sftpMakeBusySign());
+  remotePane.append(remoteBox.head, sftpMakeTree(tabId, 'remote'), remoteList.wrap, remoteList.bar, remoteStatus, remoteList.says, sftpMakeBusySign());
 
   // The side used last: its title is lit (styles.css), and Filter, Ctrl+F and
   // Ctrl+A act on its list (sftpListInUse) when the focus is in neither.
@@ -1057,6 +1079,12 @@ function buildSftpPanel(tabId) {
   hint.className = 'sftp-drop-hint';
   hint.textContent = 'Drop files to upload to the current remote folder';
   panesWrap.append(panes, hint);
+  new ResizeObserver(() => {
+    if (!panes.clientHeight) return; // behind another tab
+    const low = sftpSpareRoom(tabId) < 2 * SFTP_DEFAULT_ROW_H + 1;
+    if (low) sftpLeaveTrees(panel);
+    panel.classList.toggle('low', low);
+  }).observe(panes);
 
   panel.append(sftpMakeToolbar(tabId), sftpMakeConnectionLine(), searchBar, sftpMakeLog(tabId), sftpMakeLogHandle(tabId), panesWrap);
   remoteBox.show(); // known before it is listed
@@ -1110,6 +1138,8 @@ function sftpApplyHidden() {
     sftpPaintToolbar(tabId);
     tab._remoteList.relist();
     tab._localList.relist();
+    tab._remoteTree.draw();
+    tab._localTree.draw();
   }
 }
 
@@ -1467,14 +1497,19 @@ function sftpFoldersAbove(path, local) {
 }
 
 /// Show another folder on one side, chosen by its path. With synchronized browsing
-/// the other side goes up with it, as many folders. To any other folder it cannot
+/// the other side goes with it, up as many folders or one down. To any other folder it cannot
 /// follow, and synchronized browsing ends: the sides are not in step any more.
 async function sftpGoTo(tabId, side, path) {
   const tab = sftpTab(tabId);
   const local = side === 'local';
   const here = () => (local ? tab.localPath : tab.sftpPath);
   const from = here();
-  const up = sftpSyncActive(tabId) ? sftpFoldersAbove(from, local).indexOf(path) + 1 : 0;
+  // A folder in the list is opened as by a double-click there: the other side goes along.
+  const entries = (sftpSyncActive(tabId) && (local ? tab._localEntries : tab._entries)) || [];
+  const [key, fromKey] = [path, from].map((p) => sftpFolderKey(p, local));
+  const inList = entries.find((e) => e.isDir && sftpFolderKeyIn(fromKey, e.name) === key);
+  if (inList) { (local ? sftpLocalEnter : sftpRemoteEnter)(tabId, inList); return; }
+  const up = sftpSyncActive(tabId) ? sftpFoldersAbove(from, local).findIndex((p) => sftpFolderKey(p, local) === key) + 1 : 0;
   if (up) {
     // One request moves both, so there is no race between them.
     let { sftpPath, localPath } = tab;
@@ -1611,36 +1646,47 @@ function sftpCacheSet(tab, path, entries, canonicalPath) {
   tab._dirCache.set(path, { entries, path: canonicalPath, ts: Date.now() });
 }
 
+/// The cache, to drop some of it. A listing that is still on its way may be as old as what is
+/// dropped, so sftpReadFolders does not keep it (`_cacheDrops`).
+function sftpCacheToDrop(tab) {
+  tab._cacheDrops = (tab._cacheDrops || 0) + 1;
+  return tab._dirCache || new Map();
+}
+
 function sftpCacheInvalidate(tab, path) {
-  if (tab && tab._dirCache) tab._dirCache.delete(path);
+  if (tab) sftpCacheToDrop(tab).delete(path);
 }
 
 function sftpCacheInvalidateAll(tab) {
-  if (tab && tab._dirCache) tab._dirCache.clear();
+  if (tab) sftpCacheToDrop(tab).clear();
 }
 
 /// Drop the cached listing of `path` and of every folder under it: a folder
 /// that was deleted, renamed or moved, whose subfolders may be cached too.
 function sftpCacheInvalidateTree(tab, path) {
-  if (!tab || !tab._dirCache || !path) return;
+  if (!tab || !path) return;
+  const cache = sftpCacheToDrop(tab);
   const prefix = path.endsWith('/') ? path : path + '/';
-  for (const key of [...tab._dirCache.keys()]) {
-    if (key === path || key.startsWith(prefix)) tab._dirCache.delete(key);
+  for (const key of [...cache.keys()]) {
+    if (key === path || key.startsWith(prefix)) cache.delete(key);
   }
 }
 
 /// After a change made on the server: forget the listings it made stale - the
-/// folders whose contents changed (`dirs`) and the trees that are gone or
-/// moved (`trees`) - and list the folder on screen again if it is one of
-/// them. Refreshing whatever folder happened to be on screen instead missed
-/// the one that changed when the tab had moved on.
-async function sftpAfterRemoteChange(tabId, tab, { dirs = [], trees = [] }) {
+/// folders whose contents changed (`dirs`), what is gone from them or has moved
+/// (`gone`), and the trees in which something changed (`trees`) - and list the
+/// folder on screen again if it is one of them, or once the one is there that is on
+/// its way, whose listing may be older. Refreshing whatever folder happened to be on
+/// screen instead missed the one that changed when the tab had moved on.
+async function sftpAfterRemoteChange(tabId, tab, { dirs = [], gone = [], trees = gone }) {
   for (const t of trees) sftpCacheInvalidateTree(tab, t);
   for (const d of dirs) sftpCacheInvalidate(tab, d);
   if (sftpTab(tabId) !== tab || !tab.sftpPath) return;
+  for (const p of gone) tab._remoteTree.drop(p);
+  for (const d of new Set(dirs)) tab._remoteTree.changed(d);
   const cur = tab.sftpPath;
   const shown = dirs.includes(cur) || trees.some((t) => cur === t || cur.startsWith(t.endsWith('/') ? t : t + '/'));
-  if (!shown) return;
+  if (!shown && !tab._navSeq) return;
   await refreshSftpPanel(tabId, { forceFresh: true });
 }
 
@@ -1655,8 +1701,8 @@ function sftpSetEntries(tab, entries) {
 // A finished transfer (upload/download/server-copy) landing in a directory
 // makes any cached listing of it stale. Rather than track exactly which
 // directory each job's destination was, drop the WHOLE per-tab cache for
-// every session id a finished job touches (its own sessionId, and -
-// for a "Send to" server copy - targetSessionId too). Cheap (a Map.clear())
+// every tab of a server that a finished job touches (its own, and - for a
+// "Send to" server copy - the other one too). Cheap (a Map.clear())
 // and errs toward freshness. This registers its OWN 'sftp-queue' listener,
 // independent of the transfer-queue panel's (wireQueueEvents) - Tauri
 // supports multiple listeners per event, so this never has to touch that
@@ -1669,12 +1715,18 @@ function sftpWireQueueCacheInvalidation() {
       if (j.state !== 'done' || sftpCacheInvalidatedJobIds.has(j.id)) continue;
       if (sftpCacheInvalidatedJobIds.size > 5000) sftpCacheInvalidatedJobIds.clear();
       sftpCacheInvalidatedJobIds.add(j.id);
+      const ends = sftpQueueEnds(j);
       for (const t of state.sessions.values()) {
-        if (t.sessionId !== j.sessionId && t.sessionId !== j.targetSessionId) continue;
+        // Not only the tab of its session: after a lost connection a file goes on in any
+        // tab of the server, and one that was nearly done ends when its tab has none.
+        const on = ([server, session]) => t.sessionId === session || (!!server && t.serverId === server);
+        if (!ends.some(on)) continue;
         sftpCacheInvalidateAll(t);
         // Its rows are stale too: redrawn by the transfer-done ticker while
         // on screen, or when the tab is shown again (showSftpForTab).
         t._listingDirty = true;
+        const to = { upload: j.remotePath, download: j.localPath, serverCopy: ends[1] && on(ends[1]) && j.targetRemotePath }[j.kind];
+        if (to) (j.kind === 'download' ? t._localTree : t._remoteTree)?.fileCame(to);
       }
     }
   }).catch(() => {});
@@ -1741,7 +1793,10 @@ function sftpForgetPendingListings(tab) {
   sftpEndOpening(tab);
   tab._entries = tab._entryMap = null;
   tab._notOpened = false;
-  if (tab._remoteList) tab._remoteList.open([], null);
+  if (tab._remoteList) {
+    tab._remoteList.open([], null);
+    tab._remoteTree.clear();
+  }
   sftpCmpAfterRefresh(tab.tabId);
   // The local side can move on alone, and the two are not in step any more. The line
   // comes before the one that says why the connection ended (onSessionClosed, app.js):
@@ -1867,6 +1922,15 @@ async function refreshSftpPanel(tabId, opts = {}) {
 /// have stopped.
 const SFTP_END_SEEN_MS = 2000;
 
+/// Did the connection end with this failure of a listing in `sessionId`? The tab sees that a
+/// moment later (terminal.js), and then the line above the files says it. If not, only the
+/// files have lost their channel, and the next failure of that session is said at once.
+async function sftpEndSeen(tab, sessionId, e) {
+  if (tab._outlived === sessionId || !/session closed|channel closed/i.test(errText(e))) return;
+  await new Promise((seen) => setTimeout(seen, SFTP_END_SEEN_MS));
+  if (tab.sessionId === sessionId) tab._outlived = sessionId;
+}
+
 /// One listing request of refreshSftpPanel (request number `seq`): list, then
 /// show it only if it is still the tab's newest request.
 async function sftpShowListing(tabId, tab, opts, seq) {
@@ -1888,9 +1952,7 @@ async function sftpShowListing(tabId, tab, opts, seq) {
       if (seq === tab._listSeq) sftpCacheSet(tab, path, entries, canonicalPath);
     }
   } catch (e) {
-    // Did the connection end with it? The tab sees that a moment later (terminal.js), and
-    // then the line above the files says it.
-    if (/session closed|channel closed/i.test(errText(e))) await new Promise((seen) => setTimeout(seen, SFTP_END_SEEN_MS));
+    await sftpEndSeen(tab, sessionId, e);
     // An overtaken request has nothing left to say about what is on screen,
     // nor has one whose tab closed.
     if (seq !== tab._listSeq || sftpTab(tabId) !== tab) return false;
@@ -1926,6 +1988,7 @@ async function sftpShowListing(tabId, tab, opts, seq) {
   // folder that the dotfile toggle had hidden.
   if (canonicalPath === from) tab._remoteList.update(listed);
   else tab._remoteList.open(listed, sftpWayBack(canonicalPath, from));
+  tab._remoteTree.show(canonicalPath, sftpFoldersIn(entries), ['/']);
   applySftpDualChrome(tabId);
   if (tab.dualPane) {
     if (opts.localPath !== undefined) sftpLocalNavigate(tabId, opts.localPath);
@@ -1948,13 +2011,17 @@ async function sftpShowListing(tabId, tab, opts, seq) {
 /// F5, the Refresh button and the menu item: both sides again, from the server and from the
 /// disk, each on its own - a slow server, or one that refuses, does not hold up
 /// the local list. The filter bar, the selection, the scroll position and the
-/// current row outlast it. Links are looked up again when next used.
+/// current row outlast it. Links are looked up again when next used. What the user has open
+/// in the trees is read again too.
 function sftpRefreshLists(tabId) {
   const tab = sftpTab(tabId);
   if (!tab) return;
   if (tab._linkCache) tab._linkCache.clear();
+  sftpCacheInvalidateAll(tab);
   refreshSftpPanel(tabId, { forceFresh: true, remoteOnly: true });
   if (tab.dualPane) refreshLocalPane(tabId);
+  tab._remoteTree.refresh();
+  tab._localTree.refresh();
 }
 
 // ─── the file lists: cells, columns, what their rows do ─────────────────────
@@ -2115,6 +2182,161 @@ function sftpMakeRemoteList(tabId) {
   return list;
 }
 
+// ─── the folder trees ───────────────────────────────────────────────────────
+//
+// Above each list, one switch and one height for both sides and all tabs. Expanding a
+// folder is the only thing that they ask for: a click on a network drive can begin a
+// sign-in, so no folder is read before the user wants it.
+
+/// They are open at first where the lists have room for them: not in Split and not in a
+/// low window. Else as the user switched them there.
+const sftpTallWindow = matchMedia('(min-height: 641px)');
+const sftpTreesName = (tab) => (tab.mode === 'split' ? 'splitTrees' : 'trees');
+const sftpTreesAtFirst = (tab) => tab.mode === 'sftp' && sftpTallWindow.matches;
+function sftpTreesAreOpen(tab) {
+  const closed = sftpLayout.closed[sftpTreesName(tab)];
+  return closed === undefined ? sftpTreesAtFirst(tab) : !closed;
+}
+sftpTallWindow.addEventListener('change', () => { for (const tabId of state.sessions.keys()) applySftpDualChrome(tabId); });
+
+function sftpToggleTrees(tabId) {
+  const tab = sftpTab(tabId);
+  const open = !sftpTreesAreOpen(tab);
+  if (open === sftpTreesAtFirst(tab)) delete sftpLayout.closed[sftpTreesName(tab)];
+  else sftpLayout.closed[sftpTreesName(tab)] = !open;
+  sftpKeepLayout();
+  applySftpDualChrome(tabId);
+  if (open && !tab._remoteTree.wrap.clientHeight) toast('There is no room for the folder trees now. They show in a higher window.', 'info');
+}
+
+/// The trees of a panel go from the screen: the keyboard goes on in the list below.
+function sftpLeaveTrees(panel) {
+  panel.querySelector('.sftp-treebox:focus-within')?.nextElementSibling.focus();
+}
+
+/// The names of the folders among entries. A link is none: what it leads to is not known.
+const sftpFoldersIn = (entries) => entries.filter((e) => e.isDir).map((e) => e.name);
+
+/// A path as its side compares paths: "/home/me", or on Windows, without regard to case,
+/// "c:/users/me". The second is that of a folder in the one with the key `key`.
+function sftpFolderKey(path, local) {
+  const key = path.split(local ? sftpLocalSeparator(path) : '/').filter(Boolean).join('/');
+  return local && sftpIsWindowsPath(path) ? key.toLowerCase() : '/' + key;
+}
+const sftpFolderKeyIn = (key, name) => (key === '/' ? '' : key) + '/' + (key[0] === '/' ? name : name.toLowerCase());
+
+/// The tree of one side in its box, with the border below it. The border comes first in the
+/// page: Tab goes from the tree to the list.
+function sftpMakeTree(tabId, side) {
+  const tab = sftpTab(tabId);
+  const local = side === 'local';
+  const tree = tab[local ? '_localTree' : '_remoteTree'] = sftpTreeCreate({
+    label: local ? 'Local folder tree' : 'Remote folder tree',
+    key: (path) => sftpFolderKey(path, local),
+    keyIn: sftpFolderKeyIn,
+    above: (path) => sftpFoldersAbove(path, local),
+    join: local ? joinPlatformPath : sftpJoin,
+    name: (path) => (local ? sftpLocalName(path) : path.split('/').pop()),
+    listed: (name) => sftpHiddenShown() || !name.startsWith('.'),
+    read: (path) => sftpReadFolders(tabId, side, path),
+    onOpen: (path) => sftpOpenFromTree(tabId, side, path),
+    onMenu: (x, y, path) => openSftpTreeMenu(x, y, tabId, side, path),
+    onKey: (key, path) => {
+      const folder = sftpTreeFolder(tabId, side, path);
+      if (!folder) toast('The top folder cannot be renamed or deleted.', 'info');
+      else if (folder.inUse) toast('The list shows this folder or one in it. Open another one first.', 'info');
+      else if (key === 'F2') folder.rename();
+      else folder.remove(true);
+    },
+    covered: sftpDialogOpen,
+  });
+  tree.wrap.id = `sftp${local ? 'Local' : 'Remote'}Tree-${tabId}`;
+  const box = document.createElement('div');
+  box.className = 'sftp-treebox';
+  const now = () => Math.floor(tree.wrap.clientHeight / SFTP_DEFAULT_ROW_H);
+  box.append(sftpMakeLinesHandle({
+    className: 'sftp-treehandle', title: 'Drag to resize the folder trees', label: 'Resize the folder trees', controls: tree.wrap.id,
+    unit: 'row', height: SFTP_DEFAULT_ROW_H, least: 2, now,
+    most: () => Math.floor((sftpSpareRoom(tabId) - 1) / SFTP_DEFAULT_ROW_H),
+    keep: (n) => { sftpLayout.size.trees = n; sftpPaintBorders(); },
+  }), tree.wrap);
+  return box;
+}
+
+/// Open a folder chosen in a tree. The one that the list shows is not listed again, unless
+/// another is on its way there: the folder chosen last counts.
+function sftpOpenFromTree(tabId, side, path) {
+  const tab = sftpTab(tabId);
+  const local = side === 'local';
+  const same = sftpFolderKey(path, local) === sftpFolderKey(local ? tab.localPath : tab.sftpPath, local);
+  if (!same || tab._navSeq || tab._localNavSeq) sftpGoTo(tabId, side, path);
+}
+
+/// The folder `path` of a tree as the actions of the list take one: `entry` in the folder
+/// `dir`, and how to rename and remove it. Null for a root. `inUse`: the list shows it or a
+/// folder in it, so that it cannot be renamed or deleted from here.
+function sftpTreeFolder(tabId, side, path) {
+  const tab = sftpTab(tabId);
+  const local = side === 'local';
+  const [dir] = sftpFoldersAbove(path, local);
+  if (!dir) return null;
+  const key = (p) => sftpFolderKey(p, local);
+  const here = local ? tab.localPath : tab.sftpPath;
+  const entry = { name: local ? sftpLocalName(path) : path.split('/').pop(), isDir: true };
+  return {
+    entry, dir, inUse: [here, ...sftpFoldersAbove(here, local)].some((p) => key(p) === key(path)),
+    rename: () => (local ? sftpLocalRenamePrompt : sftpRenamePrompt)(tabId, entry, dir),
+    remove: (byKey) => (local ? sftpLocalDelete(tabId, [entry.name], entry, byKey, dir)
+      : sftpRemoteDelete({ tabId, dir, sessionId: tab.sessionId, items: [{ path, ...entry }] }, byKey)),
+  };
+}
+
+/// The menu of a folder in a tree: what a list offers for a folder, as far as it is about
+/// one folder that need not be on the screen.
+function openSftpTreeMenu(x, y, tabId, side, path) {
+  const tab = sftpTab(tabId);
+  const local = side === 'local';
+  const folder = sftpTreeFolder(tabId, side, path);
+  const fixed = !folder || folder.inUse;
+  openMenu({ x, y }, [
+    { label: 'Open', icon: 'folder-open', key: 'Enter', onSelect: () => sftpOpenFromTree(tabId, side, path) },
+    local ? { label: 'Upload folder', icon: 'upload-cloud', disabled: !folder || !sftpUploadDir(tab), onSelect: () => sftpLocalUpload(tabId, [folder.entry.name], '', folder.dir) }
+      : { label: 'Download', icon: 'download', disabled: !folder, onSelect: () => queueDownloads(tabId, [path]) },
+    { label: 'New folder...', icon: 'folder-plus', onSelect: () => (local ? sftpLocalMkdirPrompt : sftpMkdirPrompt)(tabId, path) },
+    'sep',
+    ...(local ? [] : [{ label: 'File permissions...', icon: 'settings', disabled: !folder, onSelect: () => openChmodDialog(tabId, [path], folder.entry) }]),
+    { label: 'Rename...', icon: 'pencil', key: 'F2', disabled: fixed, onSelect: () => folder.rename() },
+    { label: 'Delete', icon: 'trash-2', key: 'Del', danger: true, disabled: fixed, onSelect: () => folder.remove() },
+    'sep',
+    { label: 'Copy path', icon: 'copy', onSelect: () => sftpCopyPath(path) },
+    ...(local ? [{ label: 'Open in file manager', icon: 'folder-open', onSelect: () => call('sftp_local_open_folder', { path }).catch((e) => toast(errSpelled(e), 'err')) }] : []),
+  ], { label: 'Folder ' + (local ? sftpSpellLocal(path) : sftpSpell(path)) });
+}
+
+/// The names of the folders in `path`, which is expanded in a tree: from a listing that is
+/// still fresh, else asked for once. Null when that failed, which it says.
+async function sftpReadFolders(tabId, side, path) {
+  const tab = sftpTab(tabId);
+  const { sessionId } = tab;
+  const local = side === 'local';
+  const gone = () => sftpTab(tabId) !== tab || (!local && tab.sessionId !== sessionId);
+  const drops = tab._cacheDrops;
+  try {
+    if (local) return sftpFoldersIn((await sftpCall('sftp_local_list', { path })).entries || []);
+    const cached = sftpCacheGet(tab, path);
+    if (cached) return sftpFoldersIn(cached.entries);
+    const r = await sftpCall('sftp_list_dir', { sessionId, path });
+    if (gone()) return null;
+    const newer = sftpCacheGet(tab, path); // the list has read it meanwhile
+    if (!newer && tab._cacheDrops === drops) sftpCacheSet(tab, path, r.entries || [], r.path || path);
+    return sftpFoldersIn(newer ? newer.entries : r.entries || []);
+  } catch (e) {
+    if (!local) await sftpEndSeen(tab, sessionId, e);
+    if (!gone()) sftpListingFailed(tabId, local ? sftpLocalInText(path) : sftpInText(path), e);
+    return null;
+  }
+}
+
 /// The name in the remote folder `dir` that leads to `from`, a folder
 /// somewhere below it; null when it is not below.
 function sftpWayBack(dir, from) {
@@ -2252,7 +2474,7 @@ document.addEventListener('keydown', (ev) => {
 document.addEventListener('keydown', (ev) => {
   if (!(ev.ctrlKey || ev.metaKey) || ev.shiftKey || ev.altKey || ev.key.toLowerCase() !== 'a') return;
   const active = sftpShortcutTab(ev);
-  const none = [document, document.body, document.documentElement].includes(ev.target) || ev.target.closest('.sftp-offline');
+  const none = [document, document.body, document.documentElement].includes(ev.target) || ev.target.closest('.sftp-offline, .sftp-tree');
   const queue = !none && ev.target.closest('#sftpQueuePanel');
   if (!active || !(none || queue)) return;
   ev.preventDefault();
@@ -2459,9 +2681,11 @@ function sftpRemoteDelete({ tabId, dir, sessionId, items }, byKey) {
     sftpDeleteInFlight = true;
     toast(`Deleting ${one || `${items.length} items`}...`, 'info');
     let ok = 0, fail = 0, lastErr = null;
+    const gone = [];
     for (const { path, isDir } of items) {
       try {
         await sftpCall('sftp_remove', { sessionId, path, isDir });
+        gone.push(path);
         ok++;
       } catch (e) {
         fail++;
@@ -2476,8 +2700,10 @@ function sftpRemoteDelete({ tabId, dir, sessionId, items }, byKey) {
     // A stale listing after a delete is worse than a slow one: the
     // folder they were in, and every cached listing at or under a deleted
     // path - a folder visited before it was deleted was otherwise served
-    // from the cache, contents and all.
-    await sftpAfterRemoteChange(tabId, tab, { dirs: [dir], trees: items.map((i) => i.path) });
+    // from the cache, contents and all. One that is still there can have lost some
+    // of what was in it.
+    const paths = items.map((i) => i.path);
+    await sftpAfterRemoteChange(tabId, tab, { dirs: [dir, ...paths], gone, trees: paths });
   }, 'remote', byKey);
 }
 
@@ -2498,8 +2724,9 @@ function sftpRenamePrompt(tabId, entry, dir) {
       await sftpCall('sftp_rename', { sessionId, from: fullPath, to: sftpJoin(dir, newName) });
       sftpLog(tabId, `Renamed ${sftpInText(fullPath)} to ${sftpInText(newName)}`, 'ok');
       if (tab.sftpPath === dir) sftpRenameShown(tab, 'remote', entry.name, newName);
+      tab._remoteTree.rename(fullPath, newName);
       // Its folder changed; a renamed folder's old subtree is gone.
-      await sftpAfterRemoteChange(tabId, tab, { dirs: [dir], trees: entry.isDir ? [fullPath] : [] });
+      await sftpAfterRemoteChange(tabId, tab, { dirs: [dir], gone: entry.isDir ? [fullPath] : [] });
     } catch (e) { sftpFailed(tabId, `Could not rename ${sftpInText(fullPath)}`, e); }
   });
 }
@@ -3093,7 +3320,11 @@ function applySftpDualChrome(tabId) {
   const tab = sftpTab(tabId);
   if (!tab) return;
   const panel = document.getElementById('sftpPanel-' + tabId);
-  if (panel) panel.classList.toggle('dual', !!tab.dualPane);
+  if (panel) {
+    panel.classList.toggle('dual', !!tab.dualPane);
+    if (!sftpTreesAreOpen(tab)) sftpLeaveTrees(panel);
+    panel.classList.toggle('trees', sftpTreesAreOpen(tab));
+  }
   const localPane = document.getElementById('sftpLocalPane-' + tabId);
   const splitter = document.getElementById('sftpSplitter-' + tabId);
   if (localPane) localPane.hidden = !tab.dualPane;
@@ -3211,6 +3442,7 @@ async function sftpLocalShowListing(tabId, tab, path, seq) {
   const listed = sftpListed(tab._localEntries);
   if (sameFolder) tab._localList.update(listed);
   else tab._localList.open(listed, sftpLocalParent(from) === resolved ? sftpLocalName(from) : null);
+  tab._localTree.show(resolved, sftpFoldersIn(tab._localEntries), r.drives || []);
   // Re-run directory comparison with the fresh local entries (no-op when the
   // pane is closed or comparison is off).
   if (typeof sftpCmpAfterRefresh === 'function') sftpCmpAfterRefresh(tabId);
@@ -3316,14 +3548,14 @@ function sftpUploadDir(tab) {
 }
 
 /// Upload entries of the local pane, by name, to `remoteDir` on the server, or
-/// to the folder shown there.
-function sftpLocalUpload(tabId, names, remoteDir) {
+/// to the folder shown there. `from`: the folder they are in, when it is not the one shown.
+function sftpLocalUpload(tabId, names, remoteDir, from) {
   const tab = sftpTab(tabId);
   if (!sftpPanelVisible(tab) || !tab.sftpReady) { toast('Not connected.', 'err'); return; }
   const dir = remoteDir || sftpUploadDir(tab);
   if (!dir) { toast('No folder of the server is open yet, so nothing was uploaded.', 'err'); return; }
   queueUploads(tabId, names.map((n) => ({
-    local: joinPlatformPath(tab.localPath, n),
+    local: joinPlatformPath(from || tab.localPath, n),
     remote: sftpJoin(dir, n),
   })));
 }
@@ -3387,35 +3619,47 @@ function openSftpLocalMenu(x, y, tabId, entry) {
     mk('Filter...', 'search', () => tab._localList.openBar(), { key: 'Ctrl+F' });
     sep();
   }
-  mk('Refresh', 'refresh-cw', () => refreshLocalPane(tabId), { key: 'F5' });
+  mk('Refresh', 'refresh-cw', () => { refreshLocalPane(tabId); tab._localTree.refresh(); }, { key: 'F5' });
 
   openMenu({ x, y }, items, { label: entry ? 'Local file ' + sftpSpell(entry.name) : 'Local folder' });
 }
 
 /// Prompt for and create a folder in the local pane (the dual-pane counterpart
-/// to the remote "New folder" button).
-function sftpLocalMkdirPrompt(tabId) {
+/// to the remote "New folder" button), or in the folder `dir`.
+function sftpLocalMkdirPrompt(tabId, dir) {
   const tab = sftpTab(tabId);
-  if (!tab || !tab.localPath) { toast('Local pane has no path yet.', 'info'); return; }
-  const dir = tab.localPath; // the folder the prompt is about, as for a rename
+  dir = dir || (tab && tab.localPath); // the folder the prompt is about, as for a rename
+  if (!dir) { toast('Local pane has no path yet.', 'info'); return; }
   promptModal('New folder', 'Folder name:', '', async (name) => {
     const trimmed = (name || '').trim();
     if (!trimmed) return;
     try {
       await call('sftp_local_mkdir', { path: joinPlatformPath(dir, trimmed) });
-      await refreshLocalPane(tabId);
+      await sftpAfterLocalChange(tabId, dir);
       toast('Folder created.', 'ok');
     } catch (e) { toast(errSpelled(e), 'err'); }
   });
 }
 
+/// Something was changed in the local folder `dir`. Of its entries `tried` were to be deleted,
+/// and `gone` are not there any more: list the pane again, and tell the tree what the list does
+/// not.
+async function sftpAfterLocalChange(tabId, dir, tried = [], gone = []) {
+  const tree = sftpTab(tabId)?._localTree;
+  if (!tree) return; // the tab closed
+  for (const name of gone) tree.drop(joinPlatformPath(dir, name));
+  for (const path of [dir, ...tried.map((name) => joinPlatformPath(dir, name))]) tree.changed(path);
+  await refreshLocalPane(tabId);
+}
+
 /// Rename one local entry (single-selection only - the backend takes one pair).
-/// F2 and the menu's Rename... are this one path.
-function sftpLocalRenamePrompt(tabId, entry) {
+/// F2 and the menu's Rename... are this one path. `dir`: the folder it is in, when
+/// that is not the one shown.
+function sftpLocalRenamePrompt(tabId, entry, dir) {
   const tab = sftpTab(tabId);
   if (!tab || !entry) return;
   // The folder the prompt is about: a slow listing may move the pane under it.
-  const dir = tab.localPath;
+  dir = dir || tab.localPath;
   const from = entry.name;
   sftpAskNewName(entry, async (name) => {
     try {
@@ -3424,7 +3668,8 @@ function sftpLocalRenamePrompt(tabId, entry) {
         to: joinPlatformPath(dir, name),
       });
       if (tab.localPath === dir) sftpRenameShown(tab, 'local', from, name);
-      await refreshLocalPane(tabId);
+      tab._localTree.rename(joinPlatformPath(dir, from), name);
+      await sftpAfterLocalChange(tabId, dir);
       toast('Renamed.', 'ok');
     } catch (e) { toast(errSpelled(e), 'err'); }
   });
@@ -3433,11 +3678,12 @@ function sftpLocalRenamePrompt(tabId, entry) {
 /// Delete the selected local entries, after a confirmation that names them.
 /// The folder and each entry's kind are taken when the question is asked, so
 /// a "yes" removes exactly what it named even if the pane moved meanwhile.
-/// `byKey`: the Delete key asked, see sftpConfirmDelete.
-async function sftpLocalDelete(tabId, names, entry, byKey) {
+/// `byKey`: the Delete key asked, see sftpConfirmDelete. `dir`: the folder that `entry`
+/// is in, when that is not the one shown.
+async function sftpLocalDelete(tabId, names, entry, byKey, dir) {
   const tab = sftpTab(tabId);
   if (!tab || !names.length) return;
-  const kinds = new Map((tab._localEntries || []).map((x) => [x.name, !!x.isDir]));
+  const kinds = new Map((dir ? [entry] : tab._localEntries || []).map((x) => [x.name, !!x.isDir]));
   const anyDir = names.some((n) => (kinds.has(n) ? kinds.get(n) : entry && entry.isDir));
   const message = names.length === 1
     ? (anyDir
@@ -3445,20 +3691,21 @@ async function sftpLocalDelete(tabId, names, entry, byKey) {
       : `Delete the local file "${sftpInText(names[0])}"? This cannot be undone.`)
     : `Delete these ${names.length} local items (${sftpNameList(names)})? This cannot be undone.`;
   // The folder the question is about: the pane may move while it is open.
-  const dir = tab.localPath;
+  dir = dir || tab.localPath;
   sftpConfirmDelete(message, async () => {
     let ok = 0, fail = 0, lastErr = null;
+    const gone = [];
     for (const name of names) {
       try {
         await call('sftp_local_remove', {
           path: joinPlatformPath(dir, name),
           isDir: !!kinds.get(name),
         });
-        tab.localSelected.delete(name);
+        gone.push(name);
         ok++;
       } catch (err) { fail++; lastErr = errSpelled(err); }
     }
-    await refreshLocalPane(tabId);
+    await sftpAfterLocalChange(tabId, dir, names, gone);
     if (fail) toast(`${ok} deleted, ${fail} failed${lastErr ? `: ${lastErr}` : ''}`, 'err');
     else toast(ok === 1 ? 'Deleted.' : `${ok} items deleted.`, 'ok');
   }, 'local', byKey);
@@ -5659,12 +5906,18 @@ function sftpFocusQueue() {
 // thousand), a tab in the background as soon as it is shown again
 // (showSftpForTab). The old ticker looked at the ACTIVE tab only and used the
 // completion up, so a tab whose upload finished while the user was elsewhere
-// showed the folder without the new file when they came back.
+// showed the folder without the new file when they came back. The trees get the folders that
+// came with the files. A tab without a connection has its local side to list: the files go on
+// in another tab of the server.
 setInterval(() => {
   const tab = sftpTab(state.activeTabId);
-  if (!tab || !tab._listingDirty || !tab.sftpReady || !sftpPanelOnScreen(tab)) return;
+  if (!sftpPanelOnScreen(tab)) return;
+  tab._localTree.newFolders();
+  tab._remoteTree.newFolders();
+  if (!tab._listingDirty) return;
   tab._listingDirty = false;
-  refreshSftpPanel(tab.tabId, { forceFresh: true });
+  if (tab.sftpReady) refreshSftpPanel(tab.tabId, { forceFresh: true });
+  else if (tab.dualPane) refreshLocalPane(tab.tabId);
 }, 1500);
 
 // ─── OS drag-and-drop upload ────────────────────────────────────────────────
@@ -5716,6 +5969,8 @@ function wireSftpDrop(_panel, _tabId, _hint) {
             el.closest('.sftp-remote')) {
           remoteDir = sftpJoin(tab.sftpPath, row.dataset.name);
         }
+        const node = el && el.closest(`#sftpPanel-${tab.tabId} .sftp-remote tr.sftp-node`);
+        if (node) remoteDir = node.dataset.path;
       }
       const names = paths.map((p) => p.split(/[\\/]/).filter(Boolean).pop() || 'file');
       const pairs = paths.map((p, i) => ({ local: p, remote: sftpJoin(remoteDir, names[i]) }));
@@ -5808,6 +6063,13 @@ function sftpDropTargetAt(drag, x, y) {
   const base = side === 'remote' ? sftpUploadDir(tab) : tab.localPath;
   if (!base) return null;
   const join = side === 'remote' ? sftpJoin : joinPlatformPath;
+  const node = hit.closest('tr.sftp-node');
+  if (node) {
+    const dir = node.dataset.path;
+    // Not into the folder they are in, nor into one of them.
+    const nowhere = side === drag.side && (dir === drag.dir || drag.items.some((i) => (dir + '/').startsWith(i.path + '/')));
+    return nowhere ? null : { side, dir, row: node, pane };
+  }
   const row = hit.closest('tr.sftp-entry');
   if (row && row.dataset.isdir === '1') {
     const dir = join(base, row.dataset.name);
@@ -5821,7 +6083,7 @@ function sftpDropTargetAt(drag, x, y) {
 
 /// Light the target under the pointer: a folder row, or the whole pane.
 function sftpDragOver(drag, x, y) {
-  for (const n of document.querySelectorAll('.sftp-entry.drop-target, .sftp-pane.drag-over')) {
+  for (const n of document.querySelectorAll('.drop-target, .sftp-pane.drag-over')) {
     n.classList.remove('drop-target', 'drag-over');
   }
   const t = sftpDropTargetAt(drag, x, y);
@@ -5832,7 +6094,7 @@ function sftpDragOver(drag, x, y) {
 }
 
 function sftpClearDropMarks() {
-  for (const n of document.querySelectorAll('.sftp-entry.drop-target, .sftp-pane.drag-over, .sftp-entry.sftp-dragging')) {
+  for (const n of document.querySelectorAll('.drop-target, .sftp-pane.drag-over, .sftp-entry.sftp-dragging')) {
     n.classList.remove('drop-target', 'drag-over', 'sftp-dragging');
   }
 }
@@ -5885,10 +6147,12 @@ async function sftpMoveRemote(tabId, items, dest, o = {}) {
   if (!sftpSameSession(tabId, tab, sessionId)) return;
   let ok = 0;
   const errors = [];
+  const gone = [];
   for (const m of moves) {
     try {
       await sftpCall('sftp_rename', { sessionId, from: m.path, to: m.to });
       sftpLog(tabId, `Moved ${sftpInText(m.path)} to ${sftpInText(m.to)}`, 'ok');
+      gone.push(m.path);
       ok++;
     } catch (e) {
       errors.push(errSpelled(e));
@@ -5899,7 +6163,8 @@ async function sftpMoveRemote(tabId, items, dest, o = {}) {
   // folder's old subtree is stale wherever it was cached.
   await sftpAfterRemoteChange(tabId, tab, {
     dirs: [dest, ...moves.map((m) => sftpParent(m.path))],
-    trees: moves.filter((m) => m.isDir).map((m) => m.path),
+    gone,
+    trees: moves.map((m) => m.path),
   });
   if (errors.length) toast(`${ok} moved, ${errors.length} failed: ${errors[0]}`, 'err');
   else if (ok > 1) toast(`Moved ${ok} items ${sftpIntoFolder(dest)}.`, 'ok');

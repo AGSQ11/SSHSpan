@@ -37,8 +37,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   share one line. Servers in the rail, Ctrl+2 or + open the server list as a drawer over the files,
   with the category tree beside it. The buttons are one line of icons in four groups, with labels
   where there is room, and a pressed button means on. The activity log is above the lists. Rows are
-  lower, so the default window shows 21 of them on each side. Keys, Settings and Shell look as
-  before.
+  lower, so the default window shows 17 of them on each side below the folder trees, and 21 without
+  them. Keys, Settings and Shell look as before.
+- **A folder tree above each list.** One click opens a folder, and the tree, the path box and the
+  list always show the same place. The arrow expands a folder and leaves the list where it is; a
+  double-click does both. On Windows the local tree begins with the drives. At first a tree has the
+  way to the folder of the list. A folder that was not read yet is pale, and none is read before you
+  open or expand it, so a network drive that you do not touch asks for no sign-in. The arrow keys
+  move, Right and Left expand and close, Enter opens, and typing goes to a name. The menu, F2 and
+  Delete work on the folder in the tree, and files can be dropped on it. F5 also reads the folders
+  that you have open in the trees. The new Trees button shows or hides both trees, and their lower
+  edge changes their height; both are kept after a restart. In Split and in low windows they are off
+  until you switch them on.
 - **Open files.** This new item in the menu of a server shows its files at once. You can work with the
   local ones while it connects. If the server is open already, you go to that tab.
 - **The files of a saved server open where you left them**, on both sides: in the local and the
@@ -379,6 +389,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the folder of the new one was listed, and an action took the file of the same name there. The path
   of the folder before stayed too, while uploads went to another one. The tab now goes back to that
   folder.
+- **New files show in every tab of their server.** A tab was listed again after its own transfers,
+  but not after those of another tab, where a file can go on after a lost connection. A tab without
+  a connection shows those that come to this computer.
 - **Files is not empty when it opened behind another tab.** If you changed to another tab while it
   was opening, no folder was listed until F5.
 - **The local files do not need the first remote folder.** If the server refused to list that one,

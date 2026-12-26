@@ -7,6 +7,7 @@ const ICONS = {"check-circle": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=
 for (const [name, shapes] of Object.entries({
   'panel-log': '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9h10M7 12.5h10M7 16h6"/>',
   'panel-local': '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16M6 8.5h3M6 12h3M6 15.5h3"/>',
+  'panel-trees': '<path d="M5.5 7v10.5a1.5 1.5 0 0 0 1.5 1.5h4M5.5 11H11"/><rect x="3" y="3" width="6" height="4" rx="1"/><rect x="11" y="8.5" width="10" height="5" rx="1"/><rect x="11" y="16.5" width="10" height="5" rx="1"/>',
   'panel-queue': '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 13h18M8 16.5h8"/>',
   pause: '<rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/>',
   play: '<path d="M6 4l14 8-14 8z"/>',

@@ -6214,8 +6214,32 @@ fn local_owner_bits(_md: &std::fs::Metadata) -> (Option<u32>, Option<u32>, Optio
     (None, None, None)
 }
 
+/// The drives of this computer (`C:\`), with which the local folder tree begins; none
+/// where there are no drive letters. It asks the system for the letters and touches no
+/// drive: a network drive could begin a sign-in, and one without a disk would wait.
+#[cfg(windows)]
+fn local_drives() -> Vec<String> {
+    drive_roots(unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() })
+}
+
+#[cfg(not(windows))]
+fn local_drives() -> Vec<String> {
+    Vec::new()
+}
+
+/// `letters`: a bit for each drive, the lowest for A.
+#[cfg(any(windows, test))]
+fn drive_roots(letters: u32) -> Vec<String> {
+    ('A'..='Z')
+        .enumerate()
+        .filter(|(bit, _)| letters & (1 << bit) != 0)
+        .map(|(_, letter)| format!("{letter}:\\"))
+        .collect()
+}
+
 /// List a local directory for the dual-pane local view. Uses the same entry
 /// shape as the remote listing so the renderer can share its table renderer.
+/// `drives`: see [`local_drives`].
 ///
 /// Async with the filesystem work in `spawn_blocking` (A7-48): a plain `fn`
 /// command runs on the MAIN thread, so listing a huge directory or an
@@ -6286,6 +6310,7 @@ fn local_list_blocking(path: String) -> CmdResult<serde_json::Value> {
         "entries": entries,
         "path": dir.display().to_string(),
         "home": home,
+        "drives": local_drives(),
     }))
 }
 
@@ -9967,6 +9992,15 @@ mod tests {
 
     // ─── local pane commands off the main thread (A7-48) ─────────────────────
 
+    #[test]
+    fn the_drives_are_the_letters_that_the_system_says() {
+        assert_eq!(drive_roots(0), Vec::<String>::new());
+        assert_eq!(drive_roots(0b1100), ["C:\\", "D:\\"]);
+        assert_eq!(drive_roots(1 | 1 << 25), ["A:\\", "Z:\\"]);
+        // Windows always has the drive it is on.
+        assert_eq!(local_drives().is_empty(), !cfg!(windows));
+    }
+
     /// The commands became `async` (the blocking filesystem work runs in
     /// `spawn_blocking`); what they return must not have changed.
     #[tokio::test]
@@ -9996,6 +10030,7 @@ mod tests {
         assert_eq!(v["entries"][2]["size"], 5);
         assert_eq!(v["entries"][0]["isDir"], true);
         assert_eq!(v["path"], dir.display().to_string());
+        assert_eq!(v["drives"], serde_json::json!(local_drives()));
         assert!(
             local_list_in(&vault, dir.join("missing").display().to_string())
                 .await

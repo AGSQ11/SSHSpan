@@ -6,7 +6,8 @@
  * keys and clicks into calls of the pane that owns it. It calls no backend and
  * knows no tab: what opening, renaming or deleting an entry means is the pane's
  * (sftp.js). Above it, the windowed drawing of long lists, sftpPlacer, and
- * sftpSelecting, which the list of transfers uses too.
+ * sftpSelecting, which the list of transfers uses too; below it, the folder tree
+ * (sftpTreeCreate).
  *
  * Loaded dynamically by app.js just before sftp.js.
  */
@@ -59,10 +60,13 @@ function sftpHoldScroll(wrap) {
   };
 }
 
+/// The box in which the rows of `tbody` scroll: the one around the table.
+const sftpScrollBox = (tbody) => tbody.parentElement.parentElement;
+
 /// Render `entries` into `tbody`. `buildRowFn(entry, index)` builds one <tr>;
 /// `onDrawn`, when given, runs each time rows were drawn - on a scroll too.
 function sftpRenderRows(tbody, entries, buildRowFn, onDrawn) {
-  const wrap = tbody.closest('.sftp-tablewrap');
+  const wrap = sftpScrollBox(tbody);
   if (entries.length <= SFTP_VIRTUALIZE_THRESHOLD) {
     sftpTeardownWindow(tbody);
     const restoreScroll = sftpHoldScroll(wrap);
@@ -94,7 +98,7 @@ function sftpRenderRows(tbody, entries, buildRowFn, onDrawn) {
 function sftpTeardownWindow(tbody) {
   const win = tbody._sftpWin;
   if (!win) return;
-  const wrap = tbody.closest('.sftp-tablewrap');
+  const wrap = sftpScrollBox(tbody);
   if (wrap && win.onScroll) wrap.removeEventListener('scroll', win.onScroll);
   if (win.ro) win.ro.disconnect();
   tbody._sftpWin = null;
@@ -113,7 +117,7 @@ function sftpMakeSpacerRow(heightPx) {
 /// `measured`: called again with the row height just measured.
 function sftpReflowWindow(tbody, measured) {
   const win = tbody._sftpWin;
-  const wrap = tbody.closest('.sftp-tablewrap');
+  const wrap = sftpScrollBox(tbody);
   if (!win || !wrap) return;
   const entries = win.entries;
   const total = entries.length;
@@ -137,7 +141,7 @@ function sftpReflowWindow(tbody, measured) {
   // row heights while the cached win.rowH kept the old pixel math (jumpy
   // scrollbar, blank stretches) until the panel was rebuilt. Only a real
   // deviation re-runs the windowing with the corrected height, once.
-  const first = measured ? null : tbody.querySelector('tr.sftp-entry');
+  const first = measured ? null : tbody.querySelector('tr.sftp-entry, tr.sftp-node');
   if (first) {
     const h = first.getBoundingClientRect().height;
     if (h > 4 && Math.abs(h - win.rowH) > SFTP_ROW_H_SLACK) {
@@ -179,6 +183,49 @@ function sftpPlacer(wrap, place) {
   };
   new ResizeObserver(() => { if (unplaced) run(); }).observe(wrap);
   return run;
+}
+
+/// The rows of `tbody` (sftpRenderRows) by their index, which each has as `_at`: which are
+/// in view, and bringing one there. Its first `headHeight()` px are covered.
+function sftpRowsInView(tbody, headHeight = () => 0) {
+  const wrap = sftpScrollBox(tbody);
+  const rowDrawn = (i) => [...tbody.children].find((tr) => tr._at === i) || null;
+  /// How far the drawn row `tr` is out of view: negative above, positive below.
+  function outOfView(tr) {
+    const r = tr.getBoundingClientRect();
+    const top = wrap.getBoundingClientRect().top + wrap.clientTop;
+    const above = r.top - (top + headHeight());
+    return above < 0 ? above : Math.max(0, r.bottom - (top + wrap.clientHeight));
+  }
+  return {
+    rowDrawn,
+    /// Within a pixel: a webview may scroll to whole ones only. A long list that
+    /// was not on screen has yet to draw the rows it is scrolled to.
+    inView(i) {
+      if (tbody._sftpWin) sftpReflowWindow(tbody);
+      const tr = rowDrawn(i);
+      return !!tr && Math.abs(outOfView(tr)) < 1;
+    },
+    reveal(i) {
+      const win = tbody._sftpWin;
+      if (win && !rowDrawn(i)) { // bring its part of a long list up first
+        const top = i * win.rowH;
+        wrap.scrollTop = top < wrap.scrollTop ? top : top + win.rowH + headHeight() - wrap.clientHeight;
+        sftpReflowWindow(tbody);
+      }
+      const tr = rowDrawn(i);
+      const off = tr ? outOfView(tr) : 0;
+      if (!off) return;
+      wrap.scrollTop += off;
+      if (win) sftpReflowWindow(tbody);
+    },
+    /// One screen of rows, less the one that stays in view.
+    page() {
+      const tr = tbody.firstElementChild;
+      const h = (tbody._sftpWin && tbody._sftpWin.rowH) || (tr && tr.getBoundingClientRect().height) || SFTP_DEFAULT_ROW_H;
+      return Math.max(1, Math.floor((wrap.clientHeight - headHeight()) / h) - 1);
+    },
+  };
 }
 
 // ─── selecting ──────────────────────────────────────────────────────────────
@@ -316,6 +363,49 @@ function sftpTypedChar(ev) {
   return altGr ? ev.key : '';
 }
 
+/// Typing to a name, in a list and in a tree. `name(i)` is the name of row `i`, '' for
+/// one that has none.
+///
+///   o.count()   how many rows there are
+///   o.current() the row the keyboard is on
+///   o.go(i)     go to another
+function sftpTyping({ count, current, name, go }) {
+  let typed = '';   // the text typed last, folded, and when
+  let typedAt = 0;
+  let stepping = false; // whether its one letter steps through the names
+  return {
+    /// The next character begins a text.
+    stop() { typed = ''; },
+    /// Go to the next name that begins with what was typed, from the current row
+    /// on and round. The same letter again steps through its names, unless one
+    /// begins with it twice. No match changes nothing. False for a Space that no
+    /// text is running for.
+    type(char, at) {
+      if (at - typedAt >= SFTP_TYPED_MS) typed = '';
+      if (char === ' ' && !typed) return false;
+      typedAt = at;
+      const ch = sftpFold(char);
+      const find = (text, from) => {
+        for (let k = 0; k < count(); k++) {
+          const i = (from + k) % count();
+          if (name(i) && sftpFold(name(i)).startsWith(text)) return i;
+        }
+        return -1;
+      };
+      const here = Math.max(0, current());
+      const again = !!typed && !typed.replaceAll(ch, '');
+      // Folded again: the accent of a letter may have been typed after it.
+      const text = sftpFold(typed + ch);
+      let to = again && stepping ? -1 : find(text, here);
+      stepping = again && to < 0;
+      if (stepping) to = find(ch, here + 1);
+      typed = stepping ? ch : text;
+      if (to >= 0) go(to);
+      return true;
+    },
+  };
+}
+
 /// Make a list. It draws into `wrap` and has its filter bar in `bar`, which the
 /// pane places, the bar below the list. The pane gives `tbody` its id before
 /// the first entries (the rows' ids are made from it).
@@ -392,9 +482,6 @@ function sftpListCreate(o) {
   let entries = []; // those the filter bar lets through
   let rows = [];    // as drawn: '..' first, then the entries
   let left = null;  // the row the keyboard was on before it was on none
-  let typed = '';   // the text typed last, folded, and when
-  let typedAt = 0;
-  let stepping = false; // whether its one letter steps through the names
   let ranks = new Map(); // name -> its place in the order of names
 
   /// What tells a row from the others, also after a refresh has replaced them.
@@ -701,37 +788,8 @@ function sftpListCreate(o) {
   says.className = 'sftp-live';
   says.setAttribute('role', 'status');
 
-  // ── the current row in view ──
-  const rowDrawn = (i) => [...tbody.children].find((tr) => tr._at === i) || null;
-  /// The header stays put over the top of the box, so rows show below it.
-  const headHeight = () => thead.getBoundingClientRect().height;
-  /// How far the drawn row `tr` is out of view: negative above, positive below.
-  function outOfView(tr) {
-    const r = tr.getBoundingClientRect();
-    const top = wrap.getBoundingClientRect().top + wrap.clientTop;
-    const above = r.top - (top + headHeight());
-    return above < 0 ? above : Math.max(0, r.bottom - (top + wrap.clientHeight));
-  }
-  /// Within a pixel: a webview may scroll to whole ones only. A long list that
-  /// was not on screen has yet to draw the rows it is scrolled to.
-  const inView = (i) => {
-    if (tbody._sftpWin) sftpReflowWindow(tbody);
-    const tr = rowDrawn(i);
-    return !!tr && Math.abs(outOfView(tr)) < 1;
-  };
-  function reveal(i) {
-    const win = tbody._sftpWin;
-    if (win && !rowDrawn(i)) { // bring its part of a long list up first
-      const top = i * win.rowH;
-      wrap.scrollTop = top < wrap.scrollTop ? top : top + win.rowH + headHeight() - wrap.clientHeight;
-      sftpReflowWindow(tbody);
-    }
-    const tr = rowDrawn(i);
-    const off = tr ? outOfView(tr) : 0;
-    if (!off) return;
-    wrap.scrollTop += off;
-    if (win) sftpReflowWindow(tbody);
-  }
+  // The header stays put over the top of the box, so rows show below it.
+  const { rowDrawn, inView, reveal, page } = sftpRowsInView(tbody, () => thead.getBoundingClientRect().height);
 
   // ── selecting and moving ──
   const sel = sftpSelecting({
@@ -739,18 +797,12 @@ function sftpListCreate(o) {
     count: () => rows.length,
     keyAt: (i) => entryAt(i)?.name, // of ".." none: it is no entry
     all: () => entries.map((e) => e.name),
-    page: () => page(),
+    page,
     moved: () => moved(),
     changed: () => changed(),
   });
 
   // ── keys ──
-  /// One screen of rows, less the one that stays in view.
-  const page = () => {
-    const tr = tbody.firstElementChild;
-    const h = (tbody._sftpWin && tbody._sftpWin.rowH) || (tr && tr.getBoundingClientRect().height) || SFTP_DEFAULT_ROW_H;
-    return Math.max(1, Math.floor((wrap.clientHeight - headHeight()) / h) - 1);
-  };
   function menuFor(i, x, y) {
     if (i >= 0) sel.menu(i);
     o.onMenu(x, y, entryAt(i));
@@ -791,42 +843,21 @@ function sftpListCreate(o) {
     if (!ev.repeat) act();
     return true;
   }
-  /// Go to the next name that begins with what was typed, from the current row
-  /// on and round. The same letter again steps through its names, unless one
-  /// begins with it twice. No match changes nothing. False for a Space that no
-  /// text is running for.
-  function jump(char, at) {
-    if (at - typedAt >= SFTP_TYPED_MS) typed = '';
-    if (char === ' ' && !typed) return false;
-    typedAt = at;
-    const ch = sftpFold(char);
-    const find = (text, from) => {
-      for (let k = 0; k < rows.length; k++) {
-        const i = (from + k) % rows.length;
-        if (entryAt(i) && sftpFold(rows[i].name).startsWith(text)) return i;
-      }
-      return -1;
-    };
-    const here = Math.max(0, sel.current);
-    const again = !!typed && !typed.replaceAll(ch, '');
-    // Folded again: the accent of a letter may have been typed after it.
-    const text = sftpFold(typed + ch);
-    let to = again && stepping ? -1 : find(text, here);
-    stepping = again && to < 0;
-    if (stepping) to = find(ch, here + 1);
-    typed = stepping ? ch : text;
-    if (to >= 0) { sel.move(to); wrap.scrollLeft = 0; } // a name was looked for
-    return true;
-  }
+  const typing = sftpTyping({
+    count: () => rows.length,
+    current: () => sel.current,
+    name: (i) => entryAt(i)?.name || '',
+    go: (i) => { sel.move(i); wrap.scrollLeft = 0; }, // a name was looked for
+  });
   wrap.addEventListener('keydown', (ev) => {
     // Typed ahead of a dialog that has yet to take the focus: not for the list.
     if (o.covered()) return;
     const char = sftpTypedChar(ev);
     const title = onTitle;
     // On a title Rename, Delete and Backspace do nothing. A key that goes to a row does.
-    if (!(onTitle && titleKey(ev, onTitle)) && (!char || !jump(char, ev.timeStamp))) {
+    if (!(onTitle && titleKey(ev, onTitle)) && (!char || !typing.type(char, ev.timeStamp))) {
       if (!(onTitle ? sel.key(ev) : useKey(ev))) return;
-      typed = ''; // the next character begins a text
+      typing.stop();
     }
     if (title && !onTitle) wrap.scrollLeft = 0; // back on a row, whose name is there
     ev.preventDefault();
@@ -855,7 +886,7 @@ function sftpListCreate(o) {
     if (onTitle) goToTitle(null);
   });
   wrap.addEventListener('click', (ev) => {
-    typed = '';
+    typing.stop();
     if (onTitle) goToTitle(null);
     if (border && ev.detail) { first = null; return; } // of the press on a border
     if (ev.target.closest('thead')) {
@@ -1044,5 +1075,390 @@ function sftpListCreate(o) {
     shown: () => entries,
     /// The menu of the columns, not of one of them, from a button.
     openColumns: (at) => columnMenu(at),
+  };
+}
+
+// ─── the folder tree ────────────────────────────────────────────────────────
+
+/// What a tree knows of a folder that it has not read yet.
+const SFTP_UNREAD_FOLDER = Object.freeze({ names: Object.freeze([]), read: false, open: false });
+
+/// Make the tree of the folders of one side, which its pane places above the list. It
+/// draws into `wrap`, which the pane gives its id. It reads nothing by itself: the pane
+/// hands on what the list reads (show), and only a folder that the user expands is asked
+/// for. A folder that was not read yet is pale. Of such a folder on the way to the one in
+/// the list only that way shows, until it is opened or expanded.
+///
+///   o.label          what assistive tools call it
+///   o.key(path)      a path as the side compares paths, its parts with "/" between them
+///   o.keyIn(key, name)   the same of a folder in the one with that key
+///   o.above(path)    the folders above one, nearest first, up to the root
+///   o.join(dir, name), o.name(path)   the path of a folder in another, and its name there
+///   o.listed(name)   whether a folder with this name is shown (the Hidden switch)
+///   o.read(path)     the names of the folders in one: a promise, of null when it failed
+///   o.onOpen(path)   the user chose a folder: a click, Enter
+///   o.onMenu(x, y, path)
+///   o.onKey(key, path)   F2 or Delete
+///   o.covered()      whether a dialog is open: keys are not the tree's
+///
+/// Like a list it is one Tab stop and holds the focus itself, and the arrow keys only move:
+/// `cursor` is the row the keyboard is on, `here` the folder that the list shows.
+function sftpTreeCreate(o) {
+  const wrap = document.createElement('div');
+  wrap.className = 'sftp-tree';
+  wrap.tabIndex = 0;
+  wrap.setAttribute('role', 'tree');
+  wrap.setAttribute('aria-label', o.label);
+  const table = document.createElement('table');
+  table.className = 'sftp-table';
+  const tbody = document.createElement('tbody');
+  for (const part of [table, tbody]) part.setAttribute('role', 'none');
+  table.appendChild(tbody);
+  wrap.appendChild(table);
+
+  const folders = new Map(); // by key: { names, of the folders in it; sorted; read; open; busy, being read; old, changed since }
+  const came = new Set(); // the folders into which files were transferred, until newFolders
+  const sought = new Set(); // by key: what newFolders asked for and no listing has: links
+  let roots = [];
+  let here = null;
+  let herePath = null; // the same as a path
+  let stale = false;   // whether it has changed since the list read it
+  let way = new Map(); // by key, it (with '') and the folders above it: the name in each that leads to it
+  let rows = [];       // as drawn: { path, key, name, depth, folder, kids: how many show }
+  let deepest = 1;     // the largest depth among them
+  let shown = -1;      // the row of `here`, or of the closed folder that it is in
+  let at = -1;         // the row the keyboard is on...
+  let cursor = null;   // ...and its key
+  let unfolded = null; // the key of the folder just expanded, until its rows are in view
+  const { rowDrawn, reveal, page } = sftpRowsInView(tbody);
+
+  const folderAt = (key) => {
+    if (!folders.has(key)) folders.set(key, { ...SFTP_UNREAD_FOLDER, names: [] });
+    return folders.get(key);
+  };
+  const isOpen = (row) => row.folder.open && row.kids > 0;
+  /// Whether it has folders, as far as is known.
+  const hasMore = (row) => row.kids > 0 || !row.folder.read;
+
+  // ── drawing ──
+  function collect() {
+    rows = [];
+    deepest = 1;
+    const add = (path, key, name, depth) => {
+      deepest = Math.max(deepest, depth);
+      const folder = folders.get(key) || SFTP_UNREAD_FOLDER;
+      if (folder.open && !folder.sorted) {
+        folder.names.sort(sftpCompareNames);
+        folder.sorted = true;
+      }
+      const names = folder.names.filter(o.listed);
+      // The way to the folder in the list is always there, through a link or a hidden folder too.
+      const via = way.get(key);
+      if (via && !names.some((n) => o.keyIn(key, n) === o.keyIn(key, via))) {
+        names.push(via);
+        names.sort(sftpCompareNames);
+      }
+      rows.push({ path, key, name, depth, folder, kids: names.length });
+      if (folder.open) for (const n of names) add(o.join(path, n), o.keyIn(key, n), n, depth + 1);
+    };
+    for (const root of roots) add(root, o.key(root), root.replace(/(.)[\\/]$/, '$1'), 0); // "C:", but "/"
+  }
+  function buildRow(row, i) {
+    const tr = document.createElement('tr');
+    tr._at = i;
+    tr.id = wrap.id + '-' + i;
+    tr.className = 'sftp-node';
+    tr.dataset.path = row.path; // for a drop on it (sftp.js)
+    tr.setAttribute('role', 'treeitem');
+    tr.setAttribute('aria-level', String(row.depth + 1));
+    const td = sftpNameCell({ name: row.name, isDir: true }, false);
+    td.setAttribute('role', 'none');
+    td.style.setProperty('--depth', row.depth);
+    const arrow = document.createElement('span');
+    arrow.className = 'sftp-arrow';
+    if (hasMore(row)) {
+      arrow.innerHTML = ico('chevron-right');
+      tr.setAttribute('aria-expanded', String(isOpen(row)));
+    }
+    tr.classList.toggle('open', isOpen(row));
+    tr.classList.toggle('unread', !row.folder.read);
+    tr.classList.toggle('busy', !!row.folder.busy);
+    td.firstChild.prepend(arrow);
+    tr.appendChild(td);
+    return tr;
+  }
+  /// Show on the rows that are drawn which one the list shows, and which the keyboard is on.
+  function paint() {
+    for (const tr of tbody.children) {
+      if (tr._at === undefined) continue; // a spacer
+      const is = tr._at === shown;
+      tr.classList.toggle('here', is);
+      tr.setAttribute('aria-selected', String(is));
+      tr.classList.toggle('sftp-cur', tr._at === at);
+    }
+    if (rowDrawn(at)) wrap.setAttribute('aria-activedescendant', wrap.id + '-' + at);
+    else wrap.removeAttribute('aria-activedescendant');
+  }
+  let toReveal = false; // the row of the keyboard, with the next drawing
+  /// Draw it, or when it is on the screen again.
+  const draw = sftpPlacer(wrap, () => {
+    collect();
+    shown = rows.findLastIndex((r) => way.has(r.key));
+    const was = at;
+    at = rows.findIndex((r) => r.key === cursor);
+    if (at < 0) { // that folder went: the row in its place
+      at = Math.min(Math.max(was, 0), rows.length - 1);
+      cursor = rows[at]?.key ?? null;
+    }
+    table.style.setProperty('--deepest', deepest);
+    sftpRenderRows(tbody, rows, buildRow, paint);
+    if (!toReveal || at < 0) return;
+    toReveal = false;
+    if (cursor === unfolded) { // the rows below it too, as far as there is room
+      let last = at;
+      while (last < at + page() && rows[last + 1]?.depth > rows[at].depth) last++;
+      reveal(last);
+      if (rows[at].folder.read) unfolded = null;
+    }
+    reveal(at);
+  });
+  /// Put the keyboard on a folder, and bring it into view.
+  function drawAt(key) {
+    if (key !== unfolded) unfolded = null;
+    cursor = key;
+    toReveal = true;
+    draw();
+  }
+
+  // ── what is known of the folders ──
+  /// The folders in `path` are `names`.
+  function fill(path, names) {
+    const key = o.key(path);
+    const folder = folderAt(key);
+    const is = new Set(names.map((n) => o.keyIn(key, n)));
+    for (const k of is) sought.delete(k);
+    for (const k of folder.names.map((n) => o.keyIn(key, n))) if (!is.has(k) && !way.has(k)) forget(k);
+    Object.assign(folder, { names, sorted: false, read: true });
+  }
+  /// Forget a folder and all below it.
+  function forget(key) {
+    if (!folders.has(key)) return; // a file, of which there can be many
+    const below = key.endsWith('/') ? key : key + '/';
+    for (const k of [...folders.keys()]) if (k === key || k.startsWith(below)) folders.delete(k);
+  }
+  /// Ask for the folders in one, and once more when it has changed meanwhile.
+  async function read({ path, key }) {
+    const folder = folderAt(key);
+    if (folder.busy) return;
+    folder.busy = true;
+    draw();
+    const there = () => folders.get(key) === folder; // it can go meanwhile, or get another name
+    let names;
+    do {
+      folder.old = false;
+      names = await o.read(path);
+    } while (folder.old && there() && key !== here);
+    folder.busy = false;
+    if (there() && key !== here) { // the list has read that one itself
+      if (names) fill(path, names);
+      else folder.read = false;
+    }
+    if (unfolded === key) drawAt(key);
+    else draw();
+  }
+  /// What is in the folder `path` has changed. The one in the list is read by the list, or
+  /// here if the user leaves it before that (show). One that is open on the screen is read
+  /// here, any other when it is expanded.
+  function changed(path) {
+    const key = o.key(path);
+    const folder = folders.get(key);
+    if (folder?.busy) folder.old = true;
+    if (key === here) stale = true;
+    if (!folder || folder.busy || key === here) return;
+    const row = wrap.clientHeight && rows.find((r) => r.key === key);
+    if (row && isOpen(row)) { read(row); return; }
+    folder.read = false;
+    draw();
+  }
+  /// `known`: the list is reading it.
+  function expand(row, known) {
+    folderAt(row.key).open = true;
+    unfolded = row.key;
+    drawAt(row.key);
+    if (!known && row.key !== here) read(row);
+  }
+  function close(row) {
+    row.folder.open = false;
+    drawAt(row.key);
+  }
+
+  // ── keys and mouse ──
+  function go(i) {
+    at = Math.max(0, Math.min(rows.length - 1, i));
+    cursor = rows[at].key;
+    unfolded = null;
+    paint();
+    reveal(at);
+  }
+  function openRow(row) {
+    go(rows.indexOf(row));
+    o.onOpen(row.path);
+  }
+  const typing = sftpTyping({ count: () => rows.length, current: () => at, name: (i) => rows[i].name, go });
+  /// Do what a key means here; false for one the tree has no use for.
+  function useKey(ev, row) {
+    if (ev.key === 'ContextMenu' || (ev.key === 'F10' && ev.shiftKey)) {
+      reveal(at);
+      const r = rowDrawn(at).getBoundingClientRect();
+      o.onMenu(wrap.getBoundingClientRect().left + 12, r.top + 12, row.path);
+      return true;
+    }
+    if (ev.ctrlKey || ev.metaKey || ev.altKey || ev.shiftKey) return false;
+    const once = (fn) => () => { if (!ev.repeat) fn(); }; // a held key counts once
+    const act = {
+      ArrowUp: () => go(at - 1), ArrowDown: () => go(at + 1), Home: () => go(0), End: () => go(rows.length - 1),
+      PageUp: () => go(at - page()), PageDown: () => go(at + page()),
+      ArrowRight: () => { if (isOpen(row)) go(at + 1); else if (hasMore(row)) expand(row); },
+      ArrowLeft: () => {
+        if (isOpen(row)) close(row);
+        else if (row.depth) go(rows.findLastIndex((r, i) => i < at && r.depth < row.depth));
+      },
+      Enter: once(() => openRow(row)),
+      F2: once(() => o.onKey(ev.key, row.path)),
+      Delete: once(() => o.onKey(ev.key, row.path)),
+    }[ev.key === ' ' ? 'Enter' : ev.key];
+    if (act) act();
+    return !!act;
+  }
+  wrap.addEventListener('keydown', (ev) => {
+    if (o.covered() || !rows[at]) return;
+    const char = sftpTypedChar(ev);
+    if (!char || !typing.type(char, ev.timeStamp)) {
+      if (!useKey(ev, rows[at])) return;
+      typing.stop();
+    }
+    ev.preventDefault();
+    ev.stopPropagation();
+  });
+  const rowUnder = (ev) => rows[ev.target.closest('tr')?._at];
+  let pressed = null; // the key of the row of the last click
+  /// The first click counts when the button is let go, the second of a double-click when it
+  /// is pressed: a listing that arrives while it is down replaces the rows, and a click on
+  /// a row that is gone never comes.
+  const click = (ev) => {
+    const second = ev.type === 'mousedown';
+    if (ev.button || (ev.detail > 1) !== second) return;
+    if (second) ev.preventDefault(); // the focus would go to nowhere with the row that is pressed
+    typing.stop();
+    const row = rowUnder(ev);
+    if (!row || (second && row.key !== pressed)) return; // the rows have moved under the mouse
+    pressed = row.key;
+    const arrow = ev.target.closest('.sftp-arrow');
+    if (!second && !arrow) openRow(row);
+    else if (isOpen(row)) close(row);
+    else expand(row, !arrow); // a double-click: the first click has asked for it
+  };
+  wrap.addEventListener('mousedown', click);
+  wrap.addEventListener('click', click);
+  wrap.addEventListener('contextmenu', (ev) => {
+    ev.preventDefault();
+    const row = rowUnder(ev);
+    if (!row) return;
+    go(rows.indexOf(row));
+    o.onMenu(ev.clientX, ev.clientY, row.path);
+  });
+
+  // ── what the pane calls ──
+  return {
+    wrap, draw, changed,
+    /// The list shows the folder `path`, in which are the folders `names`. The way there
+    /// is open. What else was open stays so.
+    show(path, names, tops) {
+      const moved = o.key(path) !== here;
+      const left = moved && stale && herePath;
+      here = o.key(path);
+      herePath = path;
+      stale = false;
+      way = new Map([[here, '']]);
+      const above = o.above(path);
+      const top = above.at(-1) ?? path;
+      roots = tops.some((r) => o.key(r) === o.key(top)) ? tops : [...tops, top];
+      let below = path;
+      for (const dir of above) {
+        const key = o.key(dir);
+        const folder = folderAt(key);
+        const name = o.name(below);
+        way.set(key, name);
+        if (moved) folder.open = true;
+        if (!folder.read && !folder.names.some((n) => o.keyIn(key, n) === o.keyIn(key, name))) {
+          folder.names.push(name);
+          folder.sorted = false;
+        }
+        below = dir;
+      }
+      fill(path, names);
+      if (moved) drawAt(here);
+      else draw();
+      if (left) changed(left);
+    },
+    /// Anything may have changed: what the user has open on the screen is read again, and the
+    /// rest when it is expanded. From the top down, one by one: a folder that is gone by then is
+    /// not asked for.
+    refresh: async () => {
+      const open = wrap.clientHeight ? rows.filter((r) => isOpen(r) && r.folder.read && r.key !== here) : [];
+      for (const [key, folder] of folders) if (key !== here && !open.some((r) => r.key === key)) folder.read = false;
+      draw();
+      for (const row of open) if (folders.get(row.key) === row.folder) await read(row);
+    },
+    /// The file `path` was transferred to this side.
+    fileCame(path) { came.add(o.above(path)[0]); },
+    /// The folders that came with transfers: the first one above that was read has changed if it
+    /// does not have the way there, which is asked for once: it can be a link. One that is being
+    /// read is left for the next time, as the answer may be older than the transfer.
+    newFolders() {
+      for (const dir of came) {
+        const up = [dir, ...o.above(dir)].map((path) => ({ path, key: o.key(path), folder: folders.get(o.key(path)) }));
+        const i = up.findIndex(({ folder }) => folder?.read || folder?.busy);
+        if (up[i]?.folder.busy) continue;
+        came.delete(dir);
+        const next = up[i - 1]?.key;
+        if (i < 1 || sought.has(next) || up[i].folder.names.some((n) => o.keyIn(up[i].key, n) === next)) continue;
+        sought.add(next);
+        changed(up[i].path);
+      }
+    },
+    /// The entry `path` is not there any more. It is not drawn: there can be many, and
+    /// what is in their folder has changed.
+    drop(path) {
+      const folder = folders.get(o.key(o.above(path)[0]));
+      if (folder) folder.names = folder.names.filter((n) => n !== o.name(path));
+      forget(o.key(path));
+    },
+    /// The folder `path` is called `name` now. What is open in it stays so, and so does the
+    /// keyboard on it.
+    rename(path, name) {
+      const dir = o.key(o.above(path)[0]);
+      const [from, to] = [o.key(path), o.keyIn(dir, name)];
+      const now = (key) => ((key + '/').startsWith(from + '/') ? to + key.slice(from.length) : key);
+      for (const [key, folder] of [...folders]) {
+        folders.delete(key);
+        folders.set(now(key), folder);
+      }
+      if (cursor) cursor = now(cursor);
+      const folder = folders.get(dir);
+      if (folder) {
+        folder.names = folder.names.map((n) => (n === o.name(path) ? name : n));
+        folder.sorted = false;
+      }
+      draw();
+    },
+    /// Nothing is known any more: the connection ended.
+    clear() {
+      folders.clear();
+      way.clear();
+      roots = [];
+      here = herePath = cursor = null;
+      draw();
+    },
   };
 }

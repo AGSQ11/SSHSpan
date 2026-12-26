@@ -57,7 +57,12 @@
  * the lists are the same after a restart, in a smaller window and in another tab, and what
  * damaged values and a refused save do;
  * and the columns ("columns: ..."): their borders, their menu, the keys for them, which are
- * shown in a window of any width, the types and the icons, and what is there after a restart.
+ * shown in a window of any width, the types and the icons, and what is there after a restart;
+ * and the folder trees ("trees: ..."), mostly on either side: what they ask for and when, that
+ * they show the same place as the path box and the list, clicks that overtake an answer, the
+ * keys, what the user changes in the list and in the tree, what fails, folders that come with
+ * a transfer, F5, hidden folders, links, odd names, the drives of Windows, drops, and their
+ * room, their switch and their border.
  *
  * Run with `npm run test:sftp`. Needs playwright (see check-renderer-ui.js);
  * without it this skips with exit 0. `--only <text>` runs the scenarios whose
@@ -3649,14 +3654,14 @@ async function scenarioMutationCache(browser, server) {
     await settle(page, 700);
     check('(set-up) the tab moved to /srv meanwhile', await tabField(page, 'sftpPath'), '/srv');
     await page.fill('#promptInput', 'made-here');
+    n = await app.count('sftp_list_dir');
     await page.click('#promptOkBtn');
     await settle(page, 250);
     yes('(set-up) the prompt named /home/u', /\/home\/u/.test(asked || ''), asked);
     check('JU1 mkdir goes into the folder the prompt named', (await app.calls('sftp_mkdir')).map((c) => c.args.path), ['/home/u/made-here']);
-    n = await app.count('sftp_list_dir');
     await typePath(page, '/home/u');
     await settle(page, 200);
-    check('JU1 and that folder is listed afresh when it is shown again', (await app.calls('sftp_list_dir')).slice(n).map((c) => c.args.path), ['/home/u']);
+    check('JU1 and that folder is listed afresh, once, for the tree and for when it is shown again', (await app.calls('sftp_list_dir')).slice(n).map((c) => c.args.path), ['/home/u']);
     check('no page errors', app.errors, []);
   });
 }
@@ -4981,7 +4986,7 @@ const letPath = (page, ...paths) => page.evaluate((list) => {
 const busyOf = (page) => page.evaluate(() => Object.fromEntries(['remote', 'local'].map((side) => {
   const pane = document.querySelector('#sftpPanel-t1 .sftp-' + side);
   const sign = pane && pane.querySelector('.sftp-busy');
-  const table = pane && pane.querySelector('.sftp-table');
+  const table = pane && pane.querySelector('.sftp-tablewrap .sftp-table');
   return [side, [!!sign && sign.getClientRects().length > 0, !!table && table.getAttribute('aria-busy') === 'true']];
 })));
 const IDLE = { remote: [false, false], local: [false, false] };
@@ -5484,7 +5489,7 @@ async function scenarioStickyHeader(browser, server) {
               if (y <= head.top + 1 || y >= head.bottom - 1) continue;
               points++;
               const hit = document.elementFromPoint(x, y);
-              if (!hit.closest('th')) over.add(hit.closest('.sftp-eicon').className);
+              if (!hit.closest('th, .sftp-treehandle')) over.add(hit.closest('.sftp-eicon').className); // the border of the tree lies on its edge
             }
           }
         }
@@ -5688,7 +5693,7 @@ async function scenarioListKeys(browser, server, P) {
   await withFiles(browser, server, specFor(P, KEYS_TREE), 'moving in the list', async (app) => {
     const { page } = app;
     await openList(page, P);
-    await page.focus(P.before);
+    await page.focus(treeSel(P)); // what comes before the list
     await press(page, 'Tab');
     check('Tab reaches the list, on its first row, with nothing selected', await listAt(page, P), { on: '..', seen: true, selected: [], focus: true });
     await press(page, 'Tab');
@@ -6302,6 +6307,7 @@ async function scenarioListSort(browser, server, P) {
   await withFiles(browser, server, specFor(P, { '/home/me': ['1\uff11.txt', '10.txt', '2.txt'], '/photos': photos, '/words': words }), 'the order of names', async (app) => {
     const { page } = app;
     await openList(page, P);
+    await page.click(tool('trees')); // off: they put the names of the folders in order as well
     check('digits of another script count as digits', await P.names(page), ['2.txt', '10.txt', '1\uff11.txt']);
     // The Collator is what makes a long folder slow.
     await page.evaluate(() => {
@@ -8491,7 +8497,7 @@ async function scenarioListFocus(browser, server, P) {
     }
 
     // A transfer that ends lists the remote folder again, and the local one with it.
-    await page.click(P.row('file-20.txt'));
+    await page.click(P.row('file-07.txt'));
     const at = await listAt(page, P);
     const lists = await P.lists(app);
     await emitJobs(page, [JOB(77, 'x.bin', 'done', { kind: 'upload', remotePath: '/home/me/x.bin', bytesDone: 1000 })]);
@@ -9042,7 +9048,7 @@ const menuInWindow = (page) => page.evaluate(() => {
   return r.width > 0 && r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight;
 });
 
-const TOOLS = ['Log', 'Local', 'Queue', 'Refresh', 'Pause', 'Disconnect', 'Filter', 'Hidden', 'Compare', 'Sync', 'Search', 'Bookmarks', 'More'];
+const TOOLS = ['Log', 'Trees', 'Local', 'Queue', 'Refresh', 'Pause', 'Disconnect', 'Filter', 'Hidden', 'Compare', 'Sync', 'Search', 'Bookmarks', 'More'];
 const tool = (name) => `.sftp-tb-${name}:visible`;
 /// Whether a button of the toolbar on screen is pressed (pressed, of its tab).
 const isOn = async (page, name) => pressed(page, name, await page.evaluate(() => state.activeTabId));
@@ -9209,12 +9215,12 @@ async function scenarioToolbar(browser, server) {
     const db = await connect(page, DB);
     const front = async (id) => { await page.click(chip(id) + ' .term-tab-name'); await page.focus('.sftp-remote .sftp-tablewrap:visible'); };
     await front(web);
-    const all = async () => Object.fromEntries(await Promise.all(['log', 'local', 'queue', 'filter', 'hidden', 'compare', 'sync', 'search'].map(async (n) => [n, await isOn(page, n)])));
-    const start = { log: true, local: true, queue: false, filter: false, hidden: true, compare: false, sync: false, search: false };
+    const all = async () => Object.fromEntries(await Promise.all(['log', 'trees', 'local', 'queue', 'filter', 'hidden', 'compare', 'sync', 'search'].map(async (n) => [n, await isOn(page, n)])));
+    const start = { log: true, trees: true, local: true, queue: false, filter: false, hidden: true, compare: false, sync: false, search: false };
     check('what is on at first is pressed', await all(), start);
     // Each by its button and, where it has one, its key: on, then off.
     const box = '.sftp-remote .sftp-tablewrap:visible';
-    for (const [name, key, off] of [['log'], ['filter', 'Control+f'], ['hidden'], ['sync', 'Control+y'], ['search', 'F3', () => press(page, 'Escape')]]) {
+    for (const [name, key, off] of [['log'], ['trees'], ['filter', 'Control+f'], ['hidden'], ['sync', 'Control+y'], ['search', 'F3', () => press(page, 'Escape')]]) {
       await page.click(tool(name));
       await soon(`${name} changes with its button, and nothing else does`, all, { ...start, [name]: !start[name] });
       await page.click(tool(name));
@@ -9400,7 +9406,7 @@ async function scenarioWholeRows(browser, server) {
       const [l, r] = await listsOf(page);
       return [l.first, r.first, await page.evaluate(() => [...document.getElementById('sftpBody').children].filter((n) => n.getClientRects().length).map((n) => n.className.split(' ')[0]))];
     }, [single['1600sftptrue'], single['1600sftptrue'], ['sftp-panel', 'sftp-queuepanel']]);
-  }, { settings: { sftpShowOwnerCols: '0' } }); // what is hidden takes no room
+  }, { settings: { sftpShowOwnerCols: '0', sftpLayout: '{"closed":{"trees":true}}' } }); // what is hidden takes no room; with the trees: scenarioTreeRoom
 }
 
 /// The two lists start at one height, whatever is in the heads of the panes.
@@ -10125,12 +10131,12 @@ async function scenarioDoubleClick(browser, server) {
     const web = await connect(page, WEB, 'ssh');
     const db = await connect(page, DB, 'ssh');
     /// What a stray click could have changed: a dialog, the assistant, a menu, the
-    /// order of a list, what is selected, what is on (the log is, or not, with the
-    /// mode).
+    /// order of a list, what is selected, what is on (the log and the trees are, or
+    /// not, with the mode).
     const rest = () => page.evaluate(() => [
       [...document.querySelectorAll('.modal-backdrop')].filter((n) => !n.hidden).map((n) => n.id), document.getElementById('assistantPanel').getClientRects().length, !!document.getElementById('keyConnectMenu'),
       [...document.querySelectorAll('.sftp-panel th.sorted')].map((t) => t.textContent + ' ' + t.className), document.querySelectorAll('.sftp-entry.selected').length, state.sessions.size,
-      [...document.querySelectorAll('.sftp-tb[aria-pressed="true"]:not(.sftp-tb-log)')].map((b) => b.textContent),
+      [...document.querySelectorAll('.sftp-tb[aria-pressed="true"]:not(.sftp-tb-log, .sftp-tb-trees)')].map((b) => b.textContent),
     ]);
     const mode = () => page.evaluate(() => state.sessions.get(state.activeTabId).mode);
     const isMax = () => page.evaluate(() => document.getElementById('app').classList.contains('term-max'));
@@ -10303,7 +10309,7 @@ async function scenarioDropWithDrawer(browser, server) {
   await withSessions(browser, server, 'a file dragged in over the servers', async (app) => {
     const { page } = app;
     await connect(page);
-    const send = (type) => page.evaluate((t) => window.__dragDrop({ payload: { type: t, paths: ['/tmp/x.txt'], position: { x: 1000 * devicePixelRatio, y: 400 * devicePixelRatio } } }), type);
+    const send = (type) => page.evaluate((t) => window.__dragDrop({ payload: { type: t, paths: ['/tmp/x.txt'], position: { x: 1000 * devicePixelRatio, y: 600 * devicePixelRatio } } }), type);
     const now = async () => [await page.evaluate(() => [serverDrawerOpen(), document.querySelectorAll('.sftp-drop-hint.dragover').length]), (await queueAdds(app)).map((a) => a.items.map((i) => [i.local, i.remote]))];
     await page.click(navBtn('connect'));
     await page.evaluate(() => { window.__answer = confirmModal('T', 'x', 'Yes'); });
@@ -10994,13 +11000,15 @@ async function scenarioLogSelect(browser, server) {
     await settle(page, 400);
     yes('pulled out of the log it scrolls', (await top()) < 170, await top());
     await page.mouse.up();
-    for (const [where, dy] of [['over', -14], ['under', box.height + 14]]) {
+    const off = await page.locator(tool('queue')).boundingBox();
+    yes('(set-up) a button of the toolbar is disabled', await page.locator(tool('queue')).isDisabled());
+    for (const [where, dy, dx] of [['over', -14, 160], ['on a disabled button over', -14, off.x + 12 - box.x], ['under', box.height + 14, 120]]) {
       await page.focus(log);
       await press(page, 'End');
       await soon('(set-up) the log is at its end', atEnd, true);
       await page.mouse.move(box.x + 60, box.y + 12);
       await page.mouse.down();
-      await page.mouse.move(box.x + 120, box.y + dy, { steps: 5 });
+      await page.mouse.move(box.x + dx, box.y + dy, { steps: 5 });
       await settle(page, 300);
       await page.mouse.up();
       await press(page, 'Control+c');
@@ -14645,7 +14653,7 @@ async function scenarioLineAndLogRoom(browser, server) {
     });
     for (const jobs of [false, true]) {
       if (jobs) await emitJobs(page, LAYOUT_JOBS);
-      for (const [mode, windows] of [['sftp', [[1100, 720, 58, 20, 13], [880, 560, 24, 14, 8], [704, 448, 24, 9, 4], [440, 280, 24, 2, 2]]], ['split', [[1100, 720, 24, 8, 3], [880, 560, 24, 4, 2], [704, 448, 24, 3, 2], [440, 280, 24, 2, 2]]]]) {
+      for (const [mode, windows] of [['sftp', [[1100, 720, 58, 16, 9], [880, 560, 24, 14, 8], [704, 448, 24, 9, 4], [440, 280, 24, 2, 2]]], ['split', [[1100, 720, 24, 8, 3], [880, 560, 24, 4, 2], [704, 448, 24, 3, 2], [440, 280, 24, 2, 2]]]]) {
         await page.evaluate((m) => setSessionMode(m), mode);
         if (!await isOn(page, 'log')) await page.click(tool('log'));
         for (const [w, h, log, ...rows] of windows) {
@@ -14848,7 +14856,7 @@ async function scenarioLayoutDamaged(browser, server) {
     for (const [what, value] of [['nothing', '{}'], ['null', 'null'], ['a list', '[]'], ['a text', '"x"'], ['a number', '7'], ['half an object', '{"size":'], ['an empty text', ''],
       ['values of another kind', { size: { local: '30', terminal: null, queue: -5, queueMost: 0, log: '3', splitLog: [] }, closed: { log: 1, queue: 'yes' }, sort: { remote: 5, local: { key: 7, desc: 'yes' } } }],
       ['absurd numbers', { size: { local: 1e9, terminal: -3, queue: 1e300, queueMost: 1e9, log: 1e6 } }],
-      ['names that this version does not know', { v: 9, size: { trees: 40 }, closed: { trees: true }, trees: {}, sort: { remote: { key: 'constructor', desc: true } } }]]) {
+      ['names that this version does not know', { v: 9, size: { tabs: 40 }, closed: { tabs: true }, tabs: {}, sort: { remote: { key: 'constructor', desc: true } } }]]) {
       const now = await restore(value);
       yes(`${what}: the screen of a first start`, sameBorders(now, plain), JSON.stringify([now, plain]));
       await connect(page, DB);
@@ -16491,6 +16499,1288 @@ async function scenarioDropSaid(browser, server) {
   });
 }
 
+// ─── the folder trees ───────────────────────────────────────────────────────
+
+/// The same folders on both sides, for the checks of what both trees do.
+const TREES = {
+  '/': ['etc/', 'home/', 'srv/', 'motd'], '/etc': ['cron/', 'ssh/', 'hosts'], '/etc/ssh': ['sshd_config'], '/srv': ['www/'], '/srv/www': ['index.html'],
+  '/home': ['alex/', 'me/', 'zoe/'], '/home/alex': ['a.txt'], '/home/zoe': [],
+  '/home/me': ['docs/', 'music/', 'src/', 'notes.txt'], '/home/me/docs': ['api/', 'guide/', 'in-docs.txt'], '/home/me/docs/api': ['in-api.txt'], '/home/me/docs/guide': ['in-guide.txt'],
+  '/home/me/music': ['song.mp3'], '/home/me/src': ['app/', 'lib/', 'test/', 'main.rs'], '/home/me/src/app': ['in-app.rs'], '/home/me/src/lib': ['in-lib.rs'], '/home/me/src/test': [],
+};
+const FIRST_ROWS = ['v / ?', '  v home ?', '    > me * _'];
+const treeSel = (P) => `${paneSel(P.side)} .sftp-tree`;
+const node = (P, path) => `${treeSel(P)} .sftp-node[data-path="${path.replace(/["\\]/g, '\\$&')}"]`;
+const arrow = (P, path) => `${node(P, path)} .sftp-arrow`;
+/// The rows of a tree: how deep, open (v), closed (>) or without folders (-), the name as it
+/// is shown, and ? for one that was not read, * for the one that says where the list is, _ for
+/// the one that the keyboard is on.
+const treeRows = (page, P) => page.evaluate((s) => [...document.querySelectorAll(s + ' .sftp-node')].map((r) => {
+  const open = r.getAttribute('aria-expanded');
+  return '  '.repeat(r.getAttribute('aria-level') - 1) + (open === 'true' ? 'v ' : open === 'false' ? '> ' : '- ') + r.querySelector('.sftp-name').textContent
+    + (r.matches('.unread') ? ' ?' : '') + (r.matches('.here') ? ' *' : '') + (r.matches('.sftp-cur') ? ' _' : '');
+}), treeSel(P));
+/// The names of the rows that are whole in view.
+const treeView = (page, P) => page.evaluate((s) => {
+  const box = document.querySelector(s).getBoundingClientRect();
+  return [...document.querySelectorAll(s + ' .sftp-node')].filter((r) => {
+    const at = r.getBoundingClientRect();
+    return at.top >= box.top - 0.5 && at.bottom <= box.bottom + 0.5;
+  }).map((r) => r.querySelector('.sftp-name').textContent);
+}, treeSel(P));
+/// The path of the row that the keyboard is on.
+const onNode = (page, P) => page.evaluate((s) => document.getElementById(document.querySelector(s).getAttribute('aria-activedescendant') || '')?.dataset.path ?? null, treeSel(P));
+/// Where a side is: its folder, the path box, the row of the tree, the first file or folder.
+const sideAt = async (page, P) => [await P.folder(page), await pathOf(page, P.side),
+  await page.evaluate((s) => document.querySelector(s + ' .sftp-node.here')?.dataset.path ?? null, treeSel(P)), (await P.names(page))[0]];
+/// Both sides open, that of `P` in /home/me, in a window of 1100x720, whose trees have four
+/// rows, and `asked`: the folders asked for on that side since it was called last.
+const withTrees = (browser, server, P, title, fn, more) => withFiles(browser, server, specFor(P, TREES, TREES, more), title, async (app) => {
+  const { page } = app;
+  await resize(page, 1100, 720);
+  await openList(page, P, '/home/me');
+  let n = 0;
+  const asked = async () => {
+    await settle(page);
+    const all = await askedFor(app, P);
+    const now = all.slice(n);
+    n = all.length;
+    return now;
+  };
+  await asked();
+  await fn(app, asked);
+  check('no page errors', app.errors, []);
+});
+/// The middle of a row, scrolled into view.
+const nodeCentre = async (page, P, path) => { await page.locator(node(P, path)).scrollIntoViewIfNeeded(); return centre(page, node(P, path)); };
+/// The middle of a row, scrolled to the lower edge of the tree.
+const lowest = async (page, P, path) => {
+  await page.evaluate((s) => { const r = document.querySelector(s); const w = r.closest('.sftp-tree'); w.scrollTop += r.getBoundingClientRect().bottom - w.getBoundingClientRect().bottom; }, node(P, path));
+  return centre(page, node(P, path));
+};
+/// Close a folder and expand it again: one on the way that was not read shows all then.
+const reopen = async (page, P, path) => { for (let i = 0; i < 2; i++) await page.click(arrow(P, path)); };
+/// Answer the question of a delete, or give a name.
+const sayYes = async (page) => { await waitVisible(page, '#deleteModal'); await page.click('#deleteYesBtn'); await settle(page, 250); };
+const sayName = async (page, name) => { await waitVisible(page, '#promptModal'); await page.fill('#promptInput', name); await page.click('#promptOkBtn'); await settle(page, 250); };
+
+/// The trees get what the lists read, and nothing more is asked for.
+async function scenarioTreeFirst(browser, server) {
+  await withSessions(browser, server, 'the first display', async (app) => {
+    const { page } = app;
+    await connect(page);
+    await afterScheduledTimers(page, 300);
+    check('one listing for each side, those of the lists', [await askedFor(app, REMOTE), await askedFor(app, LOCAL)], [['/home/u'], ['']]);
+    const rows = (side) => page.evaluate((s) => [...document.querySelectorAll(`.sftp-${s} .sftp-node`)].map((r) => [r.dataset.path, r.className, r.getAttribute('aria-expanded')]), side);
+    check('only the way to the folder of the list is open, and what was not read is pale', [await rows('remote'), await rows('local')], [
+      [['/', 'sftp-node open unread', 'true'], ['/home', 'sftp-node open unread', 'true'], ['/home/u', 'sftp-node here sftp-cur', 'false']],
+      [['/', 'sftp-node open unread', 'true'], ['/home', 'sftp-node open unread', 'true'], ['/home/me', 'sftp-node here sftp-cur', 'false']]]);
+    check('it is drawn so', await page.evaluate(() => ['.unread .sftp-eicon', '.unread .sftp-arrow', '.here .sftp-eicon'].map((s) => getComputedStyle(document.querySelector('.sftp-remote .sftp-node' + s)).opacity)), ['0.55', '0.55', '1']);
+    await page.click(tool('trees'));
+    await page.dblclick(inRow('remote', 'docs'));
+    await soon('(set-up) another folder while the trees are off', async () => (await placeOf(page))[3][0], '/home/u/docs');
+    const n = await listedIn(app);
+    await page.click(tool('trees'));
+    await drawn(page);
+    check('switched on again they show it, and ask for nothing', [(await rows('remote')).map(([path]) => path), await listedIn(app, n)], [['/', '/home', '/home/u', '/home/u/docs', '/home/u/src'], { remote: [], local: [] }]);
+  });
+}
+
+/// Expanding a folder: one request, and the list stays where it is.
+async function scenarioTreeExpand(browser, server, P) {
+  await withTrees(browser, server, P, 'expanding', async (app, asked) => {
+    const { page } = app;
+    const rows = () => treeRows(page, P);
+    const again = (path) => (P === LOCAL ? [path] : []); // the server's is still in the cache
+    check('(set-up) the way to the folder', await rows(), FIRST_ROWS);
+    await page.click(arrow(P, '/home'));
+    check('the arrow of an open folder closes it, one that was not read too', [await asked(), await rows()], [[], ['v / ?', '  > home ? * _']]);
+    await page.click(arrow(P, '/home'));
+    check('expanded, it is asked for once and shows all its folders', [await asked(), await rows()], [['/home'], ['v / ?', '  v home _', '    > alex ?', '    > me *', '    > zoe ?']]);
+    check('the list has not moved', await sideAt(page, P), ['/home/me', '/home/me', '/home/me', 'docs']);
+    await reopen(page, P, '/home');
+    check(P === LOCAL ? 'expanded later it is read again' : 'expanded again at once nothing is asked for', await asked(), again('/home'));
+    await page.click(arrow(P, '/home/me'));
+    check('the folder in the list is not asked for', [await asked(), (await rows()).slice(3, 7)], [[], ['    v me * _', '      > docs ?', '      > music ?', '      > src ?']]);
+    await page.click(arrow(P, '/home/zoe'));
+    check('one that has no folders loses its arrow', [await asked(), (await rows()).pop()], [['/home/zoe'], '    - zoe _']);
+
+    await holdPath(page, '/home/me/src');
+    await page.click(arrow(P, '/home/me/src'));
+    await page.click(arrow(P, '/home/me/src'));
+    const spins = () => page.evaluate((s) => getComputedStyle(document.querySelector(s + ' svg')).animationName, arrow(P, '/home/me/src'));
+    check('while a slow one is read its arrow turns', [await spins(), (await rows())[6]], ['sftpSpin', '      > src ? _']);
+    await letPath(page, '/home/me/src');
+    check('two clicks on it asked once', await asked(), ['/home/me/src']);
+    check('then it is open', [await spins(), (await rows()).slice(6, 10)], ['none', ['      v src _', '        > app ?', '        > lib ?', '        > test ?']]);
+    check('and its folders are in view, as many as there is room for', await treeView(page, P), ['src', 'app', 'lib', 'test']);
+
+    await page.evaluate((side) => { window.__fs.errors['/home/alex'] = 'Permission denied'; if (side === 'remote') state.sessions.get('t1')._dirCache.clear(); }, P.side);
+    await page.click(arrow(P, '/home/alex'));
+    const said = `Could not open ${inText('/home/alex')}: Permission denied`;
+    check('one that cannot be read stays closed and pale', [await asked(), (await rows())[2]], [['/home/alex'], '    > alex ? _']);
+    check('a message and the log say which one, and why', [(await toasts(page)).filter((t) => /alex/.test(t)), (await logOf(page)).filter((l) => /alex/.test(l))], [[said], [said]]);
+    await page.evaluate(() => { delete window.__fs.errors['/home/alex']; });
+    await page.click(arrow(P, '/home/alex'));
+    check('and is asked for again by the next click', [await asked(), (await rows())[2]], [['/home/alex'], '    - alex _']);
+    check('all that time the list stood still', await sideAt(page, P), ['/home/me', '/home/me', '/home/me', 'docs']);
+  });
+}
+
+/// Tree, path box and list show one place, however the user goes there.
+async function scenarioTreePlace(browser, server, P) {
+  const DOCS = ['/home/me/docs', '/home/me/docs', '/home/me/docs', 'api'];
+  const HOME = ['/home/me', '/home/me', '/home/me', 'docs'];
+  await withTrees(browser, server, P, 'one place', async (app, asked) => {
+    const { page } = app;
+    await reopen(page, P, '/home');
+    await page.click(arrow(P, '/home/me'));
+    await asked();
+    const rows = [];
+    const ways = [
+      ['a click in the tree', () => page.click(node(P, '/home/me/docs'))],
+      ['a typed path', () => P.typePath(page, '/home/me/docs')],
+      ['a double-click in the list', () => page.dblclick(P.row('docs'))],
+      ['the drop-down of the path box', async () => { await page.click(P.before); await clickMenuItem(page, '/home/me/docs'); }],
+      ['Open in the menu of the tree', async () => { await page.click(node(P, '/home/me/docs'), { button: 'right' }); await clickMenuItem(page, 'Open'); }],
+    ];
+    if (P === REMOTE) {
+      ways.push(['a bookmark', async () => {
+        await page.evaluate(() => { window.__replies.sftp_bookmarks_list = { ok: true, bookmarks: [{ name: 'the docs', remotePath: '/home/me/docs', localPath: null }] }; });
+        await page.click(tool('bookmarks'));
+        await waitVisible(page, '#keyConnectMenu');
+        await clickMenuItem(page, 'the docs');
+      }]);
+    }
+    for (const [how, go] of ways) {
+      await go();
+      await soon(`${how} moves all three`, () => sideAt(page, P), DOCS);
+      rows.push(await treeRows(page, P));
+      await page.focus(P.list);
+      await press(page, 'Backspace');
+      await soon('and so does the way up in the list', () => sideAt(page, P), HOME);
+    }
+    check('the tree looks the same after each', [...new Set(rows.map(String))].length, 1);
+    check('what was open stays so', rows[0], ['v / ?', '  v home', '    > alex ?', '    v me', '      > docs * _', '      > music ?', '      > src ?', '    > zoe ?']);
+
+    await asked();
+    const lines = (await logOf(page)).length;
+    if (P === REMOTE) await page.evaluate(() => state.sessions.get('t1')._dirCache.clear());
+    await page.click(node(P, '/home/me'));
+    await press(page, 'Enter');
+    await page.click(node(P, '/home/me'), { button: 'right' });
+    await clickMenuItem(page, 'Open');
+    check('the folder in the list, chosen again, is not listed again', [await asked(), (await logOf(page)).length - lines], [[], 0]);
+    const before = await treeRows(page, P);
+    await press(page, 'F5');
+    check('F5 lists it, and the folder that is open in the tree', [(await asked()).sort(), await treeRows(page, P)], [['/home', '/home/me'], before.map((r) => r.replace('docs', 'docs ?'))]);
+
+    await page.evaluate(() => { window.__fs.errors['/home/me/music'] = 'Permission denied'; });
+    await page.click(node(P, '/home/me/music'));
+    await asked();
+    check('a folder that cannot be opened: all three stay, and it is said', [await sideAt(page, P), (await toasts(page)).filter((t) => /music/.test(t))], [HOME, [`Could not open ${inText('/home/me/music')}: Permission denied`]]);
+
+    await page.click(arrow(P, '/home'));
+    await press(page, 'F5');
+    check('with a folder above it closed, that one says where the list is', [(await asked()).length, await treeRows(page, P)], [1, ['v / ?', '  > home ? * _']]);
+    check('to assistive tools too', await page.evaluate((s) => [...document.querySelectorAll(s + ' [aria-selected="true"]')].map((r) => r.dataset.path), treeSel(P)), ['/home']);
+    await page.dblclick(P.up);
+    await soon('up into the closed one, it is the place itself', () => sideAt(page, P), ['/home', '/home', '/home', 'alex']);
+    await P.typePath(page, '/home/me/docs');
+    await soon('and another folder below it opens the way', () => sideAt(page, P), DOCS);
+  });
+
+  await withTrees(browser, server, P, 'a click moves no row away', async (app) => {
+    const { page } = app;
+    await reopen(page, P, '/home');
+    await page.click(arrow(P, '/home/me'));
+    await page.click(arrow(P, '/home/me/src'));
+    await settle(page);
+    /// Click the lowest row in view `times`, and say how far it went.
+    const clickLowest = async (path, times) => {
+      const { x, y } = await lowest(page, P, path);
+      await page.mouse.click(x, y, { clickCount: times, delay: 40 });
+      await soon(`(set-up) ${path} is open in the list`, () => P.folder(page), path);
+      return (await centre(page, node(P, path))).y - y;
+    };
+    check('an open folder in the lowest row stays under the mouse', await clickLowest('/home/me/src', 1), 0);
+    check('(set-up) it is open', (await treeRows(page, P)).find((r) => /src/.test(r)), '      v src * _');
+    await page.dblclick(P.up);
+    await soon('(set-up) up', () => P.folder(page), '/home/me');
+    check('so a double-click on it closes it', [await clickLowest('/home/me/src', 2), (await treeRows(page, P)).find((r) => /src/.test(r))], [0, '      > src * _']);
+  });
+}
+
+/// Clicks that overtake an answer, and an answer that comes between two clicks.
+async function scenarioTreeClicks(browser, server, P) {
+  await withTrees(browser, server, P, 'quick clicks', async (app, asked) => {
+    const { page } = app;
+    await reopen(page, P, '/');
+    await reopen(page, P, '/home');
+    await page.click(arrow(P, '/home/me'));
+    await asked();
+    await holdPath(page, '/etc');
+    await page.click(node(P, '/etc'));
+    await page.click(node(P, '/srv'));
+    await soon('of two quick clicks the last one wins', () => sideAt(page, P), ['/srv', '/srv', '/srv', 'www']);
+    await letPath(page, '/etc');
+    await settle(page);
+    check('also when the first folder comes after it', await sideAt(page, P), ['/srv', '/srv', '/srv', 'www']);
+    await holdPath(page, '/home/alex');
+    await page.click(node(P, '/home/alex'));
+    await page.click(node(P, '/srv'));
+    await letPath(page, '/home/alex');
+    await settle(page);
+    check('and when the last one is on the folder that the list still shows', await sideAt(page, P), ['/srv', '/srv', '/srv', 'www']);
+
+    await page.evaluate(() => window.addEventListener('mousedown', (ev) => { if (ev.detail === 2) window.__noDefault = ev.defaultPrevented; }));
+    // A person's double-click, 60 ms down each, with the answer before, in and after the second press.
+    for (const [when, path] of [['before the second press', '/home/me/src'], ['while the button is down again', '/home/me/docs'], ['after it', '/etc']]) {
+      await page.evaluate((s) => { if (s === 'remote') state.sessions.get('t1')._dirCache.clear(); }, P.side);
+      await page.click(node(P, '/srv'));
+      await soon('(set-up) back', () => P.folder(page), '/srv');
+      await asked();
+      await holdPath(page, path);
+      const { x, y } = await lowest(page, P, path);
+      const answer = async () => { await letPath(page, path); await soon('(set-up) the answer is there', () => P.folder(page), path); };
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.waitForTimeout(60);
+      await page.mouse.up();
+      if (when.startsWith('before')) await answer();
+      await page.waitForTimeout(60);
+      await page.mouse.down({ clickCount: 2 });
+      if (when.startsWith('while')) await answer();
+      await page.waitForTimeout(60);
+      await page.mouse.up({ clickCount: 2 });
+      if (when.startsWith('after')) await answer();
+      check(`a double-click with the answer ${when} opens and expands, with one request`, [await asked(), (await treeRows(page, P)).find((r) => r.includes(path.split('/').pop()))],
+        [[path], `${'  '.repeat(path.split('/').length - 1)}v ${path.split('/').pop()} * _`]);
+      yes('and its folders are in view', (await treeView(page, P)).includes(TREES[path][0].slice(0, -1)), JSON.stringify(await treeView(page, P)));
+      check('the tree keeps the keyboard, also in WebKit, where a press on a row that goes takes the focus away', await page.evaluate((s) => [document.activeElement === document.querySelector(s), window.__noDefault], treeSel(P)), [true, true]);
+    }
+    await page.dblclick(node(P, '/etc'));
+    check('the next one closes it again', [await asked(), (await treeRows(page, P)).find((r) => /etc/.test(r))], [[], '  > etc * _']);
+
+    await page.click(arrow(P, '/home/me/src'));
+    await asked();
+    await lowest(page, P, '/home/me/src');
+    const { x, y } = await centre(page, arrow(P, '/home/me/src'));
+    await page.mouse.click(x, y, { clickCount: 2, delay: 40 });
+    yes('(set-up) a click on an arrow has moved the rows, and the second click is on another one', (await centre(page, node(P, '/home/me/src'))).y < y - 20);
+    check('that one does nothing', [(await treeRows(page, P)).filter((r) => / (src|app|lib|test)/.test(r)), await P.folder(page)], [['      v src _', '        > app ?', '        > lib ?', '        > test ?'], '/etc']);
+  });
+}
+
+/// The tree is one Tab stop. Its keys move without a request; Enter opens.
+async function scenarioTreeKeys(browser, server, P) {
+  await withTrees(browser, server, P, 'the keys', async (app, asked) => {
+    const { page } = app;
+    await page.focus(P.before);
+    const stops = [];
+    for (let i = 0; i < 3; i++) {
+      await press(page, 'Tab');
+      stops.push(await page.evaluate(() => [document.activeElement.getAttribute('role'), document.activeElement.getAttribute('aria-label')]));
+    }
+    check('Tab goes from the path box to the border, the tree and the list', stops,
+      [['separator', 'Resize the folder trees'], ['tree', P === LOCAL ? 'Local folder tree' : 'Remote folder tree'], ['grid', P.label]]);
+    await press(page, 'Shift+Tab');
+    const focus = () => page.evaluate((s) => document.activeElement === document.querySelector(s), treeSel(P));
+    check('Shift+Tab comes back, to the folder of the list', [await focus(), await onNode(page, P)], [true, '/home/me']);
+    check('it has a frame then', await page.evaluate((s) => getComputedStyle(document.querySelector(s)).outlineStyle, node(P, '/home/me')), 'solid');
+    /// Press the keys one by one: where the keyboard is after each.
+    const walk = async (...list) => { const at = []; for (const key of list) { await press(page, key); at.push(await onNode(page, P)); } return at; };
+    check('Up and Down go from row to row, and stop at the ends', await walk('ArrowUp', 'ArrowUp', 'ArrowUp', 'ArrowDown', 'ArrowDown', 'ArrowDown'), ['/home', '/', '/', '/home', '/home/me', '/home/me']);
+    check('Right expands the folder in the list and goes into it, Left goes above it and closes it', await walk('ArrowRight', 'ArrowRight', 'ArrowDown', 'ArrowLeft', 'ArrowLeft', 'ArrowLeft'),
+      ['/home/me', '/home/me/docs', '/home/me/music', '/home/me', '/home/me', '/home']);
+    check('Right on an open folder that was not read goes into it as well', await walk('ArrowRight'), ['/home/me']);
+    check('none of them asked for a folder or opened one', [await asked(), await P.folder(page)], [[], '/home/me']);
+    await press(page, 'ArrowRight', 'ArrowDown', 'ArrowRight');
+    check('Right on a folder that was not read expands it, with one request', [await asked(), await onNode(page, P), await treeRows(page, P)],
+      [['/home/me/docs'], '/home/me/docs', ['v / ?', '  v home ?', '    v me *', '      v docs _', '        > api ?', '        > guide ?', '      > music ?', '      > src ?']]);
+    check('Home, End and the page keys', await walk('Home', 'PageDown', 'PageDown', 'End', 'PageUp', 'Home'), ['/', '/home/me/docs', '/home/me/music', '/home/me/src', '/home/me/docs/api', '/']);
+    check('the row of the keyboard is in view after each', [await treeView(page, P), await walk('End'), (await treeView(page, P)).pop()], [['/', 'home', 'me', 'docs'], ['/home/me/src'], 'src']);
+    await page.keyboard.type('gu');
+    check('typing goes to a name', await onNode(page, P), '/home/me/docs/guide');
+    check('all of that asked for nothing, and the list stands still', [await asked(), await sideAt(page, P)], [[], ['/home/me', '/home/me', '/home/me', 'docs']]);
+    await press(page, 'Enter');
+    await soon('Enter opens the folder', () => sideAt(page, P), ['/home/me/docs/guide', '/home/me/docs/guide', '/home/me/docs/guide', 'in-guide.txt']);
+    check('with one request, and the tree keeps the keyboard', [await asked(), await focus()], [['/home/me/docs/guide'], true]);
+    await pause(page);
+    await press(page, 'ArrowUp', ' ');
+    await soon('so does Space', () => P.folder(page), '/home/me/docs/api');
+
+    await asked();
+    const { x } = await centre(page, node(P, '/home/me/docs'));
+    await press(page, 'ArrowUp', 'Shift+F10');
+    await waitVisible(page, '#keyConnectMenu');
+    const box = await page.locator('#keyConnectMenu').boundingBox();
+    yes('Shift+F10 opens the menu, at the row', box.x < x && Math.abs(box.y - (await centre(page, node(P, '/home/me/docs'))).y) < 3, JSON.stringify(box));
+    const items = P === LOCAL ? ['Open', 'Upload folder', 'New folder...', 'Rename...', 'Delete', 'Copy path', 'Open in file manager']
+      : ['Open', 'Download', 'New folder...', 'File permissions...', 'Rename...', 'Delete', 'Copy path'];
+    check('with what can be done with one folder', await menuItems(page), items);
+    await press(page, 'Escape');
+    check('Escape goes back to the tree', [await focus(), await onNode(page, P)], [true, '/home/me/docs']);
+    await press(page, 'F7');
+    check('F7 goes to the other side', await focusOf(page), P === LOCAL ? 'remote list' : 'local list');
+    await page.click(node(P, '/home/me/src'));
+    await soon('(set-up) a folder with several entries', () => P.folder(page), '/home/me/src');
+    await press(page, 'Control+a');
+    check('Ctrl+A selects all in the list beside the tree', [await P.selected(page), await focus()], [['app', 'lib', 'main.rs', 'test'], true]);
+    await press(page, 'Control+f');
+    check('Ctrl+F opens the filter of that list', (await filterOf(page, P))?.[0], '');
+  });
+}
+
+/// What assistive tools are told of a tree.
+async function scenarioTreeAria(browser, server, P) {
+  await withTrees(browser, server, P, 'assistive tools', async (app) => {
+    const { page } = app;
+    await reopen(page, P, '/home');
+    await settle(page);
+    const told = await page.evaluate((s) => {
+      const tree = document.querySelector(s);
+      return [tree.tabIndex, tree.querySelectorAll('[tabindex], button').length, [...tree.querySelectorAll('table, tbody, td')].every((n) => n.getAttribute('role') === 'none'),
+        [...tree.querySelectorAll('tr')].map((r) => [r.getAttribute('role'), r.getAttribute('aria-level'), r.getAttribute('aria-expanded'), r.getAttribute('aria-selected')].join(' '))];
+    }, treeSel(P));
+    check('one Tab stop, and rows with their level, whether they are open, and which one the list shows', told,
+      [0, 0, true, ['treeitem 1 true false', 'treeitem 2 true false', 'treeitem 3 false false', 'treeitem 3 false true', 'treeitem 3 false false']]);
+    await page.click(arrow(P, '/home/zoe'));
+    await settle(page);
+    check('a folder without folders is neither open nor closed', await page.getAttribute(node(P, '/home/zoe'), 'aria-expanded'), null);
+    check('the border names what it moves', await page.evaluate((s) => document.getElementById(document.querySelector(s).getAttribute('aria-controls'))?.getAttribute('role'), `${paneSel(P.side)} .sftp-treehandle`), 'tree');
+  });
+}
+
+/// A side whose changes are made, the tree open at /home and /home/me, and the keyboard on `path`.
+const withTreeDisk = (browser, server, P, title, path, fn) => withTrees(browser, server, P, title, async (app, asked) => {
+  const { page } = app;
+  await liveDisk(page);
+  await page.evaluate(([c, side]) => {
+    window.__replies[c + 'mkdir'] = (a) => { const i = a.path.lastIndexOf('/'); window.__fs[side][a.path.slice(0, i)].push(window.__fs.entry(a.path.slice(i + 1) + '/')); window.__fs[side][a.path] = []; return { ok: true }; };
+  }, [P === LOCAL ? 'sftp_local_' : 'sftp_', P.side]);
+  await reopen(page, P, '/home');
+  await page.click(arrow(P, '/home/me'));
+  if (path !== '/home/me') { await page.click(node(P, path)); await soon('(set-up) the list is elsewhere', () => P.folder(page), path); }
+  await asked();
+  await page.focus(treeSel(P));
+  await fn(app, asked, () => treeRows(page, P));
+});
+/// New folder... in the menu of a folder in a tree.
+const makeIn = async (page, P, path, name) => { await page.click(node(P, path), { button: 'right' }); await clickMenuItem(page, 'New folder...'); await sayName(page, name); };
+
+/// What the user changes, in the list or in the tree, shows in the tree at once.
+async function scenarioTreeChanges(browser, server, P) {
+  const withDisk = (title, path, fn) => withTreeDisk(browser, server, P, title, path, fn);
+  const at = (rows, name) => rows.filter((r) => r.includes(name));
+  /// The listings after a change in /home/me: of the tree and, on the disk, of the list too.
+  const read = (list) => (P === LOCAL ? ['/home/me', list] : ['/home/me']);
+
+  await withDisk('a change in the list', '/home/me', async (app, asked, rows) => {
+    const { page } = app;
+    await page.click(arrow(P, '/home/me/src'));
+    await asked();
+    await page.click(P.row('music'));
+    await press(page, 'Delete');
+    await sayYes(page);
+    check('a folder deleted in the list goes, with the one listing of the list', [await asked(), (await rows()).slice(3)], [['/home/me'], ['    v me *', '      > docs ?', '      v src _', '        > app ?', '        > lib ?', '        > test ?', '    > zoe ?']]);
+    await page.click(P.row('src'));
+    await press(page, 'F2');
+    await sayName(page, 'code');
+    check('one that is renamed keeps its place, what is open in it, and the keyboard', [await asked(), (await rows()).slice(3)], [['/home/me'], ['    v me *', '      v code _', '        > app ?', '        > lib ?', '        > test ?', '      > docs ?', '    > zoe ?']]);
+  });
+
+  await withDisk('a change in the tree', '/home/me/docs', async (app, asked, rows) => {
+    const { page } = app;
+    const LIST = ['/home/me/docs', '/home/me/docs', '/home/me/docs', 'api'];
+    await page.click(arrow(P, '/home/me/src'));
+    await press(page, 'F2');
+    check('F2 asks for the name of the folder that the keyboard is on', [await waitVisible(page, '#promptModal'), await page.inputValue('#promptInput')], [true, 'src']);
+    await asked();
+    await sayName(page, 'code');
+    check('it is renamed where it is', [await P.renamed(app), await asked()], [[['/home/me/src', '/home/me/code']], read('/home/me/docs')]);
+    check('and stays open, with the keyboard', (await rows()).slice(4, 10), ['      v code _', '        > app ?', '        > lib ?', '        > test ?', '      > docs *', '      > music ?']);
+    await press(page, 'End', 'ArrowUp', 'Delete');
+    yes('Delete asks, by name', await waitVisible(page, '#deleteModal'));
+    check('as for a folder of the list', plain(await page.textContent('#deleteMessage')), P.asks(['music'], true));
+    await holdPath(page, '/home/me');
+    await sayYes(page);
+    check('it goes at once, also when its folder is slow to read', at(await rows(), 'music'), []);
+    await letPath(page, '/home/me');
+    check('it is deleted, and its folder is read again', [await P.removed(app), await asked()], [[['/home/me/music', true]], read('/home/me/docs')]);
+    check('the keyboard is on the row in its place', [at(await rows(), 'music'), await onNode(page, P), await page.evaluate((s) => document.activeElement === document.querySelector(s), treeSel(P))], [[], '/home/zoe', true]);
+    check('the list has not moved', await sideAt(page, P), LIST);
+
+    const before = await rows();
+    const IN_USE = 'The list shows this folder or one in it. Open another one first.';
+    for (const [key, path, says] of [['F2', '/home/me/docs', IN_USE], ['Delete', '/home', IN_USE], ['F2', '/', 'The top folder cannot be renamed or deleted.']]) {
+      await clearToasts(page);
+      for (let i = 0; i < 9 && await onNode(page, P) !== path; i++) await press(page, 'ArrowUp');
+      await press(page, key);
+      check(`${key} on ${path}, which the list shows or is in: a message, and nothing else`, [await onNode(page, P), await toasts(page), await app.openIds()], [path, [says], []]);
+    }
+    for (const key of ['F2', 'Delete']) {
+      await clearToasts(page);
+      for (let i = 0; i < 4; i++) await page.keyboard.down(key);
+      await page.keyboard.up(key);
+      check(`${key}, held, says it once`, await page.evaluate(() => [...document.querySelectorAll('#toast .toast-item')].map((n) => n._count)), [1]);
+    }
+    check('and no request', [await asked(), (await rows()).map((r) => r.replace(' _', ''))], [[], before.map((r) => r.replace(' _', ''))]);
+    const off = async (path) => { await page.click(node(P, path), { button: 'right' }); const is = await page.evaluate(() => [...document.querySelectorAll('#keyConnectMenu .ctx-item')].filter((b) => b.disabled).map((b) => b.textContent.trim())); await press(page, 'Escape'); return is; };
+    check('in the menu they are off, for a root all that is about an entry of a folder', [await off('/home/me/docs'), await off('/home/me/code'), await off('/')],
+      [['Rename...', 'Delete'], [], [...(P === LOCAL ? ['Upload folder'] : ['Download', 'File permissions...']), 'Rename...', 'Delete']]);
+  });
+
+  await withDisk('a folder with the name of a selected one', '/home/me', async (app, asked, rows) => {
+    const { page } = app;
+    await relist(page, P, '/home/alex', { add: ['src/'] });
+    await page.click(P.row('src'));
+    await page.click(arrow(P, '/home/alex'));
+    await press(page, 'ArrowRight', 'Delete');
+    await sayYes(page);
+    check('deleted in the tree, it leaves the selection of the list alone', [await P.removed(app), at(await rows(), 'alex'), await P.selected(page)], [[['/home/alex/src', true]], ['    - alex'], ['src']]);
+  });
+
+  await withDisk('new folders', '/home/me/docs', async (app, asked, rows) => {
+    const { page } = app;
+    await makeIn(page, P, '/home/me', 'new');
+    check('a new folder shows at once in one that is open', [await P.made(app), await asked(), at(await rows(), 'new')], [['/home/me/new'], read('/home/me/docs'), ['      > new ?']]);
+    await page.click(arrow(P, '/home/zoe'));
+    check('(set-up) one that was read and has no folders', [await asked(), (await rows()).pop()], [['/home/zoe'], '    - zoe _']);
+    await makeIn(page, P, '/home/zoe', 'new');
+    check('in one that is not open nothing is read for it, but it can be expanded', [await asked(), (await rows()).pop()], [P === LOCAL ? ['/home/me/docs'] : [], '    > zoe ? _']);
+    await page.click(arrow(P, '/home/zoe'));
+    check('and shows it then', [await asked(), (await rows()).pop()], [['/home/zoe'], '      > new ?']);
+    await page.click(tool('trees'));
+    if (P === LOCAL) await page.evaluate(() => { sftpLocalMkdirPrompt('t1', '/home/me'); }); else await page.evaluate(() => { sftpMkdirPrompt('t1', '/home/me'); });
+    await sayName(page, 'later');
+    check('nor while the trees are off', await asked(), P === LOCAL ? ['/home/me/docs'] : []);
+    await page.click(tool('trees'));
+    await reopen(page, P, '/home/me');
+    check('which show it when the folder is expanded', [await asked(), at(await rows(), 'later')], [['/home/me'], ['      > later ?']]);
+  });
+
+  await withDisk('a new folder, and a click before the list has read it', '/home/me', async (app, asked, rows) => {
+    const { page } = app;
+    await holdPath(page, '/home/me');
+    await makeIn(page, P, '/home/me', 'new');
+    await page.click(node(P, '/home/me/docs'));
+    await soon('(set-up) the list is elsewhere', () => P.folder(page), '/home/me/docs');
+    await letPath(page, '/home/me');
+    await soon('the tree has it', async () => at(await rows(), 'new'), ['      > new ?']);
+  });
+
+  await withTrees(browser, server, P, 'many entries at once', async (app) => {
+    const { page } = app;
+    await liveDisk(page);
+    await relist(page, P, '/home/me', { add: MANY(300) });
+    await P.refresh(page);
+    await page.focus(P.list);
+    await press(page, 'Control+a', 'Delete');
+    await waitVisible(page, '#deleteModal');
+    // A drawing takes all rows out of the page and puts others in.
+    await page.evaluate((s) => {
+      window.__drawings = 0;
+      new MutationObserver((list) => { window.__drawings += list.filter((m) => [...m.removedNodes].some((n) => n.matches('.sftp-node'))).length; }).observe(document.querySelector(s + ' tbody'), { childList: true });
+    }, treeSel(P));
+    await page.click('#deleteYesBtn');
+    await soon('(set-up) 304 entries are deleted', async () => [(await P.removed(app)).length, await P.names(page)], [304, []], 9000);
+    check('the tree is drawn once for them', await page.evaluate(() => window.__drawings), 1);
+    check('and shows none of the folders', await treeRows(page, P), ['v / ?', '  v home ?', '    - me * _']);
+  });
+
+  if (P === LOCAL) return;
+  await withDisk('a move and permissions', '/home/me', async (app, asked, rows) => {
+    const { page } = app;
+    await page.click(arrow(P, '/home/me/src'));
+    await page.click(arrow(P, '/home/alex'));
+    await asked();
+    await page.evaluate(() => { window.__replies.sftp_rename = (a) => { const { remote, entry } = window.__fs; remote['/home/me'] = remote['/home/me'].filter((e) => e.name !== 'docs'); remote['/home/me/src'].push(entry('docs/')); return { ok: true }; }; });
+    await page.click(remoteRow('docs'), { button: 'right' });
+    await clickMenuItem(page, 'Move to...');
+    await sayName(page, '/home/me/src');
+    check('a folder moved in the list is where it went, and each folder is read once', [(await asked()).sort(), (await rows()).slice(3)],
+      [['/home/me', '/home/me/src'], ['    v me *', '      > music ?', '      v src', '        > app ?', '        > docs ?', '        > lib ?', '        > test ?', '    > zoe ?']]);
+
+    await page.evaluate(() => { window.__fs.modes['/home/me'] = 0o40755; });
+    const before = await rows();
+    await page.click(node(P, '/home/me'), { button: 'right' });
+    await clickMenuItem(page, 'File permissions...');
+    await waitVisible(page, '#chmodModal');
+    await settle(page, 150);
+    await page.click('#chmodModal label:has(#chmodRecurse)');
+    await page.click('#chmodApplyBtn');
+    await settle(page, 250);
+    check('permissions are set from the tree, for all that is in the folder', (await argsOf(app, 'sftp_chmod')).map((a) => [a.path, a.recursive]), [['/home/me', true]]);
+    check('which takes no folder out of it, and closes none', (await rows()).map((r) => r.replace(' _', '')), before.map((r) => r.replace(' _', '')));
+  });
+}
+
+/// From now on a listing that is held (holdPath) answers what was there when it was asked for.
+const oldAnswers = (page, P) => page.evaluate(([c, side]) => {
+  const { __fs: fs, __replies: R } = window;
+  const list = R[c];
+  R[c] = async (a) => {
+    const was = fs.holds[a.path] && structuredClone(fs[side][a.path]);
+    const r = await list(a);
+    return was ? { ...r, entries: was } : r;
+  };
+}, [P === LOCAL ? 'sftp_local_list' : 'sftp_list_dir', P.side]);
+
+/// What fails changes nothing in the tree, and an answer that is older than a change is not shown.
+async function scenarioTreeFails(browser, server, P) {
+  const cmd = P === LOCAL ? 'sftp_local_' : 'sftp_';
+  await withTreeDisk(browser, server, P, 'what is refused', '/home/me', async (app, asked, rows) => {
+    const { page } = app;
+    await page.click(arrow(P, '/home/me/src'));
+    await asked();
+    const before = await rows();
+    await page.evaluate(([c, side]) => {
+      window.__replies[c + 'remove'] = () => { window.__fs[side]['/home/me/src'] = [window.__fs.entry('lib/'), window.__fs.entry('test/')]; throw 'Permission denied'; };
+      window.__replies[c + 'rename'] = () => { throw 'Permission denied'; };
+    }, [cmd, P.side]);
+    await press(page, 'Delete');
+    await sayYes(page);
+    check('a folder that could not be deleted stays open, with the keyboard, and what went of it is gone', [await P.removed(app), await rows()], [[['/home/me/src', true]], before.filter((r) => !r.includes('app'))]);
+    await press(page, 'Delete');
+    check('so a second try is about the same folder', plain(await page.textContent('#deleteMessage')), P.asks(['src'], true));
+    await press(page, 'Escape', 'F2');
+    await sayName(page, 'code');
+    check('one that could not be renamed has its name', await rows(), before.filter((r) => !r.includes('app')));
+    if (P === LOCAL) return;
+    await page.click(remoteRow('src'), { button: 'right' });
+    await clickMenuItem(page, 'Move to...');
+    await sayName(page, '/home/me/docs');
+    check('one that could not be moved stays open where it is', [await app.count('sftp_rename'), await rows()], [2, before.filter((r) => !r.includes('app'))]);
+  });
+
+  await withTreeDisk(browser, server, P, 'a change while a folder is read', '/home/me/docs', async (app, asked, rows) => {
+    const { page } = app;
+    await oldAnswers(page, P);
+    const at = (all, name) => all.filter((r) => r.includes(name));
+    const below = async (path) => { const all = await rows(); const i = all.findIndex((r) => r.includes(' ' + path)); return all.slice(i + 1).filter((r) => /^ {8}/.test(r)).map((r) => r.trim().replace(' _', '')); };
+    const LIST = P === LOCAL ? ['/home/me/docs'] : []; // it is listed after each change
+    await holdPath(page, '/home/me/src');
+    await page.click(arrow(P, '/home/me/src'));
+    await makeIn(page, P, '/home/me/src', 'fresh');
+    await letPath(page, '/home/me/src');
+    check('a folder made while its folder was read is there, after one more listing', [(await asked()).sort(), await below('src')], [[...LIST, '/home/me/src', '/home/me/src'], ['> app ?', '> fresh ?', '> lib ?', '> test ?']]);
+    await page.click(node(P, '/home/me/src'));
+    await soon('and in the list, which gets no older answer', () => P.names(page), ['app', 'fresh', 'lib', 'test', 'main.rs']);
+
+    await page.click(node(P, '/home/me/docs'));
+    await soon('(set-up) back', () => P.folder(page), '/home/me/docs');
+    if (P === REMOTE) await page.evaluate(() => state.sessions.get('t1')._dirCache.clear());
+    await holdPath(page, '/home/me/src');
+    await page.click(node(P, '/home/me/src'));
+    await makeIn(page, P, '/home/me/src', 'later');
+    await letPath(page, '/home/me/src');
+    await soon('one made in a folder that is on its way into the list is in both', async () => [await P.names(page), await below('src')], [['app', 'fresh', 'later', 'lib', 'test', 'main.rs'], ['> app ?', '> fresh ?', '> later ?', '> lib ?', '> test ?']]);
+
+    await asked();
+    await holdPath(page, '/home/zoe');
+    await page.click(arrow(P, '/home/zoe'));
+    await page.evaluate(() => { window.__late = window.__fs.holds['/home/zoe'].release; delete window.__fs.holds['/home/zoe']; });
+    await page.click(node(P, '/home/zoe'));
+    await soon('(set-up) the list was quicker than the tree', () => P.folder(page), '/home/zoe');
+    await makeIn(page, P, '/home/zoe', 'new');
+    await page.evaluate(() => window.__late());
+    await settle(page);
+    check('nor does an older answer of the tree hide what the list has read', (await rows()).slice(-2), ['    v zoe * _', '      > new ?']);
+
+    await holdPath(page, '/home/alex');
+    await page.click(arrow(P, '/home/alex'));
+    await press(page, 'F2');
+    await sayName(page, 'zack');
+    await letPath(page, '/home/alex');
+    await settle(page);
+    check('one that is renamed while it is read does not seem to be read for ever', [at(await rows(), 'zack'), await onNode(page, P), await page.locator(treeSel(P) + ' .busy').count()], [['    > zack ? _'], '/home/zack', 0]);
+  });
+}
+
+/// A folder that comes with a transfer shows in the tree of the side that it came to.
+async function scenarioTreeTransfers(browser, server, P) {
+  await withTreeDisk(browser, server, P, 'folders that come with a transfer', '/home/me', async (app, asked, rows) => {
+    const { page } = app;
+    let id = 0;
+    /// Files that came to this side, in a folder that is made for them if it is new.
+    const came = async (files, job = {}) => {
+      await page.evaluate(([side, paths]) => {
+        for (const path of paths) {
+          const names = path.split('/').slice(1, -1);
+          names.forEach((name, i) => {
+            const dir = '/' + names.slice(0, i).join('/');
+            if (window.__fs[side][dir].some((e) => e.name === name)) return;
+            window.__fs[side][dir].push(window.__fs.entry(name + '/'));
+            window.__fs[side]['/' + names.slice(0, i + 1).join('/')] = [];
+          });
+        }
+      }, [P.side, files]);
+      await page.evaluate((jobs) => window.__emit('sftp-queue', { jobs }), files.map((path) => ({
+        id: ++id, kind: P === LOCAL ? 'download' : 'upload', sessionId: 'sess-t1', serverName: 'one', size: 1, bytesDone: 1, state: 'done',
+        ...(P === LOCAL ? { localPath: path, remotePath: '/x' } : { localPath: '/x', remotePath: path }), ...job,
+      })));
+    };
+    const at = async (name) => (await rows()).filter((r) => r.includes(name));
+    /// What was asked for beside the folder of the list, which is listed after each transfer.
+    const beside = async () => (await asked()).filter((p) => p !== '/home/me');
+    await page.click(arrow(P, '/home/me/docs'));
+    await page.click(arrow(P, '/home/zoe'));
+    check('(set-up) one is open, one was read and has no folders', [await beside(), await at('zoe')], [['/home/me/docs', '/home/zoe'], ['    - zoe _']]);
+    await came(Array.from({ length: 40 }, (_, i) => `/home/me/docs/pack/live/f${i}.txt`));
+    await soon('a folder that comes into one that is open is there', () => at('pack'), ['        > pack ?']);
+    check('after one listing for all of its files', await beside(), ['/home/me/docs']);
+    await page.click(arrow(P, '/home/me/docs/pack'));
+    await asked();
+    await came(['/home/me/docs/pack/live/more.txt', '/home/me/docs/api/more.txt', '/home/zoe/pack/a.txt', '/home/alex/pack/a.txt']);
+    await soon('one without folders can be expanded when one comes into it', () => at('zoe'), ['    > zoe ?']);
+    check('for that, for files in known folders and for a folder that was not read nothing is asked', await beside(), []);
+    await page.click(arrow(P, '/home/zoe'));
+    check('expanded it shows it', [await beside(), (await rows()).pop()], [['/home/zoe'], '      > pack ?']);
+
+    await oldAnswers(page, P);
+    await holdPath(page, '/home/alex');
+    await page.click(arrow(P, '/home/alex'));
+    await came(['/home/alex/late/a.txt']);
+    let read = [];
+    await soon('(set-up) the list was read after it', async () => { read = [...read, ...await asked()]; return read.sort(); }, ['/home/alex', '/home/me']);
+    await page.evaluate(() => { // the next listing is slow too, and another file comes meanwhile
+      const { holds } = window.__fs;
+      const { release } = holds['/home/alex'];
+      const next = holds['/home/alex'] = {};
+      next.promise = new Promise((r) => { next.release = r; });
+      release();
+    });
+    read = [];
+    await soon('(set-up) and again', async () => { read = [...read, ...await asked()]; return read; }, ['/home/alex']);
+    await came(['/home/alex/late/b.txt']);
+    await page.waitForTimeout(1800); // longer than the transfer-done ticker
+    await letPath(page, '/home/alex');
+    await soon('one that comes while its folder is read is there too', () => at('late'), ['      > late ?']);
+    await page.waitForTimeout(1800);
+    check('without a third listing', await beside(), []);
+    await relist(page, P, '/home/alex', { without: ['late'] });
+    await press(page, 'F5');
+    await page.waitForTimeout(1800);
+    check('and when it is gone again nobody looks for it', [(await beside()).filter((p) => /alex/.test(p)), await at('late')], [['/home/alex'], []]);
+    if (P === REMOTE) {
+      await came(['/home/me/docs/sent/a.txt'], { kind: 'serverCopy', sessionId: 'sess-t2', targetSessionId: 'sess-t1', remotePath: '/srv/sent/a.txt', targetRemotePath: '/home/me/docs/sent/a.txt' });
+      await soon('and one that another server sent', () => at('sent'), ['        > sent ?']);
+    }
+
+    await page.waitForTimeout(1800);
+    await holdPath(page, '/home/me');
+    const n = (await askedFor(app, REMOTE)).length;
+    await came(['/home/me/fresh/a.txt']);
+    await soon('(set-up) the lists are read, the remote one first', async () => (await askedFor(app, REMOTE)).slice(n), ['/home/me']);
+    await page.click(node(P, '/home/me/docs'));
+    await letPath(page, '/home/me');
+    await soon('one that comes into the folder of the list is there, also when the user goes on before the list has read it', () => at('fresh'), ['      > fresh ?']);
+
+    await relist(page, P, '/home/me', { without: ['fresh'], add: [{ name: 'link', isDir: false, isLink: true, size: 7, modifiedMs: 1, permissions: 0o120777, uid: 0, gid: 0 }] });
+    await page.evaluate((side) => { window.__fs[side]['/home/me/link'] = [window.__fs.entry('in/')]; window.__fs[side]['/home/me/link/in'] = []; }, P.side);
+    await asked();
+    /// How often /home/me is read for a file that comes into a folder below it.
+    const reads = async (path) => { await came([path]); await page.waitForTimeout(1800); return (await asked()).filter((p) => p === '/home/me').length; };
+    check('for files that come through a link the folder with the link is read once, not each time', [await reads('/home/me/link/in/a.txt'), await reads('/home/me/link/in/b.txt'), await reads('/home/me/link/in/c.txt')], [1, 0, 0]);
+    check('and one that went and comes again is there', [await at('fresh'), await reads('/home/me/fresh/b.txt'), await at('fresh')], [[], 1, ['      > fresh ?']]);
+  });
+}
+
+/// F5 and Refresh read again what is open in the tree.
+async function scenarioTreeRefresh(browser, server, P) {
+  await withTrees(browser, server, P, 'F5', async (app, asked) => {
+    const { page } = app;
+    const rows = () => treeRows(page, P);
+    await press(page, 'F5');
+    check('at first only the folder of the list is read, not the way to it', [await asked(), await rows()], [['/home/me'], FIRST_ROWS]);
+    await reopen(page, P, '/home');
+    for (const path of ['/home/me', '/home/me/src', '/home/zoe', '/home/alex']) await page.click(arrow(P, path));
+    await relist(page, P, '/home/alex', { add: ['old/'] });
+    await press(page, 'F5');
+    await asked();
+    await page.click(arrow(P, '/home/alex'));
+    await page.click(arrow(P, '/home/alex/old'));
+    await asked();
+
+    await relist(page, P, '/home', { without: ['alex'], add: ['new/'] });
+    await relist(page, P, '/home/zoe', { add: ['bags/'] });
+    await relist(page, P, '/home/me/src', { without: ['app'], add: ['bin/'] });
+    await page.evaluate((side) => { for (const p of ['/home/alex', '/home/alex/old']) delete window.__fs[side][p]; }, P.side);
+    await clearToasts(page);
+    await page.click(tool('refresh'));
+    check('then also what is open, once, but nothing in a folder that is gone', [(await asked()).sort(), await toasts(page)], [['/home', '/home/me', '/home/me/src'], []]);
+    check('the tree is as the disk is, and one that had no folders can be expanded again', await rows(), ['v / ?', '  v home', '    v me *', '      > docs ? _', '      > music ?', '      v src', '        > bin ?', '        > lib ?', '        > test ?', '    > new ?', '    > zoe ?']);
+    await page.click(arrow(P, '/home/zoe'));
+    check('which shows what is in it now', [await asked(), (await rows()).pop()], [['/home/zoe'], '      > bags ?']);
+    await page.evaluate(() => { window.__fs.errors['/home/me/src'] = 'Permission denied'; });
+    await press(page, 'F5');
+    check('one that cannot be read any more is pale, with a message', [(await asked()).length, (await rows())[5], await toasts(page)], [4, '      v src ?', [`Could not open ${inText('/home/me/src')}: Permission denied`]]);
+    if (P === LOCAL) {
+      await page.click(P.row('docs'), { button: 'right' });
+      await clickMenuItem(page, 'Refresh');
+      check('Refresh in the menu of the list is about the tree too', (await asked()).sort(), ['/home', '/home/me', '/home/zoe']);
+    }
+    await page.click(tool('trees'));
+    await press(page, 'F5');
+    check('with the trees off F5 is about the lists alone', await asked(), ['/home/me']);
+  });
+}
+
+/// The menu is about the folder in the tree, not about the list.
+async function scenarioTreeMenu(browser, server, P) {
+  await withTrees(browser, server, P, 'the menu', async (app, asked) => {
+    const { page } = app;
+    await reopen(page, P, '/');
+    await page.click(arrow(P, '/srv'));
+    await asked();
+    const choose = async (item) => { await page.click(node(P, '/srv/www'), { button: 'right' }); yes(`(set-up) ${item}`, await clickMenuItem(page, item)); await settle(page, 250); };
+    await choose(P === LOCAL ? 'Upload folder' : 'Download');
+    check('it is sent to the folder that the other side shows', await P.pairs(app), [[['/srv/www', '/home/me/www']]]);
+    await choose('Copy path');
+    check('its path is copied', await page.evaluate(() => navigator.clipboard.readText()), '/srv/www');
+    await choose('Rename...');
+    check('Rename asks for its name', [await app.open('promptModal'), await page.inputValue('#promptInput')], [true, 'www']);
+    await press(page, 'Escape');
+    await choose('Delete');
+    check('Delete asks for it', plain(await page.textContent('#deleteMessage')), P.asks(['www'], true));
+    await press(page, 'Escape');
+    if (P === LOCAL) {
+      await choose('Open in file manager');
+      check('the file manager gets it', (await argsOf(app, 'sftp_local_open_folder')).map((a) => a.path), ['/srv/www']);
+    }
+    check('nothing was renamed or deleted, and the list stands still', [await P.renamed(app), await P.removed(app), await sideAt(page, P)], [[], [], ['/home/me', '/home/me', '/home/me', 'docs']]);
+    await page.focus(P.list);
+    await page.click(node(P, '/etc'), { button: 'right' });
+    check('the row that was clicked has the keyboard of the tree', await onNode(page, P), '/etc');
+  });
+}
+
+/// The Hidden switch counts for the trees too, and a link is no folder there.
+async function scenarioTreeHidden(browser, server, P) {
+  await withTrees(browser, server, P, 'hidden folders and links', async (app) => {
+    const { page } = app;
+    const LINK = { name: 'latest', isDir: false, isLink: true, size: 7, modifiedMs: 1, permissions: 0o120777, uid: 0, gid: 0 };
+    await relist(page, P, '/home/me', { add: ['.cache/', LINK] });
+    await page.evaluate((side) => {
+      window.__fs[side]['/home/me/.cache'] = ['in-cache.txt'].map(window.__fs.entry);
+      window.__fs[side]['/home/me/latest'] = ['deep/', 'in-link.txt'].map(window.__fs.entry);
+      window.__replies.sftp_resolve_link = { ok: true, isDir: true, broken: false };
+    }, P.side);
+    await page.click(tool('refresh'));
+    await page.click(arrow(P, '/home/me'));
+    await settle(page);
+    const inHome = async () => (await treeRows(page, P)).filter((r) => /^ {6}\S/.test(r)).map((r) => r.trim());
+    check('a hidden folder shows, a link does not', await inHome(), ['> .cache ?', '> docs ?', '> music ?', '> src ?']);
+    await page.click(tool('hidden'));
+    check('with Hidden off it goes', await inHome(), ['> docs ?', '> music ?', '> src ?']);
+    for (const [what, name, go] of [['a hidden folder', '.cache', () => P.typePath(page, '/home/me/.cache')], ['a link', 'latest', () => page.dblclick(P.row('latest'))]]) {
+      await go();
+      await soon(`${what} is there while the list is in it`, async () => (await sideAt(page, P)).slice(0, 3), [`/home/me/${name}`, `/home/me/${name}`, `/home/me/${name}`]);
+      await P.typePath(page, '/etc');
+      await soon('(set-up) far from it', () => P.folder(page), '/etc');
+      check('and goes when the list goes', await inHome(), ['> docs ?', '> music ?', '> src ?']);
+      await P.typePath(page, '/home/me');
+      await soon('(set-up) back', () => P.folder(page), '/home/me');
+    }
+    await page.dblclick(P.row('latest'));
+    await page.dblclick(P.row('deep')).catch(() => {});
+    await soon('a folder that vanishes stays as long as the list is in it', async () => (await sideAt(page, P))[2], '/home/me/latest');
+    await P.typePath(page, '/home/me/docs');
+    await soon('(set-up) in a folder', () => P.folder(page), '/home/me/docs');
+    await relist(page, P, '/home/me', { without: ['docs', 'music'] });
+    if (P === REMOTE) await page.evaluate(() => state.sessions.get('t1')._dirCache.clear());
+    await reopen(page, P, '/home/me');
+    await settle(page);
+    check('read again, the folder above has lost what is gone, but not the one that the list shows', await inHome(), ['> docs *', '> src ?']);
+    await page.click(arrow(P, '/home/me/src'));
+    await settle(page);
+    const again = async (change) => {
+      await relist(page, P, '/home/me', change);
+      if (P === REMOTE) await page.evaluate(() => state.sessions.get('t1')._dirCache.clear());
+      await reopen(page, P, '/home/me');
+      await settle(page);
+      return inHome();
+    };
+    check('one that was open, went and is there again is a new folder', [await again({ without: ['src'] }), await again({ add: ['src/'] })], [['> docs *'], ['> docs *', '> src ?']]);
+  });
+}
+
+/// Names are the server's: they are shown as text, spelled out, and a deep folder keeps its name in view.
+async function scenarioTreeNames(browser, server, P) {
+  await withTrees(browser, server, P, 'odd names', async (app) => {
+    const { page } = app;
+    const HTML = '<img src=x onerror="window.__drew=1">';
+    const names = [HTML, '\u202Egnp.exe', ' ..', '\uA4F8\uA4F8', 'w'.repeat(240), 'a"]b'];
+    await relist(page, P, '/home/me', { add: names.map((n) => n + '/') });
+    await page.evaluate(([side, list]) => { for (const n of list) window.__fs[side]['/home/me/' + n] = [window.__fs.entry('in.txt')]; }, [P.side, names]);
+    await page.click(tool('refresh'));
+    await page.click(arrow(P, '/home/me'));
+    await settle(page);
+    const seen = await page.evaluate((s) => [...document.querySelectorAll(s + ' .sftp-node')].slice(3).map((r) => [r.querySelector('.sftp-name').textContent, !!r.querySelector('.sftp-name-flag')]), treeSel(P));
+    check('they are spelled out and flagged, as in the list', seen.map(([n, flag]) => [n.slice(0, 40), flag]).sort(), [
+      ['docs', false], ['music', false], ['src', false], [HTML.slice(0, 40), false], ['a"]b', false], ['w'.repeat(40), false],
+      ['<U+202E>gnp.exe', true], ['<U+0020>..', true], ['<U+A4F8><U+A4F8>', true]].sort());
+    check('and made into no element', await page.evaluate((s) => [document.querySelectorAll(s + ' img').length, !!window.__drew], treeSel(P)), [0, false]);
+    for (const name of names) {
+      await page.evaluate(([s, path]) => { [...document.querySelectorAll(s + ' .sftp-node')].find((r) => r.dataset.path === path).scrollIntoView(); }, [treeSel(P), '/home/me/' + name]);
+      await page.evaluate(([s, path]) => { [...document.querySelectorAll(s + ' .sftp-node')].find((r) => r.dataset.path === path).click(); }, [treeSel(P), '/home/me/' + name]);
+      await soon(`a click opens ${JSON.stringify(name.slice(0, 20))} by its real name`, () => P.folder(page), '/home/me/' + name);
+    }
+    const deep = '/' + Array.from({ length: 25 }, (_, i) => 'folder-' + i).join('/') + '/last-folder';
+    await page.evaluate(([side, p]) => { window.__fs[side][p] = [window.__fs.entry('x.txt')]; }, [P.side, deep]);
+    await P.typePath(page, deep);
+    await soon('(set-up) a folder 26 levels deep', () => P.folder(page), deep);
+    check('its name is whole in view, and nothing scrolls sideways', await page.evaluate((s) => {
+      const tree = document.querySelector(s);
+      const name = tree.querySelector('.here .sftp-name');
+      const [n, t] = [name.getBoundingClientRect(), tree.getBoundingClientRect()];
+      return [name.scrollWidth <= name.clientWidth, n.right <= t.right && n.top >= t.top && n.bottom <= t.bottom, tree.scrollWidth - tree.clientWidth];
+    }, treeSel(P)), [true, true, 0]);
+  });
+}
+
+/// The tree of a Windows computer begins with its drives, and touches none by itself.
+async function scenarioTreeDrives(browser, server) {
+  const local = {
+    'C:\\Users\\me': ['Docs/', 'l.txt'], 'c:\\users\\ME\\docs': ['y.txt'], 'D:\\': ['work/'], 'D:\\work': ['a.txt'], 'Z:\\': ['z.txt'], '\\\\nas\\share\\films': ['f.mkv'],
+  };
+  await withFiles(browser, server, { remote: REMOTE_TREE, local, home: 'C:\\Users\\me' }, 'the drives', async (app) => {
+    const { page } = app;
+    await page.evaluate(() => {
+      const list = window.__replies.sftp_local_list;
+      window.__replies.sftp_local_list = async (a) => ({ ...await list(a), drives: ['C:\\', 'D:\\', 'Z:\\'] });
+    });
+    await openFilesTab(page);
+    await openDual(page);
+    const rows = () => treeRows(page, LOCAL);
+    let n = (await askedFor(app, LOCAL)).length;
+    const asked = async () => { await settle(page); const all = (await askedFor(app, LOCAL)).slice(n); n += all.length; return all; };
+    check('they come first, and that of the home folder is open', await rows(), ['v C: ?', '  v Users ?', '    > me * _', '> D: ?', '> Z: ?']);
+    check('(set-up) one listing, that of the list', n, 1);
+    await page.focus(treeSel(LOCAL));
+    await press(page, 'End', 'Home', 'End');
+    check('going over a drive asks for nothing', await asked(), []);
+    await page.click(arrow(LOCAL, 'D:\\'));
+    check('only the drive that is expanded is read', [await asked(), (await rows()).slice(3)], [['D:\\'], ['v D: _', '  > work ?', '> Z: ?']]);
+    await page.click(node(LOCAL, 'D:\\work'));
+    await soon('a click opens a folder on it', () => sideAt(page, LOCAL), ['D:\\work', 'D:\\work', 'D:\\work', 'a.txt']);
+    const type = async (path) => { await LOCAL.typePath(page, path); await soon('(set-up) ' + path, () => LOCAL.folder(page), path); };
+    await type('c:\\users\\ME\\docs');
+    check('a path in other letters leads to the same rows', (await rows()).slice(0, 4), ['v C: ?', '  v Users ?', '    v me', '      - Docs * _']);
+    await type('\\\\nas\\share\\films');
+    check('a share is a root of its own while the list is on it', (await rows()).slice(-3), ['> Z: ?', 'v \\\\nas\\share ?', '  - films * _']);
+    await page.click(node(LOCAL, 'Z:\\'));
+    await soon('and goes after that', async () => (await rows()).slice(-2), ['  - work', '- Z: * _']);
+    check('no page errors', app.errors, []);
+  });
+}
+
+/// A tree with thousands of folders has only those in the page that are in view.
+async function scenarioTreeMany(browser, server, P) {
+  await withTrees(browser, server, P, '5,000 folders', async (app) => {
+    const { page } = app;
+    await page.evaluate((side) => { window.__fs[side]['/etc'] = Array.from({ length: 5000 }, (_, i) => window.__fs.entry(`d${i}/`)); }, P.side);
+    await reopen(page, P, '/');
+    await page.click(arrow(P, '/etc'));
+    await settle(page, 300);
+    const drawnRows = () => page.evaluate((s) => document.querySelectorAll(s + ' tr').length, treeSel(P));
+    yes('some of 5,000 are in the page', await drawnRows() > 4 && await drawnRows() < 60, await drawnRows());
+    await page.keyboard.type('d4999');
+    check('typing goes to the last one, in view', [await onNode(page, P), (await treeView(page, P)).includes('d4999')], ['/etc/d4999', true]);
+    await press(page, 'End');
+    check('End to the last row', [await onNode(page, P), (await treeView(page, P)).pop()], ['/srv', 'srv']);
+    yes('still few are in the page', await drawnRows() < 60, await drawnRows());
+  });
+}
+
+/// What is dropped on a folder of a tree goes there.
+async function scenarioTreeDrops(browser, server) {
+  await withTrees(browser, server, REMOTE, 'drops', async (app) => {
+    const { page } = app;
+    await emulateWindowsDragDrop(page);
+    for (const P of PANES) { await reopen(page, P, '/home'); await page.click(arrow(P, '/home/me')); }
+    await settle(page);
+    /// Drag a row of a list over a folder of a tree: what is lit there.
+    const drag = async (from, P, path) => {
+      const seen = await mouseDrag(page, from, await nodeCentre(page, P, path), { during: () => page.evaluate(() => [[...document.querySelectorAll('tr.drop-target')].map((r) => r.dataset.path || r.dataset.name), !!document.querySelector('.drag-ghost.no-drop')]) });
+      await settle(page, 250);
+      return seen;
+    };
+    check('a folder of the other tree lights', await drag(LOCAL.row('notes.txt'), REMOTE, '/home/alex'), [['/home/alex'], false]);
+    check('and takes the file', (await queueAdds(app)).map((a) => [a.direction, a.items.map((i) => [i.local, i.remote])]), [['upload', [['/home/me/notes.txt', '/home/alex/notes.txt']]]]);
+    await drag(REMOTE.row('notes.txt'), LOCAL, '/home/alex');
+    check('so does one of the local tree', (await queueAdds(app)).slice(1).map((a) => [a.direction, a.destDir, a.items.map((i) => i.remote)]), [['download', '/home/alex', ['/home/me/notes.txt']]]);
+    await drag(REMOTE.row('music'), REMOTE, '/home/alex');
+    check('inside the server it is a move, which asks', plain(await question(page)), 'Move "music" into the folder "alex" inside /home?');
+    await page.click('#confirmCancelBtn');
+    const n = await app.count('sftp_rename');
+    await page.click(arrow(REMOTE, '/home/me/docs'));
+    await settle(page);
+    for (const [what, name, to] of [['the folder that it is in', 'music', '/home/me'], ['itself', 'docs', '/home/me/docs'], ['a folder in it', 'docs', '/home/me/docs/api']]) {
+      await clearToasts(page);
+      check(`a folder dragged over ${what} finds no place there`, [await drag(REMOTE.row(name), REMOTE, to), await question(page), await toasts(page)], [[[], true], null, []]);
+    }
+    check('(set-up) nothing was moved', await app.count('sftp_rename'), n);
+    check('a local folder takes nothing of its own side', await drag(LOCAL.row('notes.txt'), LOCAL, '/home/alex'), [[], true]);
+
+    const { x, y } = await nodeCentre(page, REMOTE, '/home/alex');
+    await fromDesktop(page, 'drop', x, y);
+    await settle(page, 250);
+    check('a file of the desktop goes into the folder that it is dropped on', (await queueAdds(app)).slice(2).map((a) => a.items.map((i) => i.remote)), [['/home/alex/x.txt']]);
+    await relist(page, REMOTE, '/home/me', { add: ['\uA4F8\uA4F8/'] });
+    await page.click(tool('refresh'));
+    await settle(page);
+    const odd = await nodeCentre(page, REMOTE, '/home/me/\uA4F8\uA4F8');
+    const dropped = fromDesktop(page, 'drop', odd.x, odd.y); // done once the question is answered
+    yes('into one whose name passes for another it asks first', await waitVisible(page, '#confirmModal'));
+    await page.click('#confirmCancelBtn');
+    await dropped;
+    check('and sends nothing before the answer', (await queueAdds(app)).length, 3);
+    check('all marks are gone', await dragLeftovers(page), 0);
+  });
+}
+
+/// With synchronized browsing a folder of the list takes the other side along, as a double-click there.
+async function scenarioTreeSync(browser, server, P) {
+  const O = PANES.find((o) => o !== P);
+  await withTrees(browser, server, P, 'synchronized browsing', async (app) => {
+    const { page } = app;
+    await O.go(page, '/home/me');
+    await page.click(arrow(P, '/home/me'));
+    await page.click(tool('sync'));
+    const now = async () => [await P.folder(page), await O.folder(page), await page.evaluate((s) => document.querySelector(s + ' .here').dataset.path, treeSel(O)), await pressed(page, 'sync')];
+    await clearToasts(page);
+    await page.click(node(P, '/home/me/docs'));
+    await soon('one folder down, both sides go', now, ['/home/me/docs', '/home/me/docs', '/home/me/docs', true]);
+    await page.click(node(P, '/home/me'));
+    await soon('up as well', now, ['/home/me', '/home/me', '/home/me', true]);
+    check('without a message', await toasts(page), []);
+    await page.click(node(P, '/home/me/docs'));
+    await soon('(set-up) down again', now, ['/home/me/docs', '/home/me/docs', '/home/me/docs', true]);
+    await page.click(node(P, '/home/me/src'));
+    await soon('to a folder beside it only this side goes, and it ends, with a message', async () => [await now(), await toasts(page)],
+      [['/home/me/src', '/home/me/docs', '/home/me/docs', false], [`Synchronized browsing is off: only the ${P.side} side went to another folder.`]]);
+  });
+}
+
+/// On Windows a path in other letters is the same folder, with synchronized browsing too.
+async function scenarioTreeSyncWindows(browser, server) {
+  const local = { 'C:\\Users\\me': ['Docs/'], 'c:\\users\\me': ['Docs/'], 'c:\\users\\me\\Docs': [], 'C:\\Users\\me\\Docs': [], 'C:\\Users': ['me/'], 'c:\\users': ['me/'] };
+  await withFiles(browser, server, { remote: { '/home/u': ['Docs/'], '/home/u/Docs': [], '/home': ['u/'] }, local, home: 'C:\\Users\\me' }, 'synchronized browsing, in other letters', async (app) => {
+    const { page } = app;
+    await page.evaluate(() => {
+      const list = window.__replies.sftp_local_list;
+      window.__replies.sftp_local_list = async (a) => ({ ...await list(a), drives: ['C:\\'] });
+    });
+    await openFilesTab(page);
+    await openDual(page);
+    await page.click(arrow(LOCAL, 'C:\\Users\\me'));
+    await LOCAL.typePath(page, 'c:\\users\\me');
+    await soon('(set-up) the folder in other letters', () => LOCAL.folder(page), 'c:\\users\\me');
+    await page.click(tool('sync'));
+    await clearToasts(page);
+    const now = async () => [(await LOCAL.folder(page)).toLowerCase(), await REMOTE.folder(page), await pressed(page, 'sync'), await toasts(page)];
+    await page.click(node(LOCAL, 'C:\\Users\\me\\Docs'));
+    await soon('one folder down in the tree, both sides go', now, ['c:\\users\\me\\docs', '/home/u/Docs', true, []]);
+    await page.click(node(LOCAL, 'C:\\Users\\me'));
+    await soon('and up', now, ['c:\\users\\me', '/home/u', true, []]);
+    check('no page errors', app.errors, []);
+  });
+}
+
+/// Without a connection the remote tree is empty and out of reach, and a lock leaves nothing of the trees.
+async function scenarioTreeOffline(browser, server) {
+  await withCuts(browser, server, 'the connection ends', async (app) => {
+    const { page } = app;
+    await connect(page);
+    const rows = (side) => page.evaluate((s) => [...document.querySelectorAll(`.sftp-${s} .sftp-tree`)].filter((t) => t.clientHeight).flatMap((t) => [...t.querySelectorAll('.sftp-node')].map((r) => r.dataset.path)), side);
+    const nodeOf = (side, path) => `.sftp-${side} .sftp-node[data-path="${path}"]:visible`;
+    await page.dblclick(inRow('remote', 'docs'));
+    await soon('(set-up) both trees', async () => [await rows('remote'), await rows('local')], [['/', '/home', '/home/u', '/home/u/docs'], ['/', '/home', '/home/me']]);
+    await hold(page, 'sftp_list_dir');
+    for (const path of ['/home', '/']) for (let i = 0; i < 2; i++) await page.click(nodeOf('remote', path) + ' .sftp-arrow');
+    await page.evaluate(() => { window.__fs.errors['/'] = 'Session closed.'; });
+    const lines = async () => (await logOf(page, await page.evaluate(() => state.activeTabId))).filter((l) => /Could not open/.test(l));
+    await cut(page);
+    await letGo(page, 'sftp_list_dir');
+    await settle(page);
+    await page.evaluate(() => { delete window.__fs.errors['/']; });
+    check('the remote tree is empty, and what comes later, an answer or a failure, is dropped without a word', [await rows('remote'), await lines(), await toasts(page)], [[], [], []]);
+    check('it is out of reach, and its place stays', await page.evaluate(() => { const t = document.querySelector('.sftp-remote .sftp-tree'); return [!!t.closest('[inert]'), t.clientHeight > 40]; }), [true, true]);
+    await page.click(nodeOf('local', '/home'));
+    await soon('the local one works', async () => (await placeOf(page))[2][0], '/home');
+    await page.click(RECONNECT);
+    await soon('after Reconnect it shows the way to the folder again', () => rows('remote'), ['/', '/home', '/home/u', '/home/u/docs']);
+    const n = (await askedFor(app, REMOTE)).length;
+    for (let i = 0; i < 2; i++) await page.click(nodeOf('remote', '/home') + ' .sftp-arrow');
+    await settle(page);
+    check('and what is expanded is asked for in the new session', (await askedFor(app, REMOTE)).slice(n), ['/home']);
+    for (const [how, lock] of LOCK_PATHS.slice(2)) {
+      await lock(page);
+      await soon(`${how} leaves no folder of a tree in the page`, () => page.evaluate(() => [state.unlocked, document.querySelectorAll('.sftp-tree, .sftp-node').length]), [false, 0]);
+      await unlockVault(page);
+      await connect(page);
+      yes('(set-up) both trees again', (await rows('remote')).length > 0 && (await rows('local')).length > 0);
+    }
+  });
+}
+
+/// Where the rows of the transfers are on the screen.
+const rowTops = (page) => page.evaluate(() => [...document.querySelectorAll('#sftpQueueList .sftp-queueitem')].map((row) => Math.round(row.getBoundingClientRect().top)));
+/// A connection breaks while files run into new folders. They go on with the next one, and
+/// their folders come into the trees, however the end of the session and theirs meet.
+async function scenarioTreeDrop(browser, server) {
+  /// f1 and f2 go to the server and f3 and f4 come from it, each into a new folder below
+  /// docs or Documents. f5 waits.
+  const place = (n) => (n < 3 ? ['remote', '/home/u/docs', 'up' + n] : ['local', '/home/me/Documents', 'down' + n]);
+  const JOBS = [1, 2, 3, 4].map((n) => FILE(n, 'active', { ...BEGUN, bytesDone: n * 1e5, ...(n < 3 ? { kind: 'upload', remotePath: `/home/u/docs/up${n}/f${n}` } : { localPath: `/home/me/Documents/down${n}/f${n}` }) })).concat(FILE(5, 'queued'));
+  /// Such a file is there, in its folder.
+  const arrives = async (page, n) => {
+    await page.evaluate(([side, dir, name]) => { const { [side]: disk, entry } = window.__fs; disk[dir].push(entry(name + '/')); disk[dir + '/' + name] = [entry('f')]; }, place(n));
+    await transferIs(page, n, { state: 'done', startedAt: 1000, endedAt: 2000 });
+  };
+  /// The names in both trees, down to those in the two folders, which are open.
+  const both = (page) => page.evaluate(() => ['remote', 'local'].map((side) => [...document.querySelectorAll(`#sftpPanel-${state.activeTabId} .sftp-${side} .sftp-node`)].map((r) => r.dataset.path.replace(/.*\/(?=.)/, '')).join(' ')));
+  const expand = async (page, side, ...paths) => { for (const path of paths) await page.click(`.sftp-${side} .sftp-node[data-path="${path}"]:visible .sftp-arrow`); };
+  const expandRemote = (page) => expand(page, 'remote', '/home/u', '/home/u/docs');
+  const expandLocal = (page) => expand(page, 'local', '/home/me', '/home/me/Documents');
+  const [R, L] = ['/ home u docs sub', '/ home me Documents sub'];
+  const texts = async (page) => (await waitRows(page)).map((r) => r.split(' | ')[1]);
+
+  await withDrops(browser, server, 'files that go on into new folders', JOBS, async (app) => {
+    const { page } = app;
+    await expandRemote(page);
+    await expandLocal(page);
+    await soon('(set-up) a folder is open on each side', () => both(page), [R, L]);
+    const took = await watchTransfers(page);
+    const [before, rows] = [await rowTops(page), await treesAt(page)];
+    await page.focus('.sftp-remote .sftp-tree:visible');
+    await lose(page);
+    check('the remote tree is empty and keeps its place, the local one stays as it is', [await both(page), await treesAt(page)], [['', L], rows]);
+    check('the files wait, and no row of them has moved', [await texts(page), (await took()).moved, await rowTops(page)], [Array(5).fill(WAITS), [], before]);
+    await comeBack(page);
+    await soon('the remote tree begins with the way to the folder again', () => both(page), ['/ home u', L]);
+    await expandRemote(page);
+    await soon('(set-up) open again', () => both(page), [R, L]);
+    check('the files run again, and no row has moved', [await texts(page), (await took()).moved, await rowTops(page)], [[...Array(4).fill('Starting'), 'Queued'], [], before]);
+    await arrives(page, 1);
+    await arrives(page, 3);
+    await soon('when they are there, so are their folders', () => both(page), ['/ home u docs sub up1', '/ home me Documents down3 sub']);
+  });
+
+  await withDrops(browser, server, 'files that go on in another tab', JOBS, async (app, first) => {
+    const { page } = app;
+    await connect(page);
+    await page.click(chip(first) + ' .term-tab-name');
+    await expandLocal(page);
+    await lose(page);
+    await page.click('.sftp-local .sftp-node[data-path="/home/me/Documents"]:visible .sftp-name');
+    await soon('(set-up) the local side goes on without a connection', async () => (await placeOf(page))[2], DOCS_L);
+    await arrives(page, 4);
+    await soon('and shows what comes there from the other one, in the list and in the tree', async () => [(await placeOf(page))[2][1], await both(page)], ['down4,sub,in-documents.txt', ['', '/ home me Documents down4 sub']]);
+    await page.click(RECONNECT);
+    await soon('(set-up) connected again', async () => (await both(page))[0], '/ home u');
+    await expandRemote(page);
+    await arrives(page, 1);
+    await arrives(page, 3);
+    check('(set-up) they ran in the other one', await page.evaluate(() => [queueJobs.get(1).sessionId, state.sessions.get(state.activeTabId).sessionId]), ['conn-2', 'conn-3']);
+    await soon('their folders are in the trees of this one too', () => both(page), ['/ home u docs sub up1', '/ home me Documents down3 down4 sub']);
+  });
+
+  await withDrops(browser, server, 'a file that is just being put in its place', JOBS, async (app) => {
+    const { page } = app;
+    await expandLocal(page);
+    await lose(page, { stop: false });
+    await arrives(page, 3);
+    await soon('its folder is there without a connection', () => both(page), ['', '/ home me Documents down3 sub']);
+    await page.click(RECONNECT);
+    await soon('and with the next one', () => both(page), ['/ home u', '/ home me Documents down3 sub']);
+  });
+
+  await withDrops(browser, server, 'a folder that is expanded just then', [], async (app) => {
+    const { page } = app;
+    await expand(page, 'remote', '/home/u');
+    await hold(page, 'terminal_list'); // the page does not see yet that the session is over
+    await drop(page);
+    await page.evaluate(() => { window.__fs.errors['/home/u/docs'] = 'List failed: session closed'; });
+    await expand(page, 'remote', '/home/u/docs');
+    await settle(page, 300);
+    await letGo(page, 'terminal_list');
+    await seesDrop(page);
+    await page.waitForTimeout(2000); // SFTP_END_SEEN_MS
+    check('only the line above the files says why it was not read', [await toasts(page), (await logLines(page)).filter(([, kind]) => kind === 'error').length, (await placeOf(page))[1]], [[], 1, LOST_LINE]);
+  });
+
+  await withDrops(browser, server, 'F5 when only the files have lost their channel', [], async (app) => {
+    const { page } = app;
+    await expandRemote(page);
+    await expand(page, 'remote', '/', '/', '/home', '/home');
+    await soon('(set-up) three folders are open beside that of the list', () => both(page), ['/ home u docs sub srv', '/ home me']);
+    await page.evaluate(() => { for (const path of ['/', '/home', '/home/u', '/home/u/docs']) window.__fs.errors[path] = 'List failed: session closed'; });
+    await page.keyboard.press('F5');
+    await soon('that the session is over is waited for once, not for each folder', async () => (await logLines(page)).filter(([l]) => l.startsWith('Could not open')).length, 4, 3500);
+  });
+}
+
+/// The line above the files takes its room from the lists, then from the trees, and no row
+/// of the transfers moves for it.
+async function scenarioTreeDropRoom(browser, server) {
+  const ON = { sftpLayout: '{"closed":{"trees":false,"splitTrees":false}}' };
+  /// [height, rows of the trees before, while the connection is lost].
+  for (const [mode, sizes] of [['sftp', [[720, 4, 4], [568, 3, 2], [544, 2, 0]]], ['split', [[1000, 4, 2], [928, 2, 0]]]]) {
+    await withDrops(browser, server, `the room of the trees in ${mode === 'sftp' ? 'Files' : 'Split'}`, DROP(), async (app) => {
+      const { page } = app;
+      const trees = async () => (await treesAt(page)).slice(0, 2).map(Math.floor);
+      const lists = () => page.evaluate(() => Math.min(...[...document.querySelectorAll('.sftp-tablewrap')].map((n) => n.offsetHeight)));
+      for (const [height, some, less] of sizes) {
+        await resize(page, 1100, height);
+        await afterScheduledTimers(page, 200); // the terminal follows the window a moment later
+        const before = await rowTops(page);
+        await page.focus('.sftp-local .sftp-tree:visible');
+        check(`(set-up) 1100x${height}: ${some} rows of the trees`, await trees(), [some, some]);
+        await lose(page);
+        check(`${less || 'none'} without the connection, and no row of the transfers has moved`, [await trees(), await rowTops(page)], [[less, less], before]);
+        yes('the lists have six rows', await lists() >= 161, String(await lists()));
+        check('the keyboard is where it was, or in the list below', (await focusOf(page)).split('-')[0], less ? 'sftpLocalTree' : 'local list');
+        await comeBack(page);
+        await drawn(page);
+        check('as before with the next one', [await trees(), await rowTops(page)], [[some, some], before]);
+      }
+    }, { mode, settings: ON });
+  }
+}
+
+/// How high the trees are, and whether their button is pressed: [remote, local, pressed].
+const treesAt = (page) => page.evaluate(() => {
+  const panel = document.getElementById('sftpPanel-' + state.activeTabId);
+  return [...['remote', 'local'].map((s) => panel.querySelector(`.sftp-${s} .sftp-tree`).clientHeight / 23), panel.querySelector('.sftp-tb-trees').getAttribute('aria-pressed') === 'true'];
+});
+const TREE_HANDLE = '.sftp-remote .sftp-treehandle:visible';
+const NO_ROOM = 'There is no room for the folder trees now. They show in a higher window.';
+
+/// The room of the trees in every window: whole rows, and the lists keep theirs.
+async function scenarioTreeRoom(browser, server) {
+  /// [width, height, rows of the trees, whole rows of the lists: idle, with transfers].
+  const FILES = [[1100, 720, 4, 17, 11], [1600, 1000, 7, 26, 20], [880, 560, 0, 15, 9], [704, 448, 0, 10, 5], [440, 280, 0, 3, 1]];
+  const SPLIT = [[1100, 720, 0, 11, 5], [1600, 1000, 0, 17, 10]];
+  // Switched on where they are off at first; the trees with transfers.
+  const ON = [['sftp', 880, 560, 4, 11, 3, 6], ['sftp', 704, 448, 4, 6, 0, 5], ['split', 1100, 720, 4, 7, 0, 5], ['split', 1600, 1000, 4, 13, 4, 6]];
+  for (const jobs of [false, true]) {
+    await withSessions(browser, server, `the room of the trees ${jobs ? 'with' : 'without'} transfers`, async (app) => {
+      const { page } = app;
+      await connect(page);
+      if (jobs) await emitJobs(page, LAYOUT_JOBS);
+      const files = async () => (await listsOf(page)).map((l) => l.whole);
+      for (const [mode, sizes] of [['sftp', FILES], ['split', SPLIT]]) {
+        await page.evaluate((m) => setSessionMode(m), mode);
+        for (const [w, h, rows, idle, busy] of sizes) {
+          await resize(page, w, h);
+          await drawn(page);
+          const n = jobs ? busy : idle;
+          check(`${mode === 'sftp' ? 'Files' : 'Split'} at ${w}x${h}: ${rows} rows of the trees, ${n} of the lists`, [await treesAt(page), await files()], [[rows, rows, rows > 0], [n, n]]);
+        }
+      }
+      for (const [mode, w, h, rows, idle, less, busy] of ON) {
+        await page.evaluate((m) => setSessionMode(m), mode);
+        await resize(page, w, h);
+        await drawn(page);
+        await clearToasts(page);
+        await page.click(tool('trees'));
+        await drawn(page);
+        const [t, n] = jobs ? [less, busy] : [rows, idle];
+        const [remote, local, on] = await treesAt(page);
+        check(`${mode === 'sftp' ? 'Files' : 'Split'} at ${w}x${h}, switched on: ${t || 'no room for'} rows of the trees, ${n} of the lists`,
+          [[Math.floor(remote), Math.floor(local), on], await files(), await toasts(page)], [[t, t, true], [n, n], t ? [] : [NO_ROOM]]);
+        await page.click(tool('trees'));
+      }
+    }, { settings: { sftpShowOwnerCols: '0' } });
+  }
+}
+
+/// The switch and the border of the trees: one for both sides and all tabs, and kept.
+async function scenarioTreeSwitch(browser, server) {
+  let settings;
+  await withSessions(browser, server, 'the switch and the border', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    const web = await connect(page);
+    const closed = async () => JSON.parse((await keptLayout(page)).sftpLayout).closed;
+    await dragBorder(page, TREE_HANDLE, 0, 60);
+    check('the border is dragged from row to row, for both sides', await treesAt(page), [7, 7, true]);
+    const told = () => page.evaluate(() => { const h = document.activeElement; return [h.title, ...['label', 'orientation', 'valuemin', 'valuenow', 'valuemax', 'valuetext'].map((a) => h.getAttribute('aria-' + a))]; });
+    await page.focus(TREE_HANDLE);
+    const [title, label, way, min, now, max, text] = await told();
+    check('it says what it is, and how many rows there are', [title, label, way, min, now, text], ['Drag to resize the folder trees', 'Resize the folder trees', 'horizontal', '2', '7', '7 rows']);
+    for (let i = 0; i < 40; i++) await press(page, 'ArrowDown');
+    const most = await treesAt(page);
+    check('Down goes on as far as it said, and leaves the lists six rows', [String(most[0]), (await listsOf(page)).map((l) => l.whole)], [max, [6, 6]]);
+    for (let i = 0; i < 40; i++) await press(page, 'ArrowUp');
+    check('Up goes down to two', [await treesAt(page), (await told())[4]], [[2, 2, true], '2']);
+    await press(page, 'ArrowDown', 'ArrowDown', 'ArrowDown');
+    await connect(page, DB);
+    check('another tab has the same height', await treesAt(page), [5, 5, true]);
+    await page.click(tool('trees'));
+    check('switched off, they go in both sides', [await treesAt(page), await page.getAttribute(tool('trees'), 'title')], [[0, 0, false], 'Folder trees, on both sides']);
+    check('which is kept for Files', await closed(), { trees: true });
+    await page.click(chip(web) + ' .term-tab-name');
+    check('and counts in the first tab', await treesAt(page), [0, 0, false]);
+    await page.click(modeBtn('split'));
+    await page.click(tool('trees'));
+    check('Split has a switch of its own', [(await treesAt(page))[2], await closed()], [true, { trees: true, splitTrees: false }]);
+    await page.click(tool('trees'));
+    await page.click(modeBtn('sftp'));
+    await resize(page, 880, 560);
+    await page.click(tool('trees'));
+    check('a choice is kept for every window', [await treesAt(page), await closed()], [[5, 5, true], { trees: false }]);
+    await page.click(tool('trees'));
+    check('and one that is what a window has at first is not kept', [await treesAt(page), await closed()], [[0, 0, false], {}]);
+    await resize(page, 1100, 720);
+    await drawn(page);
+    check('so a higher window has them again', await treesAt(page), [5, 5, true]);
+    settings = await keptLayout(page);
+  });
+  await withSessions(browser, server, 'after a restart', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page);
+    check('the height is as it was', await treesAt(page), [5, 5, true]);
+    await page.evaluate(() => applyStoredSettings({ sftpLayout: '{"closed":{"trees":true}}' }));
+    check('a restored backup counts at once', await treesAt(page), [0, 0, false]);
+    for (const [what, value] of [['of another kind', { size: { trees: '9' }, closed: { trees: 1 } }], ['absurd', { size: { trees: -4 }, closed: { splitTrees: null } }]]) {
+      await page.evaluate((v) => applyStoredSettings({ sftpLayout: JSON.stringify(v) }), value);
+      await drawn(page);
+      check(`values that are ${what}: as at first`, await treesAt(page), [4, 4, true]);
+    }
+    await page.evaluate(() => applyStoredSettings({ sftpLayout: '{"size":{"trees":9000}}' }));
+    await drawn(page);
+    check('a height that no window has leaves the lists six rows', (await listsOf(page)).map((l) => l.whole), [6, 6]);
+  }, { settings });
+  await withSessions(browser, server, 'the keyboard in a tree that goes', async (app) => {
+    const { page } = app;
+    await resize(page, 1600, 1000);
+    await connect(page, WEB, 'split');
+    await page.click(tool('trees'));
+    for (const part of ['.sftp-tree', '.sftp-treehandle']) {
+      await page.focus(`.sftp-local ${part}:visible`);
+      await resize(page, 1100, 560);
+      await drawn(page);
+      check(`for lack of room, from ${part}: the keyboard goes on in the list below`, [(await treesAt(page))[0], await focusOf(page)], [0, 'local list']);
+      await resize(page, 1600, 1000);
+      await drawn(page);
+    }
+    const heights = [];
+    for (let h = 700; h > 540; h -= 11) { await resize(page, 1600, h); await drawn(page); heights.push((await treesAt(page))[0]); }
+    yes('a tree with less than two rows does not show', heights[0] >= 2 && heights.at(-1) === 0 && heights.every((n) => n === 0 || n >= 2), JSON.stringify(heights));
+    await resize(page, 1600, 1000);
+    await page.click(modeBtn('sftp'));
+    await drawn(page);
+    await page.focus('.sftp-remote .sftp-tree:visible');
+    await resize(page, 1600, 600);
+    await soon('also when the window gets too low for them', async () => [await treesAt(page), await focusOf(page)], [[0, 0, false], 'remote list']);
+  });
+}
+
 // ─── runner ─────────────────────────────────────────────────────────────────
 
 const SCENARIOS = [
@@ -16668,6 +17958,29 @@ const SCENARIOS = [
   ['a lost connection: what the backend hears of the sessions', scenarioDropTold],
   ['a lost connection: the end of a run, "Send to", and 5,000 files', scenarioDropMore],
   ['a lost connection: the reason, and the log', scenarioDropSaid],
+  ['trees: the first display', scenarioTreeFirst],
+  ['trees: expanding a folder', onBoth(scenarioTreeExpand)],
+  ['trees: one place with the path box and the list', onBoth(scenarioTreePlace)],
+  ['trees: quick clicks, and a double-click', onBoth(scenarioTreeClicks)],
+  ['trees: the keys', onBoth(scenarioTreeKeys)],
+  ['trees: assistive tools', onBoth(scenarioTreeAria)],
+  ['trees: what the user changes', onBoth(scenarioTreeChanges)],
+  ['trees: what fails, and what overtakes', onBoth(scenarioTreeFails)],
+  ['trees: folders that come with a transfer', onBoth(scenarioTreeTransfers)],
+  ['trees: F5', onBoth(scenarioTreeRefresh)],
+  ['trees: the menu', onBoth(scenarioTreeMenu)],
+  ['trees: hidden folders and links', onBoth(scenarioTreeHidden)],
+  ['trees: odd names, and a deep folder', onBoth(scenarioTreeNames)],
+  ['trees: the drives of Windows', scenarioTreeDrives],
+  ['trees: thousands of folders', onBoth(scenarioTreeMany)],
+  ['trees: drops', scenarioTreeDrops],
+  ['trees: synchronized browsing', onBoth(scenarioTreeSync)],
+  ['trees: synchronized browsing on Windows', scenarioTreeSyncWindows],
+  ['trees: no connection, and a lock', scenarioTreeOffline],
+  ['trees: a lost connection, and the files that go on', scenarioTreeDrop],
+  ['trees: their room when a connection is lost', scenarioTreeDropRoom],
+  ['trees: their room in every window', withScrollBars(scenarioTreeRoom)],
+  ['trees: the switch and the border', scenarioTreeSwitch],
 ];
 
 (async () => {

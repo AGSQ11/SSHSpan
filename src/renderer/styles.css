@@ -1750,6 +1750,7 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
 .sftp-toolbar {
   flex: none; display: flex; align-items: center; height: 33px; padding: 0 6px;
   background: var(--panel); border-bottom: 1px solid var(--line); overflow: hidden;
+  -webkit-user-select: none; user-select: none; /* a selection in the log that ends on a disabled button took its words along */
 }
 .sftp-tb-group { display: flex; align-items: center; gap: 2px; }
 .sftp-tb-group + .sftp-tb-group { margin-left: 6px; }
@@ -1777,6 +1778,7 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
 /* The smallest window at an Interface scale of 200%. */
 @container sftp-panel (max-width: 29.375rem) {
   .sftp-tb { min-width: 24px; padding: 0 2px; }
+  .sftp-tb-group { gap: 1px; }
   .sftp-tb-group + .sftp-tb-group { margin-left: 3px; }
   .sftp-tb-group + .sftp-tb-group::before { margin-right: 1px; }
 }
@@ -1833,7 +1835,18 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
   container: sftp-pane / inline-size;
 }
 @container sftp-pane (max-width: 16.25rem) { .sftp-panetitle { display: none; } }
-.sftp-tablewrap { overflow: auto; flex: 1; min-height: 0; }
+.sftp-tablewrap { overflow: auto; flex: 1 1 161px; min-height: 0; } /* six rows, before a tree gives way */
+/* The folder tree above a list (sftp-list.js): four whole rows, seven in a high window, or
+   what the user has chosen (sftp.js sets --tree-rows). Where the room is short it gives way
+   first, before the log, so that the list keeps six rows, and it goes where it has less than
+   two (.low, sftp.js). Not by a container query: a size container makes each layout of the
+   lists, such as that of an arrow key, three times as slow. */
+.sftp-treebox {
+  --rows: var(--tree-rows, 4);
+  flex: 0 1000 calc(max(2, var(--rows)) * 23px + 1px); min-height: 0; position: relative; border-bottom: 1px solid var(--line-strong);
+}
+@media (min-height: 881px) { .session-surface:not(.split) .sftp-treebox { --rows: var(--tree-rows, 7); } }
+.sftp-panel:is(.low, :not(.trees)) .sftp-treebox { display: none; }
 /* Both splitters (A1-15) are separators: dragged, or moved with the arrow
    keys once focused. */
 .sftp-splitter, .surface-splitter { flex: none; background: var(--bg); touch-action: none; }
@@ -1886,12 +1899,24 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
 .sftp-up td:empty::before { content: '\a0'; }
 .sftp-table td:first-child { color: var(--text); font-size: 13px; }
 .sftp-table td.sftp-permcell { font-family: var(--mono); font-size: 11px; }
-.sftp-entry, .sftp-up { cursor: pointer; -webkit-user-select: none; user-select: none; }
+.sftp-entry, .sftp-up, .sftp-node { cursor: pointer; -webkit-user-select: none; user-select: none; }
 /* While a list has the focus (sftp-list.js) its current row, which the
    keyboard is on, has a frame, in the transfers too. A ring around the list itself
    would be cut by the pane and the header. */
 .sftp-tablewrap[role="grid"]:focus { outline: none; }
-:is(.sftp-tablewrap, .sftp-queuelist)[role="grid"]:focus .sftp-cur { outline: 1px solid var(--accent); outline-offset: -1px; }
+:is(.sftp-tablewrap, .sftp-queuelist)[role="grid"]:focus .sftp-cur, .sftp-tree:focus .sftp-cur { outline: 1px solid var(--accent); outline-offset: -1px; }
+/* The rows of a folder tree (sftp-list.js). A folder that was not read yet is pale. */
+.sftp-tree { height: 100%; overflow: hidden auto; }
+.sftp-tree:focus { outline: none; }
+/* A deep folder takes up to 40% of the width, so that its name is always seen. */
+.sftp-node td { padding-left: 4px; }
+.sftp-node .sftp-namewrap { padding-left: calc(var(--depth) * min(16px, 40% / var(--deepest))); }
+.sftp-node.unread .sftp-eicon, .sftp-node.unread .sftp-arrow { opacity: 0.55; }
+.sftp-arrow { flex: none; width: 22px; height: 23px; margin: 0 -8px 0 -3px; display: inline-flex; align-items: center; justify-content: center; color: var(--text-dim); }
+.sftp-arrow svg { width: 13px; height: 13px; }
+.sftp-arrow:hover { color: var(--text); }
+.sftp-node.open .sftp-arrow svg { transform: rotate(90deg); }
+.sftp-node.busy .sftp-arrow svg { animation: sftpSpin 0.8s linear 0.15s infinite; }
 /* Icon and name sit in a wrapper of the Name cell. */
 .sftp-namewrap { display: flex; align-items: center; gap: 7px; min-width: 0; }
 .sftp-name { align-self: baseline; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -1973,8 +1998,8 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
   .sftp-filterbar .icon-btn { width: 20px; }
   .sftp-filterbar input[type="text"] { padding: 3px 6px; }
 }
-.sftp-entry:hover, .sftp-up:hover { background: var(--hover); }
-.sftp-entry.selected { background: rgba(var(--accent-rgb), 0.24); }
+.sftp-entry:hover, .sftp-up:hover, .sftp-node:hover { background: var(--hover); }
+.sftp-entry.selected, .sftp-node.here { background: rgba(var(--accent-rgb), 0.24); }
 .sftp-entry.selected td { color: var(--text); }
 /* The line under a list: what is in the folder or selected, and at the right
    what is free on the server. */
@@ -2063,16 +2088,17 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
 /* Nothing listed: Split gives the line to the terminal. */
 .split .sftp-queuepanel.empty { display: none; }
 /* The resize handle lies over the panel's top edge, taking no room. */
-.sftp-queuehandle {
+:is(.sftp-queuehandle, .sftp-treehandle) {
   position: absolute; left: 0; right: 0; top: -4px; height: 9px; z-index: 2;
   cursor: ns-resize; touch-action: none;
 }
-:is(.sftp-queuehandle, .sftp-loghandle)::after {
+.sftp-treehandle { top: auto; bottom: -5px; height: 7px; }
+:is(.sftp-queuehandle, .sftp-loghandle, .sftp-treehandle)::after {
   content: ''; position: absolute; left: 50%; top: 3px; transform: translateX(-50%);
   width: 48px; height: 2px; border-radius: 2px; background: var(--line-strong);
 }
-:is(.sftp-queuehandle, .sftp-loghandle):is(:hover, :focus-visible, .dragging)::after { background: var(--accent); }
-:is(.sftp-queuehandle, .sftp-loghandle):focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+:is(.sftp-queuehandle, .sftp-loghandle, .sftp-treehandle):is(:hover, :focus-visible, .dragging)::after { background: var(--accent); }
+:is(.sftp-queuehandle, .sftp-loghandle, .sftp-treehandle):focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
 /* The last line: the tabs, the buttons for all rows, the summary. One line at
    every width; the summary is cut short. */
@@ -2280,8 +2306,8 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
 .drag-ghost.no-drop { opacity: 0.6; border-color: var(--line-strong); }
 body.pointer-dragging, body.pointer-dragging * { cursor: grabbing !important; -webkit-user-select: none; user-select: none; }
 .sftp-pane.drag-over { outline: 2px dashed var(--accent); outline-offset: -4px; background: var(--accent-weak); }
-.sftp-entry.drop-target td { background: var(--accent-weak); box-shadow: inset 0 1px 0 var(--accent), inset 0 -1px 0 var(--accent); }
-.sftp-entry.drop-target td:first-child { box-shadow: inset 3px 0 0 var(--accent), inset 0 1px 0 var(--accent), inset 0 -1px 0 var(--accent); }
+:is(.sftp-entry, .sftp-node).drop-target td { background: var(--accent-weak); box-shadow: inset 0 1px 0 var(--accent), inset 0 -1px 0 var(--accent); }
+:is(.sftp-entry, .sftp-node).drop-target td:first-child { box-shadow: inset 3px 0 0 var(--accent), inset 0 1px 0 var(--accent), inset 0 -1px 0 var(--accent); }
 .sftp-entry.sftp-dragging { opacity: 0.55; }
 
 /* The edit-conflict prompt (A7-19): how many other files wait for an
