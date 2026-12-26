@@ -946,14 +946,22 @@ name before. The rules and their limits are in [SECURITY.md](SECURITY.md#replaci
 `beginPointerDrag` in `app.js` looks at a drag with each move and every 100 ms, because lists change
 and scroll while the pointer rests. A move without a pressed button ends the drag: the page is not
 always told of the release. `sftpDropTargetAt` in `sftp.js` is the one answer to where a drag would
-go. The mark, the text at the pointer and the drop all use it. Selecting across the rows and
-`sftpScrollAtEdge` are in `sftp-list.js`.
+go. The mark, the text at the pointer and the drop all use it. On its own side a drag moves
+(`sftpMove`): with `sftp_rename`, or with `sftp_local_rename` and its argument `moves`. On the
+transfers it adds paused jobs. Selecting across the rows and `sftpScrollAtEdge` are in
+`sftp-list.js`.
+
+Files from the desktop (`wireSftpDrop`) go through the same functions. They have a timer of their
+own, because no event is promised while the pointer rests, and it uses the place of the newest event.
+On Windows that place is in pixels of the screen (`/ devicePixelRatio`). On Linux and macOS it is in
+pixels of the window, whatever the scale of the screen, so only the interface scale is taken out.
 
 What came under the pointer by itself is not what the user aimed at. So before each look, the place
-where the pointer was last is looked at again (`sftpDragLook`). If another target is there now, or if
-the drag itself has scrolled one under a pointer that rests, a release within 500 ms does nothing, and
-a message says so. This does not see a row that comes in between the pointer and the folder it is on
-its way to while the pointer is still above that row.
+where the pointer was last is looked at again (`sftpDragLook`). If another target is there now, or
+if the drag itself has scrolled one under a pointer that rests, a release within 500 ms does
+nothing, and a message says so. Files from the desktop wait in the same way for a tab that has just
+come to the front, and for a server that has just become ready. This does not see a row that comes
+in between the pointer and the folder it is on its way to while the pointer is still above that row.
 
 #### Local-path policy
 

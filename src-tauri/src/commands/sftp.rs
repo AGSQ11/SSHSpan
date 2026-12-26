@@ -6440,8 +6440,9 @@ pub async fn sftp_local_mkdir(app: AppHandle, path: String) -> CmdResult<serde_j
     .await
 }
 
-/// Rename a LOCAL file/directory in its folder. Both endpoints are validated, so a
-/// rename cannot be used to move a file INTO the app data directory either.
+/// Rename a LOCAL file/directory in its folder, or with `moves` move it into another one under the
+/// name that it has: a drag onto a local folder, or "Move to...". A typed name never sets it. Both
+/// endpoints are validated, so neither can be used to move a file INTO the app data directory.
 /// Async, with the path checks and the rename on the blocking pool: file
 /// I/O - a slow or network drive included - ran on the main thread.
 #[tauri::command]
@@ -6449,10 +6450,12 @@ pub async fn sftp_local_rename(
     app: AppHandle,
     from: String,
     to: String,
+    moves: Option<bool>,
 ) -> CmdResult<serde_json::Value> {
     require_unlocked(&app)?;
     super::run_blocking(move || {
-        local_rename_with(&from, &to, &SensitiveLocations::current(), &|| {})
+        let moves = moves.unwrap_or(false);
+        local_rename_with(&from, &to, moves, &SensitiveLocations::current(), &|| {})
     })
     .await
 }
@@ -6464,12 +6467,16 @@ pub async fn sftp_local_rename(
 fn local_rename_with(
     from: &str,
     to: &str,
+    moves: bool,
     sensitive: &SensitiveLocations,
     checked: &dyn Fn(),
 ) -> CmdResult<serde_json::Value> {
     let (src, dst) = validate_local_rename_with(from, to, sensitive)?;
-    if src.parent() != dst.parent() {
+    if !moves && src.parent() != dst.parent() {
         return Err("A new name cannot have a path in it.".into());
+    }
+    if moves && src.file_name() != dst.file_name() {
+        return Err("A move does not change the name.".into());
     }
     let _names = lock_local_names();
     if src.symlink_metadata().is_err() {
@@ -6477,8 +6484,19 @@ fn local_rename_with(
     }
     local_name_is_free(&dst)?;
     checked();
-    std::fs::rename(&src, &dst).map_err(|e| CmdError(format!("Rename failed: {e}")))?;
+    std::fs::rename(&src, &dst).map_err(|e| CmdError(local_rename_failed(&src, &e)))?;
     Ok(serde_json::json!({ "ok": true }))
+}
+
+/// Why a local rename failed. No system renames from one disk to another: nothing was moved then.
+fn local_rename_failed(src: &std::path::Path, e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::CrossesDevices {
+        let name = src.file_name().unwrap_or(src.as_os_str()).to_string_lossy();
+        return format!(
+            "{name} was not moved: that folder is on another disk. Use the file manager."
+        );
+    }
+    format!("Rename failed: {e}")
 }
 
 /// Delete a LOCAL file or directory. Directories are removed recursively, so
@@ -13082,7 +13100,7 @@ mod tests {
                 let from = base.join(name).display().to_string();
                 let (to, sensitive, checked) = (target.clone(), sensitive.clone(), checked.clone());
                 std::thread::spawn(move || {
-                    local_rename_with(&from, &to, &sensitive, &|| {
+                    local_rename_with(&from, &to, false, &sensitive, &|| {
                         let (count, both) = &*checked;
                         let mut past = count.lock().unwrap();
                         *past += 1;
@@ -14162,11 +14180,11 @@ mod tests {
         std::fs::create_dir(at("folder")).unwrap();
         std::os::unix::fs::symlink("nowhere", at("dangling")).unwrap();
         for to in ["file", "folder", "dangling"] {
-            let refused = local_rename_with(&at("a"), &at(to), &sensitive, &|| {});
+            let refused = local_rename_with(&at("a"), &at(to), false, &sensitive, &|| {});
             assert_eq!(refused.unwrap_err().0, format!("{to} already exists."));
         }
         // A name with a path in it would move the file.
-        let refused = local_rename_with(&at("a"), &at("folder/a"), &sensitive, &|| {});
+        let refused = local_rename_with(&at("a"), &at("folder/a"), false, &sensitive, &|| {});
         assert_eq!(
             refused.unwrap_err().0,
             "A new name cannot have a path in it."
@@ -14179,8 +14197,68 @@ mod tests {
         assert!(std::fs::read_link(at("dangling")).is_ok());
 
         // A link that leads nowhere has a name like any other.
-        local_rename_with(&at("dangling"), &at("free"), &sensitive, &|| {}).unwrap();
+        local_rename_with(&at("dangling"), &at("free"), false, &sensitive, &|| {}).unwrap();
         assert!(std::fs::read_link(at("free")).is_ok());
+    }
+
+    /// A move keeps every rule of a rename, for both of its ends.
+    #[cfg(unix)]
+    #[test]
+    fn a_local_move_keeps_the_name_and_replaces_nothing() {
+        let local = LocalDir::new();
+        let base = canonical(&local);
+        for dir in ["home/.ssh", "home/docs/folder", "folder/sub", "taken/a"] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        let sensitive = sensitive_fixture(&base);
+        let at = |name: &str| base.join(name).display().to_string();
+        let mv = |from: &str, to: &str| {
+            local_rename_with(&at(from), &at(to), true, &sensitive, &|| {}).map_err(|e| e.0)
+        };
+        std::fs::write(at("a"), "a").unwrap();
+        std::fs::write(at("home/docs/a"), "kept").unwrap();
+        std::fs::write(at("home/.ssh/key"), "key").unwrap();
+        std::os::unix::fs::symlink(base.join("home/.ssh"), at("way-in")).unwrap();
+        std::os::unix::fs::symlink(base.join("folder/sub"), at("way-back")).unwrap();
+        std::os::unix::fs::symlink("nowhere", at("dangling")).unwrap();
+        assert_eq!(mv("a", "home/docs/a").unwrap_err(), "a already exists.");
+        assert_eq!(mv("a", "taken/a").unwrap_err(), "a already exists.");
+        assert_eq!(
+            mv("folder", "home/docs/folder").unwrap_err(),
+            "folder already exists.",
+            "an empty folder is not replaced either"
+        );
+        assert_eq!(
+            mv("a", "folder/b").unwrap_err(),
+            "A move does not change the name."
+        );
+        for dir in ["home/.ssh", "way-in"] {
+            assert!(mv("a", &format!("{dir}/a")).is_err(), "into {dir}");
+            assert!(mv(&format!("{dir}/key"), "folder/key").is_err(), "{dir}");
+        }
+        assert!(
+            mv("home", "folder/home").is_err(),
+            "it holds a protected folder"
+        );
+        for to in ["folder/folder", "folder/sub/folder", "way-back/folder"] {
+            assert!(mv("folder", to).is_err(), "{to} is in the folder itself");
+        }
+        assert!(base.join("folder/sub").is_dir());
+        assert_eq!(std::fs::read_to_string(at("a")).unwrap(), "a");
+        assert_eq!(std::fs::read_to_string(at("home/docs/a")).unwrap(), "kept");
+
+        mv("a", "folder/a").unwrap();
+        assert_eq!(std::fs::read_to_string(at("folder/a")).unwrap(), "a");
+        assert!(!base.join("a").exists());
+        // The link itself, not what it leads to.
+        mv("dangling", "folder/dangling").unwrap();
+        assert!(std::fs::read_link(at("folder/dangling")).is_ok());
+        // Between two disks: no error of the system, and nothing half done.
+        let other_disk = std::io::Error::from(std::io::ErrorKind::CrossesDevices);
+        assert_eq!(
+            local_rename_failed(std::path::Path::new("/x/a.txt"), &other_disk),
+            "a.txt was not moved: that folder is on another disk. Use the file manager."
+        );
     }
 
     // ── A remote file of unknown size is hashed to its end ─────────────

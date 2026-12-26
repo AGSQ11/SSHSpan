@@ -1403,7 +1403,7 @@ async function scenarioLogNames(browser, server) {
     const renamed = await drawnAt(page, 'Renamed ', [SHALOM, ' to ', OLAM]);
     yes('a rename between two right-to-left names is drawn in order: the old name, "to", the new one',
       leftToRight(renamed), JSON.stringify(renamed));
-    await page.evaluate(({ n, to }) => sftpMoveRemote('t1', [{ name: n, path: '/home/u/' + n, isDir: true }], to), { n: SHALOM, to: '/' + OLAM });
+    await page.evaluate(({ n, to }) => sftpMove({ tabId: 't1', side: 'remote', items: [{ name: n, path: '/home/u/' + n, isDir: true }] }, to), { n: SHALOM, to: '/' + OLAM });
     await settle(page, 250);
     const moved = await drawnAt(page, 'Moved ', [SHALOM, ' to ', OLAM]);
     yes('so is a move into a right-to-left folder: what moved, "to", where it went',
@@ -1525,7 +1525,7 @@ async function scenarioShownNames(browser, server) {
       `Could not read the current permissions of ${inText(SHOWN)}: stat failed: Permission denied (${SHOWN})`);
     await page.keyboard.press('Escape');
     await page.evaluate(() => refreshSftpPanel('t1', { path: '/home/u' }));
-    await page.evaluate((n) => sftpMoveToPrompt('t1', state.sessions.get('t1')._entryMap.get(n)), RLO);
+    await page.evaluate((n) => sftpMoveToPrompt(sftpDragFromRow('t1', 'remote', n)), RLO);
     await waitVisible(page, '#promptModal');
     check('Move to...: the name in its title kept to itself', await page.textContent('#promptTitle'), `Move "${inText(SPELLED)}"`);
     await page.click('#promptCancelBtn');
@@ -1576,10 +1576,10 @@ async function scenarioShownNames(browser, server) {
     await page.evaluate((n) => sftpRenamePrompt('t1', state.sessions.get('t1')._entryMap.get(n)), RLO);
     await answer(page, 'new');
     await says('a rename that fails', `rename failed: Permission denied (${SHOWN})`);
-    await page.evaluate((d) => sftpMoveRemote('t1', [{ name: 'x.txt', path: '/home/u/x.txt', isDir: false }], d), HERE);
+    await page.evaluate((d) => sftpMove({ tabId: 't1', side: 'remote', items: [{ name: 'x.txt', path: '/home/u/x.txt', isDir: false }] }, d), HERE);
     await settle(page, 250);
     await says('a move that fails', `rename failed: Permission denied (${SHOWN})`);
-    await page.evaluate((d) => sftpMoveRemote('t1', ['x.txt', 'y.txt'].map((name) => ({ name, path: '/home/u/' + name, isDir: false })), d), HERE);
+    await page.evaluate((d) => sftpMove({ tabId: 't1', side: 'remote', items: ['x.txt', 'y.txt'].map((name) => ({ name, path: '/home/u/' + name, isDir: false })) }, d), HERE);
     await settle(page, 250);
     await says('a move of two that fails', `0 moved, 2 failed: rename failed: Permission denied (${SHOWN})`);
     await refuse('sftp_remove', `remove failed: Permission denied (${HERE})`);
@@ -1778,7 +1778,7 @@ async function scenarioShortcuts(browser, server) {
     const { page } = app;
     await openFilesTab(page);
     yes('the window drop handler is registered', await page.evaluate(() => typeof window.__dragDrop === 'function'));
-    const drop = (paths) => page.evaluate((p) => window.__dragDrop({ payload: { type: 'drop', paths: p, position: { x: 5, y: 5 } } }), paths);
+    const drop = (paths) => page.evaluate((p) => window.__dragDrop({ payload: { type: 'drop', paths: p, position: { x: 700, y: 600 } } }), paths);
     const lists = () => app.count('sftp_list_dir');
     await page.evaluate(() => switchView('keys'));
     const before = await lists();
@@ -6131,15 +6131,13 @@ async function scenarioListEdges(browser, server, P) {
     check('and the file goes there', await O.pairs(app), [[[`${P.otherHome}/o.txt`, '/home/o.txt']]]);
     await mouseDrag(page, P.row('a.txt'), P.up);
     await settle(page, 250);
-    if (P === REMOTE) {
-      check('from its own list it asks to move', plain(await question(page)), 'Move "a.txt" into the folder "home" inside /?');
-      await page.click('#confirmCancelBtn');
-    } else check('from its own list it goes nowhere', [(await queueAdds(app)).length, await app.openIds()], [1, []]);
+    check('from its own list it asks to move', plain(await question(page)), `Move "a.txt" into the folder "home" inside /${P === LOCAL ? ' on this computer' : ''}?`);
+    await page.click('#confirmCancelBtn');
     if (P === REMOTE) {
       const at = await centre(page, P.up);
       await page.evaluate((p) => { window.__dragDrop({ payload: { type: 'drop', paths: ['/tmp/os.txt'], position: p } }); }, at);
       await settle(page, 250);
-      check('one from the system is uploaded to the folder shown', (await queueAdds(app)).pop().items.map((i) => i.remote), ['/home/me/os.txt']);
+      check('one from the system is uploaded there', (await queueAdds(app)).pop().items.map((i) => i.remote), ['/home/os.txt']);
     }
     check('no page errors', app.errors, []);
   });
@@ -7772,9 +7770,9 @@ async function scenarioRowMenus(browser, server) {
     check('several there', await open(REMOTE, 'a.txt', 'b.txt', 'docs'), [['(Open)'], ['Download 3 items', 'Add 3 items to queue', '(Download as...)', '(Open with system app)'], NEW, ['(Rename)', 'Move 3 items to...', 'Delete 3 items'],
       ['Copy 3 paths', 'Copy 3 URLs'], ['File permissions...', '(Calculate size)'], ['Select all']]);
     const HERE = ['New folder...', 'New folder and open it...', 'Refresh'];
-    check('a file on this computer', await open(LOCAL, 'a.txt'), [['(Open)'], ['Upload', 'Add to queue'], HERE, ['Rename', 'Delete'], ['Copy path'], ['Open containing folder']]);
-    check('a folder here', await open(LOCAL, 'docs'), [['Open'], ['Upload folder', 'Add to queue'], HERE, ['Rename', 'Delete'], ['Copy path'], ['Open in file manager']]);
-    check('several here', await open(LOCAL, 'a.txt', 'docs'), [['(Open)'], ['Upload 2 items', 'Add 2 items to queue'], HERE, ['(Rename)', 'Delete 2 items'], ['Copy 2 paths'], ['Open containing folder']]);
+    check('a file on this computer', await open(LOCAL, 'a.txt'), [['(Open)'], ['Upload', 'Add to queue'], HERE, ['Rename', 'Move to...', 'Delete'], ['Copy path'], ['Open containing folder']]);
+    check('a folder here', await open(LOCAL, 'docs'), [['Open'], ['Upload folder', 'Add to queue'], HERE, ['Rename', 'Move to...', 'Delete'], ['Copy path'], ['Open in file manager']]);
+    check('several here', await open(LOCAL, 'a.txt', 'docs'), [['(Open)'], ['Upload 2 items', 'Add 2 items to queue'], HERE, ['(Rename)', 'Move 2 items to...', 'Delete 2 items'], ['Copy 2 paths'], ['Open containing folder']]);
 
     // Open does what Enter does, in the folder that the menu was opened in.
     await page.click(REMOTE.row('docs'));
@@ -11369,7 +11367,7 @@ async function scenarioLogActions(browser, server) {
       ['sftp_mkdir', answered((t) => { sftpMkdirPrompt(t); }, 'new'), 'create folder /home/u/new', NO],
       ['sftp_touch', answered((t) => { sftpTouchPrompt(t); }, 'new.txt'), 'create file /home/u/new.txt', NO],
       ['sftp_rename', answered((t) => { sftpRenamePrompt(t, state.sessions.get(t)._entryMap.get('src')); }, 'lib'), 'rename /home/u/src', NO],
-      ['sftp_rename', run((t) => sftpMoveRemote(t, [{ name: 'src', path: '/home/u/src', isDir: true }], '/home/u/docs')), 'move /home/u/src', NO],
+      ['sftp_rename', run((t) => sftpMove({ tabId: t, side: 'remote', items: [{ name: 'src', path: '/home/u/src', isDir: true }] }, '/home/u/docs')), 'move /home/u/src', NO],
       ['sftp_dir_size', run((t) => { sftpCalcDirSize(t, 'docs'); }), 'get the size of /home/u/docs', `Size failed for "${inText('docs')}": ${NO}`],
       ['sftp_open_for_edit', run((t) => { sftpOpenForEdit(t, '/home/u/file-01.txt', 'file-01.txt'); }), 'open /home/u/file-01.txt for editing', NO],
       ['sftp_close_edit', run((t) => { sftpStopEdit(t, '/home/u/file-01.txt'); }), 'stop editing /home/u/file-01.txt', NO],
@@ -17478,8 +17476,8 @@ async function scenarioTreeKeys(browser, server, P) {
     await waitVisible(page, '#keyConnectMenu');
     const box = await page.locator('#keyConnectMenu').boundingBox();
     yes('Shift+F10 opens the menu, at the row', box.x < x && Math.abs(box.y - (await centre(page, node(P, '/home/me/docs'))).y) < 3, JSON.stringify(box));
-    const items = P === LOCAL ? ['Open', 'Upload folder', 'Add to queue', 'New folder...', 'New folder and open it...', 'Rename...', 'Delete', 'Copy path', 'Open in file manager']
-      : ['Open', 'Download', 'Add to queue', 'New folder...', 'New folder and open it...', 'File permissions...', 'Rename...', 'Delete', 'Copy path'];
+    const items = P === LOCAL ? ['Open', 'Upload folder', 'Add to queue', 'New folder...', 'New folder and open it...', 'Rename...', 'Move to...', 'Delete', 'Copy path', 'Open in file manager']
+      : ['Open', 'Download', 'Add to queue', 'New folder...', 'New folder and open it...', 'File permissions...', 'Rename...', 'Move to...', 'Delete', 'Copy path'];
     check('with what can be done with one folder', await menuItems(page), items);
     await press(page, 'Escape');
     check('Escape goes back to the tree', [await focus(), await onNode(page, P)], [true, '/home/me/docs']);
@@ -17592,7 +17590,7 @@ async function scenarioTreeChanges(browser, server, P) {
     check('and no request', [await asked(), (await rows()).map((r) => r.replace(' _', ''))], [[], before.map((r) => r.replace(' _', ''))]);
     const off = async (path) => { await page.click(node(P, path), { button: 'right' }); const is = await page.evaluate(() => [...document.querySelectorAll('#keyConnectMenu .ctx-item')].filter((b) => b.disabled).map((b) => b.textContent.trim())); await press(page, 'Escape'); return is; };
     check('in the menu they are off, for a root all that is about an entry of a folder', [await off('/home/me/docs'), await off('/home/me/code'), await off('/')],
-      [['Rename...', 'Delete'], [], [...(P === LOCAL ? ['Upload folder', 'Add to queue'] : ['Download', 'Add to queue', 'File permissions...']), 'Rename...', 'Delete']]);
+      [['Rename...', 'Move to...', 'Delete'], [], [...(P === LOCAL ? ['Upload folder', 'Add to queue'] : ['Download', 'Add to queue', 'File permissions...']), 'Rename...', 'Move to...', 'Delete']]);
   });
 
   await withDisk('a folder with the name of a selected one', '/home/me', async (app, asked, rows) => {
@@ -18086,7 +18084,8 @@ async function scenarioTreeDrops(browser, server) {
       check(`a folder dragged over ${what} finds no place there`, [await drag(REMOTE.row(name), REMOTE, to), await question(page), await toasts(page)], [[[], true], null, []]);
     }
     check('(set-up) nothing was moved', await app.count('sftp_rename'), n);
-    check('a local folder takes nothing of its own side', await drag(LOCAL.row('notes.txt'), LOCAL, '/home/alex'), [[], true]);
+    check('a local folder takes what is on its side', [await drag(LOCAL.row('notes.txt'), LOCAL, '/home/alex'), plain(await question(page))], [[['/home/alex'], false], 'Move "notes.txt" into the folder "alex" inside /home on this computer?']);
+    await page.click('#confirmCancelBtn');
 
     const { x, y } = await nodeCentre(page, REMOTE, '/home/alex');
     await fromDesktop(page, 'drop', x, y);
@@ -18630,7 +18629,7 @@ async function scenarioLockLateAnswers(browser, server) {
     el('deleteYesBtn').click();
     asked();
   });
-  const move = () => sftpMoveRemote('t1', [{ name: 'a.txt', path: '/home/u/a.txt', isDir: false }], '/home/u/docs');
+  const move = () => sftpMove({ tabId: 't1', side: 'remote', items: [{ name: 'a.txt', path: '/home/u/a.txt', isDir: false }] }, '/home/u/docs');
   const size = () => sftpCalcDirSize('t1', 'secret', '/home/u');
   const edit = () => sftpOpenForEdit('t1', '/home/u/a.txt', 'a.txt');
   const localDel = () => new Promise((asked) => {
@@ -18643,6 +18642,7 @@ async function scenarioLockLateAnswers(browser, server) {
     el('deleteYesBtn').click();
     asked();
   });
+  const localMove = () => sftpMove({ tabId: 't1', side: 'local', items: ['b.txt', 'c.txt', 'd.txt'].map((name) => ({ name, path: '/home/me/' + name })) }, '/home/me/docs');
   const marks = () => openBookmarkMenu({ currentTarget: document.querySelector('#sftpPanel-t1 button[title="Bookmarks"]') }, 't1');
   for (const [what, cmd, reply, start, said] of [
     ['a download with notes', 'sftp_queue_add', NOTES, down, ['/home/u/secret/x: could not be read. (and 13 more)', `2 download(s) \u2192 ${inText('/home/me')}`]],
@@ -18663,6 +18663,7 @@ async function scenarioLockLateAnswers(browser, server) {
     ['a file that is opened for editing', 'sftp_open_for_edit', { $reject: 'Vault was locked while the operation was in progress.' }, edit, [`Could not open ${inText('/home/u/a.txt')} for editing: Vault was locked while the operation was in progress.`]],
     ['a local delete that fails', 'sftp_local_remove', { $reject: `/home/me/b.txt: ${DENIED}` }, localDel, [`0 deleted, 1 failed: /home/me/b.txt: ${DENIED}`]],
     ['a local delete of three files, of which the rest stays', 'sftp_local_remove', { ok: true }, localDels, ['1 deleted, 2 failed: The tab was closed.']],
+    ['a local move of three files, of which the rest stays', 'sftp_local_rename', { ok: true }, localMove, ['1 moved, 2 failed: The tab was closed.']],
     ['the menu of the bookmarks', 'sftp_bookmarks_list', { ok: true, bookmarks: [{ name: 'secret', remotePath: '/home/u/secret' }] }, marks, []],
   ]) {
     await withFiles(browser, server, spec, what, async (app) => {
@@ -20821,7 +20822,7 @@ async function scenarioDragTree(browser, server, P) {
     await soon('one that it rests on is read', asked, ['/home/zoe']);
     const c = await nodeCentre(page, P, '/home/me');
     await page.mouse.move(c.x, c.y, { steps: 3 });
-    if (P === REMOTE) check('the folder that it is in does not take it', await dragSays(page), ['Already in this folder', true, []]);
+    check('the folder that it is in does not take it', await dragSays(page), ['Already in this folder', true, []]);
     await page.waitForTimeout(1300);
     check('but opens too', (await treeRows(page, P)).filter((r) => /docs|music|src/.test(r)).length, 3);
     const same = await centre(page, node(P, '/home/me'));
@@ -20846,7 +20847,7 @@ async function scenarioDragTree(browser, server, P) {
     await grab(page, node(P, '/home/zoe'), alex);
     await page.mouse.move(zoe.x, zoe.y, { steps: 3 });
     await page.waitForTimeout(1300);
-    if (P === REMOTE) check('back on its own row it stays closed', [(await dragSays(page))[0], await asked()], ['Not into itself', []]);
+    check('back on its own row it stays closed', [(await dragSays(page))[0], await asked()], ['Not into itself', []]);
     const twin = await nodeCentre(page, O, '/home/zoe');
     await page.mouse.move(twin.x, twin.y);
     await page.waitForTimeout(400);
@@ -20859,24 +20860,189 @@ async function scenarioDragTree(browser, server, P) {
     await page.mouse.up();
     await soon('as a folder', () => P.pairs(app), [[['/home/alex', '/home/me/alex']]]);
     check('and is not opened by that', await P.folder(page), '/home/me');
-    if (P === REMOTE) {
-      await grab(page, alex, node(P, '/home/zoe'));
-      check('on its own side it moves', await dragSays(page), ['Move to zoe', false, ['/home/zoe']]);
-      await page.mouse.up();
-      check('which asks', plain(await question(page)), 'Move "alex" into the folder "zoe" inside /home?');
-      await page.click('#confirmOkBtn');
-      await soon('and is done', () => P.renamed(app), [['/home/alex', '/home/zoe/alex']]);
-      await nodeCentre(page, P, '/home/zoe');
-      await grab(page, node(P, '/home/me'), node(P, '/home/zoe'));
-      check('not the one that the list shows', await dragSays(page), ['The list is in this folder', true, []]);
-      await page.mouse.up();
-      check('and nothing asks', await question(page), null);
-    }
+    await grab(page, alex, node(P, '/home/zoe'));
+    check('on its own side it moves', await dragSays(page), ['Move to zoe', false, ['/home/zoe']]);
+    await page.mouse.up();
+    check('which asks', plain(await question(page)), `Move "alex" into the folder "zoe" inside /home${P === LOCAL ? ' on this computer' : ''}?`);
+    await page.click('#confirmOkBtn');
+    await soon('and is done', () => P.renamed(app), [['/home/alex', '/home/zoe/alex']]);
+    await nodeCentre(page, P, '/home/zoe');
+    await grab(page, node(P, '/home/me'), node(P, '/home/zoe'));
+    check('not the one that the list shows', await dragSays(page), ['The list is in this folder', true, []]);
+    await page.mouse.up();
+    check('and nothing asks', await question(page), null);
     await page.evaluate((s) => { document.querySelector(s).scrollTop = 0; }, treeSel(P));
     await grab(page, node(P, '/'), O.list);
     check('the top folder cannot be dragged', (await dragSays(page))[0], null);
     await page.mouse.up();
   });
+}
+
+async function scenarioDragLocal(browser, server) {
+  await withTrees(browser, server, LOCAL, 'local files into a local folder', async (app) => {
+    const { page } = app;
+    const asks = async (from, to, says, question_, args) => {
+      await grab(page, from, to);
+      const seen = await dragSays(page);
+      check(`${says}: it says so`, [seen[0], seen[1]], [says, false]);
+      await page.mouse.up();
+      check('it asks', plain(await question(page)), question_);
+      await page.click('#confirmOkBtn');
+      await soon('and moves', async () => (await app.calls('sftp_local_rename')).at(-1)?.args, args);
+      await settle(page, 200);
+    };
+    await asks(LOCAL.row('notes.txt'), LOCAL.row('docs'), 'Move to docs', 'Move "notes.txt" into the folder "docs" inside /home/me on this computer?', { from: '/home/me/notes.txt', to: '/home/me/docs/notes.txt', moves: true });
+    await asks(LOCAL.row('music'), LOCAL.up, 'Move to home', 'Move "music" into the folder "home" inside / on this computer?', { from: '/home/me/music', to: '/home/music', moves: true });
+    await asks(LOCAL.row('notes.txt'), node(LOCAL, '/'), 'Move to /', 'Move "notes.txt" into the top folder, / on this computer?', { from: '/home/me/notes.txt', to: '/notes.txt', moves: true });
+    await page.click(LOCAL.row('docs'));
+    await page.click(LOCAL.row('music'), { modifiers: ['Control'] });
+    await clearToasts(page);
+    await asks(LOCAL.row('docs'), LOCAL.up, 'Move to home', 'Move 2 items ("docs", "music") into the folder "home" inside / on this computer?', { from: '/home/me/music', to: '/home/music', moves: true });
+    check('several are told', (await toasts(page)).map(plain), ['Moved 2 items into the folder "home" inside /.']);
+    check('and each has a line in the log', (await logOf(page)).map(plain).filter((l) => l.startsWith('Moved')).slice(-2), ['Moved /home/me/docs to /home/docs', 'Moved /home/me/music to /home/music']);
+    const n = await app.count('sftp_local_rename');
+    const docs = await centre(page, LOCAL.row('docs'));
+    await grab(page, LOCAL.row('docs'), LOCAL.row('notes.txt'));
+    await page.mouse.move(docs.x, docs.y, { steps: 3 });
+    check('a folder does not go into itself', await dragSays(page), ['Not into itself', true, []]);
+    await page.mouse.up();
+    check('nothing is asked', [await question(page), await app.count('sftp_local_rename')], [null, n]);
+    await page.evaluate(() => { window.__replies.sftp_local_rename = () => { throw 'notes.txt already exists.'; }; });
+    await grab(page, LOCAL.row('notes.txt'), LOCAL.row('docs'));
+    await page.mouse.up();
+    await question(page);
+    await clearToasts(page);
+    await page.click('#confirmOkBtn');
+    await soon('a refusal is said', () => toasts(page), ['notes.txt already exists.']);
+    await rowEvent(page, 'contextmenu', 'notes.txt', { local: true });
+    yes('the menu does the same without a drag', await clickMenuItem(page, 'Move to...'));
+    await page.fill('#promptInput', '/srv');
+    await page.click('#promptOkBtn');
+    await soon('to the folder that is typed', async () => (await app.calls('sftp_local_rename')).at(-1).args, { from: '/home/me/notes.txt', to: '/srv/notes.txt', moves: true });
+  });
+}
+
+/// The same with the paths of Windows, whose folders do not tell capital letters apart.
+async function scenarioDragLocalWindows(browser, server) {
+  await withFiles(browser, server, { remote: { '/home/u': [] }, local: WIN_LOCAL, home: 'C:\\Users\\u' }, 'on Windows', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    await openDual(page);
+    await resize(page, 1400, 900);
+    const move = async (to, asks, dest) => {
+      await grab(page, LOCAL.row('notes.txt'), to);
+      await page.mouse.up();
+      check('it asks', plain(await question(page)), asks);
+      await page.click('#confirmOkBtn');
+      await soon('and moves', () => LOCAL.renamed(app).then((all) => all.at(-1)), ['C:\\Users\\u\\notes.txt', dest]);
+      await settle(page, 150);
+    };
+    await move(LOCAL.row('Documents'), 'Move "notes.txt" into the folder "Documents" inside C:\\Users\\u on this computer?', 'C:\\Users\\u\\Documents\\notes.txt');
+    await move(LOCAL.up, 'Move "notes.txt" into the folder "Users" inside C:\\ on this computer?', 'C:\\Users\\notes.txt');
+    await move(node(LOCAL, 'C:\\'), 'Move "notes.txt" into the top folder, C:\\ on this computer?', 'C:\\notes.txt');
+    await rowEvent(page, 'contextmenu', 'notes.txt', { local: true });
+    await clickMenuItem(page, 'Move to...');
+    await page.fill('#promptInput', 'c:/users/U');
+    const n = await app.count('sftp_local_rename');
+    await page.click('#promptOkBtn');
+    await settle(page, 200);
+    check('the folder that it is in, written in another way, is no other folder', await app.count('sftp_local_rename'), n);
+    check('no page errors', app.errors, []);
+  });
+}
+
+async function scenarioDragDesktop(browser, server) {
+  await withTrees(browser, server, REMOTE, 'files from the desktop', async (app) => {
+    const { page } = app;
+    const hint = () => page.evaluate(() => { const h = document.querySelector('.sftp-drop-hint.dragover'); return h && h.textContent.replace(/[\u2068\u2069]/g, ''); });
+    const over = async (sel) => { const p = typeof sel === 'string' ? await centre(page, sel) : sel; await fromDesktop(page, 'enter', p.x, p.y); await fromDesktop(page, 'over', p.x, p.y); return [await hint(), (await dragSays(page))[2]]; };
+    const drop = async (sel) => { const p = typeof sel === 'string' ? await centre(page, sel) : sel; await fromDesktop(page, 'drop', p.x, p.y); await settle(page, 200); };
+    const WHERE = 'Drop files on the server side to upload them.';
+    check('the folder under the pointer is marked', await over(REMOTE.row('docs')), ['Upload to docs (x.txt)', ['docs']]);
+    await drop(REMOTE.row('docs'));
+    check('and takes the file', (await queueAdds(app)).map((a) => a.items.map((i) => i.remote)), [['/home/me/docs/x.txt']]);
+    check('the marks go', [await hint(), await dragLeftovers(page)], [null, 0]);
+    check('".." is the folder above', await over(REMOTE.up), ['Upload to home (x.txt)', ['..']]);
+    check('beside the rows it is the folder of the list', await over(REMOTE.row('notes.txt')), ['Upload to me (x.txt)', ['remote']]);
+    check('the local side is no place for it', await over(LOCAL.row('docs')), [WHERE, []]);
+    const n = (await queueAdds(app)).length;
+    await clearToasts(page);
+    await drop(LOCAL.row('docs'));
+    check('a drop there sends nothing, and says so', [(await queueAdds(app)).length, await toasts(page)], [n, [WHERE]]);
+    check('the transfers take it', await over('#sftpQueuePanel'), ['Add to queue: upload to me (x.txt)', ['transfers']]);
+    await drop('#sftpQueuePanel');
+    check('for the folder of the list', (await queueAdds(app)).at(-1).items.map((i) => i.remote), ['/home/me/x.txt']);
+    check('only added there, started everywhere else', (await queueAdds(app)).map((a) => a.paused), [false, true]);
+    await grab(page, REMOTE.row('notes.txt'), '#sftpQueuePanel');
+    check('from a list as well, for the folder of the other one', await dragSays(page), ['Add to queue: download to me', false, ['transfers']]);
+    yes('and what it says is in the window', await page.evaluate(() => { const r = document.querySelector('.drag-ghost').getBoundingClientRect(); return r.bottom <= innerHeight && r.right <= innerWidth; }));
+    await page.mouse.up();
+    await soon('only added too', async () => (await queueAdds(app)).at(-1).paused, true);
+    await soon('as a download', async () => (await queueAdds(app)).slice(-1).map((a) => [a.direction, a.destDir, a.items.map((i) => i.remote)]), [['download', '/home/me', ['/home/me/notes.txt']]]);
+    await over(REMOTE.row('docs'));
+    await page.evaluate(() => window.__dragDrop({ payload: { type: 'leave' } }));
+    check('all goes when it leaves the window', [await hint(), await dragLeftovers(page)], [null, 0]);
+    const ready = (is) => page.evaluate((r) => { state.sessions.get('t1').sftpReady = r; }, is);
+    await ready(false);
+    check('while the server is not there it has no place', [await over(REMOTE.row('docs')), await over(REMOTE.row('music'))], [[null, []], [null, []]]);
+    await ready(true);
+    await soon('then it is where it was last', async () => [await hint(), (await dragSays(page))[2]], ['Upload to music (x.txt)', ['music']]);
+    await page.evaluate(() => window.__dragDrop({ payload: { type: 'leave' } }));
+  });
+  await withFiles(browser, server, { remote: { '/home/u': ['docs/', ...numbered(1000)], '/home/u/docs': [] }, local: HOME_ONLY }, 'a long list under files from the desktop', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    const p = await edgeOf(page, REMOTE.list);
+    await fromDesktop(page, 'enter', p.x, p.y);
+    await fromDesktop(page, 'over', p.x, p.y);
+    await page.waitForTimeout(1500);
+    const at = await topOf(page, REMOTE.list);
+    yes('it scrolls, though no event comes while the pointer rests', at > 23 * 7, String(at));
+    await page.evaluate(() => window.__dragDrop({ payload: { type: 'leave' } }));
+    const end = await topOf(page, REMOTE.list);
+    await page.waitForTimeout(400);
+    check('and stops when it leaves', await topOf(page, REMOTE.list), end);
+    check('no page errors', app.errors, []);
+  });
+  // The place that the files are over comes on the screen in the moment of the drop.
+  await withFiles(browser, server, DND_SPEC, 'files from the desktop over what just came', async (app) => {
+    const { page } = app;
+    await openFilesTab(page, { tabId: 't2' });
+    await openFilesTab(page);
+    const p = await centre(page, REMOTE.row('docs'));
+    const dropAfter = async (what, before, then) => {
+      await clearToasts(page);
+      await page.evaluate(before);
+      await fromDesktop(page, 'enter', p.x, p.y);
+      await fromDesktop(page, 'over', p.x, p.y);
+      await page.waitForTimeout(700);
+      await page.evaluate(then);
+      await fromDesktop(page, 'drop', p.x, p.y);
+      await settle(page, 200);
+      check(`${what}: nothing is sent, and it says why`, [await queueAdds(app), await toasts(page)], [[], [NOT_AIMED]]);
+    };
+    await dropAfter('a server that is ready only now', () => { state.sessions.get('t1').sftpReady = false; }, () => { state.sessions.get('t1').sftpReady = true; });
+    await dropAfter('another tab', () => {}, () => activateSessionSurface('t2'));
+    await fromDesktop(page, 'drop', p.x, p.y);
+    await soon('a drop that is the first event goes where it is', async () => (await queueAdds(app)).map((a) => [a.sessionId, a.items.map((i) => i.remote)]), [['sess-t2', ['/home/u/docs/x.txt']]]);
+    check('no page errors', app.errors, []);
+  });
+  // The position of the event: pixels of the screen on Windows, of the window elsewhere.
+  for (const [platform, ratio, scale, by] of [['Win32', 1.5, 100, 1.5], ['Win32', 2.25, 150, 2.25], ['Linux x86_64', 2, 100, 1], ['Linux x86_64', 3, 150, 1.5], ['MacIntel', 2, 125, 1.25]]) {
+    await withFiles(browser, server, DND_SPEC, `a drop on ${platform}, ratio ${ratio}, scale ${scale}`, async (app) => {
+      const { page } = app;
+      await openFilesTab(page);
+      await page.evaluate(([pl, r, s]) => {
+        Object.defineProperty(navigator, 'platform', { value: pl, configurable: true });
+        Object.defineProperty(window, 'devicePixelRatio', { value: r, configurable: true });
+        state.settings.uiScale = String(s);
+      }, [platform, ratio, scale]);
+      const p = await centre(page, remoteRow('docs'));
+      await page.evaluate((q) => window.__dragDrop({ payload: { type: 'drop', paths: ['/tmp/x.txt'], position: q } }), { x: p.x * by, y: p.y * by });
+      await settle(page);
+      check('goes where it is dropped', (await queueAdds(app)).map((a) => a.items.map((i) => i.remote)), [['/home/u/docs/x.txt']]);
+    });
+  }
 }
 
 async function scenarioDragSelect(browser, server, P) {
@@ -21356,6 +21522,9 @@ const SCENARIOS = [
   ['dragging: the last row', onBoth(scenarioDragLastRow)],
   ['dragging: compared lists', scenarioDragScrollBeside],
   ['dragging: the folder trees', onBoth(scenarioDragTree)],
+  ['dragging: files from the desktop', scenarioDragDesktop],
+  ['dragging: local files into a local folder', scenarioDragLocal],
+  ['dragging: local files on Windows', scenarioDragLocalWindows],
   ['dragging: across the rows', onBoth(scenarioDragSelect)],
   ['dragging: what changes meanwhile', scenarioDragChanges],
   ['dragging: the text at the pointer', scenarioDragText],

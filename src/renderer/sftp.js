@@ -1092,13 +1092,12 @@ function buildSftpPanel(tabId) {
   panes.append(localPane, splitter, remotePane);
 
   // ── drop overlay ──
-  // Hidden by default; appears only while a drag hovers the panel (wireSftpDrop
-  // toggles the .dragover class). No permanent strip - the panes keep full height.
+  // The line over the status lines while files from the desktop are over the window: what a
+  // drop there does (wireSftpDrop).
   const panesWrap = document.createElement('div');
   panesWrap.className = 'sftp-paneswrap';
   const hint = document.createElement('div');
   hint.className = 'sftp-drop-hint';
-  hint.textContent = 'Drop files to upload to the current remote folder';
   panesWrap.append(panes, hint);
   new ResizeObserver(() => {
     if (!panes.clientHeight) return; // behind another tab
@@ -1109,7 +1108,7 @@ function buildSftpPanel(tabId) {
 
   panel.append(sftpMakeToolbar(tabId), sftpMakeConnectionLine(), searchBar, sftpMakeLog(tabId), sftpMakeLogHandle(tabId), panesWrap);
   remoteBox.show(); // known before it is listed
-  wireSftpDrop(panel, tabId, hint);
+  wireSftpDrop();
   // The saved comparison applies to a tab that opens with both sides.
   sftpCmpApplyPersisted(tabId);
   return panel;
@@ -2365,6 +2364,7 @@ function openSftpTreeMenu(x, y, tabId, side, path) {
     'sep',
     ...(local ? [] : [{ label: 'File permissions...', icon: 'settings', disabled: !folder, onSelect: () => openChmodDialog(tabId, [path], true) }]),
     { label: 'Rename...', icon: 'pencil', key: 'F2', disabled: fixed, onSelect: () => folder.rename() },
+    { label: 'Move to...', icon: 'move', disabled: fixed, onSelect: () => sftpMoveToPrompt(folder.picked()) },
     { label: 'Delete', icon: 'trash-2', key: 'Del', danger: true, disabled: fixed, onSelect: () => folder.remove() },
     'sep',
     { label: 'Copy path', icon: 'copy', onSelect: () => sftpCopyPath(path) },
@@ -2823,7 +2823,7 @@ function sftpRenamer(tabId, entry, dir) {
     if (!sftpSameSession(tabId, tab, sessionId)) return false;
     if (newName.includes('/')) { // to another folder, as by "Move to..."
       const to = sftpUiNormalizeRemotePath(newName.startsWith('/') ? newName : sftpJoin(dir, newName)).path;
-      if (await sftpMoveRemote(tabId, [{ path: from, name, isDir, to }], sftpParent(to), { sessionId })) toast(`Moved to ${sftpInText(to)}.`, 'ok');
+      if (await sftpMove({ tabId, side: 'remote', sessionId, items: [{ path: from, name, isDir, to }] }, sftpParent(to))) toast(`Moved to ${sftpInText(to)}.`, 'ok');
       return false;
     }
     try {
@@ -3067,7 +3067,7 @@ function openSftpFileMenu(x, y, tabId, entry) {
   sep();
   mk(sftpRenameLabel(entry), 'pencil', () => sftpRename(tabId, 'remote', entry, dir), { key: 'F2', disabled: multi });
   // What a drag onto a folder does, without dragging (SC 2.5.7).
-  mk(multi ? `Move ${about.length} items to...` : 'Move to...', 'move', () => sftpMoveToPrompt(tabId, entry, picked));
+  mk(multi ? `Move ${about.length} items to...` : 'Move to...', 'move', () => sftpMoveToPrompt(picked));
   mk(multi ? `Delete ${about.length} items` : 'Delete', 'trash-2', () => sftpRemoteDelete(picked), { danger: true, key: 'Del' });
   sep();
   mk(multi ? `Copy ${about.length} paths` : 'Copy path', 'copy', () => sftpCopyPath(paths.join('\n'), multi ? 'Paths copied.' : undefined));
@@ -3743,6 +3743,7 @@ function openSftpLocalMenu(x, y, tabId, entry) {
 
   if (entry) {
     const names = tab.localSelected.size ? tab._localList.picked().map((e) => e.name) : [entry.name];
+    const picked = sftpDragFromRow(tabId, 'local', entry.name);
     const multi = names.length > 1;
     mk('Open', 'folder-open', () => sftpLocalEnter(tabId, entry), { key: 'Enter', disabled: multi || !(entry.isDir || entry.isLink) });
     sep();
@@ -3761,6 +3762,7 @@ function openSftpLocalMenu(x, y, tabId, entry) {
     // app-data + system-directory rules as the transfer paths, and every
     // destructive one confirms first.
     mk(sftpRenameLabel(entry), 'pencil', () => sftpRename(tabId, 'local', entry, dir), { key: 'F2', disabled: multi });
+    mk(multi ? `Move ${names.length} items to...` : 'Move to...', 'move', () => sftpMoveToPrompt(picked));
     mk(multi ? `Delete ${names.length} items` : 'Delete', 'trash-2',
       () => sftpLocalDelete(tabId, names, entry), { danger: true, key: 'Del' });
     sep();
@@ -6001,89 +6003,21 @@ setInterval(() => {
   else if (tab.dualPane) refreshLocalPane(tab.tabId);
 }, 1500);
 
-// ─── OS drag-and-drop upload ────────────────────────────────────────────────
-
-let sftpDropWired = false;
-function wireSftpDrop(_panel, _tabId, _hint) {
-  if (sftpDropWired) return;
-  sftpDropWired = true;
-  const win = sftpWindow && sftpWindow.getCurrentWindow ? sftpWindow.getCurrentWindow() : null;
-  if (!win || !win.onDragDropEvent) return;
-  // One window-level handler, resolving the ACTIVE tab's panel at event time
-  // instead of closing over the first panel's hint element - the old closure
-  // meant the drop overlay only ever appeared in the first tab ever built.
-  win.onDragDropEvent(async (event) => {
-    const tab = state.sessions.get(state.activeTabId);
-    // The servers over the files make way for a file that is dragged in.
-    if (['enter', 'over'].includes(event.payload.type) && !sftpDialogOpen()) setServerDrawer(false);
-    // Only onto a file panel the user can see: dropped while Keys/Settings or
-    // a dialog was in front, a file (a private key, say) used to be uploaded
-    // to the active tab's server without a cue. And only while a folder of the
-    // server is open to take it.
-    if (!sftpPanelOnScreen(tab) || !sftpUploadDir(tab)) {
-      for (const h of document.querySelectorAll('.sftp-drop-hint.dragover')) h.classList.remove('dragover');
-      // The question has come by itself, maybe while the user was choosing the files.
-      if (sftpQuestion && event.payload.type === 'drop' && event.payload.paths?.length) {
-        toast('Nothing was added, because a question is open. Answer it, then drop the files again.', 'warn');
-      }
-      return;
-    }
-    const hint = document.querySelector(`#sftpPanel-${tab.tabId} .sftp-drop-hint`);
-    if (!hint) return;
-    if (event.payload.type === 'enter' || event.payload.type === 'over') {
-      hint.classList.add('dragover');
-    } else if (event.payload.type === 'leave') {
-      hint.classList.remove('dragover');
-    } else if (event.payload.type === 'drop') {
-      hint.classList.remove('dragover');
-      const paths = event.payload.paths || [];
-      if (!paths.length) return;
-      // Target the hovered pane: over a remote DIRECTORY row the upload goes
-      // INTO that folder; over the remote pane generally it goes to the
-      // remote cwd. Over the local pane an OS drop can only mean an upload to
-      // the remote cwd (the local pane can't receive OS files meaningfully).
-      let remoteDir = tab.sftpPath;
-      const pos = event.payload.position; // window coords (physical px)
-      if (pos && typeof document.elementFromPoint === 'function') {
-        const dpr = window.devicePixelRatio || 1;
-        const el = document.elementFromPoint(pos.x / dpr, pos.y / dpr);
-        const row = el && el.closest ? el.closest('tr.sftp-entry') : null;
-        const panel = el && el.closest ? el.closest('.sftp-panel') : null;
-        if (panel && panel.id === 'sftpPanel-' + tab.tabId &&
-            row && row.dataset.isdir === '1' &&
-            el.closest('.sftp-remote')) {
-          remoteDir = sftpJoin(tab.sftpPath, row.dataset.name);
-        }
-        const node = el && el.closest(`#sftpPanel-${tab.tabId} .sftp-remote tr.sftp-node`);
-        if (node) remoteDir = node.dataset.path;
-      }
-      const names = paths.map((p) => p.split(/[\\/]/).filter(Boolean).pop() || 'file');
-      const pairs = paths.map((p, i) => ({ local: p, remote: sftpJoin(remoteDir, names[i]) }));
-      // Onto a folder row whose name passes for another folder, it asks
-      // first - as a drop from the local pane does.
-      if (remoteDir !== tab.sftpPath && sftpUnusualFolder(remoteDir)) {
-        const sessionId = tab.sessionId;
-        if (!(await sftpAskUploadInto(remoteDir, names))) return;
-        if (!sftpSameSession(tab.tabId, tab, sessionId)) return;
-      }
-      queueUploads(tab.tabId, pairs);
-    }
-  });
-}
-
 // ─── drag and drop ──────────────────────────────────────────────────────────
 //
 // Rows of the lists and folders of the trees are dragged with pointer events (beginPointerDrag,
 // app.js), not HTML5 drag and drop (A3-23): on Windows the webview's drop handling belongs to
-// Tauri while `dragDropEnabled` is on, which files from the desktop need (wireSftpDrop, above), so
-// HTML5 `dragover` / `drop` never reached the page. Released over
-//   - a folder of the server, remote items MOVE into it (asking first);
-//   - a folder of the server or its pane, local items UPLOAD into it;
-//   - a folder of this computer or its pane, remote items DOWNLOAD into it.
+// Tauri while `dragDropEnabled` is on, which files from the desktop need (wireSftpDrop), so HTML5
+// `dragover` / `drop` never reached the page. Both go through the functions here. Dropped on
+//   - a folder of the server or its pane, local items UPLOAD into it, remote ones MOVE (asked);
+//   - a folder of this computer or its pane, remote items DOWNLOAD into it, local ones MOVE
+//     (asked); files from the desktop do not go there;
+//   - the transfers, both are only ADDED to the queue, for the folders that are shown.
 // A folder is a row of a list, "..", or a row of a tree. Each has a menu command too, for a single
-// pointer without dragging (WCAG 2.2 SC 2.5.7): Move to..., Download, Upload.
+// pointer without dragging (WCAG 2.2 SC 2.5.7): Move to..., Download, Upload, Add to queue.
 //
-// A drag is what sftpPick makes, with what sftpDragOver keeps in it.
+// A drag is what sftpPick makes, with side 'desktop' for files that come from there, and with
+// what sftpDragOver keeps in it.
 
 /// So long a drag rests on a closed folder of a tree before it opens.
 const SFTP_OPEN_AT_MS = 1000;
@@ -6129,18 +6063,26 @@ function sftpDrag(ev, drag) {
   });
 }
 
-/// Where `drag` would go when it is released at (x, y): { side, dir, mark, says }, `mark` the
-/// element to light; { no } when that place does not take it, which says why; or null.
+/// Where `drag` would go when it is released at (x, y): { side, dir, mark, says }, with `queue`
+/// for the transfers and `mark` the element to light; { no } when that place does not take it,
+/// which says why; or null.
 function sftpDropTargetAt(drag, x, y) {
   const hit = document.elementFromPoint(x, y);
   const tab = sftpTab(drag.tabId);
   if (!hit || !tab || (drag.side === 'remote' && !(tab.sftpReady && tab.sessionId === drag.sessionId))) return null;
   const into = (dir, local) => sftpInText((local ? sftpLocalName(dir) : dir.split('/').filter(Boolean).pop()) || dir);
+  const queue = hit.closest('#sftpQueuePanel');
+  if (queue) {
+    const local = drag.side === 'remote';
+    const dir = !local ? sftpUploadDir(tab) : tab._localLoaded ? tab.localPath : '';
+    if (!dir && !local) return null;
+    return { queue: true, side: local ? 'local' : 'remote', dir, mark: queue, says: `Add to queue${dir ? `: ${local ? 'download' : 'upload'} to ${into(dir, local)}` : ''}` };
+  }
   const pane = hit.closest(`#sftpPanel-${drag.tabId} .sftp-pane`);
   if (!pane) return null;
   const local = pane.classList.contains('sftp-local');
   const side = local ? 'local' : 'remote';
-  if (local && drag.side === 'local') return null;
+  if (local && drag.side === 'desktop') return { no: SFTP_DROP_WHERE };
   const here = local ? tab.localPath : sftpUploadDir(tab);
   if (!here) return null;
   const row = hit.closest('tr.sftp-entry[data-isdir="1"], tr.sftp-up, tr.sftp-node');
@@ -6166,7 +6108,7 @@ function sftpDropTargetAt(drag, x, y) {
 function sftpDragSees(drag, x, y) {
   const to = sftpDropTargetAt(drag, x, y);
   const tr = document.elementFromPoint(x, y)?.closest('tr');
-  return { x, y, to, target: JSON.stringify(to && [to.side, to.dir, to.no]), row: tr && (tr.dataset.path ?? tr.dataset.name ?? tr.matches('.sftp-up')) };
+  return { x, y, to, target: JSON.stringify(to && [to.queue, to.side, to.dir, to.no]), row: tr && (tr.dataset.path ?? tr.dataset.name ?? tr.matches('.sftp-up')) };
 }
 
 /// Rows can change by themselves under a drag, also while the pointer goes on. So the place where
@@ -6222,78 +6164,152 @@ async function sftpDragDrop(drag, x, y) {
   const just = (at) => performance.now() - at < SFTP_QUEUE_AIM_MS;
   if (just(drag.came) || just(drag.rolled) || (just(drag.shifted) && to?.mark?.matches('tr'))) toast('The list moved under the pointer just then, so nothing was done.', 'warn');
   else if (to && !to.no) await sftpDropDragged(drag, to);
+  else if (drag.side === 'desktop') toast(SFTP_DROP_WHERE, 'info');
 }
 
-/// What a drag released on `target` does - the same actions the menus offer:
-/// remote items onto a remote folder move there (after asking, as a drop
-/// always has), local items onto the remote side upload, remote items onto
-/// the local side download.
-/// `drag` as sftpDragFromRow makes it, `target` as sftpDropTargetAt does
-/// ({ side, dir }). Resolves once the move ran or the transfers are queued.
+/// What a drag released on `target` ({ side, dir, queue }) does - the same actions the menus
+/// offer. Resolves once the move ran or the transfers are queued.
 async function sftpDropDragged(drag, target) {
   const tab = drag && sftpTab(drag.tabId);
-  if (!tab || !sftpPanelVisible(tab) || !target || !target.dir || !arrayOrEmpty(drag.items).length) return;
-  if (drag.side === 'remote' && target.side === 'remote') {
-    await sftpMoveRemote(drag.tabId, drag.items, target.dir, { ask: true, sessionId: drag.sessionId });
-  } else if (drag.side === 'local' && target.side === 'remote') {
+  if (!tab || !sftpPanelVisible(tab) || !target || !arrayOrEmpty(drag.items).length) return;
+  const { items } = drag;
+  if (drag.side === target.side) await sftpMove(drag, target.dir, { ask: true });
+  else if (target.side === 'local') await queueDownloads(drag.tabId, items.map((i) => i.path), target.dir, !!target.queue);
+  else {
+    const { sessionId } = tab;
     // Onto a folder row whose name passes for another folder, it asks first.
     if (target.dir !== tab.sftpPath && sftpUnusualFolder(target.dir)) {
-      if (!(await sftpAskUploadInto(target.dir, drag.items.map((i) => i.name)))) return;
-      if (!sftpSameSession(drag.tabId, tab, drag.sessionId)) return;
+      if (!(await sftpAskUploadInto(target.dir, items.map((i) => i.name)))) return;
+      if (!sftpSameSession(drag.tabId, tab, sessionId)) return;
     }
-    await queueUploads(drag.tabId, drag.items.map((i) => ({ local: i.path, remote: sftpJoin(target.dir, i.name) })));
-  } else if (drag.side === 'remote' && target.side === 'local') {
-    await queueDownloads(drag.tabId, drag.items.map((i) => i.path), target.dir);
+    await queueUploads(drag.tabId, items.map((i) => ({ local: i.path, remote: sftpJoin(target.dir, i.name) })), undefined, !!target.queue);
   }
 }
 
-/// Move remote items into the folder `dest` (a drag onto a folder row, Move
-/// to..., or a path typed as a new name, which that item has as `to`). `o.ask`
-/// asks first - a drop can land on the wrong row; Move to... has the folder
-/// typed out already. Only over the session the items were listed in
-/// (`o.sessionId`): the question is modal, not frozen, and the tab can
-/// reconnect or close meanwhile. Resolves to true when all were moved.
-async function sftpMoveRemote(tabId, items, dest, o = {}) {
+// ─── files from the desktop ─────────────────────────────────────────────────
+
+const SFTP_DROP_WHERE = 'Drop files on the server side to upload them.';
+
+/// A place in the events of a desktop drag as one of the page. Windows gives it in pixels of the
+/// screen. The others give it in those of the window, whatever the screen: only the interface
+/// scale is in it.
+function sftpDesktopPoint({ x, y }) {
+  const by = /^Win/.test(navigator.platform) ? window.devicePixelRatio || 1 : currentUiScale() / 100;
+  return [x / by, y / by];
+}
+
+let sftpDropWired = false;
+/// One handler for the window, for the tab that is on screen at the time. Only onto a file panel
+/// that the user can see: dropped while Keys, Settings or a dialog was in front, a file (a private
+/// key, say) used to be uploaded to the active tab's server without a cue. And only while a folder
+/// of the server is open to take it.
+function wireSftpDrop() {
+  if (sftpDropWired) return;
+  sftpDropWired = true;
+  const win = sftpWindow && sftpWindow.getCurrentWindow ? sftpWindow.getCurrentWindow() : null;
+  if (!win || !win.onDragDropEvent) return;
+  let drag = null;
+  let place = []; // of the newest event
+  let timer = 0;
+  const hide = () => {
+    if (drag) sftpClearDropMarks();
+    for (const h of document.querySelectorAll('.sftp-drop-hint.dragover')) h.classList.remove('dragover');
+  };
+  const end = () => { hide(); clearInterval(timer); timer = 0; drag = null; };
+  const over = (x, y, beat) => {
+    const tab = state.sessions.get(state.activeTabId);
+    // What is on the screen after that came by itself (sftpDragDrop).
+    if (!sftpPanelOnScreen(tab) || !sftpUploadDir(tab)) { hide(); drag.came = performance.now(); return false; }
+    if (drag.tabId !== tab.tabId) {
+      hide();
+      if (drag.tabId) drag.came = performance.now();
+      drag.tabId = tab.tabId;
+    }
+    const { ok, says } = sftpDragOver(drag, x, y, beat);
+    const hint = document.querySelector(`#sftpPanel-${tab.tabId} .sftp-drop-hint`);
+    sftpSay(hint, ok ? `${says} (${sftpDragLabel(drag)})` : SFTP_DROP_WHERE);
+    hint.classList.add('dragover');
+    return true;
+  };
+  win.onDragDropEvent(async ({ payload: { type, paths, position } }) => {
+    if (type === 'leave') { end(); return; }
+    // The servers over the files make way for a file that is dragged in.
+    if (type !== 'drop' && !sftpDialogOpen()) setServerDrawer(false);
+    if (paths?.length || !drag) {
+      drag = Object.assign(drag || {}, { side: 'desktop', items: arrayOrEmpty(paths).map((path) => ({ path, name: sftpLocalName(path) || 'file' })) });
+    }
+    const [x, y] = place = sftpDesktopPoint(position);
+    const open = over(x, y);
+    if (type !== 'drop') {
+      timer ||= setInterval(() => over(...place, true), DRAG_BEAT_MS);
+      return;
+    }
+    const dropped = drag;
+    end();
+    if (open) await sftpDragDrop(dropped, x, y);
+    // The question has come by itself, maybe while the user was choosing the files.
+    else if (sftpQuestion && dropped.items.length) toast('Nothing was added, because a question is open. Answer it, then drop the files again.', 'warn');
+  });
+}
+
+// ─── moving ─────────────────────────────────────────────────────────────────
+
+/// Move what was picked ({ tabId, side, sessionId, items }) into the folder `dest` of its side: a
+/// drag onto a folder, Move to..., or a path typed as a new name, which that item has as `to`.
+/// `ask` asks first - a drop can land on the wrong row; Move to... has the folder typed out
+/// already. On the server only over the session the items were listed in: the question is modal,
+/// not frozen, and the tab can reconnect or close meanwhile. Resolves to true when all were moved.
+async function sftpMove({ tabId, side, sessionId, items }, dest, { ask } = {}) {
   const tab = sftpTab(tabId);
   if (!tab) return;
-  const sessionId = o.sessionId || tab.sessionId;
-  const within = (p) => dest === p || dest.startsWith(p.endsWith('/') ? p : p + '/');
-  const into = items.filter((i) => i.isDir && within(i.path));
+  const local = side === 'local';
+  sessionId ||= tab.sessionId;
+  const spell = local ? sftpLocalInText : sftpInText;
+  const key = (path) => sftpFolderKey(path, local);
+  const into = items.filter((i) => i.isDir && (key(dest) + '/').startsWith(key(i.path) + '/'));
   if (into.length) {
     toast(`"${sftpInText(into[0].name)}" cannot be moved into itself.`, 'err');
     return;
   }
-  const moves = items.map((i) => ({ to: sftpJoin(dest, i.name), ...i })).filter((m) => m.to !== m.path);
+  const moves = items.map((i) => ({ to: (local ? joinPlatformPath : sftpJoin)(dest, i.name), ...i })).filter((m) => m.to !== m.path);
   if (!moves.length) return;
-  if (o.ask) {
+  if (ask) {
     const what = moves.length === 1 ? `"${sftpInText(moves[0].name)}"` : `${moves.length} items (${sftpNameList(moves.map((m) => m.name))})`;
-    const go = await confirmModal(moves.length === 1 ? 'Move item' : 'Move items', `Move ${what} ${sftpIntoFolder(dest)}?`, 'Move', { danger: false });
+    const go = await confirmModal(moves.length === 1 ? 'Move item' : 'Move items', `Move ${what} ${sftpIntoFolder(dest, local)}${local ? ' on this computer' : ''}?`, 'Move', { danger: false });
     if (!go) return;
   }
-  if (!sftpSameSession(tabId, tab, sessionId)) return;
+  if (local ? sftpTab(tabId) !== tab : !sftpSameSession(tabId, tab, sessionId)) return;
   let ok = 0;
   const errors = [];
   const gone = [];
-  for (const m of moves) {
+  for (const { path: from, to } of moves) {
+    // As for a local delete: the user or a lock closed the tab, and the rest stays.
+    if (local && sftpTab(tabId) !== tab) { errors.push('The tab was closed.'); continue; }
     try {
-      await sftpCall('sftp_rename', { sessionId, from: m.path, to: m.to });
-      sftpLog(tabId, `Moved ${sftpInText(m.path)} to ${sftpInText(m.to)}`, 'ok');
-      gone.push(m.path);
+      if (local) await sftpCall('sftp_local_rename', { from, to, moves: true });
+      else await sftpCall('sftp_rename', { sessionId, from, to });
+      sftpLog(tabId, `Moved ${spell(from)} to ${spell(to)}`, 'ok');
+      gone.push(from);
       ok++;
     } catch (e) {
       errors.push(errSpelled(e));
-      sftpLog(tabId, `Could not move ${sftpInText(m.path)}: ${errSpelled(e)}`, 'error');
+      sftpLog(tabId, `Could not move ${spell(from)}: ${errSpelled(e)}`, 'error');
     }
   }
   // The folders the items left and the one they went to changed; a moved
   // folder's old subtree is stale wherever it was cached.
-  await sftpAfterRemoteChange(tabId, tab, {
-    dirs: [dest, ...moves.map((m) => sftpParent(m.path))],
-    gone,
-    trees: moves.map((m) => m.path),
-  });
+  if (local) {
+    tab._localTree.changed(dest);
+    await sftpAfterLocalChange(tabId, sftpLocalParent(moves[0].path), [], gone.map(sftpLocalName));
+  } else {
+    await sftpAfterRemoteChange(tabId, tab, {
+      dirs: [dest, ...moves.map((m) => sftpParent(m.path))],
+      gone,
+      trees: moves.map((m) => m.path),
+    });
+  }
   if (errors.length) toast((moves.length > 1 ? `${ok} moved, ${errors.length} failed: ` : '') + errors[0], 'err');
-  else if (ok > 1) toast(`Moved ${ok} items ${sftpIntoFolder(dest)}.`, 'ok');
+  else if (ok > 1) toast(`Moved ${ok} items ${sftpIntoFolder(dest, local)}.`, 'ok');
   return !errors.length;
 }
 
@@ -6301,10 +6317,11 @@ async function sftpMoveRemote(tabId, items, dest, o = {}) {
 /// folder named with two ONE DOT LEADERs read as ".." inside one long path):
 /// the folder by its own name, then the folder it is in - into the folder
 /// "docs" inside /home/u. Text only.
-function sftpIntoFolder(dest) {
-  if (dest === '/') return 'into the top folder, /';
-  const name = dest.split('/').filter(Boolean).pop() || dest;
-  return `into the folder "${sftpInText(name)}" inside ${sftpInText(sftpParent(dest))}`;
+function sftpIntoFolder(dest, local) {
+  if (local ? !sftpLocalHasParent(dest) : dest === '/') return `into the top folder, ${local ? sftpLocalInText(dest) : dest}`;
+  const [name, dir] = local ? [sftpLocalName(dest), sftpLocalInText(sftpLocalParent(dest))]
+    : [dest.split('/').filter(Boolean).pop() || dest, sftpInText(sftpParent(dest))];
+  return `into the folder "${sftpInText(name)}" inside ${dir}`;
 }
 
 /// Whether the folder `dir` has a name the listing flags (sftpUnusualName).
@@ -6323,17 +6340,18 @@ function sftpAskUploadInto(dir, names) {
     `Upload ${what} ${sftpIntoFolder(dir)}? ${sftpUnusualNote(name)}`, 'Upload', { danger: false });
 }
 
-/// Move to... (a remote row's menu): the same move as a drag onto a folder,
-/// with the destination typed - for a single pointer, no dragging (SC 2.5.7).
-function sftpMoveToPrompt(tabId, entry, picked = sftpDragFromRow(tabId, 'remote', entry.name)) {
+/// Move to... (the menu of a row and of a folder in a tree): the same move as a drag onto a folder,
+/// with the destination typed - for a single pointer, no dragging (SC 2.5.7). `picked`: sftpPick.
+function sftpMoveToPrompt(picked) {
   if (!picked) return;
-  const { dir, sessionId, items } = picked;
+  const { dir, items } = picked;
+  const local = picked.side === 'local';
   const title = items.length === 1 ? `Move "${sftpInText(items[0].name)}"` : `Move ${items.length} items`;
-  promptModal(title, 'Move to this folder on the server:', dir, (input) => {
-    const norm = sftpUiNormalizeRemotePath(String(input || '').trim());
-    if (!norm) { toast('Type the folder\'s full path, starting with /.', 'err'); return; }
-    if (norm.path === dir) return;
-    sftpMoveRemote(tabId, items, norm.path, { sessionId });
+  promptModal(title, `Move to this folder on ${local ? 'this computer' : 'the server'}:`, dir, (input) => {
+    const typed = String(input || '').trim();
+    const dest = local ? sftpNormalizeLocalPath(typed, dir) : sftpUiNormalizeRemotePath(typed)?.path;
+    if (!dest) { toast(local ? 'Type the folder\'s full path.' : 'Type the folder\'s full path, starting with /.', 'err'); return; }
+    if (sftpFolderKey(dest, local) !== sftpFolderKey(dir, local)) sftpMove(picked, dest);
   });
 }
 

@@ -212,8 +212,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   selection, and Escape brings back the one before.
 - **Lists and trees scroll while you drag at their edges**, faster the longer you stay there. A
   folder of a tree opens when you rest on it for a second. The folders of the trees can be dragged
-  too: to the other side, and on the server into another folder. A line at the pointer says what a
-  drop does there.
+  too. A line at the pointer says what a drop does there.
+- **Move files on this computer.** Drag them onto a local folder, onto ".." or onto a folder of the
+  tree, which asks first, or use "Move to..." in the menu. A move keeps the names, replaces nothing,
+  and is refused when the folder is on another disk. The menus of both trees have "Move to..." too.
+- **Drop files on the transfers** to add them to the queue without starting them, for the folders that
+  are shown.
+- **Files from the desktop show where they go.** The folder under the pointer is marked, "..", the
+  folders of the tree and the transfers included, and a line at the bottom of the files names it.
 - **Both lists sort the same way.** Click a column title, and click again to reverse; another column
   keeps the direction. Names sort with numbers in order (image2 before image10) and without regard
   to case. Folders come first, and last when the order is reversed. The local list could not be
@@ -376,6 +382,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A folder that comes under the pointer by itself gets nothing.** When a list changed just before
   you let go, the files went into a folder that you had not chosen. Now nothing is done, and a message
   says so.
+- **Files dropped on the local side, the activity log or the terminal are not uploaded.** Now only the
+  server side and the transfers take files from the desktop, and a message says so.
+- **On Linux with a screen scale of 2, a file from the desktop goes into the folder under the
+  pointer.** It went into another one.
 - **A drag ends when no button is pressed any more.** When a menu of the system had taken the release,
   the next click counted as the drop.
 - **An overwrite keeps the permissions of the file it replaces.** A 755 script became 644. The owner

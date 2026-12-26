@@ -2303,22 +2303,18 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
   #conflictModal .modal-footer .hint { display: none; }
 }
 
-/* drop overlay: invisible until a drag hovers the panel (.dragover) */
+/* While files from the desktop are over the window: what a drop does, over the status lines. The
+   picture that the desktop drags along would hide it at the pointer. */
 .sftp-drop-hint {
   display: none;
-  position: absolute; inset: 8px;
-  z-index: 20;
-  border: 2px dashed var(--accent);
-  border-radius: 10px;
-  background: rgba(0, 0, 0, 0.45);
-  align-items: center; justify-content: center;
-  pointer-events: none;
-  color: var(--accent);
-  font-size: 13px; font-weight: 600;
-  text-align: center;
-  padding: 12px;
+  position: absolute; inset: auto 0 0;
+  z-index: 20; pointer-events: none;
+  border: 1px solid var(--accent);
+  background: var(--panel-3); color: var(--text);
+  font-size: 12px; line-height: 20px; text-align: center; padding: 0 12px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.sftp-drop-hint.dragover { display: flex; }
+.sftp-drop-hint.dragover { display: block; }
 
 /* In-page drags by the pointer (A3-23 - app.js beginPointerDrag):
    a ghost follows the pointer, dimmed where nothing takes the drop; the folder
@@ -2335,7 +2331,7 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
 .drag-ghost > :last-child { color: var(--text-dim); white-space: normal; overflow-wrap: anywhere; } /* the end of a name tells folders apart */
 .drag-ghost.no-drop { opacity: 0.6; border-color: var(--line-strong); }
 body.pointer-dragging, body.pointer-dragging * { cursor: grabbing !important; -webkit-user-select: none; user-select: none; }
-.sftp-pane.drag-over { outline: 2px dashed var(--accent); outline-offset: -4px; background: var(--accent-weak); }
+:is(.sftp-pane, .sftp-queuepanel).drag-over { outline: 2px dashed var(--accent); outline-offset: -4px; background: var(--accent-weak); }
 :is(.sftp-entry, .sftp-up, .sftp-node).drop-target td { background: var(--accent-weak); box-shadow: inset 0 1px 0 var(--accent), inset 0 -1px 0 var(--accent); }
 :is(.sftp-entry, .sftp-up, .sftp-node).drop-target td:first-child { box-shadow: inset 3px 0 0 var(--accent), inset 0 1px 0 var(--accent), inset 0 -1px 0 var(--accent); }
 .sftp-dragging { opacity: 0.55; }

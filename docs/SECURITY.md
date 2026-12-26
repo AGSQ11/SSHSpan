@@ -687,13 +687,17 @@ refuses:
 - for reads (an upload source): also SSHSpan's managed config directory and everything under
   `~/.ssh` except `*.pub`, and every private-key export and vault backup SSHSpan wrote (remembered by
   path and file identity, wherever it was saved; the audit rows do not name the location);
-- for writes, renames and deletes (download targets, new folders, the local pane): also SSHSpan's
-  managed config directory, `~/.ssh`, startup folders and entries (the per-user and all-users
+- for writes, renames, moves and deletes (download targets, new folders, the local pane): also
+  SSHSpan's managed config directory, `~/.ssh`, startup folders and entries (the per-user and all-users
   Windows Startup folders, autostart entries, systemd user units, launch agents), shell startup
   files and folders (bash, zsh, sh, ksh, csh, fish, nushell, PowerShell profiles), folders on the
   user's `PATH` under the home folder, and settings files that run commands (git, PAM, editor
   startup files, Office startup folders, WindowsApps, Windows Terminal settings);
 - deleting or moving a folder that holds a protected location (the home folder holds `~/.ssh`).
+
+A local rename stays in its folder. `sftp_local_rename` goes to another one only with `moves`, which a
+drag and "Move to..." set and a typed name never does. Then the name has to stay the same. Both ends
+obey the rules above, and a name that is taken is refused, also when a folder has it.
 
 Recursive uploads apply the protected-source test to descendants and symlink targets. A
 single-file `sftp_download` consumes a one-use native save-dialog grant when present, and its

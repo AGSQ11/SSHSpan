@@ -642,15 +642,17 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
 - **Local and remote files side by side** - the local files are on the left and the remote files on
   the right from the start; the Local button closes the local side, and SSHSpan remembers it. Drag or
   double-click a local file to upload, double-click folders to navigate, drop files from your OS onto
-  the remote side, and manage the local side directly (new folder, rename, delete, open in your file
-  manager).
+  the remote side, and manage the local side directly (new folder, rename, move, delete, open in your
+  file manager).
 - **Drag to send, to move and to select** - drag a file by its name or icon, a selected one by any
   part of its row. Dragging across the rest of the rows selects them, with Ctrl in addition to those
   that are selected. Drop on a folder, on ".." or on a folder of a tree: local files upload to the
-  server side, and remote files download to the local side or, after a question, move on the server.
-  The line at the pointer says what a drop does there. Lists and trees scroll at their edges, a
-  folder of a tree opens when you rest on it, and Escape cancels. The menus do all of this without
-  dragging (Move to..., Download, Upload).
+  server side, remote files download to the local side, and on their own side both move, after a
+  question. Files from your OS go into the folder that is marked on the server side. A drop on the
+  transfers, while they are shown, only adds to the queue. A line says what a drop does there. Lists
+  and trees scroll at their edges, a folder of a tree opens when you rest on it, and Escape cancels.
+  A move replaces nothing, and local files are not moved to another disk. The menus do all of this
+  without dragging (Move to..., Download, Upload, Add to queue).
 - **One line of buttons** - icons in groups, with labels where there is room. A pressed button means
   on: Log, Trees, Local, Queue, Filter, Hidden, Compare, Sync, Search. Pause becomes Resume when
   transfers are only paused. Disconnect ends the session of the tab, its shell included, and asks
@@ -665,8 +667,8 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   does both. At first the tree has only the way to the folder of the list. SSHSpan reads another
   folder when you open or expand it, not before, and one that was not read yet is pale. F5 reads
   again what you have open there. On Windows the local tree begins with the drives. The menu has
-  download or upload, new folder, file permissions, rename and delete. You can drop files on a
-  folder in the tree, from the other list, from your OS or inside the server side, and a folder that
+  download or upload, new folder, file permissions, rename, move and delete. You can drop files on a
+  folder in the tree, from both lists and, on the server side, from your OS, and a folder that
   arrives with them shows there. Links are not in the trees. Without a connection the tree of the
   server is empty, and after Reconnect it begins with the way to the folder again. The Trees button
   shows or hides both, and their lower edge makes them higher or lower. They are off at first in
