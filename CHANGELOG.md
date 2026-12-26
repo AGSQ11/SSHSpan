@@ -386,6 +386,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   could come back in the same way.
 - **A transfer that starts is shown as running at once.** It was listed as queued until its first
   progress.
+- **Ctrl+P starts the transfers again while a file is still stopping.** A running file needs a moment
+  to stop, and one in its last step goes to its end. Until then the button still said Pause, and
+  Ctrl+P paused again. Such a file now counts as paused at once: it says "Pausing", and Resume takes
+  its pause back. A file in its last step still says "Finishing" or "Checking the copy", and ends by
+  itself.
 - **A paused transfer can be resumed right after a reconnect.** Its button stayed off until
   something else changed in the list, and stayed on when the connection closed.
 - **A paused "Send to" names the server that is missing.** When only the server that gets the file was

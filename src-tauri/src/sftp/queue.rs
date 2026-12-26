@@ -1696,11 +1696,16 @@ impl TransferJob {
         Change::Made
     }
 
-    /// The state that a job comes to when its worker reports `state`: one that was
-    /// cancelled after its worker had seen a pause is cancelled.
+    /// The state that a job comes to when its worker reports `state`. After the worker had
+    /// seen a pause the user can have cancelled the job, or taken the pause back ([`resume`]):
+    /// then it starts again.
     fn end_state(&self, state: JobState) -> JobState {
-        if state == JobState::Paused && self.stopping() {
+        if state != JobState::Paused {
+            state
+        } else if self.stopping() {
             JobState::Cancelled
+        } else if self.pause.is_some() && !self.pausing() {
+            JobState::Queued
         } else {
             state
         }
@@ -1738,6 +1743,8 @@ impl TransferJob {
             "bytesDone": self.bytes_done,
             "state": self.state,
             "stopping": self.stopping(),
+            // By the user, and its worker has yet to stop. In its last step it ends instead.
+            "pausing": self.pausing() && !self.stopping() && !self.waits,
             "removed": self.remove,
             "waits": self.state == JobState::Paused && self.waits,
             "error": self.error,
@@ -3267,7 +3274,11 @@ fn finish_job<RT: tauri::Runtime>(
         match guard.iter_mut().find(|j| j.id == job_id) {
             Some(j) => {
                 let state = j.end_state(state);
-                j.settle(state);
+                if state == JobState::Queued {
+                    queue_again(j);
+                } else {
+                    j.settle(state);
+                }
                 j.error = error;
                 if state == JobState::Done {
                     // Completed bytes = the job's full progress total. For a
@@ -5051,10 +5062,11 @@ fn pause(j: &mut TransferJob) -> Change {
     let waited = std::mem::take(&mut j.waits);
     match j.state {
         JobState::Active => {
-            if let Some(p) = &j.pause {
-                p.store(true, Ordering::SeqCst);
+            let raise = |flag: &Arc<AtomicBool>| !flag.swap(true, Ordering::SeqCst);
+            match j.pause.as_ref().is_some_and(raise) || waited {
+                true => Change::Made,
+                false => Change::Nothing,
             }
-            Change::Nothing
         }
         JobState::Queued | JobState::Asking => {
             j.pause_now();
@@ -5075,17 +5087,32 @@ pub fn pause_all<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>) {
 
 /// Resume paused jobs, or all: `Paused` → `Queued` (see [`resume_paused`]), then
 /// kick the dispatcher. Jobs whose server is not connected stay Paused (with a
-/// note), so this is safe to call blindly.
+/// note), so this is safe to call blindly. A running job that has yet to stop for a pause of
+/// the user goes on too. If its connection is gone its worker still has to stop: it waits for
+/// a dead one. Then the job goes on over the new connection to its server ([`go_on`]).
 pub fn resume_jobs<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, ids: Option<&[u64]>) {
     run_again(app, ids, resume);
 }
 
 fn resume(j: &mut TransferJob, live: &[LiveSession]) -> Change {
-    if j.state != JobState::Paused {
-        return Change::Nothing;
+    let is_live = |id: &str| live.iter().any(|s| s.session_id == id);
+    if j.state == JobState::Paused {
+        resume_paused(j, live);
+        return Change::Made;
     }
-    resume_paused(j, live);
-    Change::Made
+    match &j.pause {
+        Some(flag) if j.pausing() && !j.stopping() && !j.waits => {
+            if j.sessions().all(is_live) {
+                flag.store(false, Ordering::SeqCst);
+            } else if rebind_job(&mut j.clone(), live) == Rebind::Ready {
+                j.waits = true;
+            } else {
+                return Change::Nothing;
+            }
+            Change::Made
+        }
+        _ => Change::Nothing,
+    }
 }
 
 /// Rebuild a job from its persisted row as a PAUSED job carrying a "needs
@@ -6004,6 +6031,60 @@ mod tests {
         assert!(body(code, "fn finish_job<").contains("let state = j.end_state(state);"));
     }
 
+    /// Resume, while a worker has yet to stop for a pause: the file goes on. If the worker has
+    /// seen the pause by then, the file starts again. Without its connection the worker still
+    /// has to stop, or it would wait for a dead server. If the server is connected again, the
+    /// file goes on there after that.
+    #[test]
+    fn resume_takes_back_a_pause_that_the_worker_has_yet_to_see() {
+        use JobState::*;
+        let here = [live("s1", "server-1", 0)];
+        let running = |waits| {
+            let mut job = test_job(1, Active);
+            (job.cancel, job.pause) = (Some(Arc::default()), Some(Arc::default()));
+            job.waits = waits;
+            job
+        };
+        let shown = |job: &TransferJob| job.snapshot(None)["pausing"] == true;
+        let mut job = running(false);
+        assert!(pause(&mut job) == Change::Made, "the page hears of it");
+        assert!(shown(&job) && job.must_stop());
+        assert!(pause(&mut job) == Change::Nothing);
+        assert_eq!(job.end_state(Paused), Paused);
+        assert!(resume(&mut job, &here) == Change::Made);
+        assert!(!shown(&job) && !job.must_stop());
+        assert_eq!(job.end_state(Paused), Queued);
+        assert_eq!(job.end_state(Done), Done);
+        assert!(resume(&mut job, &here) == Change::Nothing);
+
+        let other_tab = [live("s2", "server-1", 1)];
+        for (waits, cancelled, live, want) in [
+            (false, false, &[] as &[_], Change::Nothing),
+            (false, false, &other_tab, Change::Made),
+            (true, false, &other_tab, Change::Nothing),
+            (true, false, &here, Change::Nothing),
+            (false, true, &here, Change::Nothing),
+            (false, true, &other_tab, Change::Nothing),
+        ] {
+            let mut job = running(waits);
+            job.pause = Some(Arc::new(AtomicBool::new(true)));
+            job.cancel = Some(Arc::new(AtomicBool::new(cancelled)));
+            assert_eq!(shown(&job), !waits && !cancelled);
+            let made = want == Change::Made;
+            assert!(resume(&mut job, live) == want);
+            assert!(job.must_stop(), "{waits} {cancelled}");
+            assert_ne!(job.end_state(Paused), Queued);
+            assert_eq!((job.waits, job.session_id.as_str()), (waits || made, "s1"));
+        }
+        // A "Send to" needs both of its connections.
+        let mut copy = running(false);
+        copy.target_session_id = Some("s2".into());
+        pause(&mut copy);
+        assert!(resume(&mut copy, &here) == Change::Nothing);
+        let both = [live("s1", "server-1", 0), live("s2", "server-2", 0)];
+        assert!(resume(&mut copy, &both) == Change::Made);
+    }
+
     /// Pause, Resume and Retry of a selection change only what they fit.
     #[test]
     fn pause_resume_and_retry_take_only_the_jobs_that_they_fit() {
@@ -6020,7 +6101,7 @@ mod tests {
             (changed, jobs)
         };
         let (changed, jobs) = run(&pause);
-        assert_eq!((changed, jobs[0].state), (vec![1, 7], Paused));
+        assert_eq!((changed, jobs[0].state), (vec![1, 2, 7], Paused));
         assert_eq!(jobs[6].state, Paused, "it is asked again when it goes on");
         assert!(jobs[1].pause.as_ref().unwrap().load(Ordering::SeqCst));
         let (changed, jobs) = run(&|j| resume(j, &here));
@@ -8719,7 +8800,7 @@ mod tests {
             let changed = q.change(None, pause);
             workers_stop(&q);
             if workers_first {
-                assert_eq!(changed, [1, 2, 3, 7], "their rows say it too");
+                assert_eq!(changed, [1, 2, 3, 6, 7], "their rows say it too");
             }
             assert!(!connected(&q, &back));
             assert_eq!(listed(&q)[..7], paused(&[1, 2, 3, 4, 5, 6, 7]));
@@ -10792,6 +10873,121 @@ mod tests {
             assert!(!ended.contains("failed") && !ended.contains("waits"));
             assert!(!rig.needed("s1"));
         }
+    }
+
+    /// "Resume all" soon after "Pause all", at every moment of the workers: they wait for a
+    /// server, have yet to look at their flags, or have just stopped. All files go on from
+    /// what they have, and none is left paused.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pause_all_and_resume_all_in_one_moment_leave_nothing_paused() {
+        for round in 0..6 {
+            let rig = Rig::new().await;
+            let app = rig.app.handle();
+            rig.connect("s1");
+            rig.stall(true);
+            rig.upload("s1", 10, HALF_WAY);
+            rig.until_count("4 active, 6 queued").await;
+            while (0..4).any(|i| !rig.fx.exists(&format!("/f{i}.sshspan-part"))) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            pause_all(app);
+            tokio::time::sleep(LOOK_AGAIN * round / 4).await;
+            resume_jobs(app, None);
+            assert!(!rig.count().contains("paused"), "{}", rig.reasons());
+            rig.stall(false);
+            // Once more, while they read and write.
+            pause_all(app);
+            tokio::time::sleep(std::time::Duration::from_millis(u64::from(round))).await;
+            resume_jobs(app, None);
+            rig.until_count("10 done").await;
+            rig.assert_sent(0..10, HALF_WAY);
+        }
+    }
+
+    /// A worker has seen the pause that is taken back in that moment: the file starts again,
+    /// from its own partial file.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pause_that_is_taken_back_late_loses_no_bytes() {
+        const SIZE: usize = 6_000_000;
+        let rig = Rig::new().await;
+        let app = rig.app.handle();
+        rig.connect("s1");
+        let file = noise(1, SIZE);
+        rig.share(JobKind::Download, "s1", "a", &file);
+        rig.until_count("1 done").await;
+        // As its worker has left it in the middle.
+        let local = rig.dir.join("shared");
+        std::fs::remove_file(&local).unwrap();
+        let part = part_path(&local.display().to_string());
+        std::fs::write(part, &file[..SIZE - 100_000]).unwrap();
+        rig.app.state::<TransferQueue>().change(None, |j| {
+            j.state = JobState::Active;
+            assert!(pause(j) == Change::Made);
+            resume(j, &live_sessions(app))
+        });
+        rig.fx.knobs.lock().unwrap().bytes_read = 0;
+        finish_job(app, 0, JobState::Paused, None);
+        assert_eq!(rig.count(), "1 active");
+        rig.until_count("1 done").await;
+        assert!(rig.shared(JobKind::Download) == file);
+        assert!(rig.fx.knobs.lock().unwrap().bytes_read < 200_000);
+    }
+
+    /// The last step of a file is not cut in the middle, and with a silent server it can take
+    /// minutes. The others are paused and go on all the same, and the page can tell.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_file_in_its_last_step_does_not_hold_the_switch() {
+        let rig = Rig::new().await;
+        let app = rig.app.handle();
+        let at_once = |n| {
+            let db = &rig.app.state::<crate::AppState>().db;
+            db.set_config("setting.sftpParallel", n).unwrap();
+        };
+        let pausing = || app.state::<TransferQueue>().list_event().jobs[0]["pausing"] == true;
+        rig.fx.write("/f0", b"old");
+        let ever = std::time::Duration::from_secs(60);
+        rig.fx.knobs.lock().unwrap().late = vec![("posix-rename", ever)];
+        at_once("1");
+        rig.connect("s1");
+        rig.send("s1", 3, 1000, OnExists::Overwrite);
+        rig.until_job(|j| j.finishing).await;
+        assert!(!pausing());
+        pause_all(app);
+        assert!(pausing());
+        rig.stays("1 active, 2 paused").await;
+        at_once("2");
+        resume_jobs(app, None);
+        assert!(!pausing());
+        rig.until_count("1 active, 2 done").await;
+        pause_all(app);
+        rig.fx.knobs.lock().unwrap().hurry = true;
+        rig.until_count("3 done").await;
+        rig.assert_sent(0..3, 1000);
+        let replaced = |op: &String| op.starts_with("posix-rename") && op.ends_with(" /f0");
+        assert_eq!(rig.fx.ops().iter().filter(|op| replaced(op)).count(), 1);
+    }
+
+    /// The connection breaks in the last step of a paused file, and its server is connected
+    /// again. The worker still waits for the dead line, and Resume all is for this file too.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn resume_all_after_a_reconnect_is_also_for_a_file_that_has_yet_to_stop() {
+        let rig = Rig::new().await;
+        let app = rig.app.handle();
+        rig.fx.knobs.lock().unwrap().late = vec![("rename", std::time::Duration::from_secs(60))];
+        rig.connect("s1");
+        rig.upload("s1", 1, 1000);
+        rig.until_job(|j| j.finishing).await;
+        pause_all(app);
+        rig.drop_line("s1");
+        rig.stays("1 active").await;
+        rig.connect("s2");
+        resume_jobs(app, None);
+        rig.until_count("1 done").await;
+        rig.assert_sent(0..1, 1000);
     }
 
     /// A quit while "Cancel all" is still being saved: the next start lists nothing.

@@ -887,7 +887,7 @@ function sftpPaintToolbar(tabId) {
   sftpTitle(b('compare'), compared === 'size' ? 'Comparing by size - click to compare by time'
     : compared === 'mtime' ? 'Comparing by time - click to stop' : 'Compare the two lists by size, then by time', 'Ctrl+O');
   // Pause while a transfer runs or waits, else Resume, as Ctrl+P does.
-  const resume = !sftpQueueGoing() && jobs.some((j) => j.state === 'paused');
+  const resume = !sftpQueueGoing() && jobs.some(sftpQueueIsPaused);
   const pause = b('pause');
   const idle = !resume && !sftpQueueGoing();
   if (idle && document.activeElement === pause) sftpFocusQueue(); // the last transfer has ended
@@ -5344,7 +5344,7 @@ function openQueueMenu(x, y, picked) {
   if (asks.length === 1) mk('Answer...', 'question', asks, ([j]) => sftpQuestionOpen(j)); // for more there is the line below
   const going = picked.filter((j) => sftpQueueIsGoing(j) && !j.stopping);
   mk(of('Pause', going), 'pause', going, send((jobIds) => call('sftp_queue_pause', { jobIds })));
-  const paused = is('paused').filter((j) => !j.waits);
+  const paused = picked.filter(sftpQueueIsPaused);
   const ready = paused.filter(sftpQueueJobResumable);
   if (ready.length) mk(of('Resume', ready), 'play', ready, send((jobIds) => call('sftp_queue_resume', { jobIds })));
   else mk(of('Resume', paused), 'play', paused, null, { disabled: true, title: 'Reconnect to the server first' });
@@ -5432,9 +5432,11 @@ async function sftpQueuePauseAll() {
 }
 
 /// Whether a job runs, or goes on by itself: at its turn, or when its lost connection is
-/// back. Pause is for these, and Resume for the other paused ones.
-const sftpQueueIsGoing = (j) => j.state === 'active' || j.state === 'queued' || !!j.waits;
+/// back. Pause is for these.
+const sftpQueueIsGoing = (j) => (j.state === 'active' && !j.pausing) || j.state === 'queued' || !!j.waits;
 const sftpQueueGoing = () => [...queueJobs.values()].some(sftpQueueIsGoing);
+/// Resume is for the other paused ones, also while the worker of one has yet to stop.
+const sftpQueueIsPaused = (j) => (j.state === 'paused' && !j.waits) || !!j.pausing;
 
 /// Pause in the toolbar, and Ctrl+P: "Pause all" while a transfer runs or waits,
 /// else "Resume all".
@@ -5449,7 +5451,7 @@ function sftpQueuePauseOrResume() {
 /// the per-job loop that worked around it is gone. Which jobs will stay
 /// paused is still worked out here, to say so.
 async function sftpQueueResumeAllResumable() {
-  const paused = [...queueJobs.values()].filter(j => j.state === 'paused' && !j.waits);
+  const paused = [...queueJobs.values()].filter(sftpQueueIsPaused);
   if (!paused.length) {
     const asking = sftpAsking().length;
     toast(asking ? `Nothing runs. ${filesAskText(asking)}.` : 'Nothing paused to resume.', 'info');
@@ -5620,6 +5622,7 @@ function sftpQueueStatus(j, away) {
   if (j.state === 'active') {
     if (j.stopping) return ['Stopping', '', note];
     if (sftpQueueCopied(j)) return [j.verify ? 'Checking the copy' : 'Finishing', '', note];
+    if (j.pausing) return ['Pausing', '', note];
     if (!j.speed) return ['Starting', '', note];
     if (!j.size) return [sftpFormatRate(j.speed), '', note];
     return [`${sftpFormatRate(j.speed)}, ${sftpClock(sftpQueueLeft(j) / j.speed)}`, '', note, ' left'];
@@ -5677,7 +5680,7 @@ function sftpQueueFillRow(row, j, place) {
   // state change: queued -> active offers the same Pause/Cancel, and
   // replacing them under a pressed pointer ate the click.
   const actionsKey = j.stopping ? 'none' : sftpQueueIsGoing(j) ? 'pause' : j.state === 'asking' ? 'answer'
-    : j.state === 'paused' ? (away ? `reconnect:${away}` : 'resume')
+    : sftpQueueIsPaused(j) ? (away ? `reconnect:${away}` : 'resume')
       : j.state === 'failed' || j.state === 'cancelled' ? 'retry' : 'none';
   if (q.actionsKey !== actionsKey) {
     q.swapped = q.actionsKey !== null;
@@ -5711,7 +5714,7 @@ function sftpQueueActionButtons(j) {
     return [btn('Pause', ico('pause'), () => call('sftp_queue_pause', { jobIds: [j.id] })), cancel()];
   }
   if (j.state === 'asking') return [btn('Answer...', ico('question'), async () => sftpQuestionOpen(j)), cancel()];
-  if (j.state === 'paused') {
+  if (sftpQueueIsPaused(j)) {
     let resume;
     const away = sftpEndNames(sftpQueueAway(j));
     if (!away.length) {
@@ -5885,7 +5888,7 @@ function renderQueuePanel() {
     const tab = sftpQueueTabOf(j);
     if (tab !== 'queued') { lists[tab].push(j); continue; }
     places[place(j)].push(j);
-    are[j.state === 'active' ? 'running' : j.state === 'asking' ? 'asking' : j.state !== 'paused' ? 'waiting' : j.waits ? 'lost' : sftpQueueJobResumable(j) ? 'paused' : 'apart'].push(j);
+    are[sftpQueueIsPaused(j) ? (sftpQueueJobResumable(j) ? 'paused' : 'apart') : j.state === 'active' ? 'running' : j.state === 'asking' ? 'asking' : j.waits ? 'lost' : 'waiting'].push(j);
   }
   lists.queued = places.flat();
   const failures = lists.failed.filter((j) => j.state === 'failed').length;

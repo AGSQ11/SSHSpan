@@ -12678,7 +12678,7 @@ const serveTransfers = async (page, ...jobs) => {
     queue.tell = tell;
     queue.add = (list) => { queue.jobs.push(...list); tell(true, queue.jobs); };
     queue.set = (id, now) => {
-      const j = Object.assign(queue.jobs.find((x) => x.id === id), { stopping: false }, now);
+      const j = Object.assign(queue.jobs.find((x) => x.id === id), { stopping: false, pausing: false }, now);
       tell(false, [j]);
       if (j.state === 'cancelled' && j.removed) change([id], () => 'gone');
     };
@@ -12687,16 +12687,19 @@ const serveTransfers = async (page, ...jobs) => {
     R.sftp_queue_cancel = ({ jobIds, remove }) => change(jobIds, (j) => {
       if (over(j)) return false;
       if (j.state !== 'active') return remove ? 'gone' : to(j, 'cancelled');
-      Object.assign(j, { stopping: true, removed: j.removed || remove });
+      Object.assign(j, { stopping: true, pausing: false, removed: j.removed || remove });
       return true;
     });
     R.sftp_queue_cancel_all = () => R.sftp_queue_cancel({ jobIds: null, remove: true });
     R.sftp_queue_remove = ({ jobIds }) => change(jobIds, (j) => over(j) && 'gone');
     R.sftp_queue_clear_finished = ({ list }) => change(null, (j) => over(j) && (j.state === 'done') === (list === 'done') && 'gone');
-    R.sftp_queue_pause = ({ jobIds }) => change(jobIds, (j) => (['queued', 'asking'].includes(j.state) || j.waits) && to(j, 'paused'));
-    R.sftp_queue_resume = ({ jobIds }) => change(jobIds, (j) => j.state === 'paused' && to(j, 'queued'));
+    /// The mark that a running file has to stop.
+    const mark = (j, pausing) => j.state === 'active' && !j.stopping && !!j.pausing !== pausing && Object.assign(j, { pausing });
+    R.sftp_queue_pause = ({ jobIds }) => change(jobIds, (j) => ((['queued', 'asking'].includes(j.state) || j.waits) && to(j, 'paused')) || mark(j, true));
+    const resume = (j) => (j.state === 'paused' ? to(j, 'queued') : mark(j, false));
+    R.sftp_queue_resume = ({ jobIds }) => change(jobIds, resume);
     R.sftp_queue_pause_all = () => R.sftp_queue_pause({ jobIds: null });
-    R.sftp_queue_resume_all = () => change(null, (j) => j.state === 'paused' && sftpQueueJobResumable(j) && to(j, 'queued'));
+    R.sftp_queue_resume_all = () => change(null, (j) => sftpQueueJobResumable(j) && resume(j));
     R.sftp_queue_retry = ({ jobIds }) => change(jobIds, (j) => ['failed', 'cancelled'].includes(j.state) && to(j, 'queued'));
 
     /// Whether `choice` replaces the file of the question `q`; null when it does not settle it.
@@ -13738,6 +13741,46 @@ async function scenarioTransferBegun(browser, server) {
     check('its server is not connected any more: it has no row, but is still selected', [(await queueRowNames(page)).includes('f2'), await page.evaluate(() => [...sftpQueueSelected]), (await now())[1]], [false, [2], 'f3']);
     await transferIs(page, 2, ON_WEB);
     check('it is connected again: the row is back, and looks selected', [(await rows(page, 3))[1], (await now())[0]], [['f1', 'f2', 'f3'], ['f2']]);
+  });
+}
+
+/// A file that runs has yet to stop for a pause, and in its last step it goes to its end. It
+/// counts as paused from the click on, so the next Ctrl+P starts the transfers again.
+async function scenarioTransferSwitch(browser, server) {
+  const RUNS = { startedAt: 5, bytesDone: 4e5, speed: 1e5 };
+  await withSessions(browser, server, 'Ctrl+P while a file still stops', async (app) => {
+    const { page } = app;
+    await connect(page);
+    const now = async () => [await waitRows(page), await summaryOf(page), await pauseInToolbar(page), await transferButtonsOn(page)];
+    const sent = async () => (await sentOfFiles(app)).map(([what, ids]) => [what, ...(ids || [])].join(' '));
+    const [GOING, STOPS] = [['Pause all', 'Cancel all'], ['Resume all', 'Cancel all']];
+    await serveTransfers(page, FILE(1, 'active', RUNS));
+    await page.focus('#sftpQueueList');
+    await keys(page, 'Control+p');
+    check('the only file: its row, the line, and both buttons', await now(), [['f1 | Pausing | 40% | Resume, Cancel'], '1 paused', 'Resume', STOPS]);
+    await transferClick(page, 'f1', { button: 'right' });
+    check('its menu', await transferMenu(page), ['Resume', 'Remove', '-', 'Cancel all']);
+    check('a question about the tab does not count it', await page.evaluate(() => sftpCutOff(state.sessions.get(state.activeTabId))), '');
+    await settle(page, 600); // a button that is new takes no click
+    await transferButton(page, 'f1', 'Resume').click();
+    await drawn(page);
+    check('Resume in its row: it goes on', [await sent(), (await now()).slice(2)], [['pause_all', 'resume 1'], ['Pause', GOING]]);
+    await page.focus('#sftpQueueList');
+    await keys(page, 'Control+p', 'Control+p');
+    check('Ctrl+P twice: it goes on', [(await sent()).slice(2), (await now()).slice(2)], [['pause_all', 'resume_all'], ['Pause', GOING]]);
+
+    await serveTransfers(page, FILE(1, 'active', { ...RUNS, bytesDone: 1e6 }), ...FILES(2, 3, 'queued'));
+    await keys(page, 'Control+p');
+    check('one in its last step: the others are paused, and it says what it does', await now(),
+      [['f1 | Finishing | 100% | Resume, Cancel', 'f2 | Paused |  | Resume, Cancel', 'f3 | Paused |  | Resume, Cancel'], '3 paused', 'Resume', STOPS]);
+    await keys(page, 'Control+p');
+    check('and the next Ctrl+P starts them', [(await sent()).slice(4), await waitRows(page)],
+      [['pause_all', 'resume_all'], ['f1 | Finishing | 100% | Pause, Cancel', 'f2 | Queued |  | Pause, Cancel', 'f3 | Queued |  | Pause, Cancel']]);
+
+    await serveTransfers(page, FILE(1, 'active', { ...RUNS, ...ON_OLD, pausing: true }));
+    check('without its connection it cannot go on', await now(), [['f1 | Pausing | 40% | Reconnect (off), Cancel'], '1 paused, not connected', 'Resume', STOPS]);
+    await transferIs(page, 1, { state: 'active', stopping: true });
+    check('one that is cancelled stops, and nothing is offered for it', (await waitRows(page))[0], 'f1 | Stopping | 40% | ');
   });
 }
 
@@ -20545,6 +20588,7 @@ const SCENARIOS = [
   ['transfers: several at once', scenarioTransferSeveral],
   ['transfers: a selection while files move', scenarioTransferFollow],
   ['transfers: a paused file that has begun', scenarioTransferBegun],
+  ['transfers: the switch while a file still stops', scenarioTransferSwitch],
   ['connection: Reconnect goes back to the same place', scenarioReconnect],
   ['connection: without one nothing reaches the server', scenarioOffline],
   ['connection: the local side works without one', scenarioLocalAlone],

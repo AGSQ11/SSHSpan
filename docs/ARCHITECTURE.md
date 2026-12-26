@@ -788,8 +788,13 @@ both end a session through `session_ended`; only the lock empties the registry i
 (`end_sessions`). A worker that fails while its connection is gone waits until its session is over,
 and then rests like the others (`connection_gone`). `run_job` stops a worker within 100 ms wherever
 it waits (`must_stop`), but not in its last step: on a server without posix-rename neither file
-would be there between the removal of the old one and the rename. When an attempt of an upload or a
-"Send to" has written its whole `.part` and did not hear that it is in its place (`placed`), the
+would be there between the removal of the old one and the rename. A job that the user has paused and
+whose worker has yet to stop is `active` with `pausing: true` in its snapshot, and the page counts it
+as paused (`sftpQueueIsPaused`). Resume takes that pause back while the job's own sessions are live;
+if the worker has seen it already, the job starts again (`end_state`). If such a session is gone and
+its server has a new one, the worker still stops, and then the job goes on there, like one that has
+waited for its connection. When an attempt of an upload or a "Send to" has written its whole `.part`
+and did not hear that it is in its place (`placed`), the
 next one looks whether the file has arrived (`arrived`), before a rule judges what is there. Every
 attempt also looks when its own last step fails (`arrived_late`), because the late request of an
 earlier one can have put its `.part` in place meanwhile. Then the whole file is compared with its
