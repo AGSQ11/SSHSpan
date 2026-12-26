@@ -524,12 +524,13 @@ the database path, refuses every command (`refuse_after_failed_startup`) and exi
 `UnlockThrottle` attempt lock for the whole attempt (parallel guesses meet the throttle), verifies
 the Argon2id PHC verifier (upgrading a legacy plaintext one), stores a zeroizing password, re-checks
 `VaultGeneration` and audits the unlock. A manual, tray, or watchdog lock first increments
-`VaultGeneration`, then forgets the unsaved Quick connect servers, ends the SSH sessions
-(`end_sessions`), stops SFTP edits, clears SFTP handles and backend assistant levels,
-drains MCP state and ends each MCP session at the endpoint it was set up with (one task per session;
-the secrets are unsealed on the blocking pool from one zeroizing copy of the password), and clears the
-password. Only then it uses the database, which can keep it waiting: it reads the setting
-`sftpRunWhileLocked` (`runs_while_locked`), which says what becomes of the transfers (`vault_locked`,
+`VaultGeneration`, then ends the SSH sessions (`end_sessions`), stops SFTP edits, clears SFTP handles
+and backend assistant levels, drains MCP state and ends each MCP session at the endpoint it was set
+up with (one task per session; the secrets are unsealed on the blocking pool from one zeroizing copy
+of the password), and clears the password. After that it forgets the unsaved Quick connect servers:
+with the password still there, their paused files would fail (`give_up`). Only then it uses the
+database, which can keep it waiting: it reads the setting `sftpRunWhileLocked` (`runs_while_locked`),
+which says what becomes of the transfers (`vault_locked`,
 see [SFTP](#sftp)), and audits the lock. The renderer
 then disposes tabs when it observes the locked state. The idle auto-lock is a renderer deadline
 (last real input plus the configured minutes, 15 by default, `0` is off) with a warning 60 seconds
@@ -814,12 +815,14 @@ queue counts as a file (`collecting`). A job that asks does not: its question ne
 When `sftpRunWhileLocked` is off or the app exits, `vault_locked` empties the map too and calls
 `pause_all`, which takes the marks away. A connection that is lost behind the lock ends through
 `session_ended` like any other. Files that wait for an unsaved Quick connect server that the lock
-has forgotten, or ask without a connection to it, fail (`give_up`). After the lock the page closes
-its tabs with `terminal_disconnect`; `tab_closed` leaves the files alone then. After the unlock the
-page has no tab for such a connection, so the end of the last tab of its server ends it too
-(`left_behind`). A tab that has lost its own connection names its server for that when it is closed.
-In the page the answer of a file command that comes behind the lock waits for the unlock
-(`sftpCall`): what is said of it can have a path in it.
+has forgotten, or ask without a connection to it, fail (`give_up`). Its paused files fail too, but
+only while the vault is open: every exit locks it, and a failed job is not in the list after the next
+start. `quick_connect_forget` calls `dispatch`, so the files of a closed tab fail at once. After the
+lock the page closes its tabs with `terminal_disconnect`; `tab_closed` leaves the files alone then.
+After the unlock the page has no tab for such a connection, so the end of the last tab of its server
+ends it too (`left_behind`). A tab that has lost its own connection names its server for that when
+it is closed. In the page the answer of a file command that comes behind the lock waits for the
+unlock (`sftpCall`): what is said of it can have a path in it.
 
 `sftp-queue` events can reach the page in another order than they were made in: a thread can be held
 up between its look at the jobs and the send, and Tauri runs an event of the main thread at once but
@@ -847,9 +850,16 @@ has no line for that end, but one for all that the user removed. `sftp_queue_can
 counter.
 `sftp_queue_add` and `sftp_server_copy` read folders before or while they queue their files, and add
 files only while that counter is what it was at the start and their sessions are open
-(`enqueue_more`); otherwise they end with an error that says so. Retry and Resume look for live
-sessions while the job list is locked (`run_again`). A lock of the vault needs the list too, so it
-finds the jobs that they have queued, or they find no session.
+(`enqueue_more`); otherwise they end with an error that says so. What one of these commands reads is
+a `Collection`, and its files are added as paused while that is on `hold`. "Add to queue" begins with
+it (`sftp_queue_add` with `paused: true`), `pause_all` sets it on all that is being read, and
+`resume_all` takes it away. Both do that before they change the list, and `add` reads it with the
+list locked, so no file slips through in between. The answer of `sftp_queue_add` has `paused` for the
+message. A job that was only added is an ordinary paused one: it needs no connection, does not count
+at the exit, and only the user resumes it. The page tells it from the others by its lack of a start
+time and of bytes ("Paused, not started"). Retry and Resume look for live sessions while the job
+list is locked (`run_again`). A lock of the vault needs the list too, so it finds the jobs that they
+have queued, or they find no session.
 
 #### Existing destinations
 

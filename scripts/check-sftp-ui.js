@@ -135,7 +135,7 @@ function installFs(spec) {
     if (!fs.local[p]) throw 'read_dir failed: The system cannot find the path specified. (os error 3)';
     return { ok: true, path: p, home: fs.home, entries: clone(fs.local[p]) };
   };
-  R.sftp_queue_add = (a) => ({ ok: true, added: (a.items || []).length, warnings: [] });
+  R.sftp_queue_add = (a) => ({ ok: true, added: (a.items || []).length, paused: a.paused, warnings: [] });
   // emit_queue: the answer is an EVENT carrying the whole snapshot, delivered
   // after the command returned.
   R.sftp_queue_list = () => {
@@ -4033,7 +4033,7 @@ async function scenarioMenusKeyboard(browser, server) {
     check('Shift+F10 on a file opens its menu as a menu, the focus on its first item',
       m1 && [m1.role, m1.focus], ['menu', 'Download']);
     await page.keyboard.press('ArrowDown');
-    check('ArrowDown moves along it', (await menu(page) || {}).focus, 'Download as...');
+    check('ArrowDown moves along it', (await menu(page) || {}).focus, 'Add to queue');
     await page.keyboard.press('Escape');
     await settle(page, 60);
     check('Escape closes it and the focus goes back to the file',
@@ -7759,17 +7759,17 @@ async function scenarioRowMenus(browser, server) {
       return groups;
     };
     const NEW = ['New folder...', 'New folder and open it...', 'New file...', 'Refresh'];
-    check('a file on the server', await open(REMOTE, 'a.txt'), [['(Open)'], ['Download', 'Download as...', 'Open with system app'], NEW, ['Rename', 'Move to...', 'Delete'],
+    check('a file on the server', await open(REMOTE, 'a.txt'), [['(Open)'], ['Download', 'Add to queue', 'Download as...', 'Open with system app'], NEW, ['Rename', 'Move to...', 'Delete'],
       ['Copy path', 'Copy URL'], ['File permissions...', '(Calculate size)'], ['Select all']]);
-    check('a folder there', await open(REMOTE, 'docs'), [['Open'], ['Download', '(Download as...)', '(Open with system app)'], NEW, ['Rename', 'Move to...', 'Delete'],
+    check('a folder there', await open(REMOTE, 'docs'), [['Open'], ['Download', 'Add to queue', '(Download as...)', '(Open with system app)'], NEW, ['Rename', 'Move to...', 'Delete'],
       ['Copy path', 'Copy URL'], ['File permissions...', 'Calculate size'], ['Select all']]);
-    check('a link there', (await open(REMOTE, 'current')).slice(0, 2), [['Open'], ['Download', 'Download as...', 'Open with system app']]);
-    check('several there', await open(REMOTE, 'a.txt', 'b.txt', 'docs'), [['(Open)'], ['Download 3 items', '(Download as...)', '(Open with system app)'], NEW, ['(Rename)', 'Move 3 items to...', 'Delete 3 items'],
+    check('a link there', (await open(REMOTE, 'current')).slice(0, 2), [['Open'], ['Download', 'Add to queue', 'Download as...', 'Open with system app']]);
+    check('several there', await open(REMOTE, 'a.txt', 'b.txt', 'docs'), [['(Open)'], ['Download 3 items', 'Add 3 items to queue', '(Download as...)', '(Open with system app)'], NEW, ['(Rename)', 'Move 3 items to...', 'Delete 3 items'],
       ['Copy 3 paths', 'Copy 3 URLs'], ['File permissions...', '(Calculate size)'], ['Select all']]);
     const HERE = ['New folder...', 'New folder and open it...', 'Refresh'];
-    check('a file on this computer', await open(LOCAL, 'a.txt'), [['(Open)'], ['Upload'], HERE, ['Rename', 'Delete'], ['Copy path'], ['Open containing folder']]);
-    check('a folder here', await open(LOCAL, 'docs'), [['Open'], ['Upload folder'], HERE, ['Rename', 'Delete'], ['Copy path'], ['Open in file manager']]);
-    check('several here', await open(LOCAL, 'a.txt', 'docs'), [['(Open)'], ['Upload 2 items'], HERE, ['(Rename)', 'Delete 2 items'], ['Copy 2 paths'], ['Open containing folder']]);
+    check('a file on this computer', await open(LOCAL, 'a.txt'), [['(Open)'], ['Upload', 'Add to queue'], HERE, ['Rename', 'Delete'], ['Copy path'], ['Open containing folder']]);
+    check('a folder here', await open(LOCAL, 'docs'), [['Open'], ['Upload folder', 'Add to queue'], HERE, ['Rename', 'Delete'], ['Copy path'], ['Open in file manager']]);
+    check('several here', await open(LOCAL, 'a.txt', 'docs'), [['(Open)'], ['Upload 2 items', 'Add 2 items to queue'], HERE, ['(Rename)', 'Delete 2 items'], ['Copy 2 paths'], ['Open containing folder']]);
 
     // Open does what Enter does, in the folder that the menu was opened in.
     await page.click(REMOTE.row('docs'));
@@ -12111,26 +12111,27 @@ async function scenarioTransferRuns(browser, server) {
     await said('two of three have ended: nothing', []);
     await tell(page, FILE(6, 'active'));
     await tell(page, FILE(6, 'done'));
-    await said('the last one ends: one message, though a file is still paused', OVER('3 files, 1 failed', 'err'));
+    await said('the last one ends: one message, though a file is still paused', OVER('3 files, 1 failed, 1 more is paused', 'err'));
     await tell(page, FILE(6, 'done'));
     await tellAll(page, FILE(1, 'paused'), FILE(4, 'done'), FILE(5, 'failed'), FILE(6, 'done'));
     await said('the same news again: nothing', []);
     await tell(page, FILE(5, 'queued'));
     await tell(page, FILE(5, 'active'));
     await tell(page, FILE(5, 'done'));
-    await said('Retry is a run of its own', OVER('1 file'));
+    await said('Retry is a run of its own', OVER('1 file, 1 more is paused'));
 
     await tell(page, FILE(11, 'active'), FILE(12, 'active'), FILE(13, 'queued'));
     await tell(page, FILE(12, 'paused'));
     await tell(page, FILE(11, 'done'));
     await tell(page, FILE(13, 'active'));
     await tell(page, FILE(13, 'done'));
-    await said('one of three is paused: the message is for the other two', OVER('2 files'));
+    await said('one of three is paused: the message is for the other two', OVER('2 files, 2 more are paused'));
     await tell(page, FILE(14, 'active'));
     await tell(page, FILE(14, 'done'));
-    await said('and the next run has its own', OVER('1 file'));
+    await said('and the next run has its own', OVER('1 file, 2 more are paused'));
     await tell(page, FILE(12, 'cancelled'));
     await said('the paused file is cancelled: nothing', []);
+    await tell(page, FILE(1, 'done'));
 
     await tell(page, FILE(21, 'active'), FILE(22, 'active'), FILE(23, 'queued'));
     await tell(page, FILE(21, 'done'));
@@ -12460,7 +12461,10 @@ async function scenarioTransferTexts(browser, server) {
       ['also when all its bytes are there', 'active', { bytesDone: 1000, verify: true, stopping: true }, ['Stopping', 'Stopping', '1000 B', '100%']],
       ['it waits for its next try', 'queued', { attempts: 1, retryAt: now + 9000, error: note, bytesDone: 299 }, ['Retry in 9 s (1 of 3)', note, '1000 B', '29%', 'warn']],
       ['that time has come, and it waits for its turn', 'queued', { attempts: 1, retryAt: now - 9000, error: note }, ['Queued', note, '1000 B', null]],
-      ['it is paused, and its server is not connected', 'paused', { bytesDone: 299, error: 'Session closed before restart' }, ['Paused, not connected', 'Session closed before restart', '1000 B', '29%']],
+      ['it was only added, or paused before its turn', 'paused', {}, ['Paused, not started', 'Paused, not started', '1000 B', null]],
+      ['it is paused after it had begun', 'paused', { startedAt: 5 }, ['Paused', 'Paused', '1000 B', null]],
+      ['the same after a restart, which forgets the time', 'paused', { bytesDone: 299 }, ['Paused', 'Paused', '1000 B', '29%']],
+      ['it is paused, and its server is not connected', 'paused', { sessionId: 'over', bytesDone: 299, error: 'Session closed before restart' }, ['Paused, not connected', 'Session closed before restart', '1000 B', '29%']],
       ['it failed', 'failed', { endedAt: now, error: 'Permission denied' }, ['Permission denied', 'Permission denied', '1000 B', null, 'bad']],
       ['a folder is in its place', 'failed', { kind: 'upload', ...there, error: '/srv/www/f1 is a folder on the server, so a file cannot replace it.' },
         ['It is a folder on the server, so a file cannot replace it.', '/srv/www/f1 is a folder on the server, so a file cannot replace it.', '1000 B', null, 'bad']],
@@ -12500,7 +12504,7 @@ async function scenarioTransferTexts(browser, server) {
     const summary = async (...jobs) => { await tellAll(page, ...jobs); return page.textContent('#sftpQueueSummary'); };
     const [KB, MB] = [1024, 1048576];
     check('the summary: a file that is checked has no speed any more', await summary(FILE(1, 'active', { bytesDone: 1e6, speed: 5e6, verify: true }), FILE(2, 'active', { size: 1000 * KB, bytesDone: 500 * KB, speed: KB })), '2 active \u00B7 1.0 KB/s \u00B7 500.0 KB left \u00B7 about 8 min');
-    check('what waits counts, what is paused does not', await summary(FILE(1, 'active', { size: MB, speed: MB }), FILE(2, 'queued', { size: 2 * MB }), FILE(3, 'paused', { size: 700 * MB })), '1 paused, not connected \u00B7 1 active \u00B7 1.0 MB/s \u00B7 3.0 MB left \u00B7 under 1 min');
+    check('what waits counts, what is paused does not', await summary(FILE(1, 'active', { size: MB, speed: MB }), FILE(2, 'queued', { size: 2 * MB }), FILE(3, 'paused', { sessionId: 'over', size: 700 * MB })), '1 paused, not connected \u00B7 1 active \u00B7 1.0 MB/s \u00B7 3.0 MB left \u00B7 under 1 min');
     check('a "Send to" moves its bytes twice', await summary(COPY(9, 'a.iso', 'web-1', 'db-1', { size: 4 * MB, bytesDone: MB, speed: KB })), '1 active \u00B7 1.0 KB/s \u00B7 7.0 MB left \u00B7 about 1 h 59 min');
     check('a file that has yet to stop counts as one that runs, but its rest is not sent', await summary(FILE(1, 'active', { size: 9 * MB, speed: 5 * MB, stopping: true }), FILE(2, 'active', { size: MB, speed: MB })), '2 active \u00B7 1.0 MB/s \u00B7 1.0 MB left \u00B7 under 1 min');
     check('without a size there is no time left', await summary(FILE(1, 'active', { size: 0, bytesDone: 5000, speed: 2048 })), '1 active \u00B7 2.0 KB/s');
@@ -12513,7 +12517,7 @@ async function scenarioTransferReconnect(browser, server) {
   await withSessions(browser, server, 'paused transfers and their servers', async (app) => {
     const { page } = app;
     const rows = () => page.evaluate(() => [...document.querySelectorAll('#sftpQueueList .sftp-queueitem')].map((r) => [r.querySelector('.q-to .q-file').textContent, r.querySelector('.q-status').textContent, !r.querySelector('button').disabled]));
-    const [off, on] = [(name) => [name, 'Paused, not connected', false], (name) => [name, 'Paused', true]];
+    const [off, on] = [(name) => [name, 'Paused, not connected', false], (name) => [name, 'Paused, not started', true]];
     const web = await connect(page);
     await tellAll(page, FILE(1, 'paused', ON_DB), FILE(2, 'paused'));
     check('one server is connected', await rows(), [on('f2'), off('f1')]);
@@ -12812,22 +12816,22 @@ const runTransfers = async (page, held = []) => {
       for (const j of queue.jobs) if (j.state === 'active' && queue.name(j) === name) copied(j);
     };
     /// The files of one command are one transfer. Its number is that of its first file.
-    const add = (kind, sessionId, targetSessionId, paths) => {
+    const add = (kind, sessionId, targetSessionId, paths, paused = false) => {
       const of = (id) => [...state.sessions.values()].find((t) => t.sessionId === id) || {};
       const choice = window.__backend.settings[kind === 'download' ? 'sftpConflictDownload' : 'sftpConflictUpload'] || 'ask';
       const batch = next();
       const jobs = paths.map((path, i) => ({
-        id: i ? next() : batch, batch, choice, kind, state: 'queued', sessionId, serverId: of(sessionId).serverId, serverName: of(sessionId).serverName,
+        id: i ? next() : batch, batch, choice, kind, state: paused ? 'paused' : 'queued', sessionId, serverId: of(sessionId).serverId, serverName: of(sessionId).serverName,
         targetSessionId, targetServerId: of(targetSessionId).serverId || null, targetServerName: of(targetSessionId).serverName || null, targetRemotePath: null,
         bytesDone: 0, speed: null, error: null, question: null, attempts: 0, retryAt: null, startedAt: null, endedAt: null, verify: false, ...path,
       }));
       for (const j of jobs) j.size = source(j).size;
       setTimeout(() => { queue.add(jobs); queue.step(); });
-      return { ok: true, added: jobs.length, warnings: [] };
+      return { ok: true, added: jobs.length, paused, warnings: [] };
     };
     const name = (path) => path.split('/').pop();
     R.sftp_queue_add = (a) => add(a.direction, a.sessionId, null, a.items.map((i) => (
-      a.direction === 'upload' ? { localPath: i.local, remotePath: i.remote } : { remotePath: i.remote, localPath: `${a.destDir}/${name(i.remote)}` })));
+      a.direction === 'upload' ? { localPath: i.local, remotePath: i.remote } : { remotePath: i.remote, localPath: `${a.destDir}/${name(i.remote)}` })), a.paused);
     R.sftp_server_copy = (a) => add('serverCopy', a.fromSessionId, a.targetSessionId, [{ localPath: '', remotePath: a.remote, targetRemotePath: `${a.targetDir}/${name(a.remote)}` }]);
     const count = (...states) => queue.jobs.filter((j) => states.includes(j.state)).length;
     R.vault_status = () => ({ hasVault: true, unlocked: window.__backend.unlocked, filesLeft: count('active', 'queued'), filesWaiting: queue.jobs.filter((j) => j.waits).length, filesAsking: count('asking') });
@@ -13772,7 +13776,7 @@ async function scenarioTransferSwitch(browser, server) {
     await serveTransfers(page, FILE(1, 'active', { ...RUNS, bytesDone: 1e6 }), ...FILES(2, 3, 'queued'));
     await keys(page, 'Control+p');
     check('one in its last step: the others are paused, and it says what it does', await now(),
-      [['f1 | Finishing | 100% | Resume, Cancel', 'f2 | Paused |  | Resume, Cancel', 'f3 | Paused |  | Resume, Cancel'], '3 paused', 'Resume', STOPS]);
+      [['f1 | Finishing | 100% | Resume, Cancel', 'f2 | Paused, not started |  | Resume, Cancel', 'f3 | Paused, not started |  | Resume, Cancel'], '3 paused', 'Resume', STOPS]);
     await keys(page, 'Control+p');
     check('and the next Ctrl+P starts them', [(await sent()).slice(4), await waitRows(page)],
       [['pause_all', 'resume_all'], ['f1 | Finishing | 100% | Pause, Cancel', 'f2 | Queued |  | Pause, Cancel', 'f3 | Queued |  | Pause, Cancel']]);
@@ -13781,6 +13785,135 @@ async function scenarioTransferSwitch(browser, server) {
     check('without its connection it cannot go on', await now(), [['f1 | Pausing | 40% | Reconnect (off), Cancel'], '1 paused, not connected', 'Resume', STOPS]);
     await transferIs(page, 1, { state: 'active', stopping: true });
     check('one that is cancelled stops, and nothing is offered for it', (await waitRows(page))[0], 'f1 | Stopping | 40% | ');
+  });
+}
+
+/// "Add to queue" has the files of Upload and Download, in the list and in the tree, and only
+/// adds them. The message is what the backend says of them: Pause all and Resume all can have
+/// come while it read a folder.
+async function scenarioTransferAdd(browser, server, P) {
+  await withTrees(browser, server, P, 'Add to queue', async (app) => {
+    const { page } = app;
+    await relist(page, P, '/home/me', { add: [{ name: 'current', isDir: false, isLink: true, size: 7, modifiedMs: 1, permissions: 0o120777, uid: 0, gid: 0 }] });
+    await page.click(tool('refresh'));
+    await page.waitForSelector(P.row('current'));
+    let n = 0;
+    const sent = async () => {
+      const [args, pairs] = [await queueAdds(app), await P.pairs(app)];
+      const now = pairs.slice(n).map((files, i) => [files, args[n + i].paused]);
+      n = pairs.length;
+      return now;
+    };
+    const choose = async (names, item) => {
+      await page.click(P.row(names[0]));
+      for (const name of names.slice(1)) await page.click(P.row(name), { modifiers: ['Control'] });
+      await page.click(P.row(names[0]), { button: 'right' });
+      yes(`(set-up) the menu has ${item}`, await clickMenuItem(page, item));
+      await settle(page, 100);
+    };
+    const both = (name) => ['/home/me/' + name, '/home/me/' + name]; // the two sides show the same folder
+    for (const [what, item, ...names] of [['a file', 'Add to queue', 'notes.txt'], ['a folder', 'Add to queue', 'docs'], ['a link', 'Add to queue', 'current'], ['several', 'Add 3 items to queue', 'docs', 'src', 'notes.txt']]) {
+      await choose(names, item);
+      check(`${what}: one command, for all of it`, await sent(), [[names.map(both), true]]);
+    }
+    await page.click(arrow(P, '/home/me'));
+    await page.click(node(P, '/home/me/docs'), { button: 'right' });
+    yes('(set-up) the menu of the tree has it', await clickMenuItem(page, 'Add to queue'));
+    await settle(page, 100);
+    check('a folder in the tree', await sent(), [[[both('docs')], true]]);
+    const send = P === LOCAL ? 'Upload' : 'Download';
+    const groups = async () => { const all = await menuGroups(page); await press(page, 'Escape'); return all; };
+    await page.click(node(P, '/'), { button: 'right' });
+    check('it cannot be used where there is nothing to send', (await groups())[0].slice(1, 3), [`(${P === LOCAL ? 'Upload folder' : 'Download'})`, '(Add to queue)']);
+
+    const ADD = 'Add to queue';
+    for (const [item, added, paused, text] of [
+      [ADD, 1, true, '1 file added to the queue. Resume all starts it.'], [ADD, 5, true, '5 files added to the queue. Resume all starts them.'], [ADD, 5, false, '5 files added to the queue.'],
+      [send, 5, true, '5 files added to the queue. Resume all starts them.'], [send, 5, false, P === LOCAL ? '5 upload(s) queued.' : `5 download(s) \u2192 ${inText('/home/me')}`],
+    ]) {
+      await page.evaluate((r) => { window.__replies.sftp_queue_add = r; }, { ok: true, added, paused, warnings: [] });
+      await clearToasts(page);
+      await choose(['notes.txt'], item);
+      check(`${item}, and ${added} ${paused ? 'wait for Resume' : 'run'}`, await toasts(page), [text]);
+    }
+    if (P !== LOCAL) return;
+    await page.evaluate(() => { state.sessions.get('t1').sftpReady = false; });
+    await page.click(P.row('notes.txt'), { button: 'right' });
+    check('nor where Upload cannot be used', (await groups())[1], ['(Upload)', '(Add to queue)']);
+    await page.evaluate(() => {
+      window.__replies.system_pick_files = { canceled: false, paths: ['/home/me/a', '/home/me/b'] };
+      window.__replies.sftp_queue_add = { ok: true, added: 2, paused: true, warnings: [], items: ['/home/me/a', '/home/me/b'].map((path) => ({ path, status: 'queued', added: 1 })) };
+      state.sessions.get('t1').sftpReady = true;
+    });
+    await clearToasts(page);
+    await page.evaluate(() => sftpUploadSelected('t1'));
+    await settle(page, 100);
+    check('the files of the picker', await toasts(page), ['2 files added to the queue. Resume all starts them.']);
+  });
+}
+
+/// Files that were only added wait for Resume, whatever else runs, is lost or comes back.
+async function scenarioTransferAdded(browser, server) {
+  const [WAITS_FOR_RESUME, RUNS] = ['Paused, not started |  | Resume, Cancel', 'Starting | 0% | Pause, Cancel'];
+  const files = ['a', 'b', 'c', 'd', 'e', 'f', 'g'].map((n) => n + '.txt');
+  const o = { spec: { remote: { '/home/u': ['docs/'] }, local: { '/home/me': files } }, held: ['f.txt', 'g.txt'] };
+  const added = files.slice(0, 5);
+  const waiting = added.map((name) => `${name} | ${WAITS_FOR_RESUME}`);
+  await withQueue(browser, server, 'five are added, and a sixth is sent', [], async (app) => {
+    const { page } = app;
+    const how = async () => [(await summaryOf(page)).split(' \u00B7 ').filter((t) => /active|queued|paused/.test(t)).join(', '), await pauseInToolbar(page)];
+    const finished = async () => (await toasts(page)).filter((t) => /finished/.test(t));
+    const calls = async () => (await sentOfFiles(app)).map((c) => c[0]).filter((c) => c !== 'add');
+    await clearToasts(page);
+    await page.click(inRow('local', 'a.txt'));
+    await page.click(inRow('local', 'e.txt'), { modifiers: ['Shift'] });
+    await page.click(inRow('local', 'a.txt'), { button: 'right' });
+    yes('(set-up) the menu', await clickMenuItem(page, 'Add 5 items to queue'));
+    await soon('five are added: none runs', async () => [await waitRows(page), await how(), await toasts(page)],
+      [waiting, ['5 paused', 'Resume'], ['5 files added to the queue. Resume all starts them.']]);
+    await page.dblclick(inRow('local', 'f.txt'));
+    await soon('a double-click on a sixth: only that one runs', async () => [await waitRows(page), await how()], [[`f.txt | ${RUNS}`, ...waiting], ['1 active, 5 paused', 'Pause']]);
+    await page.evaluate(() => window.__release('f.txt'));
+    await soon('at its end the message counts the others', async () => [await finished(), await waitRows(page)], [['Transfers finished: 1 file, 5 more are paused.'], waiting]);
+
+    await clearToasts(page);
+    await page.dblclick(inRow('local', 'g.txt'));
+    await soon('(set-up) another one runs', how, ['1 active, 5 paused', 'Pause']);
+    await page.focus('#sftpQueueList');
+    await keys(page, 'Control+p');
+    check('Ctrl+P: that one is paused too', [await how(), (await waitRows(page))[0]], [['6 paused', 'Resume'], 'g.txt | Pausing | 0% | Resume, Cancel']);
+    await keys(page, 'Control+p');
+    await soon('and once more: all run', async () => [await calls(), (await behind(page)).filter((j) => !/ done$/.test(j))], [['pause_all', 'resume_all'], ['g.txt active']]);
+    await page.evaluate(() => window.__release('g.txt'));
+    await soon('and none is left', finished, ['Transfers finished: 6 files.']);
+  }, o);
+
+  await withQueue(browser, server, 'Resume on one of two', [], async (app) => {
+    const { page } = app;
+    await page.evaluate(() => queueUploads(state.activeTabId, ['a.txt', 'b.txt'].map((n) => ({ local: '/home/me/' + n, remote: '/home/u/' + n })), null, true));
+    await soon('(set-up) two are added', () => waitRows(page), waiting.slice(0, 2));
+    await settle(page, 600); // a row that is new takes no click
+    await clearToasts(page);
+    await transferButton(page, 'b.txt', 'Resume').click();
+    await soon('only that one is sent', async () => [await waitRows(page), await toasts(page)], [waiting.slice(0, 1), ['Transfers finished: 1 file, 1 more is paused.']]);
+  }, o);
+
+  await withDrops(browser, server, 'the connection is lost, and comes back', [...FILES(1, 2, 'paused'), FILE(3, 'active', { ...BEGUN, bytesDone: 5e5 })], async (app) => {
+    const { page } = app;
+    await lose(page);
+    check('the file that ran waits for it, the added ones for the user', await waitRows(page), [`f3 | ${WAITS} | 50% | Pause, Cancel`, ...['f1', 'f2'].map((n) => `${n} | ${APART} |  | Reconnect (off), Cancel`)]);
+    await comeBack(page);
+    check('it goes on, and they do not', [await waitRows(page), await sentOfFiles(app)], [['f3 | Starting | 50% | Pause, Cancel', `f1 | ${WAITS_FOR_RESUME}`, `f2 | ${WAITS_FOR_RESUME}`], []]);
+  });
+
+  await withSessions(browser, server, 'the server is saved meanwhile', async (app) => {
+    const { page } = app;
+    await connect(page);
+    await serveTransfers(page, FILE(1, 'paused', { serverId: 'quick-1', sessionId: 'conn-1' }));
+    check('its tab has another server id, and its session is that of the file: Resume can be used', await waitRows(page), [`f1 | ${WAITS_FOR_RESUME}`]);
+    await page.evaluate(() => window.onSessionClosed(state.activeTabId));
+    await drawn(page);
+    check('until that has ended', await waitRows(page), [`f1 | ${APART} |  | Reconnect (off), Cancel`]);
   });
 }
 
@@ -13949,7 +14082,7 @@ async function scenarioOffline(browser, server) {
       check('what More has for the server, and for two lists, is off', await offItems(page), ['Upload files...', 'New folder on the server...', 'New file on the server...', 'Select what differs in the local list, but not what is older']);
       await press(page, 'Escape');
       await page.click(inRow('local', 'b.txt'), { button: 'right' });
-      check('so is the Upload of a local file', await offItems(page), ['Open', 'Upload']);
+      check('so is the Upload of a local file, now or later', await offItems(page), ['Open', 'Upload', 'Add to queue']);
       await press(page, 'Escape');
       await afterScheduledTimers(page, 200);
       check('all of that asked only this computer for a folder', await sentSince(app, from), ['sftp_local_list']);
@@ -16161,7 +16294,7 @@ const lastLine = (how) => {
 
 /// withCuts, and a queue behind the page (serveTransfers) that hears of the sessions and of
 /// a lock, with the rules of queue.rs (session_ended, go_on, dispatch, vault_locks). A session counts for it when
-/// the page has told its size. `jobs` are those of the first session, which is open in
+/// the page has told its size. `jobs`: those of WEB are of the first session, which is open in
 /// `o.mode`, or in Files.
 const withDrops = (browser, server, title, jobs, fn, o = {}) => withCuts(browser, server, title, async (app) => {
   const { page } = app;
@@ -16264,7 +16397,7 @@ const withDrops = (browser, server, title, jobs, fn, o = {}) => withCuts(browser
   });
   await resize(page, 1100, 720);
   const tab = await connect(page, WEB, o.mode);
-  await serveTransfers(page, ...jobs.map((j) => ({ ...j, sessionId: 'conn-1' })));
+  await serveTransfers(page, ...jobs.map((j) => (j.serverId === WEB.id ? { ...j, sessionId: 'conn-1' } : j)));
   await fn(app, tab);
 }, o);
 /// The connection of a tab breaks, of the one in front if none is given. `how`: 'closed'
@@ -16314,7 +16447,7 @@ const pauseInToolbar = (page) => page.evaluate(() => { const b = document.queryS
 const BEGUN = { resume: 'overwrite', startedAt: 500 };
 const DROP = () => [
   FILE(1, 'active', { ...BEGUN, bytesDone: 42e4, kind: 'upload' }), FILE(2, 'active', { ...BEGUN, bytesDone: 9e4 }), FILE(3, 'paused', { ...BEGUN, bytesDone: 5e5 }),
-  FILE(4, 'active', { ...BEGUN, bytesDone: 77e4 }), FILE(5, 'active', { ...BEGUN, kind: 'upload' }), FILE(6, 'queued'), FILE(7, 'paused'),
+  FILE(4, 'active', { ...BEGUN, bytesDone: 77e4 }), FILE(5, 'active', { ...BEGUN, kind: 'upload' }), FILE(6, 'queued'), FILE(7, 'paused', { startedAt: 500 }),
   FILE(8, 'queued', { ...BEGUN, bytesDone: 3e5, attempts: 1, retryAt: Date.now() + 9e5, error: 'Timeout - retrying (1/3)' }), FILE(9, 'queued', { kind: 'upload' }), FILE(10, 'paused', ON_OLD),
 ];
 const DROPPED = ['f1', 'f2', 'f4', 'f5', 'f3', 'f6', 'f8', 'f9', 'f7', 'f10'];
@@ -16473,7 +16606,7 @@ async function scenarioDrop(browser, server) {
     await lose(page, { how: 'closed' });
     check('no file waits for a connection', [(await waitRows(page)).map((r) => r.split(' | ')[1]).filter((t) => t !== APART), await summaryOf(page), await transferButtonsOn(page), await pauseInToolbar(page)], [[], '10 paused, not connected', ['Resume all', 'Cancel all'], 'Resume']);
     await page.click(RECONNECT);
-    await soon('and after a reconnect all are for the user to resume', async () => [(await waitRows(page)).filter((r) => / \| Paused \| .*Resume, Cancel$/.test(r)).length, await summaryOf(page)], [9, '1 paused, not connected \u00B7 9 paused']);
+    await soon('and after a reconnect all are for the user to resume', async () => [(await waitRows(page)).filter((r) => / \| Paused(, not started)? \| .*Resume, Cancel$/.test(r)).length, await summaryOf(page)], [9, '1 paused, not connected \u00B7 9 paused']);
   });
 }
 
@@ -17293,8 +17426,8 @@ async function scenarioTreeKeys(browser, server, P) {
     await waitVisible(page, '#keyConnectMenu');
     const box = await page.locator('#keyConnectMenu').boundingBox();
     yes('Shift+F10 opens the menu, at the row', box.x < x && Math.abs(box.y - (await centre(page, node(P, '/home/me/docs'))).y) < 3, JSON.stringify(box));
-    const items = P === LOCAL ? ['Open', 'Upload folder', 'New folder...', 'New folder and open it...', 'Rename...', 'Delete', 'Copy path', 'Open in file manager']
-      : ['Open', 'Download', 'New folder...', 'New folder and open it...', 'File permissions...', 'Rename...', 'Delete', 'Copy path'];
+    const items = P === LOCAL ? ['Open', 'Upload folder', 'Add to queue', 'New folder...', 'New folder and open it...', 'Rename...', 'Delete', 'Copy path', 'Open in file manager']
+      : ['Open', 'Download', 'Add to queue', 'New folder...', 'New folder and open it...', 'File permissions...', 'Rename...', 'Delete', 'Copy path'];
     check('with what can be done with one folder', await menuItems(page), items);
     await press(page, 'Escape');
     check('Escape goes back to the tree', [await focus(), await onNode(page, P)], [true, '/home/me/docs']);
@@ -17407,7 +17540,7 @@ async function scenarioTreeChanges(browser, server, P) {
     check('and no request', [await asked(), (await rows()).map((r) => r.replace(' _', ''))], [[], before.map((r) => r.replace(' _', ''))]);
     const off = async (path) => { await page.click(node(P, path), { button: 'right' }); const is = await page.evaluate(() => [...document.querySelectorAll('#keyConnectMenu .ctx-item')].filter((b) => b.disabled).map((b) => b.textContent.trim())); await press(page, 'Escape'); return is; };
     check('in the menu they are off, for a root all that is about an entry of a folder', [await off('/home/me/docs'), await off('/home/me/code'), await off('/')],
-      [['Rename...', 'Delete'], [], [...(P === LOCAL ? ['Upload folder'] : ['Download', 'File permissions...']), 'Rename...', 'Delete']]);
+      [['Rename...', 'Delete'], [], [...(P === LOCAL ? ['Upload folder', 'Add to queue'] : ['Download', 'Add to queue', 'File permissions...']), 'Rename...', 'Delete']]);
   });
 
   await withDisk('a folder with the name of a selected one', '/home/me', async (app, asked, rows) => {
@@ -18349,7 +18482,7 @@ async function scenarioLockGoesOn(browser, server) {
     await page.evaluate(() => window.__transfers.add([])); // the whole list once more
     check('the message is not said again', await saidOfFiles(page), []);
     for (const id of [8, 9]) await transferIs(page, id, DONE);
-    check('at the end there is one for all', await saidOfFiles(page), ['Transfers finished: 7 files, 1 failed.']);
+    check('at the end there is one for all', await saidOfFiles(page), ['Transfers finished: 7 files, 1 failed, 3 more are paused.']);
   });
 
   await withDrops(browser, server, 'the connection is lost behind the lock', DROP(), async (app) => {
@@ -18368,7 +18501,7 @@ async function scenarioLockGoesOn(browser, server) {
 
   await withDrops(browser, server, 'all files are done at the unlock', DROP(), async (app) => {
     check('only that they are done', await over(app, () => { for (const id of [1, 2, 4, 5, 6, 8, 9]) window.__transfers.set(id, { state: 'done', startedAt: 1, endedAt: 2 }); }),
-      [QUESTION, [null, null], ['Transfers finished: 7 files.']]);
+      [QUESTION, [null, null], ['Transfers finished: 7 files, 3 more are paused.']]);
   });
 
   await withDrops(browser, server, 'with the setting off', DROP(), async (app) => {
@@ -18665,7 +18798,8 @@ const emptyQueue = async (page) => {
 /// The transfers behind the page: each file with its state.
 const behind = (page) => page.evaluate(() => window.__transfers.jobs.map((j) => `${window.__transfers.name(j)} ${j.state}${j.error ? ' ' + j.error : ''}`));
 
-/// Every way to send files queues them at once: one command, and no folder is read before it.
+/// Every way to send files, or to add them, queues them at once: one command, and no folder is
+/// read before it.
 async function scenarioQuestionQueued(browser, server) {
   await withQueue(browser, server, 'the ways to send', ['a.txt', 'b.txt'], async (app) => {
     const { page } = app;
@@ -18675,13 +18809,15 @@ async function scenarioQuestionQueued(browser, server) {
     const row = (side, name) => `.sftp-${side} tr[data-name="${name}"]:visible`;
     const item = async (text) => { yes(`(set-up) the menu has ${text}`, await clickMenuItem(page, text)); };
     const [add, first] = ['sftp_queue_add', 'conn-1'];
-    const up = { sessionId: first, direction: 'upload', items: [{ local: '/home/me/a.txt', remote: '/home/u/a.txt' }], preserveTs: false };
-    const down = { sessionId: first, direction: 'download', items: [{ remote: '/home/u/a.txt' }], destDir: '/home/me', preserveTs: false };
+    const up = { sessionId: first, direction: 'upload', items: [{ local: '/home/me/a.txt', remote: '/home/u/a.txt' }], preserveTs: false, paused: false };
+    const down = { sessionId: first, direction: 'download', items: [{ remote: '/home/u/a.txt' }], destDir: '/home/me', preserveTs: false, paused: false };
     const ways = [
       ['a double-click on a local file', () => page.dblclick(row('local', 'a.txt')), add, up],
       ['Enter on a file of the server', async () => { await page.click(row('remote', 'a.txt')); await page.keyboard.press('Enter'); }, add, down],
       ['Upload in the menu', async () => { await page.click(row('local', 'a.txt'), { button: 'right' }); await item('Upload'); }, add, up],
       ['Download in the menu', async () => { await page.click(row('remote', 'a.txt'), { button: 'right' }); await item('Download'); }, add, down],
+      ['Add to queue in the menu here', async () => { await page.click(row('local', 'a.txt'), { button: 'right' }); await item('Add to queue'); }, add, { ...up, paused: true }],
+      ['Add to queue in the menu there', async () => { await page.click(row('remote', 'a.txt'), { button: 'right' }); await item('Add to queue'); }, add, { ...down, paused: true }],
       ['a drag to the server', () => mouseDrag(page, row('local', 'a.txt'), row('remote', 'b.txt')), add, up],
       ['a drag to this computer', () => mouseDrag(page, row('remote', 'a.txt'), row('local', 'b.txt')), add, down],
       ['a drop from the desktop', async () => {
@@ -19477,7 +19613,7 @@ async function scenarioQuestionLock(browser, server) {
     check('the question of the lock counts the file that asks', await lockTwice(page), 'Locking closes 1 live SSH session and pauses 2 transfers.\n\nPress Ctrl+L again to lock.');
     await unlockVault(page);
     await connect(page);
-    await soon('(set-up) and it is paused', async () => (await waitRows(page)).map((r) => r.split(' | ').slice(0, 2)), [['f1', 'Paused'], ['f2', 'Paused']]);
+    await soon('(set-up) and it is paused', async () => (await waitRows(page)).map((r) => r.split(' | ').slice(0, 2)), [['f1', 'Paused, not started'], ['f2', 'Paused, not started']]);
     check('(set-up) nothing asks', await askedOf(page), null);
   }, { settings: { sftpRunWhileLocked: 'false' } });
 }
@@ -20589,6 +20725,8 @@ const SCENARIOS = [
   ['transfers: a selection while files move', scenarioTransferFollow],
   ['transfers: a paused file that has begun', scenarioTransferBegun],
   ['transfers: the switch while a file still stops', scenarioTransferSwitch],
+  ['transfers: Add to queue', onBoth(scenarioTransferAdd)],
+  ['transfers: what is added waits', scenarioTransferAdded],
   ['connection: Reconnect goes back to the same place', scenarioReconnect],
   ['connection: without one nothing reaches the server', scenarioOffline],
   ['connection: the local side works without one', scenarioLocalAlone],

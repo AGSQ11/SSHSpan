@@ -621,12 +621,8 @@ fn lock_vault(app: &AppHandle, exits: bool) -> bool {
         app.state::<VaultPasswordStore>().inner(),
         db,
         &|| {
-            // Quick connect's unsaved servers (and the passwords typed for
-            // them) and the proposals links handed to dialogs go with the
-            // vault; a link still waiting for an unlock stays. Before the
-            // transfers: a file that waits for such a server cannot go on.
-            app.state::<crate::quick_connect::EphemeralRegistry>()
-                .clear();
+            // The proposals that links handed to dialogs go with the vault; a
+            // link still waiting for an unlock stays.
             app.state::<crate::handoff::state::HandoffState>()
                 .clear_proposals();
             crate::sftp::queue::end_sessions(app);
@@ -647,7 +643,16 @@ fn lock_vault(app: &AppHandle, exits: bool) -> bool {
             // waits for an Argon2id derivation or a server.
             crate::assistant::mcp::teardown_all(app);
         },
-        &|| crate::sftp::queue::vault_locked(app, !exits && runs_while_locked(db)),
+        &|| {
+            // Quick connect's unsaved servers, and the passwords typed for
+            // them, go with the vault. Before the transfers: a file that waits
+            // for such a server cannot go on. After the password: its paused
+            // files fail as long as that is there (`give_up`), and a failed
+            // file does not come back after an exit.
+            app.state::<crate::quick_connect::EphemeralRegistry>()
+                .clear();
+            crate::sftp::queue::vault_locked(app, !exits && runs_while_locked(db))
+        },
     )
 }
 
@@ -9050,12 +9055,14 @@ mod rw_tests {
         assert!(body("fn end_for_exit(").contains("lock_vault(app, true);"));
         let lock = body("fn lock_vault(");
         let at = |text| lock.find(text).expect(text);
-        // A file can only be given up when its server is forgotten.
-        assert!(at("quick_connect::EphemeralRegistry") < at("end_sessions(app)"));
         // Only the second part, after the password is gone, may wait for the database.
         let (ends, transfers) = lock.split_once("mcp::teardown_all(app);").unwrap();
         assert!(ends.contains("end_sessions(app)") && !ends.contains("(db)"));
         assert!(transfers.contains("vault_locked(app, !exits && runs_while_locked(db))"));
+        // Paused files of an unsaved server are spared only when the password is gone before
+        // the server, and the others are given up only when the server is gone by then.
+        let forgets = at("quick_connect::EphemeralRegistry");
+        assert!(ends.len() < forgets && forgets < at("vault_locked(app, "));
     }
 
     /// The only thing that a locked page gets to know of the transfers.

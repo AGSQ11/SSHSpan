@@ -210,8 +210,7 @@ watchdog and every exit:
 
 1. increment `VaultGeneration` so pending connect/SFTP/export/sync operations abort at their next
    commit point;
-2. clear the registry of unsaved Quick connect servers (the passwords typed for them go with it) and
-   the proposals that links handed to dialogs;
+2. clear the proposals that links handed to dialogs;
 3. end every interactive SSH session. Its shell gets a hangup and then its channel is closed: with
    the close alone a server would first give the shell all that was typed or pasted, and the shell
    would run it. A connection that files in the queue need stays open for them (see
@@ -222,12 +221,13 @@ watchdog and every exit:
    background task per session (each unseals its own credential on the blocking pool from one
    zeroizing copy of the password taken before the store clears);
 7. clear the zeroizing master-password store;
-8. read "Keep transferring files when the vault locks" (on by default), only now, because the database
+8. clear the registry of unsaved Quick connect servers (the passwords typed for them go with it);
+9. read "Keep transferring files when the vault locks" (on by default), only now, because the database
    can keep a reader waiting. When it is off, or cannot be read, the connections that step 3 has left
    end within about a second (with a file in its last step, when the server has answered), and every
-   transfer pauses, also those that wait for a lost connection or for the user's answer, so none goes
-   on by itself after the unlock;
-9. append `vault.lock` best-effort, with the number of connections that stay open and of their files.
+   transfer pauses, also those that wait for a lost connection or for the user's answer, and those of
+   a folder that is still being read, so none goes on by itself after the unlock;
+10. append `vault.lock` best-effort, with the number of connections that stay open and of their files.
 
 A command of the file browser that already runs, such as "Download as..." or the delete of a folder,
 goes to its end over its connection, whatever the setting says. No new one can start.
@@ -292,7 +292,8 @@ what was pasted before the lock, and can run it until the connection ends.
 
 A lost connection is not opened again, because that needs the vault. Its files wait until the vault is
 unlocked and the user has connected to the server again. Files of a Quick connect server that was not
-saved fail, because the lock has forgotten the server.
+saved fail, because the lock has forgotten the server. Its paused files, and those that were only
+added to the queue, fail with the next connection after the unlock.
 
 A file whose name is taken waits for the user's answer also behind the lock. The page shows the
 question after the unlock, and no command answers it before. The question needs no connection and
@@ -523,7 +524,7 @@ program running as the user can write, so the listing treats every one as untrus
 - **Unsaved servers stay in memory.** Quick connect without saving registers its server in the
   backend's `EphemeralRegistry` under a random `quick-` id; nothing is written to SQLite. A
   password typed for it is held there in `Zeroizing` memory for as long as a tab uses it and is
-  never sealed; the vault lock clears the registry before the master password, and the tab's
+  never sealed; the vault lock clears the registry right after the master password, and the tab's
   close forgets the record. Host-key pinning, the connect and sign-in deadlines, the vault gate
   and the audit log (`connect.quick`) are the saved-server paths unchanged.
 - **Links are untrusted input, validated in Rust.** `handoff::parse_link` enforces the version

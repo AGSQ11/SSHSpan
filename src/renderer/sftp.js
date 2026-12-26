@@ -2356,6 +2356,8 @@ function openSftpTreeMenu(x, y, tabId, side, path) {
     { label: 'Open', icon: 'folder-open', key: 'Enter', onSelect: () => sftpOpenFromTree(tabId, side, path) },
     local ? { label: 'Upload folder', icon: 'upload-cloud', disabled: !folder || !sftpUploadDir(tab), onSelect: () => sftpLocalUpload(tabId, [folder.entry.name], '', folder.dir) }
       : { label: 'Download', icon: 'download', disabled: !folder, onSelect: () => queueDownloads(tabId, [path]) },
+    { label: sftpAddLabel(1), icon: 'panel-queue', disabled: !folder || (local && !sftpUploadDir(tab)),
+      onSelect: () => (local ? sftpLocalUpload(tabId, [folder.entry.name], '', folder.dir, true) : queueDownloads(tabId, [path], '', true)) },
     { label: 'New folder...', icon: 'folder-plus', onSelect: () => (local ? sftpLocalMkdirPrompt : sftpMkdirPrompt)(tabId, path) },
     { label: 'New folder and open it...', icon: 'folder-plus', onSelect: () => (local ? sftpLocalMkdirPrompt : sftpMkdirPrompt)(tabId, path, true) },
     'sep',
@@ -3011,7 +3013,7 @@ function sftpReportPickedUploads(tabId, r) {
   } else if (notes.length) {
     toast(`${plural(items.length, 'file')} queued for upload - ${spellOut(notes[0])}${more(notes.length)}`, 'warn');
   } else {
-    toast(`${plural(items.length, 'file')} queued for upload.`, 'ok');
+    toast(r.paused ? sftpAddedText(r) : `${plural(items.length, 'file')} queued for upload.`, 'ok');
   }
 }
 
@@ -3051,6 +3053,7 @@ function openSftpFileMenu(x, y, tabId, entry) {
   }, { key: 'Enter', disabled: multi || !(entry.isDir || entry.isLink) });
   sep();
   mk(multi ? `Download ${about.length} items` : 'Download', 'download', () => queueDownloads(tabId, paths), { key: 'Alt+Down' });
+  mk(sftpAddLabel(about.length), 'panel-queue', () => queueDownloads(tabId, paths, '', true));
   mk('Download as...', 'download', () => sftpDownloadTo(tabId, fullPath, entry), { disabled: multi || entry.isDir });
   mk('Open with system app', 'pencil', () => sftpOpenForEdit(tabId, fullPath, entry.name), { disabled: multi || entry.isDir });
   if (!multi && tab._edits && tab._edits.has(fullPath)) mk('Stop editing', 'x', () => sftpStopEdit(tabId, fullPath));
@@ -3697,7 +3700,8 @@ function sftpUploadDir(tab) {
 
 /// Upload entries of the local pane, by name, to `remoteDir` on the server, or
 /// to the folder shown there. `from`: the folder they are in, when it is not the one shown.
-function sftpLocalUpload(tabId, names, remoteDir, from) {
+/// `later`: see queueDownloads.
+function sftpLocalUpload(tabId, names, remoteDir, from, later) {
   const tab = sftpTab(tabId);
   if (!sftpPanelVisible(tab) || !tab.sftpReady) { toast('Not connected.', 'err'); return; }
   const dir = remoteDir || sftpUploadDir(tab);
@@ -3705,7 +3709,7 @@ function sftpLocalUpload(tabId, names, remoteDir, from) {
   queueUploads(tabId, names.map((n) => ({
     local: joinPlatformPath(from || tab.localPath, n),
     remote: sftpJoin(dir, n),
-  })));
+  })), null, later);
 }
 
 /// Right-click menu for the local pane (selection-aware). The backend gates
@@ -3745,6 +3749,7 @@ function openSftpLocalMenu(x, y, tabId, entry) {
     // differ only in wording.
     mk(multi ? `Upload ${names.length} items` : (entry.isDir ? 'Upload folder' : 'Upload'), 'upload-cloud',
       () => sftpLocalUpload(tabId, names), { key: 'Alt+Down', disabled: !sftpUploadDir(tab) });
+    mk(sftpAddLabel(names.length), 'panel-queue', () => sftpLocalUpload(tabId, names, '', '', true), { disabled: !sftpUploadDir(tab) });
     sep();
     newFolder();
     refresh();
@@ -3958,10 +3963,16 @@ function sftpNotQueued(tabId, names, e) {
 /// As the backend says it.
 const SFTP_ENDED = 'The connection has ended.';
 
+const sftpAddLabel = (n) => (n > 1 ? `Add ${n} items to queue` : 'Add to queue');
+/// `paused`: what the backend says of the files, because Pause all and Resume all can come
+/// while it still reads a folder.
+const sftpAddedText = ({ added, paused }) => `${plural(added, 'file')} added to the queue.${paused ? ` Resume all starts ${added === 1 ? 'it' : 'them'}.` : ''}`;
+
 /// `into`: the local folder to download to (a drag onto the local pane or
 /// one of its folders); without it, the local pane's folder. A name that is taken there
-/// is for the queue: it asks at the turn of the file.
-async function queueDownloads(tabId, remotePaths, into) {
+/// is for the queue: it asks at the turn of the file. `later`: only add the files, for
+/// Resume to start them.
+async function queueDownloads(tabId, remotePaths, into, later) {
   const tab = sftpTab(tabId);
   if (!tab) return;
   if (!tab.sftpReady) { toast('Not connected.', 'err'); return; } // before any question
@@ -3994,9 +4005,10 @@ async function queueDownloads(tabId, remotePaths, into) {
       items: remotePaths.map((remote) => ({ remote })),
       destDir: dir,
       preserveTs: !!tab.sftpPreserveTs,
+      paused: !!later,
     });
     sftpReportQueueWarnings(tabId, r);
-    if (r.added > 0) toast(`${r.added} download(s) → ${sftpLocalInText(dir)}`, 'ok');
+    if (r.added > 0) toast(later || r.paused ? sftpAddedText(r) : `${r.added} download(s) → ${sftpLocalInText(dir)}`, 'ok');
   } catch (e) {
     // A batch whose every item failed is refused with a sentence per item,
     // each quoting its path: spelled out like the notes (errSpelled, app.js).
@@ -4005,8 +4017,8 @@ async function queueDownloads(tabId, remotePaths, into) {
 }
 
 /// `report(r)`, when given, shows the result of sftp_queue_add in place of the
-/// usual report (the Upload picker's per-file report).
-async function queueUploads(tabId, pairs, report) {
+/// usual report (the Upload picker's per-file report). `later`: see queueDownloads.
+async function queueUploads(tabId, pairs, report, later) {
   const tab = sftpTab(tabId);
   const names = pairs.map((p) => p.remote.split('/').pop());
   if (!tab) { sftpNotQueued(tabId, names, SFTP_ENDED); return; } // the picker was open, and the tab closed
@@ -4016,13 +4028,14 @@ async function queueUploads(tabId, pairs, report) {
       direction: 'upload',
       items: pairs.map(({ local, remote }) => ({ local, remote })),
       preserveTs: !!tab.sftpPreserveTs,
+      paused: !!later,
     });
     if (typeof report === 'function') {
       report(r);
       return;
     }
     sftpReportQueueWarnings(tabId, r);
-    if (r.added > 0) toast(`${r.added} upload(s) queued.`, 'ok');
+    if (r.added > 0) toast(later || r.paused ? sftpAddedText(r) : `${r.added} upload(s) queued.`, 'ok');
   } catch (e) { sftpNotQueued(tabId, names, e); } // as in queueDownloads
 }
 
@@ -4560,8 +4573,8 @@ function sftpFormatRate(bytesPerSec) {
   return formatSftpSize(Math.round(bytesPerSec || 0)) + '/s';
 }
 
-/// True when some tab holds a live session matching this id. Only used for
-/// jobs that carry no server id (queued before the queue recorded one).
+/// True when some tab holds a live session matching this id. Its job can go on there, also
+/// when the tab has another server id since: an unsaved server that was saved meanwhile.
 function sftpQueueLiveSession(sessionId) {
   if (!sessionId) return false;
   return [...state.sessions.values()].some(t => t.sessionId === sessionId);
@@ -4569,8 +4582,8 @@ function sftpQueueLiveSession(sessionId) {
 
 /// Is a connected tab open on this saved server? The backend resumes or
 /// retries a job whose session is gone on the newest live session of the
-/// SAME SERVER, so that - not the job's original session id - is
-/// what decides whether Resume can work. Matching the session id meant a job
+/// SAME SERVER, so that is what decides whether Resume can work once the job's
+/// original session has ended. Matching only the session id meant a job
 /// restored after a restart could never be resumed: a reconnect always makes
 /// a new session id, while the UI told the user to reconnect.
 function sftpQueueServerLive(serverId) {
@@ -4584,9 +4597,9 @@ function sftpQueueServerLive(serverId) {
 const sftpQueueEnds = (j) => [[j.serverId, j.sessionId, j.serverName],
   ...(j.kind === 'serverCopy' && (j.targetServerId || j.targetSessionId) ? [[j.targetServerId, j.targetSessionId, j.targetServerName]] : [])];
 
-/// Those that are not connected. A job with no server id (from before ids were
-/// recorded) falls back to its session id.
-const sftpQueueAway = (j) => sftpQueueEnds(j).filter(([id, session]) => !(id ? sftpQueueServerLive(id) : sftpQueueLiveSession(session)));
+/// Those that are not connected: neither its own session is live, nor another one of the
+/// server. As the backend decides it (`rebind_endpoint`).
+const sftpQueueAway = (j) => sftpQueueEnds(j).filter(([id, session]) => !sftpQueueLiveSession(session) && !sftpQueueServerLive(id));
 
 /// Their names, as a sentence has them.
 const sftpEndNames = (ends) => [...new Set(ends.map(([, , name]) => (name ? `"${serverInText(name)}"` : 'the server')))];
@@ -4707,8 +4720,9 @@ function sftpQueueRunOver() {
   const [done, skipped, failed] = ['done', 'skipped', 'failed'].map(count);
   ended.clear();
   if (!(done + skipped + failed)) return;
+  const held = [...queueJobs.values()].filter(sftpQueueIsPaused).length;
   const text = [plural(done + skipped + failed, 'file'), skipped && `${skipped} skipped`, failed && `${failed} failed`,
-    asking && filesAskText(asking)];
+    asking && filesAskText(asking), held && `${held} more ${held === 1 ? 'is' : 'are'} paused`];
   toast(`Transfers finished: ${text.filter(Boolean).join(', ')}.`, failed ? 'err' : 'ok', { sticky: document.hidden });
 }
 
@@ -5641,7 +5655,7 @@ function sftpQueueStatus(j, away) {
     const servers = away.length ? away : sftpEndNames(sftpQueueEnds(j)); // none: the page has yet to see it
     return ['Waits for connection', 'warn', `This file goes on by itself when ${servers.join(' and ')} ${servers.length > 1 ? 'are' : 'is'} connected again.`];
   }
-  if (j.state === 'paused') return [away.length ? 'Paused, not connected' : 'Paused', '', note];
+  if (j.state === 'paused') return [away.length ? 'Paused, not connected' : j.startedAt || j.bytesDone ? 'Paused' : 'Paused, not started', '', note];
   if (j.state === 'failed') return [sftpQueueReason(j, note) || 'Failed', 'bad', note];
   if (j.state === 'cancelled') return [note || 'Cancelled', '', note];
   if (note) return [note, sftpQueueSkipped(j) ? '' : 'warn', note]; // or what an overwrite could not keep

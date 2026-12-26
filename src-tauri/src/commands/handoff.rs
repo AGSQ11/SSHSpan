@@ -549,10 +549,12 @@ pub fn quick_connect_open(
 }
 
 /// Forget an ephemeral server - the last tab using it closed, or it was
-/// saved. Its password is zeroized as it goes.
-#[tauri::command]
+/// saved. Its password is zeroized as it goes. The queue then ends the files that can
+/// not go on without it, and saves them: on a worker thread (`async`).
+#[tauri::command(async)]
 pub fn quick_connect_forget(app: AppHandle, id: String) -> CmdResult<serde_json::Value> {
     let forgotten = app.state::<EphemeralRegistry>().remove(&id);
+    crate::sftp::queue::dispatch(&app);
     Ok(serde_json::json!({ "ok": true, "forgotten": forgotten }))
 }
 

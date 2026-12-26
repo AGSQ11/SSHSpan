@@ -3730,8 +3730,7 @@ pub fn sftp_close(app: AppHandle, session_id: String) -> CmdResult<serde_json::V
 // ─── transfer queue ────────────────────────────────────────────────────────
 
 use crate::sftp::queue::{
-    self as tfq, clear_finished as q_clear, emit_queue, enqueue as q_enqueue, JobKind, OnExists,
-    QueuedItem,
+    self as tfq, clear_finished as q_clear, emit_queue, JobKind, OnExists, QueuedItem,
 };
 
 /// Why the name that the user typed for a file cannot be one, where the job writes it: the
@@ -5087,6 +5086,7 @@ where
 /// Add transfers to the background queue. `items` is a list of
 /// `{local, remote}` pairs plus a direction; directories are expanded
 /// recursively. Requires a destination directory for downloads.
+/// `paused` in the answer: the files wait for Resume.
 #[tauri::command]
 pub async fn sftp_queue_add(
     app: AppHandle,
@@ -5095,6 +5095,7 @@ pub async fn sftp_queue_add(
     items: Vec<serde_json::Value>, // [{local, remote}] - remote for downloads may be a dir
     dest_dir: Option<String>,      // local dir for downloads
     preserve_ts: Option<bool>,     // keep the source mtime: remote on uploads, local on downloads
+    paused: Option<bool>,          // add only, do not start
 ) -> CmdResult<serde_json::Value> {
     require_unlocked(&app)?;
     // Parse explicitly and reject anything else.
@@ -5129,7 +5130,8 @@ pub async fn sftp_queue_add(
         .ok_or_else(|| CmdError("The connection has ended.".into()))?;
     // All that a lock of the vault takes away, before anything is waited for: the files of a
     // folder that is still being read at the lock go on like those in the list.
-    let collecting = tfq::collecting(&app, vec![session_id.clone()]);
+    let hold = paused.unwrap_or(false);
+    let collecting = tfq::collecting(&app, vec![session_id.clone()], hold);
     let browse = sftp_from_session(&app, &session_id);
     // The protected locations are resolved once for the whole batch
     // (filesystem work, off the async runtime).
@@ -5187,7 +5189,8 @@ pub async fn sftp_queue_add(
     }
     tfq::enqueue_more(&app, jobs, &collecting).map_err(CmdError)?;
     Ok(serde_json::json!({
-        "ok": true, "added": count, "warnings": warnings, "items": outcomes,
+        "ok": true, "added": count, "paused": collecting.holds(),
+        "warnings": warnings, "items": outcomes,
     }))
 }
 
@@ -5525,7 +5528,7 @@ pub fn sftp_queue_pause_all(app: AppHandle) -> CmdResult<serde_json::Value> {
 #[tauri::command(async)]
 pub fn sftp_queue_resume_all(app: AppHandle) -> CmdResult<serde_json::Value> {
     require_unlocked(&app)?;
-    tfq::resume_jobs(&app, None);
+    tfq::resume_all(&app);
     Ok(serde_json::json!({ "ok": true }))
 }
 
@@ -5617,6 +5620,7 @@ pub(crate) async fn server_copy<R: tauri::Runtime>(
     let collecting = tfq::collecting(
         &app,
         vec![from_session_id.clone(), target_session_id.clone()],
+        false,
     );
     // Open a fresh channel to the source to stat + walk (mirrors expand_download).
     let sftp = crate::sftp::queue::open_transfer_channel(&app, &from_session_id)
@@ -5707,7 +5711,7 @@ pub(crate) async fn server_copy<R: tauri::Runtime>(
     }
 
     // Single file: enqueue one job (worker stats it on a fresh channel).
-    q_enqueue(
+    tfq::enqueue_more(
         &app,
         vec![QueuedItem {
             kind: JobKind::ServerCopy,
@@ -5724,6 +5728,7 @@ pub(crate) async fn server_copy<R: tauri::Runtime>(
                 remote_path: base_target.clone(),
             }),
         }],
+        &collecting,
     )
     .map_err(CmdError)?;
     Ok(serde_json::json!({ "ok": true, "target": base_target, "count": 1 }))

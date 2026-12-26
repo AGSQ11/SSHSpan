@@ -114,6 +114,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Retry all is in the tab of the failed transfers. It leaves out what you cancelled, and files whose
   server is not connected, which a message counts. A running file that was cancelled says "Stopping"
   until it has stopped.
+- **Add to queue.** This new item in the menus of both file lists and both trees puts files and
+  folders in the queue without starting them. They say "Paused, not started" and wait, also after a
+  restart, until you press Resume all, or Ctrl+P when no file runs or waits for its turn, or resume
+  some of them. A file that you send in another way does not start them. Whether an existing file is
+  replaced is still decided when the turn of a file comes, by the choice that the settings had when
+  you added it.
 - **SSHSpan asks about a file that exists when its turn comes.** Uploads, downloads and "Send to"
   start at once, without a question before. A file whose name is taken waits in the queue, and the
   others go on. That holds for the files inside a folder too, and for a file that appears during the
@@ -133,8 +139,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **How much is left.** The same line says how many files run, how fast, how much is left of all of
   them and for how long, such as "4 active, 27.9 MB/s, 716.3 MB left, under 1 min".
 - **One message when all transfers are over**, such as "Transfers finished: 14 files, 2 failed.". A
-  file that stays paused does not hold it back. While files wait for your answer and you have the
-  list in view, it comes after the last answer.
+  file that stays paused does not hold it back, and the message says how many there are. While files
+  wait for your answer and you have the list in view, it comes after the last answer.
 - **Disconnect asks first in Files and Split**, because the shell of the tab ends too and Files does
   not show it. In Shell it asks while transfers run or files are open for editing. It says how many
   transfers will pause and how many open files will no longer be saved, and so do the questions before
@@ -391,6 +397,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Ctrl+P paused again. Such a file now counts as paused at once: it says "Pausing", and Resume takes
   its pause back. A file in its last step still says "Finishing" or "Checking the copy", and ends by
   itself.
+- **"Pause all" also holds the files of a folder that is still being read** for an upload, a download
+  or "Send to". The files that were found after it ran. It can be pressed as soon as one file runs or
+  waits for its turn. "Resume all" lets them run again.
+- **Paused files of a Quick connect that was not saved say that they must be sent again.** They told
+  you to reconnect, but nothing could resume them once their tab was closed or the vault was locked.
+  They are now listed under Failed transfers.
+- **Paused files can be resumed after "Save this server..."** of a Quick connect, as long as its
+  connection lives. The button was off.
 - **A paused transfer can be resumed right after a reconnect.** Its button stayed off until
   something else changed in the list, and stayed on when the connection closed.
 - **A paused "Send to" names the server that is missing.** When only the server that gets the file was

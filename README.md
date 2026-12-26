@@ -276,8 +276,9 @@ which lists every accepted risk; the status of every audit finding is in the
   for your answer fail as soon as its connection has ended. A folder that was still being read then
   can be missing from the list, or a part of it: a message after the unlock says so. With the
   setting off, a lock pauses the transfers, also those that waited for a lost connection or for your
-  answer. After the unlock, reconnect and press Resume all, which also resumes the files that you
-  had paused.
+  answer. After the unlock, reconnect and press Resume all, which also starts the files that you had
+  paused or only added. To go on with some of them, select their rows and press Resume. If they are
+  of a Quick connect server that you did not save, they fail when you connect again, with the reason.
 - **PMXSpan links: registration and discovery.** On Linux the registration writes a desktop entry
   under `~/.local/share/applications` and asks `xdg-mime` to make it the `sshspan` handler; on
   Windows it writes `HKCU\Software\Classes\sshspan`. An AppImage or a moved binary registers the
@@ -622,11 +623,16 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   to pause, resume, cancel or retry. The line below has three tabs with their counts: queued files,
   failed transfers with the reason, and successful transfers. It also says how much is left and for
   how long, and how many files wait for your answer. One message tells you when all transfers are
-  over.
+  over, and how many files are still paused.
 - **Several transfers at once** - select rows as in a file list, and pause, resume, retry or remove
   them from the menu. Cancel all empties the queue and asks first. Retry all tries the failed
   ones again, but not those you cancelled. A file cancelled with the X on its row stays under Failed
   transfers, where Retry starts it again; removed files leave the list.
+- **Add to queue** - in the menu of a file or a folder, in the lists and in the trees, this puts it in
+  the queue without starting it. Resume all starts all paused files, and so does Ctrl+P when no file
+  runs or waits for its turn; else it pauses all. Resume on the selected rows starts only these. What
+  you send in any other way takes its turn without Resume, and does not start the files that you have
+  added.
 - **Straight to the files** - "Open files" in the menu of a server shows its files at once, and you
   can work with the local ones while it connects. If the server is open already, you go to that tab.
   The files of a saved server open in the local and the remote folder you last used there. If a
@@ -745,7 +751,8 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
 - **A fixed answer in Settings** - one for uploads and "Send to", and one for downloads. "Rename
   (auto)" keeps both files: a folder that is there already is merged, and the files in it that exist
   get a number. SSHSpan still asks when an answer does not say what to do: about a link, except with
-  Skip or Rename, and with the "if" choices when a date or size is not known.
+  Skip or Rename, and with the "if" choices when a date or size is not known. The answer counts as it
+  was when you added the files, also if they start days later.
 - **What an overwrite keeps** - the old file's permissions, and its owner where the server allows
   it. A link stays a link: its target is replaced only when the dialog said that it is a link.
 - **Send only what changed** - the three "if" choices compare each file when its turn comes, also

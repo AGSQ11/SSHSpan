@@ -56,8 +56,8 @@ impl JobKind {
 pub enum JobState {
     Queued,
     Active,
-    /// Suspended by the user (or restored from a previous run - see
-    /// `restore_pending`) with its position intact: an Active job's `.part`
+    /// Only added ([`Collection::hold`]), suspended by the user or restored from a
+    /// previous run (see `restore_pending`), with its position intact: an Active job's `.part`
     /// is left exactly where it was, a Queued job (including one sitting out
     /// an auto-retry backoff) is simply parked. Never started by `dispatch`;
     /// only [`resume_jobs`] moves a job out of this state.
@@ -1479,7 +1479,7 @@ pub struct TransferJob {
     pub session_id: String,
     pub server_name: String,
     /// Saved-server id the job's `session_id` was opened for, stamped by
-    /// `enqueue` from the session registry. Session ids are per-run, so this is
+    /// `enqueue_more` from the session registry. Session ids are per-run, so this is
     /// what lets a Paused/restored job be matched to a RECONNECTED session of
     /// the same server (see `rebind_job`). `None` for jobs persisted before the
     /// field existed - those can only be cancelled or re-queued by hand.
@@ -1956,8 +1956,7 @@ pub struct TransferQueue {
     next_question: AtomicU64,
     /// The next [`QueueEvent::seq`].
     next_event: AtomicU64,
-    /// How often [`pause_all`] and [`cancel_all`] ran (see [`TransferQueue::add`]).
-    pauses: AtomicU64,
+    /// How often [`cancel_all`] ran (see [`TransferQueue::add`]).
     cancels: AtomicU64,
     /// What is being collected for the list now.
     collecting: Mutex<Vec<Weak<Collection>>>,
@@ -1976,6 +1975,9 @@ pub struct TransferQueue {
 #[derive(Default)]
 pub struct Collection {
     sessions: Vec<String>,
+    /// Its files are added paused. The user has asked for that, or [`pause_all`] sets it.
+    /// [`resume_all`] takes it away.
+    hold: AtomicBool,
     /// How often all transfers were cancelled before it began (see [`TransferQueue::add`]).
     cancels: u64,
     /// Of its jobs, as soon as it has some ([`TransferJob::batch`]).
@@ -1987,12 +1989,10 @@ pub struct Collection {
 }
 
 impl Collection {
-    fn begin(q: &TransferQueue, sessions: Vec<String>) -> Self {
-        Self {
-            sessions,
-            cancels: q.cancels.load(Ordering::SeqCst),
-            ..Self::default()
-        }
+    /// Whether its files wait for Resume, for the message to the user. What it has added
+    /// before a [`pause_all`] or a [`resume_all`] was changed by that too.
+    pub fn holds(&self) -> bool {
+        self.hold.load(Ordering::SeqCst)
     }
 }
 
@@ -2005,7 +2005,6 @@ impl Default for TransferQueue {
             next_question: AtomicU64::new(0),
             next_event: AtomicU64::new(0),
             generation: AtomicU64::new(0),
-            pauses: AtomicU64::new(0),
             cancels: AtomicU64::new(0),
             collecting: Mutex::new(Vec::new()),
             rate_bps: AtomicU64::new(0),
@@ -2086,13 +2085,20 @@ impl TransferQueue {
         }
     }
 
+    /// What is being collected is added paused from now on, or not any more.
+    fn hold_all(&self, hold: bool) {
+        for collection in self.collections() {
+            collection.hold.store(hold, Ordering::SeqCst);
+        }
+    }
+
     /// Put new jobs in the list, after `save` has stored the first row of each. A
     /// row stored later could replace the last one of a job that has ended by then.
-    /// Saving many takes a moment: jobs that were all paused meanwhile, by the user
-    /// or by a lock that stops them, are added paused. Their rows still say queued, which a
-    /// restart brings back as paused too. An error, and none is added, if all jobs were
-    /// cancelled since the `collection` began, or if a session is not `open` any more: its end
-    /// may have missed these jobs. The caller then removes their rows.
+    /// The jobs of a `collection` that is on hold are added paused. Their rows still say
+    /// queued, which a restart brings back as paused too. An error, and none is added, if all
+    /// jobs were cancelled since the `collection` began, or if a session is not `open` any
+    /// more: its end may have missed these jobs. That is no harm to a paused one. The caller
+    /// then removes their rows.
     fn add(
         &self,
         mut new: Vec<TransferJob>,
@@ -2100,14 +2106,15 @@ impl TransferQueue {
         open: impl Fn(&str) -> bool,
         save: impl FnOnce(&[crate::db::QueueJobRow]),
     ) -> Result<(), &'static str> {
-        let pauses = self.pauses.load(Ordering::SeqCst);
         let rows: Vec<_> = new.iter().map(TransferJob::to_row).collect();
         save(&rows);
         let mut jobs = self.jobs.lock().unwrap();
         if self.cancels.load(Ordering::SeqCst) != collection.cancels {
             return Err("Cancel all removed these files too, while they were looked up.");
         }
-        if self.pauses.load(Ordering::SeqCst) != pauses {
+        // [`pause_all`] and [`resume_all`] set it before they lock and change the list: no
+        // file slips through in between.
+        if collection.holds() {
             for job in &mut new {
                 job.state = JobState::Paused;
             }
@@ -2592,7 +2599,7 @@ pub fn set_rate_limit<R: tauri::Runtime>(app: &tauri::AppHandle<R>, bytes_per_se
 /// `expand_server_copy`/`sftp_server_copy`) builds this struct with an
 /// exhaustive field list and no `..Default::default()`, so adding a required
 /// field here would be a breaking change to code outside this file. Instead
-/// [`enqueue`] stamps every job in a batch from the global
+/// [`enqueue_more`] stamps every job in a batch from the global
 /// `setting.sftpVerifyTransfers` setting directly (the same pattern
 /// `parallel_limit` uses for `sftpParallel`) - see `verify_enabled`.
 pub struct QueuedItem {
@@ -2644,25 +2651,22 @@ impl QueuedItem {
     }
 }
 
-/// Add jobs and kick the dispatcher. `items` are fully-expanded file pairs
-/// (directories were expanded by the caller). The error says why nothing was added.
-pub fn enqueue<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
-    items: Vec<QueuedItem>,
-) -> Result<(), String> {
-    let all = Collection::begin(&app.state::<TransferQueue>(), Vec::new());
-    enqueue_more(app, items, &all)
-}
-
 /// Files for these sessions are being collected. As long as the answer lives, a lock of the
 /// vault that lets files go on keeps their connections: the files are not in the list yet.
+/// With `hold` they are only added, and wait for the user to resume them.
 #[must_use]
 pub fn collecting<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     sessions: Vec<String>,
+    hold: bool,
 ) -> Arc<Collection> {
     let q = app.state::<TransferQueue>();
-    let collection = Arc::new(Collection::begin(&q, sessions));
+    let collection = Arc::new(Collection {
+        sessions,
+        hold: AtomicBool::new(hold),
+        cancels: q.cancels.load(Ordering::SeqCst),
+        ..Collection::default()
+    });
     let weak = Arc::downgrade(&collection);
     q.collecting.lock().unwrap().push(weak);
     collection
@@ -2670,8 +2674,9 @@ pub fn collecting<R: tauri::Runtime>(
 
 const HAS_ENDED: &str = "The connection has ended.";
 
-/// [`enqueue`] for the files of folders, which take a while to find. The connection can
-/// be gone by then: a job without a known server could never go on. And the user can have
+/// Add jobs and kick the dispatcher. `items` are fully-expanded file pairs (directories were
+/// expanded by the caller). The files of folders take a while to find. The connection can be
+/// gone by then: a job without a known server could never go on. And the user can have
 /// cancelled all transfers since the search began. The error is the reason, as a sentence:
 /// the user reads it after what was not queued.
 ///
@@ -2689,10 +2694,6 @@ pub fn enqueue_more<R: tauri::Runtime>(
     // matched on (A7-17).
     let registry = app.state::<Arc<SessionRegistry>>();
     let server_ids = endpoint_server_ids(&items, |session| registry.server_id_of(session));
-    let mut ends = items.iter().zip(&server_ids);
-    if ends.any(|(i, (from, to))| from.is_none() || i.target.is_some() && to.is_none()) {
-        return Err(HAS_ENDED.into());
-    }
     let mut jobs = Vec::new();
     for (item, (server_id, target_server_id)) in items.into_iter().zip(server_ids) {
         let id = q.next_id.fetch_add(1, Ordering::SeqCst);
@@ -2707,8 +2708,12 @@ pub fn enqueue_more<R: tauri::Runtime>(
     }
     let ids: Vec<u64> = jobs.iter().map(|j| j.id).collect();
     let state = app.state::<crate::AppState>();
-    // One that is lost can still be in the registry. Of a folder on it only a part was read.
+    // One that is lost can still be in the registry. Of a folder on it only a part was read,
+    // so its files are not even added paused.
     let open = |session: &str| registry.is_lost(session) == Some(false);
+    if !jobs.iter().flat_map(TransferJob::sessions).all(open) {
+        return Err(HAS_ENDED.into());
+    }
     let save = |rows: &[_]| write_rows(&state.db, rows, &[]);
     let added = q.add(jobs, collection, open, save);
     if added.is_err() || collection.rest.lock().unwrap().is_some() {
@@ -2723,7 +2728,7 @@ pub fn enqueue_more<R: tauri::Runtime>(
 }
 
 /// The saved-server id of each item's session and, for a server copy, of its
-/// target session - what [`enqueue`] stamps on the new jobs. `server_id_of` is
+/// target session - what [`enqueue_more`] stamps on the new jobs. `server_id_of` is
 /// the session registry's lookup (a parameter so the mapping is testable).
 fn endpoint_server_ids(
     items: &[QueuedItem],
@@ -2848,12 +2853,16 @@ fn go_on(jobs: &mut [TransferJob], live: &[LiveSession]) -> bool {
 const NOT_SAVED: &str = "The connection has ended, and this file belongs to a Quick connect that \
      was not saved then. Connect and send it again.";
 
-/// End the jobs that wait for a server, or for an answer, when that server was not saved and
-/// nobody `knows` it any more: a lock of the vault forgets it. Their ids.
+/// End the jobs that wait for a server, for an answer or for Resume, when that server was not
+/// saved and nobody `knows` it any more: a lock of the vault forgets it, and so does the end of
+/// its last tab. Their ids. Not the paused ones while the vault is `locked`: every exit locks
+/// it, and a failed job does not come back at the next start, so the user would not hear of it.
+/// A lock forgets the server after the password, so `locked` is asked after `knows`.
 fn give_up(
     jobs: &mut [TransferJob],
     live: &[LiveSession],
     knows: impl Fn(&str) -> bool,
+    locked: impl Fn() -> bool,
 ) -> Vec<u64> {
     let is_gone = |id: &String| {
         crate::quick_connect::is_ephemeral_id(id)
@@ -2861,13 +2870,11 @@ fn give_up(
             && !live.iter().any(|s| s.server_id == *id)
     };
     let mut failed = Vec::new();
-    let waiting = |j: &&mut TransferJob| match j.state {
-        JobState::Paused => j.waits,
-        state => state == JobState::Asking,
-    };
+    let waiting = |j: &&mut TransferJob| matches!(j.state, JobState::Paused | JobState::Asking);
     for j in jobs.iter_mut().filter(waiting) {
         let ends = [&j.server_id, &j.target_server_id];
-        if ends.into_iter().flatten().any(is_gone) {
+        let rests = j.state == JobState::Paused && !j.waits;
+        if ends.into_iter().flatten().any(is_gone) && !(rests && locked()) {
             j.settle(JobState::Failed);
             j.error = Some(NOT_SAVED.into());
             failed.push(j.id);
@@ -2880,7 +2887,7 @@ fn give_up(
 /// Cheap to call repeatedly: each call checks state under the lock and only
 /// spawns when there is work and capacity. Jobs that wait for their connection are
 /// looked at here too ([`go_on`], [`give_up`]), so it is also called when a session begins or
-/// ends.
+/// ends, and when a server that was not saved is forgotten.
 pub fn dispatch<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     let q = app.state::<TransferQueue>();
     let limit = parallel_limit(app);
@@ -2906,7 +2913,8 @@ pub fn dispatch<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
         // that is over is never taken for a live one.
         let live = live_sessions(app);
         let unsaved = app.state::<crate::quick_connect::EphemeralRegistry>();
-        failed = give_up(&mut guard, &live, |id| unsaved.get(id).is_some());
+        let knows = |id: &str| unsaved.get(id).is_some();
+        failed = give_up(&mut guard, &live, knows, || locked(app));
         changed = go_on(&mut guard, &live) || !failed.is_empty();
         let next = next_jobs(&guard, limit, std::time::SystemTime::now());
         let mut started = Vec::new();
@@ -5077,12 +5085,17 @@ fn pause(j: &mut TransferJob) -> Change {
     }
 }
 
-/// Pause every job, and those that are being added (see [`TransferQueue::add`]). So does a
-/// lock of the vault that stops the files, and every exit: nothing goes on by itself then.
+/// Pause every job, and those that are still being collected (see [`TransferQueue::add`]). So
+/// does a lock of the vault that stops the files, and every exit: nothing goes on by itself then.
 pub fn pause_all<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>) {
-    let q = app.state::<TransferQueue>();
-    q.pauses.fetch_add(1, Ordering::SeqCst);
+    app.state::<TransferQueue>().hold_all(true);
     pause_jobs(app, None);
+}
+
+/// [`resume_jobs`] for all, and for those that are still being collected.
+pub fn resume_all<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>) {
+    app.state::<TransferQueue>().hold_all(false);
+    resume_jobs(app, None);
 }
 
 /// Resume paused jobs, or all: `Paused` → `Queued` (see [`resume_paused`]), then
@@ -5562,11 +5575,9 @@ mod tests {
         let queued = [(1, JobState::Queued), (2, JobState::Queued)];
         assert_eq!(listed(), queued);
         // "Pause all" and a lock that stops the files mean the new ones too.
-        let pause = |_: &[_]| {
-            q.pauses.fetch_add(1, Ordering::SeqCst);
-        };
-        q.add(new([3, 4]), &Collection::default(), |_| true, pause)
-            .unwrap();
+        let folder = Collection::default();
+        let pause = |_: &[_]| folder.hold.store(true, Ordering::SeqCst);
+        q.add(new([3, 4]), &folder, |_| true, pause).unwrap();
         assert_eq!(listed()[..2], queued);
         assert_eq!(
             listed()[2..],
@@ -5578,9 +5589,17 @@ mod tests {
             code.matches("q.add(jobs, collection, open, save)").count(),
             1
         );
-        let pause_all = code.split("pub fn pause_all<").nth(1).unwrap();
-        let pause_all = pause_all.split("\n}\n").next().unwrap();
-        assert!(pause_all.contains("q.pauses.fetch_add(1, Ordering::SeqCst);"));
+        // For those that come meanwhile first, and then for those in the list.
+        for (all, hold, those) in [
+            ("pause_all", true, "pause_jobs"),
+            ("resume_all", false, "resume_jobs"),
+        ] {
+            let acts = format!(".hold_all({hold});\n    {those}(app, None);");
+            assert!(
+                body(code, &format!("pub fn {all}<")).ends_with(&acts),
+                "{all}"
+            );
+        }
     }
 
     /// "Cancel all" while a folder is still being queued: neither the files that are
@@ -8695,6 +8714,15 @@ mod tests {
 
     // ── a lost connection ────────────────────────────────────────────────────
 
+    /// Add files and start them, as a command of their own.
+    #[cfg(unix)]
+    fn enqueue<R: tauri::Runtime>(
+        app: &tauri::AppHandle<R>,
+        items: Vec<QueuedItem>,
+    ) -> Result<(), String> {
+        enqueue_more(app, items, &collecting(app, Vec::new(), false))
+    }
+
     /// The jobs as the page sees them. "waits": paused until its server is connected.
     fn listed(q: &TransferQueue) -> Vec<String> {
         let state = |j: &serde_json::Value| match j["waits"] == true {
@@ -9120,6 +9148,29 @@ mod tests {
             size: usize,
             on_exists: OnExists,
         ) {
+            enqueue(
+                self.app.handle(),
+                self.files_to_send(session, ids, size, on_exists),
+            )
+            .unwrap();
+        }
+
+        /// "Add to queue" for files on their way to session "s1".
+        fn add(&self, ids: impl IntoIterator<Item = u32>, on_exists: OnExists) {
+            let app = self.app.handle();
+            let held = collecting(app, vec!["s1".into()], true);
+            enqueue_more(app, self.files_to_send("s1", ids, 1000, on_exists), &held).unwrap();
+            assert!(held.holds());
+        }
+
+        /// Files with their items, not queued yet.
+        fn files_to_send(
+            &self,
+            session: &str,
+            ids: impl IntoIterator<Item = u32>,
+            size: usize,
+            on_exists: OnExists,
+        ) -> Vec<QueuedItem> {
             let items = ids.into_iter().map(|i| {
                 let local = self.dir.join(format!("f{i}"));
                 std::fs::write(&local, noise(i, size)).unwrap();
@@ -9134,7 +9185,7 @@ mod tests {
                 item.on_exists = on_exists;
                 item
             });
-            enqueue(self.app.handle(), items.collect()).unwrap();
+            items.collect()
         }
 
         /// Upload `source` to "/to", or send it there from "/from".
@@ -9321,10 +9372,11 @@ mod tests {
 
     #[cfg(unix)]
     fn lock_vault(app: &tauri::AppHandle<tauri::test::MockRuntime>, go_on: bool) -> String {
+        end_sessions(app);
+        dispatch(app); // as every file does that ends meanwhile
+        app.state::<crate::commands::VaultPasswordStore>().clear();
         app.state::<crate::quick_connect::EphemeralRegistry>()
             .clear();
-        end_sessions(app);
-        app.state::<crate::commands::VaultPasswordStore>().clear();
         vault_locked(app, go_on)
     }
 
@@ -10032,7 +10084,7 @@ mod tests {
             let rig = Rig::new().await;
             rig.fx.write("/f0", b"theirs");
             rig.connect("s1");
-            let folder = collecting(rig.app.handle(), vec!["s1".into()]);
+            let folder = collecting(rig.app.handle(), vec!["s1".into()], false);
             let add = |to: &str| {
                 let local = rig.dir.join(&to[1..]);
                 std::fs::write(&local, to).unwrap();
@@ -10081,7 +10133,7 @@ mod tests {
             for at_once in [true, false] {
                 let rig = Rig::new().await;
                 rig.connect("s1");
-                let folder = collecting(rig.app.handle(), vec!["s1".into()]);
+                let folder = collecting(rig.app.handle(), vec!["s1".into()], false);
                 let mut items = Vec::from([0, 1].map(|i| {
                     let local = rig.dir.join(format!("f{i}"));
                     std::fs::write(&local, noise(i, 1000 + i as usize)).unwrap();
@@ -10517,7 +10569,7 @@ mod tests {
         let rig = Rig::new().await;
         rig.fx.write("/f0", b"theirs");
         rig.connect("s1");
-        let folder = collecting(rig.app.handle(), vec!["s1".into()]);
+        let folder = collecting(rig.app.handle(), vec!["s1".into()], false);
         let add = |i: u32| {
             let local = rig.dir.join(format!("f{i}")).display().to_string();
             std::fs::write(&local, noise(i, 1000)).unwrap();
@@ -10990,6 +11042,235 @@ mod tests {
         rig.assert_sent(0..1, 1000);
     }
 
+    /// "Add to queue" starts nothing, and a file that is sent in another way does not start what
+    /// was added. Resume all does. Until then such a file holds no connection and no exit.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn files_that_are_only_added_do_not_start() {
+        let rig = Rig::new().await;
+        let app = rig.app.handle();
+        rig.connect("s1");
+        rig.add(0..2, OnExists::Ask);
+        rig.stays("2 paused").await;
+        assert_eq!(rig.numbers(), (0, 0));
+        rig.send_files("s1", [2], 1000, OnExists::Ask);
+        rig.until(&["0 paused", "1 paused", "2 done"]).await;
+        assert_eq!(rig.files(), ["f2"]);
+        assert_eq!(rig.lock(), "");
+        assert!(!rig.needed("s1"));
+        rig.unlock();
+        rig.connect("s2");
+        rig.stays("2 paused, 1 done").await;
+        resume_all(app);
+        rig.until_count("3 done").await;
+        rig.assert_sent(0..3, 1000);
+    }
+
+    /// Pause all and Resume all while "Send to" still reads its folder: what is found after
+    /// that is like what was in the list. A command that begins later is not meant.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pause_all_and_resume_all_are_also_for_what_is_still_being_found() {
+        let files = ["one/a", "one/b", "two/a", "two/b"];
+        for resumed in [false, true] {
+            let rig = Rig::new().await;
+            let app = rig.app.handle();
+            for file in files {
+                rig.fx.write(&format!("/shop/{file}"), &noise(1, HALF_WAY));
+            }
+            rig.connect("s1");
+            rig.connect("s2");
+            rig.stall(true);
+            // The folder itself and the first one in it.
+            rig.fx.knobs.lock().unwrap().listings_left = Some(2);
+            let send = tokio::spawn(crate::commands::sftp::server_copy(
+                app.clone(),
+                "s1".into(),
+                "/shop".into(),
+                "s2".into(),
+                "/backup".into(),
+            ));
+            rig.until(&["0 active", "1 active"]).await;
+            pause_all(app);
+            rig.until_count("2 paused").await;
+            if resumed {
+                resume_all(app);
+            }
+            rig.fx.knobs.lock().unwrap().listings_left = None;
+            send.await.unwrap().unwrap();
+            if !resumed {
+                rig.stays("4 paused").await;
+                rig.upload("s1", 1, 1000);
+                rig.until_count("1 active, 4 paused").await;
+                rig.until_there("/f0.sshspan-part").await;
+                resume_all(app);
+            }
+            assert!(!rig.count().contains("paused"), "{}", rig.reasons());
+            rig.stall(false);
+            let all = if resumed { "4 done" } else { "5 done" };
+            rig.until_count(all).await;
+            for file in files {
+                let sent = rig.fx.read(&format!("/backup/shop/{file}"));
+                assert!(sent == noise(1, HALF_WAY), "{file}");
+            }
+        }
+
+        // The answer for the message says what became of the files.
+        let rig = Rig::new().await;
+        let app = rig.app.handle();
+        rig.connect("s1");
+        for hold in [false, true] {
+            let folder = collecting(app, vec!["s1".into()], hold);
+            assert_eq!(folder.holds(), hold);
+            pause_all(app);
+            assert!(folder.holds());
+            assert!(!collecting(app, vec!["s1".into()], false).holds());
+            resume_all(app);
+            assert!(!folder.holds());
+        }
+    }
+
+    /// Pause all and Resume all beside a file that is just being added: it is paused at the end
+    /// or it runs, as the last of them says.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_add_and_the_switch_do_not_cross() {
+        let rig = Rig::new().await;
+        let app = rig.app.handle();
+        rig.connect("s1");
+        rig.stall(true);
+        for round in 0..60 {
+            let paused = round % 2 == 0;
+            let folder = collecting(app, vec!["s1".into()], !paused);
+            let items = rig.files_to_send("s1", [round], HALF_WAY, OnExists::Ask);
+            std::thread::scope(|s| {
+                s.spawn(|| enqueue_more(app, items, &folder).unwrap());
+                s.spawn(|| match paused {
+                    true => pause_all(app),
+                    false => resume_all(app),
+                });
+            });
+            let jobs = app.state::<TransferQueue>().jobs.lock().unwrap().clone();
+            let job = jobs.iter().find(|j| j.id == u64::from(round)).unwrap();
+            let rests = job.state == JobState::Paused || job.pausing();
+            assert_eq!(rests, paused, "{round}: {:?}", job.state);
+            assert_eq!(folder.holds(), paused);
+        }
+    }
+
+    /// A folder that was still being read when its connection broke: only a part of it is
+    /// known. Nothing of it is added, not even paused, whatever Pause all says meanwhile.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_folder_whose_connection_broke_is_not_added() {
+        let rig = Rig::new().await;
+        let app = rig.app.handle();
+        rig.connect("s1");
+        rig.connect("s2");
+        for (hold, meanwhile) in [(false, false), (true, false), (false, true)] {
+            for target in [None, Some("s2")] {
+                let lost = target.unwrap_or("s1");
+                let folder = collecting(app, vec!["s1".into()], hold);
+                let mut items = rig.files_to_send("s1", 0..3, 1000, OnExists::Ask);
+                items[2].target = target.map(|session| ServerCopyTarget {
+                    session_id: session.into(),
+                    server_name: "shop".into(),
+                    remote_path: "/copy".into(),
+                });
+                // Its task has yet to see that.
+                rig.lost.lock().unwrap().insert(lost.into());
+                if meanwhile {
+                    pause_all(app);
+                }
+                let added = enqueue_more(app, items, &folder);
+                assert_eq!(added, Err(HAS_ENDED.into()), "{hold} {meanwhile} {lost}");
+                rig.lost.lock().unwrap().clear();
+            }
+        }
+        assert_eq!(rig.count(), "");
+        rig.until_saved(0).await;
+
+        // One that ends while the rows are saved was read to its end.
+        let held = collecting(app, vec!["s1".into()], true);
+        let registry = rig.registry();
+        let open = |session: &str| registry.is_lost(session) == Some(false);
+        let q = app.state::<TransferQueue>();
+        let job = test_job(1, JobState::Queued);
+        q.add(vec![job], &held, open, |_| rig.end("s1", true))
+            .unwrap();
+        assert_eq!(rig.count(), "1 paused");
+    }
+
+    /// The name of an added file is looked at when its turn comes. The files of one command are
+    /// one transfer: an answer for the rest is also for those that still wait for Resume, and
+    /// not for what another command has added.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_added_file_asks_at_its_turn() {
+        let rig = Rig::new().await;
+        let app = rig.app.handle();
+        for file in ["/f0", "/f1", "/f3"] {
+            rig.fx.write(file, b"theirs");
+        }
+        rig.connect("s1");
+        rig.add(0..3, OnExists::Ask);
+        rig.add([3], OnExists::Ask);
+        rig.stays("4 paused").await;
+        assert_eq!(rig.questions(), []);
+        resume_jobs(app, Some(&[0]));
+        rig.until_count("3 paused, 1 asking").await;
+        assert_eq!(rig.fx.read("/f0"), b"theirs");
+        rig.answer(0, OnExists::Skip, None, true).unwrap();
+        rig.until_count("3 paused, 1 done").await;
+        resume_all(app);
+        rig.until(&["0 done", "1 done", "2 done", "3 asking"]).await;
+        assert_eq!([rig.note(0), rig.note(1)], [SKIPPED, SKIPPED]);
+        rig.assert_sent([2], 1000);
+        for file in ["/f0", "/f1", "/f3"] {
+            assert_eq!(rig.fx.read(file), b"theirs");
+        }
+
+        // Two files of one command with one name: the second one is not covered by the choice.
+        let held = collecting(app, vec!["s1".into()], true);
+        let mut items = rig.files_to_send("s1", 4..6, 1000, OnExists::Overwrite);
+        items[1].remote_path = "/f4".into();
+        enqueue_more(app, items, &held).unwrap();
+        resume_all(app);
+        rig.settled().await;
+        assert_eq!(rig.listed()[4..], ["4 done", "5 asking"]);
+        rig.assert_sent([4], 1000);
+    }
+
+    /// Nothing but the user starts them: not the reconnect that lets the others go on, and not
+    /// a new start of the app. What the settings said when they were added still counts.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn added_files_stay_through_a_lost_connection_and_a_restart() {
+        let rig = Rig::new().await;
+        rig.connect("s1");
+        rig.fx.write("/f1", b"old");
+        rig.add(0..2, OnExists::Overwrite);
+        rig.stall(true);
+        rig.send_files("s1", [2], HALF_WAY, OnExists::Ask);
+        rig.until_count("1 active, 2 paused").await;
+        rig.drop_line("s1");
+        rig.until(&["0 paused", "1 paused", "2 waits"]).await;
+        rig.stall(false);
+        rig.connect("s2");
+        rig.until_count("2 paused, 1 done").await;
+        rig.stays("2 paused, 1 done").await;
+
+        rig.app.state::<TransferQueue>().finish_save();
+        let next = rig.started_again();
+        assert_eq!(restore_pending(next.app.handle()), 2);
+        next.connect("s3");
+        next.stays("2 paused").await;
+        assert_eq!(next.fx.read("/f1"), b"old");
+        resume_all(next.app.handle());
+        next.until_count("2 done").await;
+        next.assert_sent(0..2, 1000);
+    }
+
     /// A quit while "Cancel all" is still being saved: the next start lists nothing.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -11390,6 +11671,38 @@ mod tests {
             }
         }
 
+        // Paused ones too, but not behind the lock: the exit locks as well, and the user would
+        // not hear of a file that has failed then.
+        for forgotten in [false, true] {
+            let rig = Rig::new().await;
+            let app = rig.app.handle();
+            let server = rig.unsaved_server();
+            let forget = || {
+                app.state::<crate::quick_connect::EphemeralRegistry>()
+                    .remove(&server);
+                dispatch(app); // as `quick_connect_forget` does it
+            };
+            rig.connect_to("s1", &server);
+            rig.add(0..2, OnExists::Ask);
+            if forgotten {
+                forget(); // it was saved: as long as its connection lives they can go on
+                rig.stays("2 paused").await;
+                rig.end("s1", false);
+            } else {
+                rig.end("s1", false);
+                rig.stays("2 paused").await;
+                lock(app);
+                dispatch(app);
+                rig.stays("2 paused").await;
+                app.state::<TransferQueue>().finish_save();
+                assert_eq!(unfinished(&app.state::<crate::AppState>().db).len(), 2);
+                rig.unlock();
+                rig.connect_to("s2", "server-2");
+            }
+            rig.until_count("2 failed").await;
+            assert_eq!(rig.note(1), NOT_SAVED);
+        }
+
         // A "Send to" from there waits for the other server. As long as the unsaved one is
         // connected, that can still end well.
         let rig = Rig::new().await;
@@ -11412,6 +11725,22 @@ mod tests {
         rig.until_count("1 done").await;
     }
 
+    /// A lock begins just when a file ends and looks at the others: whatever comes first, no
+    /// paused file is given up.
+    #[test]
+    fn a_paused_file_is_not_given_up_in_the_middle_of_a_lock() {
+        let locked = std::cell::Cell::new(false);
+        let mut jobs = [test_job(1, JobState::Paused)];
+        jobs[0].server_id = Some("quick-1".into());
+        assert!(give_up(&mut jobs, &[], |_| true, || locked.get()).is_empty());
+        let forgets = |_: &str| {
+            locked.set(true);
+            false
+        };
+        assert!(give_up(&mut jobs, &[], forgets, || locked.get()).is_empty());
+        assert_eq!(give_up(&mut jobs, &[], |_| false, || false), [1]);
+    }
+
     /// Files of a folder that is still being read at the lock go on too. Until they are in
     /// the list, the folder counts as one file. An empty one holds the connection no longer.
     #[cfg(unix)]
@@ -11421,7 +11750,7 @@ mod tests {
             let rig = Rig::new().await;
             rig.connect("s1");
             rig.connect_to("s2", "server-2");
-            let reading = collecting(rig.app.handle(), vec!["s1".into(), "s2".into()]);
+            let reading = collecting(rig.app.handle(), vec!["s1".into(), "s2".into()], false);
             assert_eq!(rig.lock(), "2 connections stay open for 1 file");
             assert_eq!(rig.numbers(), (1, 0));
             assert!(rig.needed("s1") && rig.needed("s2"));

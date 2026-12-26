@@ -281,7 +281,7 @@ async function checkSftpLocalPane(browser, server) {
   // row, new-folder on empty space. It previously carried only Open/Upload/
   // Copy path because the backend had no local mutation commands at all.
   check('it opens the app menu for a folder', ctx.items,
-    ['Open', 'Upload folder', 'New folder...', 'New folder and open it...', 'Refresh', 'Rename', 'Delete', 'Copy path', 'Open in file manager']);
+    ['Open', 'Upload folder', 'Add to queue', 'New folder...', 'New folder and open it...', 'Refresh', 'Rename', 'Delete', 'Copy path', 'Open in file manager']);
   check('and retargets the selection to the row under the pointer', ctx.selected, 1);
 
   const empty = await page.evaluate(async () => {
@@ -320,7 +320,7 @@ async function checkSftpLocalPane(browser, server) {
   check('a plain click selects one row', sel.after1, 1);
   check('shift-click extends the range', sel.afterShift, 3);
   check('the menu acts on the whole selection', sel.items,
-    ['Open', 'Upload 3 items', 'New folder...', 'New folder and open it...', 'Refresh', 'Rename', 'Delete 3 items', 'Copy 3 paths', 'Open containing folder']);
+    ['Open', 'Upload 3 items', 'Add 3 items to queue', 'New folder...', 'New folder and open it...', 'Refresh', 'Rename', 'Delete 3 items', 'Copy 3 paths', 'Open containing folder']);
   check('the status line of each side counts its own', sel.status, ['1 file and 2 folders selected. Total size: 1.2 KB', '2 folders']);
 
   // Ctrl+A follows the pane last clicked: clicking a local row then pressing
