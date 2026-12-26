@@ -268,10 +268,11 @@ keyboard, pointer, touch, wheel, or terminal input event) plus the configured mi
 heartbeat is sent only after such activity, and remote output and periodic polls do not count. A
 warning shows 60 seconds before an idle lock, and a lock or quit started in the window asks first
 when it ends live sessions or pauses transfers (a second real keypress answers yes; a held key never
-does). The warning and the question say whether transfers go on or pause. The tray's Lock and Quit
-and the idle lock do not ask. The backend watchdog provides a second lock path if the webview timer
-cannot run. Tauri v2's desktop run loop exposes no OS suspend or lock event, so an OS suspend does not
-lock the vault.
+does). The warning and the question say whether transfers go on or pause. The tray's Quit asks only
+while files are being transferred, in a native dialog that needs no unlocked vault; it names their
+number, and a second click on Quit is no answer to it. The tray's Lock and the idle lock do not ask.
+The backend watchdog provides a second lock path if the webview timer cannot run. Tauri v2's desktop
+run loop exposes no OS suspend or lock event, so an OS suspend does not lock the vault.
 
 ### Transfers behind a lock
 

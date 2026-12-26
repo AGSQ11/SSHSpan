@@ -217,6 +217,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [Accepted risks and limitations](https://github.com/AGSQ11/SSHSpan/blob/main/docs/SECURITY.md#accepted-risks-and-limitations).
   To have every lock pause the transfers again, switch off "Keep transferring files when the vault
   locks" in Settings.
+- **Quit in the tray asks first while files are being transferred**, also when the vault is locked. It
+  paused them without a word.
 - **Disconnect and `exit` pause the transfers of the connection**, and so does closing the tab. The
   waiting ones used to fail, and the running ones kept the connection open until they were done. A
   file that is just being put in its place is finished first. Resume continues the others after you

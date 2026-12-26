@@ -537,7 +537,9 @@ before; the backend watchdog is fed by a heartbeat that is sent only after activ
 
 Closing the window hides it to the tray and emits `window-hidden-to-tray` once; without a tray
 (`create_tray` failed) closing quits. Quit comes from the tray, from `app_quit`, from the updater
-handing over to an installer, or from closing a tray-less window. Every exit passes
+handing over to an installer, or from closing a tray-less window. The page asks before its own Quit.
+The tray's asks in a native dialog when files are on their way (`quit_from_tray`): the window can be
+hidden and the vault locked. While that question is open, another click does nothing. Every exit passes
 `RunEvent::ExitRequested`, which runs `exit_teardown`: the same path as a lock (MCP sessions,
 SFTP and edit registries and their staged copies, password store), run once, also when the vault is
 locked. As `end_for_exit` it always ends all sessions and pauses the queue. The exit then waits until

@@ -10425,7 +10425,7 @@ mod fw_tests {
         }
         assert_eq!(
             (file_titles, message_titles),
-            (8, 5),
+            (8, 6),
             "the dialogs that take a title"
         );
     }

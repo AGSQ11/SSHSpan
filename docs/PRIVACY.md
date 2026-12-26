@@ -228,7 +228,8 @@ the transfers.
 
 The default idle lock is 15 minutes (`0` disables it) and is driven by real input, not remote
 output. A warning shows 60 seconds before it, and a lock or quit started in the window asks first
-when it ends live sessions or pauses transfers (the tray's Lock and Quit and the idle lock do not).
+when it ends live sessions or pauses transfers. The tray's Quit asks only while files are being
+transferred; the tray's Lock and the idle lock do not ask.
 
 SSHSpan copies public keys, configuration text, paths, and URLs to the clipboard when the user asks,
 and copies a terminal selection when text is selected (PuTTY-style). It does not intentionally place

@@ -481,8 +481,9 @@ those two shots no longer match a view you can navigate to.
 - **Quit and tray** - Quit is in the vault menu, the command palette and `Ctrl+Q` (in a focused
   terminal `Ctrl+Q` stays the shell's). Closing the window hides SSHSpan to the tray (with a
   one-time notice); without a tray it quits. Locking or quitting from the window asks first when it
-  ends live sessions or pauses transfers (the tray's Lock and Quit and the idle lock do not; the idle
-  lock warns 60 seconds ahead). Every exit runs the same teardown as a lock, and always pauses the
+  ends live sessions or pauses transfers. The tray's Quit asks only while files are being
+  transferred, also when the vault is locked. The tray's Lock and the idle lock do not ask; the idle
+  lock warns 60 seconds ahead. Every exit runs the same teardown as a lock, and always pauses the
   transfers.
 
 ### PMXSpan integration (optional)

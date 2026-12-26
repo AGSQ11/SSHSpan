@@ -448,6 +448,60 @@ fn request_quit(app: &tauri::AppHandle) {
     app.exit(0);
 }
 
+/// Set while the question of the tray's Quit is open.
+static QUIT_QUESTION_OPEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// What a click on Quit in the tray does.
+#[derive(Debug, PartialEq)]
+enum TrayQuit {
+    Quit,
+    Ask(String),
+    Nothing,
+}
+
+/// With files on their way it asks first: the tray does not show them, and the vault can
+/// be locked. The question can lie behind another window, so a second click is no answer to
+/// it (`open` says that it is there).
+fn tray_quit(files: usize, open: &std::sync::atomic::AtomicBool) -> TrayQuit {
+    let (transfers, them) = match files {
+        0 => return TrayQuit::Quit,
+        1 => ("1 file transfer".to_string(), "it"),
+        n => (format!("{n} file transfers"), "them"),
+    };
+    if !first_time(open) {
+        return TrayQuit::Nothing;
+    }
+    TrayQuit::Ask(format!(
+        "Quitting pauses {transfers}. You can resume {them} after the next start."
+    ))
+}
+
+/// The tray's Quit. Non-blocking `show`: the menu runs on the main thread.
+fn quit_from_tray(app: &tauri::AppHandle) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+    let files = app.state::<sftp::queue::TransferQueue>().left();
+    let question = match tray_quit(files, &QUIT_QUESTION_OPEN) {
+        TrayQuit::Quit => return request_quit(app),
+        TrayQuit::Nothing => return,
+        TrayQuit::Ask(question) => question,
+    };
+    let handle = app.clone();
+    app.dialog()
+        .message(question)
+        .title("Quit SSHSpan?")
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Quit".into(),
+            "Cancel".into(),
+        ))
+        .show(move |quit| {
+            QUIT_QUESTION_OPEN.store(false, std::sync::atomic::Ordering::SeqCst);
+            if quit {
+                request_quit(&handle);
+            }
+        });
+}
+
 /// Quit from the window (ruling R11: Ctrl+Q, the palette, the vault menu) -
 /// the same path as the tray's Quit. Closing the window only hides it, and on
 /// desktops without a visible tray there was no way to exit at all (A7-37).
@@ -588,7 +642,7 @@ fn create_tray(app: &tauri::AppHandle) -> anyhow::Result<()> {
                     crate::commands::lock_vault_internal(app);
                     let _ = window.emit("vault-lock-requested", "");
                 }
-                "quit" => request_quit(app),
+                "quit" => quit_from_tray(app),
                 _ => {}
             }
         })
@@ -728,6 +782,35 @@ mod tests {
             "{waited:?}"
         );
         assert!(mcp.take_teardowns().is_empty(), "each is waited for once");
+    }
+
+    /// Quit in the tray asks once when files are on their way. A second click does nothing
+    /// while the question is open.
+    #[test]
+    fn the_tray_asks_once_before_it_ends_transfers() {
+        let open = std::sync::atomic::AtomicBool::new(false);
+        let ask = |text: &str| TrayQuit::Ask(text.into());
+        assert_eq!(tray_quit(0, &open), TrayQuit::Quit);
+        assert_eq!(
+            tray_quit(1, &open),
+            ask("Quitting pauses 1 file transfer. You can resume it after the next start.")
+        );
+        assert_eq!(tray_quit(3, &open), TrayQuit::Nothing);
+        assert_eq!(
+            tray_quit(0, &open),
+            TrayQuit::Quit,
+            "they are done meanwhile"
+        );
+        open.store(false, std::sync::atomic::Ordering::SeqCst); // Cancel
+        assert_eq!(
+            tray_quit(3, &open),
+            ask("Quitting pauses 3 file transfers. You can resume them after the next start.")
+        );
+        let code = include_str!("lib.rs")
+            .split("\nmod tests {")
+            .next()
+            .unwrap();
+        assert!(code.contains("\"quit\" => quit_from_tray(app),"));
     }
 
     /// An exit ends the transfers whether the vault is locked or not, waits for their
