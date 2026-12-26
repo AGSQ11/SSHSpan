@@ -68,7 +68,7 @@ can use normal development tooling.
 | --- | --- | --- |
 | `src/renderer/app.js` | boot, routing, vault gate and auto-lock, keys, categories, deploy sheet, servers and connect, Quick connect, the PMXSpan link dialogs and actions, settings (Integrations included), Bitwarden, backups, audit view, dialogs, menus, palette, updater | every renderer module; Tauri core/event APIs |
 | `src/renderer/sftp.js` | remote/local browser with its toolbar, path boxes, folder trees, status lines, splitters and pointer drag and drop, the layout that is remembered, what it shows without a connection, the folders last used on each server, names as shown, the activity log, queue UI, the question about a file that exists, the edit-conflict prompt, chmod, search, bookmarks | `app.js` (menus, dialogs, `beginPointerDrag`), SFTP commands/events |
-| `src/renderer/sftp-list.js` | the rows and the columns of a file list: their widths, order and menu, sorting, the filter bar, the selection, the current row, typing to a name, keys and clicks, the ".." row, the input for a new name in a row, and the windowed drawing of long lists; `sftpListsBeside`, which lines up two lists that are compared and scrolls them as one; and `sftpTreeCreate`, the folder tree above a list. It calls no backend and knows no tab. Both panes use it, and the list of transfers uses `sftpSelecting` of it, which is what clicks and keys do to a selection; what opening, renaming or deleting an entry means, what a column shows and the Hidden switch are in `sftp.js` | loaded just before `sftp.js`, whose name cell and icons it uses |
+| `src/renderer/sftp-list.js` | the rows and the columns of a file list: their widths, order and menu, sorting, the filter bar, the selection, the current row, typing to a name, keys and clicks, selecting by dragging, scrolling at the edges under a drag, the ".." row, the input for a new name in a row, and the windowed drawing of long lists; `sftpListsBeside`, which lines up two lists that are compared and scrolls them as one; and `sftpTreeCreate`, the folder tree above a list. It calls no backend and knows no tab. Both panes use it, and the list of transfers uses `sftpSelecting` of it, which is what clicks and keys do to a selection; what opening, renaming or deleting an entry means, what a column shows and the Hidden switch are in `sftp.js` | loaded just before `sftp.js`, whose name cell and icons it uses |
 | `src/renderer/terminal.js` | xterm lifecycle, terminal input/output, links, paste, fit and tab records | vendored xterm/addons, terminal commands |
 | `src/renderer/assistant.js` | per-tab conversation, provider loop, built-in tools, approval cards | terminal state, assistant commands, `mcp.js` |
 | `src/renderer/mcp.js` | MCP server/settings/tool registry UI | MCP commands, assistant tool merge |
@@ -940,6 +940,20 @@ itself until the typing stops). Elsewhere it shows one message. "Ask later" puts
 that ask now, and a lock forgets that. A new question takes no answer for 750 ms. In a dialog that
 has just come each key starts that time again, for the next file only a letter, which was for the
 name before. The rules and their limits are in [SECURITY.md](SECURITY.md#replacing-files).
+
+#### Dragging in the file lists
+
+`beginPointerDrag` in `app.js` looks at a drag with each move and every 100 ms, because lists change
+and scroll while the pointer rests. A move without a pressed button ends the drag: the page is not
+always told of the release. `sftpDropTargetAt` in `sftp.js` is the one answer to where a drag would
+go. The mark, the text at the pointer and the drop all use it. Selecting across the rows and
+`sftpScrollAtEdge` are in `sftp-list.js`.
+
+What came under the pointer by itself is not what the user aimed at. So before each look, the place
+where the pointer was last is looked at again (`sftpDragLook`). If another target is there now, or if
+the drag itself has scrolled one under a pointer that rests, a release within 500 ms does nothing, and
+a message says so. This does not see a row that comes in between the pointer and the folder it is on
+its way to while the pointer is still above that row.
 
 #### Local-path policy
 

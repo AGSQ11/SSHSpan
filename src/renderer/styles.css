@@ -2325,18 +2325,20 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
    row or pane under it is lit. Shared by the category tree. */
 .drag-ghost {
   position: fixed; left: 0; top: 0; z-index: 1000; pointer-events: none;
-  max-width: 280px; padding: 4px 10px;
+  width: max-content; max-width: 280px; padding: 4px 10px; /* as wide at the edge of the window */
   border: 1px solid var(--accent); border-radius: 6px;
   background: var(--panel-3); color: var(--text);
-  font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  font-size: 12px; white-space: nowrap;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
 }
+.drag-ghost > * { overflow: hidden; text-overflow: ellipsis; }
+.drag-ghost > :last-child { color: var(--text-dim); white-space: normal; overflow-wrap: anywhere; } /* the end of a name tells folders apart */
 .drag-ghost.no-drop { opacity: 0.6; border-color: var(--line-strong); }
 body.pointer-dragging, body.pointer-dragging * { cursor: grabbing !important; -webkit-user-select: none; user-select: none; }
 .sftp-pane.drag-over { outline: 2px dashed var(--accent); outline-offset: -4px; background: var(--accent-weak); }
-:is(.sftp-entry, .sftp-node).drop-target td { background: var(--accent-weak); box-shadow: inset 0 1px 0 var(--accent), inset 0 -1px 0 var(--accent); }
-:is(.sftp-entry, .sftp-node).drop-target td:first-child { box-shadow: inset 3px 0 0 var(--accent), inset 0 1px 0 var(--accent), inset 0 -1px 0 var(--accent); }
-.sftp-entry.sftp-dragging { opacity: 0.55; }
+:is(.sftp-entry, .sftp-up, .sftp-node).drop-target td { background: var(--accent-weak); box-shadow: inset 0 1px 0 var(--accent), inset 0 -1px 0 var(--accent); }
+:is(.sftp-entry, .sftp-up, .sftp-node).drop-target td:first-child { box-shadow: inset 3px 0 0 var(--accent), inset 0 1px 0 var(--accent), inset 0 -1px 0 var(--accent); }
+.sftp-dragging { opacity: 0.55; }
 
 /* The edit-conflict prompt (A7-19): how many other files wait for an
    answer, and a status line only screen readers hear, for a question that

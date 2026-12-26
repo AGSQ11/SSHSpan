@@ -1594,45 +1594,68 @@ async function catReadBack() {
 // Upload in the SFTP menus.
 
 const POINTER_DRAG_THRESHOLD_PX = 5;
+/// So often a drag looks again at what is under the pointer, which can change while the
+/// pointer rests, and a list that is dragged to its edge scrolls.
+const DRAG_BEAT_MS = 100;
 /// The press or drag being watched, or null: one at a time.
 let pointerDrag = null;
 
 /// Watch a press (`ev`, a pointerdown) that may become a drag.
-///   o.label        what the ghost says;
-///   o.over(x, y)   lights the target under the pointer, true when there is one
-///                  (the ghost dims over anything else);
+///   o.label        what the ghost says; without it there is none;
+///   o.begins(x, y) whether the press is a drag now, in place of the threshold;
+///   o.over(x, y, beat)   lights the target under the pointer, true when there is one
+///                  (the ghost dims over anything else), or { ok, says }: with a line for
+///                  the ghost. `beat`: called by the clock, not by a move;
 ///   o.drop(x, y)   the release of a drag that was not cancelled;
-///   o.cleanup()    takes the lights down - once, however the gesture ends;
+///   o.cleanup(cancelled)   takes the lights down - once, however the gesture ends;
+///                  `cancelled`: by Escape;
 ///   o.onStart()    the press became a drag.
 /// Returns false (and watches nothing) while another gesture is under way.
 function beginPointerDrag(ev, o) {
   if (pointerDrag) return false;
-  const g = { id: ev.pointerId, x: ev.clientX, y: ev.clientY, started: false, cancelled: false, cleaned: false, ghost: null, stop: onCancel };
+  const g = { id: ev.pointerId, x: ev.clientX, y: ev.clientY, started: false, cancelled: false, cleaned: false, ghost: null, timer: 0, stop: onCancel };
   pointerDrag = g;
   const tidy = () => {
+    clearInterval(g.timer);
     if (g.ghost) { g.ghost.remove(); g.ghost = null; }
     document.body.classList.remove('pointer-dragging');
     if (g.started && !g.cleaned) {
       g.cleaned = true;
-      if (typeof o.cleanup === 'function') o.cleanup();
+      if (typeof o.cleanup === 'function') o.cleanup(g.cancelled);
     }
   };
+  const look = (beat) => {
+    const to = o.over(g.x, g.y, beat);
+    if (!g.ghost) return;
+    g.ghost.lastChild.textContent = (to && to.says) || '';
+    g.ghost.classList.toggle('no-drop', !(to === true || (to && to.ok)));
+    // Beside the pointer, and where the window ends before it on the other side of it.
+    const { offsetWidth: w, offsetHeight: h } = g.ghost;
+    g.ghost.style.left = Math.min(g.x + 14, window.innerWidth - w - 4) + 'px';
+    g.ghost.style.top = (g.y + 12 + h > window.innerHeight ? g.y - h - 8 : g.y + 12) + 'px';
+  };
   const onMove = (e) => {
-    if (e.pointerId !== g.id || g.cancelled) return;
+    if (e.pointerId !== g.id) return;
+    if (!(e.buttons & 1)) { onCancel(e); return; } // let go, and the page was not told
+    if (g.cancelled) return;
     if (!g.started) {
-      if (Math.hypot(e.clientX - g.x, e.clientY - g.y) < POINTER_DRAG_THRESHOLD_PX) return;
+      if (o.begins ? !o.begins(e.clientX, e.clientY)
+        : Math.hypot(e.clientX - g.x, e.clientY - g.y) < POINTER_DRAG_THRESHOLD_PX) return;
       g.started = true;
-      g.ghost = document.createElement('div');
-      g.ghost.className = 'drag-ghost';
-      g.ghost.setAttribute('aria-hidden', 'true');
-      g.ghost.textContent = o.label;
-      document.body.appendChild(g.ghost);
-      document.body.classList.add('pointer-dragging');
+      if (o.label !== undefined) {
+        g.ghost = document.createElement('div');
+        g.ghost.className = 'drag-ghost';
+        g.ghost.setAttribute('aria-hidden', 'true');
+        g.ghost.append(document.createElement('div'), document.createElement('div'));
+        g.ghost.firstChild.textContent = o.label;
+        document.body.appendChild(g.ghost);
+        document.body.classList.add('pointer-dragging');
+      }
+      g.timer = setInterval(look, DRAG_BEAT_MS, true);
       if (typeof o.onStart === 'function') o.onStart();
     }
-    g.ghost.style.left = (e.clientX + 14) + 'px';
-    g.ghost.style.top = (e.clientY + 12) + 'px';
-    g.ghost.classList.toggle('no-drop', !o.over(e.clientX, e.clientY));
+    [g.x, g.y] = [e.clientX, e.clientY];
+    look(false);
   };
   const onKey = (e) => {
     if (e.key !== 'Escape' || !g.started || g.cancelled) return;

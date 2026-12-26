@@ -180,7 +180,8 @@ and say so; `test:assistant` refuses to run.
   "Add to queue", "Download as...", counts, the message at the end, long paths), the question about a file that exists, chmod, shortcuts, drops, edit conflicts (one question
   per file, vault locks and closed tabs), the layout at 880x560, 1100x720 and 1600x1000 (the More menu, the transfer
   panel's height, the splitters, table cells), the layout that is remembered, the columns, the folder trees, spelled-out names, pointer-based drag and drop with
-  its menu alternatives, one `sftp_open` per tab, settings that revert, listings refreshed after a
+  its menu alternatives, selecting by dragging, scrolling at the edges and lists that change under a
+  drag, one `sftp_open` per tab, settings that revert, listings refreshed after a
   change, "Stop editing" and the backend's guard (an Edit of a file whose stop is deciding is
   refused), the backend's texts in the edit flow shown spelled out, the SFTP menus from the
   keyboard, search caps and "Send to";

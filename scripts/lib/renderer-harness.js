@@ -456,7 +456,8 @@ const emulateWindowsDragDrop = (page) => page.evaluate(() => {
 async function mouseDrag(page, from, to, o = {}) {
   const point = async (target, frac, dx) => {
     if (typeof target !== 'string') return target;
-    const box = await page.locator(target).first().boundingBox();
+    const name = page.locator(target + ' .sftp-name').first(); // a row of a file list is dragged by its name
+    const box = await (target === from && await name.count() ? name : page.locator(target).first()).boundingBox();
     if (!box) throw new Error(`mouseDrag: ${target} is not on screen`);
     return { x: box.x + (dx == null ? box.width / 2 : dx), y: box.y + box.height * (frac == null ? 0.5 : frac) };
   };

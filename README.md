@@ -643,10 +643,14 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   the right from the start; the Local button closes the local side, and SSHSpan remembers it. Drag or
   double-click a local file to upload, double-click folders to navigate, drop files from your OS onto
   the remote side, and manage the local side directly (new folder, rename, delete, open in your file
-  manager). Rows are dragged with pointer events, not the HTML5 drag events the Windows webview
-  withholds: remote items dropped on a remote folder move there (after a question), local items
-  dropped on the remote side upload, remote items dropped on the local side download, and Escape
-  cancels. The menus offer the same without dragging (Move to..., Download, Upload).
+  manager).
+- **Drag to send, to move and to select** - drag a file by its name or icon, a selected one by any
+  part of its row. Dragging across the rest of the rows selects them, with Ctrl in addition to those
+  that are selected. Drop on a folder, on ".." or on a folder of a tree: local files upload to the
+  server side, and remote files download to the local side or, after a question, move on the server.
+  The line at the pointer says what a drop does there. Lists and trees scroll at their edges, a
+  folder of a tree opens when you rest on it, and Escape cancels. The menus do all of this without
+  dragging (Move to..., Download, Upload).
 - **One line of buttons** - icons in groups, with labels where there is room. A pressed button means
   on: Log, Trees, Local, Queue, Filter, Hidden, Compare, Sync, Search. Pause becomes Resume when
   transfers are only paused. Disconnect ends the session of the tab, its shell included, and asks

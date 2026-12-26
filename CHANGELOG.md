@@ -205,8 +205,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Synchronized browsing offers to create a missing folder**, or to open the other one without
   Sync. It used to switch itself off.
 - **".." is the first row of a folder**, on both sides. Enter or a double-click on it goes up. It is
-  not an entry, so it is never counted, selected, dragged, sent or filtered away. After going up,
-  also from the path box, the list shows the folder you came from.
+  not an entry, so it is never counted, selected, dragged, sent or filtered away. Files that you drop
+  on it go into the folder above. After going up, also from the path box, the list shows the folder
+  you came from.
+- **Select files by dragging across their rows**, in both file lists. Ctrl adds them to the
+  selection, and Escape brings back the one before.
+- **Lists and trees scroll while you drag at their edges**, faster the longer you stay there. A
+  folder of a tree opens when you rest on it for a second. The folders of the trees can be dragged
+  too: to the other side, and on the server into another folder. A line at the pointer says what a
+  drop does there.
 - **Both lists sort the same way.** Click a column title, and click again to reverse; another column
   keeps the direction. Names sort with numbers in order (image2 before image10) and without regard
   to case. Folders come first, and last when the order is reversed. The local list could not be
@@ -306,6 +313,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Enter and a double-click send everything selected**, folders included. They sent one file. One
   selected folder still opens, and a double-click on a row that is not selected acts on that row
   alone.
+- **A file that is not selected is dragged by its name or icon.** The rest of its row selects now. A
+  selected file is dragged by any part of its row, as before.
 - **Links on the server stand with the folders.** The listing does not say what a link leads to, so
   each may be a folder.
 - **"Don't ask again" for deletes covers the menu only.** The Delete key asks every time.
@@ -364,6 +373,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   any more: Apply took the boxes of before.
 - **What you send, move or delete by the menu or by dragging goes in the order of the list**, not in
   that of your clicks.
+- **A folder that comes under the pointer by itself gets nothing.** When a list changed just before
+  you let go, the files went into a folder that you had not chosen. Now nothing is done, and a message
+  says so.
+- **A drag ends when no button is pressed any more.** When a menu of the system had taken the release,
+  the next click counted as the drop.
 - **An overwrite keeps the permissions of the file it replaces.** A 755 script became 644. The owner
   and group are kept too where the server allows it; otherwise the transfer succeeds and its row
   says what was not kept. "Download as..." keeps the permissions of the local file.

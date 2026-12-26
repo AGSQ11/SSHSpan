@@ -230,6 +230,30 @@ function sftpRowsInView(tbody, headHeight = () => 0) {
   };
 }
 
+/// A drag that rests in the outer pixels of a list scrolls it after so many beats (DRAG_BEAT_MS),
+/// one row a beat at first and one more after every so many. Fewer pixels than half a row: one
+/// can still rest on the first and the last row and drop there.
+const SFTP_EDGE_PX = 8;
+const SFTP_EDGE_WAIT = 3;
+const SFTP_EDGE_FASTER = 10;
+
+/// Scroll the list or the tree `wrap`, called at each beat of a drag that is at the height `y`,
+/// when that is at its upper or lower edge or beyond. `edge`: an object of the drag, empty at
+/// first. The wait is for a drag that begins there, or goes on to another list.
+function sftpScrollAtEdge(edge, wrap, y) {
+  const top = wrap.getBoundingClientRect().top + wrap.clientTop + (wrap.querySelector('thead')?.offsetHeight || 0);
+  const bottom = wrap.getBoundingClientRect().top + wrap.clientTop + wrap.clientHeight;
+  const tbody = wrap.querySelector('tbody');
+  const row = tbody._sftpWin?.rowH || SFTP_DEFAULT_ROW_H;
+  const zone = Math.min(SFTP_EDGE_PX, (bottom - top) / 8);
+  const way = y < top + zone ? -1 : y > bottom - zone ? 1 : 0;
+  if (edge.wrap !== wrap || edge.way !== way) Object.assign(edge, { wrap, way, beats: 0 });
+  if (!way || edge.beats++ < SFTP_EDGE_WAIT) return;
+  const rows = 1 + Math.floor((edge.beats - SFTP_EDGE_WAIT) / SFTP_EDGE_FASTER);
+  wrap.scrollTop += way * Math.min(rows * row, bottom - top);
+  wrap.dispatchEvent(new Event('scroll')); // now, not with the next frame: the rows, and the list beside it
+}
+
 // ─── selecting ──────────────────────────────────────────────────────────────
 
 /// Selecting rows with the mouse and the keyboard, the same in every list.
@@ -458,6 +482,7 @@ function sftpTyping({ count, current, name, go }) {
 ///   o.onUp()                the way up: ".." opened, Backspace, Alt+Up, Alt+Left
 ///   o.onMenu(x, y, entry)   the menu, of an entry or (null) of the folder
 ///   o.onRename(entry), o.onDelete(entries)   F2 (the pane calls `edit`), Delete
+///   o.onDrag(ev, entry)     a press that can become a drag of the entry, or of the selection
 ///   o.onChange()            the selection changed
 ///   o.onFilter()            the filter bar opened, closed or changed what is shown
 ///   o.covered()             whether a dialog is open: keys are not the list's
@@ -528,6 +553,7 @@ function sftpListCreate(o) {
   // ── drawing ──
   function buildRow(row, i) {
     const tr = document.createElement('tr');
+    tr._line = i;
     if (row === SFTP_BLANK_ROW) { // without _at a click on it is one beside the rows
       tr.className = 'sftp-blank';
       tr.setAttribute('aria-hidden', 'true');
@@ -1138,6 +1164,66 @@ function sftpListCreate(o) {
     menuFor(rowUnder(ev), ev.clientX, ev.clientY);
   });
 
+  // ── dragging across the rows ──
+  // An entry is taken along by its sign and its name, or by all of its row once it is selected.
+  // A drag from anywhere else in the list selects the rows that it goes across, with Ctrl in
+  // addition to those that were selected. Until it is some pixels on and at another row it is a click.
+  let sweep = null; // while one goes on: { had, what was selected; adds; edge; from, to }
+  /// The row at the height `y`, beside the rows the nearest one, and below the last its number + 1.
+  function rowAt(y) {
+    const top = wrap.getBoundingClientRect().top + wrap.clientTop;
+    const at = Math.max(top + thead.offsetHeight, Math.min(y, top + wrap.clientHeight - 1));
+    return [...tbody.children].find((tr) => tr._line !== undefined && tr.getBoundingClientRect().bottom > at)?._line ?? rows.length;
+  }
+  function selectAcross(y) {
+    let to = Math.min(rowAt(y), rows.length - 1);
+    if (sel.anchor < 0) sel.anchor = to; // the row it began at is gone
+    while (rows[to] === SFTP_BLANK_ROW && to !== sel.anchor) to += Math.sign(sel.anchor - to); // or the next name would be in it
+    if (to === sweep.to && sel.anchor === sweep.from) return;
+    [sweep.from, sweep.to] = [sel.anchor, to];
+    selected.clear();
+    if (sweep.adds) for (const e of entries) if (sweep.had.has(e.name)) selected.add(e.name);
+    sel.extendTo(to, true);
+    passed = false;
+    changed();
+  }
+  wrap.addEventListener('pointerdown', (ev) => {
+    if (ev.button || ev.pointerType === 'touch' || ev.shiftKey || ev.altKey || inEdit(ev) || onFrame(ev) || !entries.length) return;
+    const adds = ev.ctrlKey || ev.metaKey;
+    const entry = entryAt(rowUnder(ev));
+    const onName = entry && ev.clientX <= ev.target.closest('tr').querySelector('.sftp-name').getBoundingClientRect().right;
+    if (entry && !adds && (onName || selected.has(entry.name))) {
+      if (entry.name !== edit?.name) o.onDrag(ev, entry); // else it is about to have another name
+      return;
+    }
+    const from = rowAt(ev.clientY);
+    beginPointerDrag(ev, {
+      begins: (x, y) => Math.hypot(x - ev.clientX, y - ev.clientY) >= POINTER_DRAG_THRESHOLD_PX && rowAt(y) !== from,
+      onStart: () => {
+        sweep = { had: new Set(selected), adds, edge: {} };
+        sel.anchor = Math.min(from, rows.length - 1);
+        typing.stop();
+      },
+      over: (x, y, beat) => {
+        if (!sweep || !wrap.clientHeight) return; // another folder is open, or the list went off the screen
+        if (beat) sftpScrollAtEdge(sweep.edge, wrap, y);
+        selectAcross(y);
+      },
+      drop: () => {},
+      cleanup: (cancelled) => {
+        if (cancelled && sweep) {
+          selected.clear();
+          for (const e of entries) if (sweep.had.has(e.name)) selected.add(e.name);
+          changed();
+        }
+        sweep = null;
+      },
+    });
+  });
+
+  // Dragged off the rows, WebKit marks the text of the whole screen.
+  wrap.addEventListener('selectstart', (ev) => { if (!edit?.box.contains(ev.target)) ev.preventDefault(); });
+
   // ── the filter bar ──
   // It takes room under the list and covers no row. What it lets through is all
   // there is for the keys and the clicks: a row that is not shown is not
@@ -1236,7 +1322,7 @@ function sftpListCreate(o) {
   /// What outlasts a change of the rows, taken before it (settle).
   const hold = () => {
     const none = !!left && sel.current < 0; // the filter had no match
-    const held = { seen: none || inView(sel.current), from: rows[sel.anchor], was: none ? [left] : rows };
+    const held = { seen: none || inView(sel.current), from: rows[sel.anchor], over: facing[sel.anchor], was: none ? [left] : rows };
     left = rows[sel.current] || left;
     return held;
   };
@@ -1244,7 +1330,7 @@ function sftpListCreate(o) {
   /// selection and the scroll position stay (`top`: scroll to the first row
   /// instead). A current row that is gone passes to the next one that is not,
   /// and is brought into view only if it was in view.
-  function settle({ seen, from, was }, top) {
+  function settle({ seen, from, over, was }, top) {
     const at = new Map(rows.map((row, i) => [keyOf(row), i]));
     for (const n of [...selected]) if (!at.has(n)) selected.delete(n);
     // The current row, then those below it, then those above it, nearest first.
@@ -1256,7 +1342,9 @@ function sftpListCreate(o) {
     if (beside?.hidden.has(was[here]?.name)) passed = true;
     if (!entries.length && all.length) sel.current = -1;
     else sel.current = on ? at.get(keyOf(on)) : was.length && entries.length ? firstEntry() : firstRow();
-    sel.anchor = from && at.has(keyOf(from)) ? at.get(keyOf(from)) : -1;
+    // Blank rows are all alike: one is known by the name that it stands beside.
+    sel.anchor = from === SFTP_BLANK_ROW ? facing.findIndex((row) => keyOf(row) === keyOf(over))
+      : from && at.has(keyOf(from)) ? at.get(keyOf(from)) : -1;
     if (top) wrap.scrollTop = 0;
     draw();
     // Two compared lists scroll as one, so only the one in use brings its row into view.
@@ -1277,6 +1365,7 @@ function sftpListCreate(o) {
   /// row is the entry called `on`, or the first one.
   function open(next, on) {
     if (edit?.end()) cutOff = performance.now();
+    sweep = null;
     passed = false;
     selected.clear();
     first = onTitle = null;
@@ -1329,6 +1418,8 @@ function sftpListCreate(o) {
     take, letsThrough, inUse: o.inUse, hasUp: o.hasUp,
     all: () => all,
     editedName: () => edit?.name,
+    /// The name that is just being replaced: the user has left the input.
+    renaming: () => (edit?.saving ? edit.name : undefined),
     /// The other list has changed, and these rows with it.
     follow(next, others) {
       const held = hold();
@@ -1471,6 +1562,7 @@ const SFTP_UNREAD_FOLDER = Object.freeze({ names: Object.freeze([]), read: false
 ///   o.onOpen(path)   the user chose a folder: a click, Enter
 ///   o.onMenu(x, y, path)
 ///   o.onKey(key, path)   F2 or Delete
+///   o.onDrag(ev, path)   a press that can become a drag of the folder
 ///   o.covered()      whether a dialog is open: keys are not the tree's
 ///
 /// Like a list it is one Tab stop and holds the focus itself, and the arrow keys only move:
@@ -1730,6 +1822,11 @@ function sftpTreeCreate(o) {
     else if (isOpen(row)) close(row);
     else expand(row, !arrow); // a double-click: the first click has asked for it
   };
+  wrap.addEventListener('pointerdown', (ev) => {
+    const row = rowUnder(ev);
+    if (!row || ev.button || ev.pointerType === 'touch' || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey) return;
+    if (!ev.target.closest('.sftp-arrow')) o.onDrag(ev, row.path);
+  });
   wrap.addEventListener('mousedown', click);
   wrap.addEventListener('click', click);
   wrap.addEventListener('contextmenu', (ev) => {
@@ -1772,6 +1869,14 @@ function sftpTreeCreate(o) {
       if (moved) drawAt(here);
       else draw();
       if (left) changed(left);
+    },
+    /// A drag rests on the drawn row `tr`: open its folder. That row stays under the pointer.
+    openAt: (tr) => {
+      const row = rows[tr._at];
+      if (!row || isOpen(row) || !hasMore(row)) return;
+      folderAt(row.key).open = true;
+      if (row.key === here) draw();
+      else read(row);
     },
     /// Anything may have changed: what the user has open on the screen is read again, and the
     /// rest when it is expanded. From the top down, one by one: a folder that is gone by then is

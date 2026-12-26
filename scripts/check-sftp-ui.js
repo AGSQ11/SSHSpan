@@ -6127,11 +6127,14 @@ async function scenarioListEdges(browser, server, P) {
     await openList(page, P);
     const seen = await mouseDrag(page, O.row('o.txt'), P.up, { during: (at) => dragView(page, at) });
     await settle(page, 300);
-    check('it is one on the list: the pane is lit, no row', seen && [seen.rows, seen.panes], [[], [P.side]]);
-    check('and the file goes to the folder shown', await O.pairs(app), [[[`${P.otherHome}/o.txt`, '/home/me/o.txt']]]);
+    check('it is one on the folder above, which says so', seen && [seen.panes, plain(seen.ghost)], [[], `o.txt${O.send} to home`]);
+    check('and the file goes there', await O.pairs(app), [[[`${P.otherHome}/o.txt`, '/home/o.txt']]]);
     await mouseDrag(page, P.row('a.txt'), P.up);
     await settle(page, 250);
-    check('from its own list it goes nowhere', [(await queueAdds(app)).length, await app.count('sftp_rename'), await app.openIds()], [1, 0, []]);
+    if (P === REMOTE) {
+      check('from its own list it asks to move', plain(await question(page)), 'Move "a.txt" into the folder "home" inside /?');
+      await page.click('#confirmCancelBtn');
+    } else check('from its own list it goes nowhere', [(await queueAdds(app)).length, await app.openIds()], [1, []]);
     if (P === REMOTE) {
       const at = await centre(page, P.up);
       await page.evaluate((p) => { window.__dragDrop({ payload: { type: 'drop', paths: ['/tmp/os.txt'], position: p } }); }, at);
@@ -14123,7 +14126,7 @@ async function scenarioOffline(browser, server) {
       await page.click(inRow('local', 'b.txt'));
       await press(page, 'Enter', 'Alt+ArrowDown', 'Control+o', 'Control+y', 'F3', 'F5', 'F6', 'F7');
       const [x, y] = spot(0.5, 0.5);
-      await mouseDrag(page, await centreOf(page, '.sftp-local tr[data-name="b.txt"]'), { x, y });
+      await mouseDrag(page, inRow('local', 'b.txt'), { x, y });
       await fromDesktop(page, 'enter', x, y);
       check('a file dragged in from the desktop is not invited', await page.isVisible('.sftp-drop-hint'), false);
       await fromDesktop(page, 'drop', x, y);
@@ -14968,7 +14971,7 @@ async function scenarioUploadWaits(browser, server) {
         ['Alt+Down', async () => { await page.click(inRow('local', FILE_IN)); await press(page, 'Alt+ArrowDown'); }],
         ['a double-click', () => page.dblclick(inRow('local', FILE_IN))],
         ['a link to a file', () => page.dblclick(inRow('local', 'link'))],
-        ['a drag', async () => mouseDrag(page, await centreOf(page, `.sftp-local tr[data-name="${FILE_IN}"]`), over)],
+        ['a drag', async () => mouseDrag(page, inRow('local', FILE_IN), over)],
         ['a file from the desktop', () => fromDesktop(page, 'drop', over.x, over.y)],
       ]) {
         const n = (await queueAdds(app)).length;
@@ -20625,6 +20628,491 @@ async function scenarioSyncMissing(browser, server, P) {
   }
 }
 
+// ─── dragging ───────────────────────────────────────────────────────────────
+
+/// Press at `from`, a point or a row, drag to `to` and hold. Returns that point.
+const grab = async (page, from, to) => {
+  const point = async (at) => (typeof at === 'string' ? centre(page, at) : at);
+  const a = await point(typeof from === 'string' ? from + ' .sftp-name' : from);
+  await page.mouse.move(a.x, a.y);
+  await page.mouse.down();
+  await page.mouse.move(a.x + 6, a.y + 1, { steps: 2 });
+  const b = await point(to);
+  await page.mouse.move(b.x, b.y, { steps: 6 });
+  return b;
+};
+/// What a drag says and lights: [the second line of the ghost, or null without one; whether it is pale; what is lit].
+const dragSays = (page) => page.evaluate(() => {
+  const g = document.querySelector('.drag-ghost');
+  return [g && g.lastChild.textContent.replace(/[\u2068\u2069]/g, ''), !!g && g.classList.contains('no-drop'),
+    [...document.querySelectorAll('.drop-target, .drag-over')].map((n) => (n.matches('.sftp-up') ? '..' : n.dataset.path || n.dataset.name || (n.id === 'sftpQueuePanel' ? 'transfers' : n.matches('.sftp-local') ? 'local' : 'remote')))];
+});
+const topOf = (page, sel) => page.evaluate((s) => Math.round(document.querySelector(s).scrollTop), sel);
+/// A point of a list or a tree: 4 px inside its lower (or upper) edge.
+const edgeOf = (page, sel, upper) => page.evaluate(([s, up]) => {
+  const w = document.querySelector(s);
+  const r = w.getBoundingClientRect();
+  const head = w.querySelector('thead')?.offsetHeight || 0;
+  return { x: r.left + 60, y: up ? r.top + head + 4 : r.top + w.clientHeight - 4 };
+}, [sel, !!upper]);
+/// A point on a row, right of its name.
+const besideName = async (page, sel) => {
+  const [r, n] = [await page.locator(sel).boundingBox(), await page.locator(sel + ' .sftp-name').boundingBox()];
+  return { x: n.x + n.width + 25, y: r.y + r.height / 2 };
+};
+const NOT_AIMED = 'The list moved under the pointer just then, so nothing was done.';
+const numbered = (n) => Array.from({ length: n }, (_, i) => 'f' + String(i).padStart(5, '0'));
+
+async function scenarioDragScroll(browser, server, P) {
+  const O = PANES.find((o) => o !== P);
+  const spec = specFor(P, { '/home/me': ['aa/', ...numbered(2000), 'zz/'], '/home/me/aa': [], '/home/me/zz': [] }, { [P.otherHome]: ['a.txt', ...numbered(100)] });
+  await withFiles(browser, server, spec, 'a list scrolls at its edge', async (app) => {
+    const { page } = app;
+    await openList(page, P);
+    await grab(page, P.otherRow('a.txt'), await edgeOf(page, P.list));
+    await page.waitForTimeout(200);
+    check('not at once', await topOf(page, P.list), 0);
+    await page.waitForTimeout(1500);
+    const one = await topOf(page, P.list);
+    yes('after a moment it scrolls, a few rows at first', one > 23 * 8 && one < 23 * 30, String(one));
+    await page.waitForTimeout(1500);
+    const two = await topOf(page, P.list);
+    yes('and gets faster, past the rows that were drawn', two - one > one * 1.3 && two > 23 * 30, JSON.stringify([one, two]));
+    const mid = await centre(page, P.list);
+    await page.mouse.move(mid.x, mid.y);
+    const at = await topOf(page, P.list);
+    await page.waitForTimeout(500);
+    check('away from the edge it stops', await topOf(page, P.list), at);
+    const up = await edgeOf(page, P.list, true);
+    await page.mouse.move(up.x, up.y);
+    await page.waitForTimeout(900);
+    yes('at the upper edge it goes up', await topOf(page, P.list) < at, String(at));
+    const status = await centre(page, `${paneSel(P.side)} .sftp-status`);
+    const before = await topOf(page, P.list);
+    await page.mouse.move(status.x, status.y);
+    await page.waitForTimeout(900);
+    yes('and down again on the line under the list, a few pixels too low', await topOf(page, P.list) > before, String(before));
+    await page.keyboard.press('Escape');
+    const end = await topOf(page, P.list);
+    await page.waitForTimeout(500);
+    check('Escape ends it', [await topOf(page, P.list), await dragLeftovers(page)], [end, 0]);
+    await page.mouse.up();
+    check('and nothing was sent', await queueAdds(app), []);
+    for (const [how, stop] of [['the loss of the window', () => window.dispatchEvent(new Event('blur'))], ['a lock', () => { window.__backend.unlocked = false; window.__emit('vault-locked-by-watchdog', {}); }]]) {
+      await page.evaluate((s) => { document.querySelector(s).scrollTop = 0; }, P.list);
+      await grab(page, P.otherRow('a.txt'), await edgeOf(page, P.list));
+      await page.waitForTimeout(600);
+      await page.evaluate(stop);
+      await page.waitForTimeout(60);
+      check(`${how} ends it`, [await page.evaluate(() => !!pointerDrag), await dragLeftovers(page)], [false, 0]);
+      await page.mouse.up();
+    }
+    check('no page errors', app.errors, []);
+  });
+  await withFiles(browser, server, spec, 'a drag that begins at the edge, in the smallest window', async (app) => {
+    const { page } = app;
+    await openList(page, P);
+    await resize(page, 880, 560);
+    const low = await page.evaluate((s) => { const w = document.querySelector(s); const r = w.getBoundingClientRect(); return document.elementFromPoint(r.left + 40, r.top + w.clientHeight - 6).closest('tr').dataset.name; }, P.list);
+    const to = await centre(page, O.list);
+    await grab(page, { x: (await centre(page, P.row(low) + ' .sftp-name')).x, y: (await edgeOf(page, P.list)).y - 2 }, to);
+    await page.waitForTimeout(500);
+    check('its own list stays', [await topOf(page, P.list), (await dragSays(page))[2]], [0, [O.side]]);
+    await page.mouse.up();
+    await soon('and the file goes', async () => (await P.pairs(app)).map((b) => b.map(([from]) => from)), [['/home/me/' + low]]);
+    check('no page errors', app.errors, []);
+  });
+}
+
+/// One can rest on the last row that is whole, of a list and of a tree, and drop there.
+async function scenarioDragLastRow(browser, server, P) {
+  const O = PANES.find((o) => o !== P);
+  const many = Array.from({ length: 60 }, (_, i) => `site-${String(i).padStart(2, '0')}/`);
+  await withFiles(browser, server, specFor(P, { '/home/me': many, '/home': ['me/'], '/': ['home/'] }, { [P.otherHome]: ['a.txt'] }), 'the last row of a list and a tree', async (app) => {
+    const { page } = app;
+    await openList(page, P);
+    await resize(page, 1100, 720);
+    await reopen(page, P, '/home/me');
+    for (const [what, box] of [['list', P.list], ['tree', treeSel(P)]]) {
+      const last = await page.evaluate((s) => {
+        const w = document.querySelector(s);
+        w.scrollTop = 0;
+        const end = w.getBoundingClientRect().top + w.clientHeight;
+        const tr = [...w.querySelectorAll('tbody tr')].filter((r) => r.getBoundingClientRect().bottom <= end).pop();
+        const r = tr.getBoundingClientRect();
+        return { dir: tr.dataset.path || '/home/me/' + tr.dataset.name, x: r.left + 90, y: r.top + r.height / 2 };
+      }, box);
+      const n = (await P.pairs(app)).length;
+      await grab(page, P.otherRow('a.txt'), last);
+      await page.waitForTimeout(1000);
+      check(`the ${what} stays`, [await topOf(page, box), (await dragSays(page))[0]], [0, `${O.send} to ${last.dir.split('/').pop()}`]);
+      await page.mouse.up();
+      await soon('and the file goes there', async () => (await O.pairs(app)).slice(n), [[[`${P.otherHome}/a.txt`, `${last.dir}/a.txt`]]]);
+    }
+    const n = (await O.pairs(app)).length;
+    await clearToasts(page);
+    await grab(page, P.otherRow('a.txt'), await edgeOf(page, P.list));
+    await page.waitForTimeout(900);
+    await page.mouse.up();
+    await settle(page, 200);
+    check('while a list scrolls, the folder that is there just then gets nothing', [await topOf(page, P.list) > 0, (await O.pairs(app)).length, await toasts(page)], [true, n, [NOT_AIMED]]);
+    check('no page errors', app.errors, []);
+  });
+}
+
+async function scenarioDragScrollBeside(browser, server) {
+  await withFiles(browser, server, { local: { '/home/me': numbered(1500) }, remote: { '/home/u': numbered(1500) } }, 'compared lists scroll as one', async (app) => {
+    const { page } = app;
+    await openList(page, LOCAL);
+    await compare(page);
+    await grab(page, LOCAL.row('f00002'), await edgeOf(page, REMOTE.list));
+    await page.waitForTimeout(2000);
+    const at = await besideOf(page);
+    yes('both went on, with equal names on one line', at.at[0] > 300 && at.at[0] === at.at[1] && at.apart <= 1 && at.covered.every(Boolean), JSON.stringify(at));
+    await page.keyboard.press('Escape');
+    await page.mouse.up();
+    check('no page errors', app.errors, []);
+  });
+  await withFiles(browser, server, { local: { '/home/me': ['b', 'e', 'f'] }, remote: { '/home/u': ['a', 'b', 'c', 'd', 'e', 'f'] } }, 'blank rows under a drag', async (app) => {
+    const { page } = app;
+    await openList(page, LOCAL);
+    await compare(page);
+    const at = await page.evaluate(() => { const r = document.querySelector('#sftpLocalTbody-t1 .sftp-blank').getBoundingClientRect(); return { x: r.left + 200, y: r.top + r.height / 2 }; });
+    await grab(page, at, await besideName(page, LOCAL.row('e')));
+    check('they take part in no selection', await LOCAL.selected(page), ['b', 'e']);
+    await LOCAL.refresh(page);
+    await page.waitForTimeout(250);
+    check('nor does one that it began at, after the lists were read again', await LOCAL.selected(page), ['b', 'e']);
+    await page.mouse.up();
+    await LOCAL.refresh(page);
+    await page.click(LOCAL.row('f'), { modifiers: ['Shift'] });
+    check('and Shift with a click goes on from there', await LOCAL.selected(page), ['b', 'e', 'f']);
+    await grab(page, REMOTE.row('a'), at);
+    check('and stand for the folder of the list', await dragSays(page), ['Download to me', false, ['local']]);
+    await page.keyboard.press('Escape');
+    await page.mouse.up();
+    check('no page errors', app.errors, []);
+  });
+  // The next name is far below, in rows that are not drawn.
+  await withFiles(browser, server, { local: { '/home/me': ['b', ...numbered(200).map((n) => 'y' + n)] }, remote: { '/home/u': ['a', 'b', ...numbered(150)] } }, 'many blank rows', async (app) => {
+    const { page } = app;
+    await openList(page, LOCAL);
+    await compare(page);
+    const b = await besideName(page, LOCAL.row('b'));
+    await grab(page, b, { x: b.x, y: b.y + 23 });
+    check('from a file onto a blank row: the file alone', await LOCAL.selected(page), ['b']);
+    await page.mouse.up();
+    await grab(page, { x: b.x, y: b.y + 3 * 23 }, b);
+    check('and from a blank row up to it', await LOCAL.selected(page), ['b']);
+    await page.mouse.up();
+  });
+}
+
+async function scenarioDragTree(browser, server, P) {
+  const O = PANES.find((o) => o !== P);
+  await withTrees(browser, server, P, 'a tree under a drag', async (app, asked) => {
+    const { page } = app;
+    await reopen(page, P, '/home');
+    await asked();
+    const b = await grab(page, P.row('notes.txt'), await nodeCentre(page, P, '/home/zoe'));
+    await page.mouse.move(b.x, b.y);
+    await page.waitForTimeout(700);
+    check('no folder opens at once', await asked(), []);
+    await soon('one that it rests on is read', asked, ['/home/zoe']);
+    const c = await nodeCentre(page, P, '/home/me');
+    await page.mouse.move(c.x, c.y, { steps: 3 });
+    if (P === REMOTE) check('the folder that it is in does not take it', await dragSays(page), ['Already in this folder', true, []]);
+    await page.waitForTimeout(1300);
+    check('but opens too', (await treeRows(page, P)).filter((r) => /docs|music|src/.test(r)).length, 3);
+    const same = await centre(page, node(P, '/home/me'));
+    yes('and stays under the pointer', Math.abs(same.y - c.y) < 1, JSON.stringify([same, c]));
+    await page.keyboard.press('Escape');
+    await page.mouse.up();
+  });
+  await withTrees(browser, server, P, 'a folder of a tree is dragged', async (app, asked) => {
+    const { page } = app;
+    for (const side of PANES) await reopen(page, side, '/home');
+    const alex = node(P, '/home/alex');
+    const slip = await centre(page, alex);
+    await page.mouse.move(slip.x, slip.y);
+    await page.mouse.down();
+    await page.mouse.move(slip.x + 7, slip.y + 1, { steps: 3 });
+    check('a click that slips in its row is no drag', (await dragSays(page))[0], null);
+    await page.mouse.up();
+    await soon('and opens the folder', () => P.folder(page), '/home/alex');
+    await P.go(page, '/home/me');
+    await asked();
+    const zoe = await centre(page, node(P, '/home/zoe'));
+    await grab(page, node(P, '/home/zoe'), alex);
+    await page.mouse.move(zoe.x, zoe.y, { steps: 3 });
+    await page.waitForTimeout(1300);
+    if (P === REMOTE) check('back on its own row it stays closed', [(await dragSays(page))[0], await asked()], ['Not into itself', []]);
+    const twin = await nodeCentre(page, O, '/home/zoe');
+    await page.mouse.move(twin.x, twin.y);
+    await page.waitForTimeout(400);
+    check('the folder with that path on the other side is another one, and does not open at once', (await treeRows(page, O)).includes('    > zoe ?'), true);
+    await soon('but after a moment', async () => (await treeRows(page, O)).includes('    - zoe'), true);
+    await page.keyboard.press('Escape');
+    await page.mouse.up();
+    await grab(page, alex, O.list);
+    check('to the other side it is sent', await dragSays(page), [`${P.send} to me`, false, [O.side]]);
+    await page.mouse.up();
+    await soon('as a folder', () => P.pairs(app), [[['/home/alex', '/home/me/alex']]]);
+    check('and is not opened by that', await P.folder(page), '/home/me');
+    if (P === REMOTE) {
+      await grab(page, alex, node(P, '/home/zoe'));
+      check('on its own side it moves', await dragSays(page), ['Move to zoe', false, ['/home/zoe']]);
+      await page.mouse.up();
+      check('which asks', plain(await question(page)), 'Move "alex" into the folder "zoe" inside /home?');
+      await page.click('#confirmOkBtn');
+      await soon('and is done', () => P.renamed(app), [['/home/alex', '/home/zoe/alex']]);
+      await nodeCentre(page, P, '/home/zoe');
+      await grab(page, node(P, '/home/me'), node(P, '/home/zoe'));
+      check('not the one that the list shows', await dragSays(page), ['The list is in this folder', true, []]);
+      await page.mouse.up();
+      check('and nothing asks', await question(page), null);
+    }
+    await page.evaluate((s) => { document.querySelector(s).scrollTop = 0; }, treeSel(P));
+    await grab(page, node(P, '/'), O.list);
+    check('the top folder cannot be dragged', (await dragSays(page))[0], null);
+    await page.mouse.up();
+  });
+}
+
+async function scenarioDragSelect(browser, server, P) {
+  const O = PANES.find((o) => o !== P);
+  const names = numbered(12);
+  const spec = specFor(P, { '/home/me': ['docs/', ...names], '/home/me/docs': [], '/home': ['me/'] }, { [P.otherHome]: ['x.txt'], '/home': ['me/', 'u/'] });
+  await withFiles(browser, server, spec, 'across the rows', async (app) => {
+    const { page } = app;
+    await openList(page, P);
+    const quiet = async () => [await queueAdds(app), await app.count('sftp_rename'), await app.count('sftp_local_rename'), await app.openIds()];
+    const from = await besideName(page, P.row('f00001'));
+    await grab(page, from, await besideName(page, P.row('f00004')));
+    check('no file is dragged', (await dragSays(page))[0], null);
+    check('the rows are selected as it goes', await P.selected(page), names.slice(1, 5));
+    const back = await besideName(page, P.row('docs'));
+    await page.mouse.move(back.x, back.y, { steps: 4 });
+    check('and those that it leaves are not', await P.selected(page), ['docs', 'f00000', 'f00001']);
+    await page.mouse.up();
+    await settle(page);
+    check('the release over a folder moves nothing', [await P.selected(page), await quiet()], [['docs', 'f00000', 'f00001'], [[], 0, 0, []]]);
+    await page.keyboard.down('Control');
+    await grab(page, await besideName(page, P.row('f00004')), await besideName(page, P.row('f00005')));
+    await page.mouse.up();
+    await page.keyboard.up('Control');
+    check('with Ctrl they are added', await P.selected(page), ['docs', 'f00000', 'f00001', 'f00004', 'f00005']);
+    await grab(page, await besideName(page, P.row('f00007')), await besideName(page, P.row('f00009')));
+    check('(set-up) another selection', await P.selected(page), names.slice(7, 10));
+    await page.keyboard.press('Escape');
+    check('Escape brings the one before back', await P.selected(page), ['docs', 'f00000', 'f00001', 'f00004', 'f00005']);
+    await page.mouse.up();
+    await settle(page);
+    check('and the release does not change it', await P.selected(page), ['docs', 'f00000', 'f00001', 'f00004', 'f00005']);
+
+    await grab(page, await besideName(page, P.row('f00004')), O.list);
+    check('a selected row is dragged by any part of it', [(await page.textContent('.drag-ghost > div')), (await dragSays(page))[2]], ['5 items', [O.side]]);
+    await page.keyboard.press('Escape');
+    await page.mouse.up();
+    await grab(page, P.row('f00008'), O.list);
+    check('another one by its name, without a click before', await page.textContent('.drag-ghost > div'), 'f00008');
+    await page.keyboard.press('Escape');
+    await page.mouse.up();
+    // A click that slips over the border of its row by a pixel.
+    const border = await page.evaluate((s) => document.querySelector(s).getBoundingClientRect().bottom, P.row('f00003'));
+    for (const key of ['', 'Control']) {
+      if (key) await page.keyboard.down(key);
+      await page.mouse.move(back.x, border - 1);
+      await page.mouse.down();
+      await page.mouse.move(back.x, border);
+      await page.mouse.up();
+      if (key) await page.keyboard.up(key);
+      check(`a click that slips onto the next row selects none${key && ', nor with Ctrl'}`, await P.selected(page), []);
+    }
+    const slip = await centre(page, P.row('f00003') + ' .sftp-name');
+    await page.mouse.move(slip.x, slip.y);
+    await page.mouse.down();
+    await page.mouse.move(slip.x + 7, slip.y + 1, { steps: 3 });
+    await page.mouse.up();
+    check('one that slips on a name, in its row, selects that', await P.selected(page), ['f00003']);
+    // A release that the page never saw: the pointer comes back with no button down.
+    const cdp = await page.context().newCDPSession(page);
+    const mouse = (type, p, held, button = 'none') => cdp.send('Input.dispatchMouseEvent', { type, x: p.x, y: p.y, button, buttons: held, clickCount: 1 });
+    const name = await centre(page, P.row('f00002') + ' .sftp-name');
+    await mouse('mousePressed', name, 1, 'left');
+    await mouse('mouseMoved', { x: name.x + 10, y: name.y }, 1, 'left');
+    check('(set-up) a drag', await page.evaluate(() => !!pointerDrag), true);
+    await mouse('mouseMoved', await centre(page, O.list), 0);
+    check('a drag ends when no button is down any more', [await page.evaluate(() => !!pointerDrag), await dragLeftovers(page)], [false, 0]);
+    await mouse('mouseReleased', await centre(page, O.list), 0, 'left');
+    await settle(page);
+    check('and sends nothing', await quiet(), [[], 0, 0, []]);
+
+    await page.click(P.row('f00000') + ' .sftp-name');
+    const wobble = await besideName(page, P.row('f00003'));
+    for (const clickCount of [1, 2]) {
+      await page.mouse.move(wobble.x, wobble.y);
+      await page.mouse.down({ clickCount });
+      await page.mouse.move(wobble.x + (clickCount === 1 ? 9 : 4), wobble.y + 2, { steps: 3 });
+      await page.mouse.up({ clickCount });
+    }
+    await soon('a double-click that moves a little in its row still sends the file', () => P.sent(app), [['/home/me/f00003']]);
+    const below = await page.evaluate((s) => { const w = document.querySelector(s); const last = w.querySelector('tbody tr:last-child').getBoundingClientRect(); return { x: last.left + 60, y: last.bottom + 20 }; }, P.list);
+    await grab(page, below, await besideName(page, P.row('f00010')));
+    check('from below the rows too', await P.selected(page), ['f00010', 'f00011']);
+    await page.mouse.up();
+    await page.evaluate(([s, to]) => {
+      const row = document.querySelector(s);
+      const r = row.getBoundingClientRect();
+      const at = (type, y) => row.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 7, pointerType: 'touch', button: 0, buttons: 1, clientX: r.left + 40, clientY: y }));
+      at('pointerdown', r.top + 10);
+      at('pointermove', document.querySelector(to).getBoundingClientRect().top + 10);
+    }, [P.row('f00002'), P.row('f00006')]);
+    check('a finger scrolls: it drags and selects nothing', [(await dragSays(page))[0], await P.selected(page)], [null, ['f00010', 'f00011']]);
+    await grab(page, below, await besideName(page, P.row('f00010')));
+    await P.go(page, '/home');
+    await page.mouse.move(below.x, below.y - 60, { steps: 3 });
+    check('a folder that opens meanwhile keeps its rows to itself', await P.selected(page), []);
+    await page.mouse.up();
+    check('no page errors', app.errors, []);
+  });
+  await withFiles(browser, server, specFor(P, { '/home/me': numbered(400) }), 'the list goes off the screen', async (app) => {
+    const { page } = app;
+    await openList(page, P);
+    await grab(page, await besideName(page, P.row('f00001')), await besideName(page, P.row('f00003')));
+    await page.keyboard.press('Control+3');
+    await page.waitForTimeout(250);
+    check('nothing more is selected', await P.selected(page), ['f00001', 'f00002', 'f00003']);
+    await page.mouse.up();
+    check('no page errors', app.errors, []);
+  });
+  await withFiles(browser, server, specFor(P, { '/home/me': numbered(20000) }), 'across 20,000 rows', async (app) => {
+    const { page } = app;
+    await openList(page, P);
+    await grab(page, await besideName(page, P.row('f00001')), await edgeOf(page, P.list));
+    const cost = await page.evaluate(async () => {
+      let worst = 0; let last = performance.now(); const end = last + 5000;
+      while (last < end) { await new Promise((r) => requestAnimationFrame(r)); const now = performance.now(); worst = Math.max(worst, now - last); last = now; }
+      return Math.round(worst);
+    });
+    const n = (await P.selected(page)).length;
+    yes('the list scrolls, and selects what it passes', n > 90 && n < 20000, String(n));
+    yes('without a stop', cost < 150, `${cost} ms`);
+    console.log(`    (${n} rows, longest frame ${cost} ms)`);
+    await page.keyboard.press('Escape');
+    await page.mouse.up();
+    await page.focus(P.list);
+    await press(page, 'Home', 'Control+a');
+    const own = await page.evaluate((s) => { const r = document.querySelector(s + ' tbody tr.sftp-entry').getBoundingClientRect(); return { x: r.left + 40, y: r.top + r.height / 2 }; }, P.list);
+    await grab(page, own, await nodeCentre(page, P, '/'));
+    const ms = await page.evaluate(() => new Promise((done) => { const t = performance.now(); let n = 0; const step = () => { if (++n < 60) requestAnimationFrame(step); else done(Math.round((performance.now() - t) / 60)); }; requestAnimationFrame(step); }));
+    check('(set-up) all are dragged', await page.textContent('.drag-ghost > div'), '20000 items');
+    yes('20,000 files over a folder of their own side cost nothing', ms < 40, `${ms} ms a frame`);
+    console.log(`    (${ms} ms a frame)`);
+    await page.keyboard.press('Escape');
+    await page.mouse.up();
+  });
+}
+
+async function scenarioDragChanges(browser, server) {
+  await withTrees(browser, server, REMOTE, 'a list that changes under a drag', async (app) => {
+    const { page } = app;
+    const p = await grab(page, LOCAL.row('notes.txt'), REMOTE.row('music'));
+    await page.mouse.move(p.x, p.y);
+    check('(set-up) a folder is marked', (await dragSays(page))[2], ['music']);
+    await relist(page, REMOTE, '/home/me', { add: ['aaa/'] });
+    await REMOTE.refresh(page);
+    await clearToasts(page);
+    await page.mouse.up();
+    await settle(page, 200);
+    check('another folder came there: it gets nothing', [await queueAdds(app), await toasts(page)], [[], [NOT_AIMED]]);
+    // The same while the hand is on its way, or makes its last pixels.
+    for (const [what, from] of [['its last pixels', { x: p.x - 3, y: p.y }], ['the way there', await centre(page, REMOTE.row('notes.txt'))]]) {
+      await relist(page, REMOTE, '/home/me', { without: ['aaa'] });
+      await REMOTE.refresh(page);
+      await settle(page);
+      await clearToasts(page);
+      const music = await centre(page, REMOTE.row('music'));
+      await grab(page, LOCAL.row('notes.txt'), from);
+      await page.waitForTimeout(150);
+      await relist(page, REMOTE, '/home/me', { add: ['aaa/'] });
+      await REMOTE.refresh(page);
+      await page.mouse.move(music.x, music.y, { steps: 4 });
+      await page.waitForTimeout(80);
+      await page.mouse.up();
+      await settle(page, 100);
+      check(`also during ${what}`, [await queueAdds(app), await toasts(page)], [[], [NOT_AIMED]]);
+    }
+    const file = await centre(page, REMOTE.row('notes.txt'));
+    await grab(page, LOCAL.row('notes.txt'), file);
+    await relist(page, REMOTE, '/home/me', { add: ['aab.txt'] });
+    await REMOTE.refresh(page);
+    await page.mouse.up();
+    await soon('files that come in do not stop a drop into the folder shown', async () => (await queueAdds(app)).map((a) => a.items.map((i) => i.remote)), [['/home/me/notes.txt']]);
+    await clearToasts(page);
+    await grab(page, LOCAL.row('notes.txt'), file);
+    await REMOTE.go(page, '/home/me/docs');
+    await page.mouse.up();
+    await settle(page, 200);
+    check('but another folder that is shown by then gets nothing', [(await queueAdds(app)).length, await toasts(page)], [1, [NOT_AIMED]]);
+    await REMOTE.go(page, '/home/me');
+    await grab(page, LOCAL.row('notes.txt'), p);
+    await REMOTE.go(page, '/home/me/docs');
+    await page.waitForTimeout(700);
+    const [says] = await dragSays(page);
+    await page.mouse.up();
+    await soon('what the user has seen for a moment takes it', async () => (await queueAdds(app)).slice(1).map((a) => a.items.map((i) => i.remote)), [[`/home/me/docs/${says === 'Upload to docs' ? '' : says.replace('Upload to ', '') + '/'}notes.txt`]]);
+    await grab(page, REMOTE.row('in-docs.txt'), LOCAL.list);
+    await page.evaluate(() => { const t = state.sessions.get('t1'); t.sessionId = 'sess-new'; });
+    await page.waitForTimeout(200);
+    check('a file of a connection that is gone has no place', (await dragSays(page)).slice(1), [true, []]);
+    await page.mouse.up();
+    await settle(page, 200);
+    check('and is not asked for', (await queueAdds(app)).length, 2);
+  });
+  await withTrees(browser, server, REMOTE, 'a folder that is about to have another name', async (app) => {
+    const { page } = app;
+    await page.click(arrow(REMOTE, '/home/me'));
+    await page.click(REMOTE.row('docs'));
+    await press(page, 'F2');
+    await page.keyboard.type('papers');
+    const r = await page.locator(REMOTE.row('docs')).boundingBox();
+    await grab(page, LOCAL.row('notes.txt'), { x: r.x + r.width - 40, y: r.y + r.height / 2 });
+    const no = ['This folder is about to have another name', true, []];
+    check('its row takes no file', await dragSays(page), no);
+    const inTree = await nodeCentre(page, REMOTE, '/home/me/docs');
+    await page.mouse.move(inTree.x, inTree.y, { steps: 3 });
+    check('nor does the one in the tree', await dragSays(page), no);
+    await page.mouse.up();
+    await soon('it is renamed', () => REMOTE.renamed(app), [['/home/me/docs', '/home/me/papers']]);
+    check('and nothing was sent to the old name', await queueAdds(app), []);
+  });
+}
+
+async function scenarioDragText(browser, server) {
+  const long = 'a-folder-with-a-really-quite-long-name-for-the-project-2026-final';
+  await withFiles(browser, server, { remote: { '/home/u': [long + '/'] }, local: { '/home/me': ['a.txt'] } }, 'the text at the pointer', async (app) => {
+    const { page } = app;
+    await openList(page, LOCAL);
+    await resize(page, 1100, 720);
+    const ghost = () => page.evaluate(() => {
+      const g = document.querySelector('.drag-ghost');
+      const [r, t] = [g.getBoundingClientRect(), g.lastChild];
+      return { all: t.scrollWidth <= t.clientWidth && t.textContent.includes('2026-final'), inside: r.right <= innerWidth && r.bottom <= innerHeight && r.left >= 0 && r.top >= 0, size: [Math.round(r.width), Math.round(r.height)] };
+    });
+    await grab(page, LOCAL.row('a.txt'), REMOTE.row(long));
+    const at = await ghost();
+    check('a long name is all there', [at.all, at.inside], [true, true]);
+    const r = await page.locator(REMOTE.row(long)).boundingBox();
+    await page.mouse.move(r.x + r.width - 2, r.y + r.height + 30, { steps: 6 });
+    await page.mouse.move(r.x + r.width - 2, r.y + 5);
+    check('and as wide at the edge of the window, after a short one', await ghost(), at);
+    await page.keyboard.press('Escape');
+    await page.mouse.up();
+    check('no page errors', app.errors, []);
+  });
+}
+
 const SCENARIOS = [
   ['navigation: transactional, sequenced, path box, dot segments (A3-04 A3-09 A3-15 A3-16)', scenarioNavigation],
   ['selection: only what is on screen in this folder (A3-05)', scenarioSelection],
@@ -20864,6 +21352,13 @@ const SCENARIOS = [
   ['compare: it needs both sides', scenarioCompareNeeds],
   ['compare: while files are transferred', scenarioCompareTransfers],
   ['compare: synchronized browsing, and a folder that is missing', onBoth(scenarioSyncMissing)],
+  ['dragging: a list scrolls at its edge', onBoth(scenarioDragScroll)],
+  ['dragging: the last row', onBoth(scenarioDragLastRow)],
+  ['dragging: compared lists', scenarioDragScrollBeside],
+  ['dragging: the folder trees', onBoth(scenarioDragTree)],
+  ['dragging: across the rows', onBoth(scenarioDragSelect)],
+  ['dragging: what changes meanwhile', scenarioDragChanges],
+  ['dragging: the text at the pointer', scenarioDragText],
 ];
 
 (async () => {

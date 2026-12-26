@@ -2190,6 +2190,7 @@ function sftpMakeList(tabId, side, { enter, send, entries, ...o }) {
     onLayout: sftpKeepLayout, // a tab in the background takes it over when it is shown
     onSort: () => { sftpLayout.sort[side] = { ...o.sort }; sftpKeepLayout(); },
     onChange: () => sftpUpdateStatus(tabId, side),
+    onDrag: (ev, entry) => sftpDrag(ev, sftpDragFromRow(tabId, side, entry.name)),
     onFilter: () => sftpPaintToolbar(tabId),
     /// Why the folder shows no row, the filter bar aside.
     emptyText: () => {
@@ -2205,8 +2206,6 @@ function sftpMakeList(tabId, side, { enter, send, entries, ...o }) {
   list.relist = sftpPlacer(list.wrap, () => {
     if (entries()) list.update(sftpListed(entries()));
   });
-  // Dragged to the other pane, or onto a remote folder, by the pointer.
-  list.wrap.addEventListener('pointerdown', (ev) => sftpRowPointerDown(ev, tabId, side));
   return list;
 }
 
@@ -2295,6 +2294,7 @@ function sftpMakeTree(tabId, side) {
     read: (path) => sftpReadFolders(tabId, side, path),
     onOpen: (path) => sftpOpenFromTree(tabId, side, path),
     onMenu: (x, y, path) => openSftpTreeMenu(x, y, tabId, side, path),
+    onDrag: (ev, path) => sftpDrag(ev, sftpTreeFolder(tabId, side, path)?.picked()),
     onKey: (key, path) => {
       const folder = sftpTreeFolder(tabId, side, path);
       if (!folder) toast('The top folder cannot be renamed or deleted.', 'info');
@@ -2328,7 +2328,7 @@ function sftpOpenFromTree(tabId, side, path) {
 
 /// The folder `path` of a tree as the actions of the list take one: `entry` in the folder
 /// `dir`, and how to rename and remove it. Null for a root. `inUse`: the list shows it or a
-/// folder in it, so that it cannot be renamed or deleted from here.
+/// folder in it, so that it cannot be renamed, moved or deleted from here. `picked`: as sftpPick.
 function sftpTreeFolder(tabId, side, path) {
   const tab = sftpTab(tabId);
   const local = side === 'local';
@@ -2337,8 +2337,10 @@ function sftpTreeFolder(tabId, side, path) {
   const key = (p) => sftpFolderKey(p, local);
   const here = local ? tab.localPath : tab.sftpPath;
   const entry = { name: local ? sftpLocalName(path) : path.split('/').pop(), isDir: true };
+  const inUse = [here, ...sftpFoldersAbove(here, local)].some((p) => key(p) === key(path));
   return {
-    entry, dir, inUse: [here, ...sftpFoldersAbove(here, local)].some((p) => key(p) === key(path)),
+    entry, dir, inUse,
+    picked: () => ({ tabId, side, dir, inUse, sessionId: tab.sessionId, items: [{ path, ...entry }] }),
     rename: () => (local ? sftpLocalRenamePrompt : sftpRenamePrompt)(tabId, entry, dir),
     remove: (byKey) => (local ? sftpLocalDelete(tabId, [entry.name], entry, byKey, dir)
       : sftpRemoteDelete({ tabId, dir, sessionId: tab.sessionId, items: [{ path, ...entry }] }, byKey)),
@@ -6069,41 +6071,24 @@ function wireSftpDrop(_panel, _tabId, _hint) {
   });
 }
 
-// ─── two-pane drag and drop (FileZilla parity), by the pointer ──────────────
+// ─── drag and drop ──────────────────────────────────────────────────────────
 //
-// Rows are dragged with pointer events (beginPointerDrag, app.js), not HTML5
-// drag and drop (A3-23): on Windows the webview's drop handling
-// belongs to Tauri while `dragDropEnabled` is on - and OS file drops onto
-// this list need it on (wireSftpDrop, above) - so HTML5 `dragover` / `drop`
-// never reached the page. A move or a pane-to-pane transfer started, the
-// cursor changed, and nothing happened.
-//
-// What is dragged is the row's selection when the row is part of it, else the
-// row alone. Released over:
-//   - a remote folder row, remote items MOVE into it (asking first);
-//   - the remote pane or a remote folder, local items UPLOAD into it;
-//   - the local pane or a local folder, remote items DOWNLOAD into it.
-// Escape cancels. Every one of these has a menu equivalent for a single
+// Rows of the lists and folders of the trees are dragged with pointer events (beginPointerDrag,
+// app.js), not HTML5 drag and drop (A3-23): on Windows the webview's drop handling belongs to
+// Tauri while `dragDropEnabled` is on, which files from the desktop need (wireSftpDrop, above), so
+// HTML5 `dragover` / `drop` never reached the page. Released over
+//   - a folder of the server, remote items MOVE into it (asking first);
+//   - a folder of the server or its pane, local items UPLOAD into it;
+//   - a folder of this computer or its pane, remote items DOWNLOAD into it.
+// A folder is a row of a list, "..", or a row of a tree. Each has a menu command too, for a single
 // pointer without dragging (WCAG 2.2 SC 2.5.7): Move to..., Download, Upload.
+//
+// A drag is what sftpPick makes, with what sftpDragOver keeps in it.
 
-/// A press on a listing row that may become a drag.
-function sftpRowPointerDown(ev, tabId, side) {
-  if (ev.button !== 0 || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey) return;
-  const tr = ev.target.closest ? ev.target.closest('tr.sftp-entry') : null;
-  if (!tr) return;
-  const drag = sftpDragFromRow(tabId, side, tr.dataset.name);
-  if (!drag) return;
-  beginPointerDrag(ev, {
-    label: drag.items.length === 1 ? sftpSpell(drag.items[0].name) : `${drag.items.length} items`,
-    onStart: () => tr.classList.add('sftp-dragging'),
-    over: (x, y) => sftpDragOver(drag, x, y),
-    cleanup: sftpClearDropMarks,
-    drop: (x, y) => {
-      const target = sftpDropTargetAt(drag, x, y);
-      if (target) sftpDropDragged(drag, target);
-    },
-  });
-}
+/// So long a drag rests on a closed folder of a tree before it opens.
+const SFTP_OPEN_AT_MS = 1000;
+/// So far a click can slip in its own row before it is a drag.
+const SFTP_SLIP_PX = 15;
 
 /// What an action on entries of a pane is about: { tabId, side, dir, sessionId,
 /// items: [{ path, name, isDir, isLink }] }. Taken when it begins, since a slow listing
@@ -6127,58 +6112,116 @@ function sftpDragFromRow(tabId, side, name) {
   return sftpPick(tabId, side, picked.some((e) => e.name === name) ? picked : [entries.get(name)]);
 }
 
-/// Where a drag of `drag` released at (x, y) would go: { side, dir, row,
-/// pane }, or null when it can go nowhere there. A folder row of either pane
-/// takes it into that folder (never into itself); the other pane's list takes
-/// it into that pane's folder. A local drag only goes to the remote side - a
-/// local-to-local move is not something this offers.
-function sftpDropTargetAt(drag, x, y) {
-  const hit = document.elementFromPoint(x, y);
-  if (!hit || !hit.closest) return null;
-  const panel = hit.closest('.sftp-panel');
-  const pane = hit.closest('.sftp-pane');
-  if (!panel || panel.id !== 'sftpPanel-' + drag.tabId || !pane) return null;
-  const tab = sftpTab(drag.tabId);
-  if (!tab) return null;
-  const side = pane.classList.contains('sftp-local') ? 'local' : 'remote';
-  if (drag.side === 'local' && side === 'local') return null;
-  const base = side === 'remote' ? sftpUploadDir(tab) : tab.localPath;
-  if (!base) return null;
-  const join = side === 'remote' ? sftpJoin : joinPlatformPath;
-  const node = hit.closest('tr.sftp-node');
-  if (node) {
-    const dir = node.dataset.path;
-    // Not into the folder they are in, nor into one of them.
-    const nowhere = side === drag.side && (dir === drag.dir || drag.items.some((i) => (dir + '/').startsWith(i.path + '/')));
-    return nowhere ? null : { side, dir, row: node, pane };
-  }
-  const row = hit.closest('tr.sftp-entry');
-  if (row && row.dataset.isdir === '1') {
-    const dir = join(base, row.dataset.name);
-    const ontoItself = side === drag.side && drag.items.some((i) => i.path === dir);
-    if (!ontoItself) return { side, dir, row, pane };
-  }
-  // Over its own pane, off a folder, a drag has nowhere new to go.
-  if (side === drag.side) return null;
-  return { side, dir: base, row: null, pane };
+const sftpDragLabel = ({ items }) => (items.length === 1 ? sftpSpell(items[0].name) : `${items.length} items`);
+
+/// A press that may become a drag of `drag`, or of nothing.
+function sftpDrag(ev, drag) {
+  if (!drag) return;
+  const tr = ev.target.closest('tr');
+  beginPointerDrag(ev, {
+    label: sftpDragLabel(drag),
+    begins: (x, y) => Math.hypot(x - ev.clientX, y - ev.clientY)
+      >= (document.elementFromPoint(x, y)?.closest('tr') === tr ? SFTP_SLIP_PX : POINTER_DRAG_THRESHOLD_PX),
+    onStart: () => tr.classList.add('sftp-dragging'),
+    over: (x, y, beat) => sftpDragOver(drag, x, y, beat),
+    cleanup: sftpClearDropMarks,
+    drop: (x, y) => sftpDragDrop(drag, x, y),
+  });
 }
 
-/// Light the target under the pointer: a folder row, or the whole pane.
-function sftpDragOver(drag, x, y) {
-  for (const n of document.querySelectorAll('.drop-target, .sftp-pane.drag-over')) {
-    n.classList.remove('drop-target', 'drag-over');
+/// Where `drag` would go when it is released at (x, y): { side, dir, mark, says }, `mark` the
+/// element to light; { no } when that place does not take it, which says why; or null.
+function sftpDropTargetAt(drag, x, y) {
+  const hit = document.elementFromPoint(x, y);
+  const tab = sftpTab(drag.tabId);
+  if (!hit || !tab || (drag.side === 'remote' && !(tab.sftpReady && tab.sessionId === drag.sessionId))) return null;
+  const into = (dir, local) => sftpInText((local ? sftpLocalName(dir) : dir.split('/').filter(Boolean).pop()) || dir);
+  const pane = hit.closest(`#sftpPanel-${drag.tabId} .sftp-pane`);
+  if (!pane) return null;
+  const local = pane.classList.contains('sftp-local');
+  const side = local ? 'local' : 'remote';
+  if (local && drag.side === 'local') return null;
+  const here = local ? tab.localPath : sftpUploadDir(tab);
+  if (!here) return null;
+  const row = hit.closest('tr.sftp-entry[data-isdir="1"], tr.sftp-up, tr.sftp-node');
+  const dir = !row ? here
+    : row.dataset.path ?? (row.classList.contains('sftp-up') ? (local ? sftpLocalParent : sftpParent)(here)
+      : (local ? joinPlatformPath : sftpJoin)(here, row.dataset.name));
+  const mark = row || pane;
+  const key = (path) => sftpFolderKey(path, local);
+  const isOrIn = (has) => [dir, ...sftpFoldersAbove(dir, local)].some((path) => has(key(path)));
+  const old = row && (local ? tab._localList : tab._remoteList).renaming();
+  if (old && isOrIn((k) => k === key((local ? joinPlatformPath : sftpJoin)(here, old)))) return { no: 'This folder is about to have another name' };
+  if (side !== drag.side) return { side, dir, mark, says: `${local ? 'Download' : 'Upload'} to ${into(dir, local)}` };
+  // Not into the folder that they are in, nor into one of them.
+  if (key(dir) === key(drag.dir)) return { no: 'Already in this folder' };
+  drag.keys ||= new Set(drag.items.map((i) => key(i.path)));
+  if (isOrIn((k) => drag.keys.has(k))) return { no: 'Not into itself', own: true };
+  if (drag.inUse) return { no: 'The list is in this folder' };
+  return { side, dir, mark, says: `Move to ${into(dir, local)}` };
+}
+
+/// What is under a drag at (x, y): `to`, its target, and `target` and `row` to tell that and the
+/// row from others.
+function sftpDragSees(drag, x, y) {
+  const to = sftpDropTargetAt(drag, x, y);
+  const tr = document.elementFromPoint(x, y)?.closest('tr');
+  return { x, y, to, target: JSON.stringify(to && [to.side, to.dir, to.no]), row: tr && (tr.dataset.path ?? tr.dataset.name ?? tr.matches('.sftp-up')) };
+}
+
+/// Rows can change by themselves under a drag, also while the pointer goes on. So the place where
+/// it was last is looked at again first: `drag.came`, when another target came there, and
+/// `drag.shifted`, when another row did.
+function sftpDragLook(drag) {
+  if (!drag.at) return;
+  const { target, row } = sftpDragSees(drag, drag.at.x, drag.at.y);
+  if (target !== drag.at.target) drag.came = performance.now();
+  if (row !== drag.at.row) drag.shifted = performance.now();
+}
+
+/// Light the target under a drag, and at each `beat` of it scroll the list or tree whose edge it
+/// is at, and open the folder of a tree that it rests on.
+function sftpDragOver(drag, x, y, beat) {
+  sftpDragLook(drag);
+  const hit = document.elementFromPoint(x, y);
+  const box = hit?.closest('.sftp-tablewrap, .sftp-tree') // or the lines under a list, which are its edge too
+    || hit?.closest('.sftp-filterbar, .sftp-status')?.closest('.sftp-pane').querySelector('.sftp-tablewrap');
+  drag.edge ||= {};
+  if (beat && box) sftpScrollAtEdge(drag.edge, box, y);
+  else if (!box) drag.edge = {};
+  const node = document.elementFromPoint(x, y)?.closest(`#sftpPanel-${drag.tabId} tr.sftp-node`); // another one, when it has scrolled
+  const tree = node?.closest('.sftp-tree'); // both can have a folder with the same path
+  if (tree !== drag.tree || node?.dataset.path !== drag.node) Object.assign(drag, { tree, node: node?.dataset.path, since: performance.now() });
+  else if (beat && node && !drag.at.to?.own && performance.now() - drag.since >= SFTP_OPEN_AT_MS) {
+    drag.since = Infinity;
+    const tab = sftpTab(drag.tabId);
+    (node.closest('.sftp-local') ? tab._localTree : tab._remoteTree).openAt(node);
   }
-  const t = sftpDropTargetAt(drag, x, y);
-  if (!t) return false;
-  if (t.row) t.row.classList.add('drop-target');
-  else t.pane.classList.add('drag-over');
-  return true;
+  const now = sftpDragSees(drag, x, y);
+  const { to } = now;
+  // Scrolled by the drag itself, another target came only to a pointer that rests.
+  if (now.target !== drag.at?.target) drag.rolled = x === drag.at?.x && y === drag.at.y ? performance.now() : -Infinity;
+  drag.at = now;
+  for (const n of document.querySelectorAll('.drop-target, .drag-over')) if (n !== to?.mark) n.classList.remove('drop-target', 'drag-over');
+  to?.mark?.classList.add(to.mark.matches('tr') ? 'drop-target' : 'drag-over');
+  return { ok: !!to?.mark, says: to && (to.says || to.no) };
 }
 
 function sftpClearDropMarks() {
-  for (const n of document.querySelectorAll('.drop-target, .sftp-pane.drag-over, .sftp-entry.sftp-dragging')) {
+  for (const n of document.querySelectorAll('.drop-target, .drag-over, .sftp-dragging')) {
     n.classList.remove('drop-target', 'drag-over', 'sftp-dragging');
   }
+}
+
+/// The release of a drag at (x, y). What came under the pointer by itself just now is not what
+/// the user aimed at. Other rows are no reason to refuse what goes into the folder shown: files
+/// may keep coming in there.
+async function sftpDragDrop(drag, x, y) {
+  sftpDragLook(drag);
+  const to = sftpDropTargetAt(drag, x, y);
+  const just = (at) => performance.now() - at < SFTP_QUEUE_AIM_MS;
+  if (just(drag.came) || just(drag.rolled) || (just(drag.shifted) && to?.mark?.matches('tr'))) toast('The list moved under the pointer just then, so nothing was done.', 'warn');
+  else if (to && !to.no) await sftpDropDragged(drag, to);
 }
 
 /// What a drag released on `target` does - the same actions the menus offer:
