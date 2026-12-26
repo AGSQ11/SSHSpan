@@ -562,7 +562,6 @@ function sftpOpenOnce(tab) {
       tab._startPath = r.cwd || '/';
       // The folder it was in before a reconnect, or the one last used on the server.
       tab.sftpPath = tab.sftpPath || tab._startPath;
-      sftpCall('sftp_keepalive_start', { sessionId }).catch(() => {});
       // The mode and both folders come back, but not this.
       if (tab._syncEnded) toast('Synchronized browsing is off: it ended with the connection.', 'info');
       tab._syncEnded = false;

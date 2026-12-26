@@ -217,7 +217,7 @@ watchdog and every exit:
    would run it. A connection that files in the queue need stays open for them (see
    [Transfers behind a lock](#transfers-behind-a-lock));
 4. stop SFTP edit watches and best-effort delete their staged local copies;
-5. stop SFTP keepalives, and clear SFTP handles and backend AI access levels;
+5. clear SFTP handles and backend AI access levels;
 6. drain MCP session/status state and end every MCP session at the endpoint it was set up with, one
    background task per session (each unseals its own credential on the blocking pool from one
    zeroizing copy of the password taken before the store clears);
@@ -285,8 +285,7 @@ at every lock.
 The connection leaves the registry that commands look at, and its shell ends. No terminal, listing,
 search, edit or assistant command can reach it, and nobody can start a new transfer. Only the queue
 opens file channels on it. It ends within about a second after its last file: done, failed, paused or
-cancelled. The keep-alive of the file browser can hold a connection up to 30 seconds longer. It can do
-that with the setting off too, as before.
+cancelled.
 
 A server can refuse the hangup: OpenSSH does so for a login with a forced command. Its shell then gets
 what was pasted before the lock, and can run it until the connection ends.

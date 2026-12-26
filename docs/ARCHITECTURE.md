@@ -4,7 +4,7 @@
 **Status:** describes v1.10.0, the PuTTY session import, Quick connect and the PMXSpan
 integration, none of which is released yet (Unreleased in the CHANGELOG). Quick connect and the
 PMXSpan integration - their lines in the system diagram, their rows in the module table, the IPC
-count (123) and its groups, the new event, the schema rows and the "Quick connect and PMXSpan
+count (122) and its groups, the new event, the schema rows and the "Quick connect and PMXSpan
 links" section - are described from the working tree that adds them. The import's passages - its line in the system diagram, its row in the module
 table, the IPC count at that commit (111, before Quick connect and the PMXSpan integration
 added theirs) and the Servers group, its mention where the renderer shows
@@ -160,12 +160,13 @@ Tauri-managed state created in `lib.rs`:
   with, and the tracked teardown tasks);
 - `EphemeralRegistry` (Quick connect's unsaved servers) and `HandoffState` (the link waiting for
   an unlock, and the proposals handed to dialogs); both lose their servers and proposals on lock;
-- `SessionRegistry`, `SftpRegistry`, `EditRegistry`, `KeepaliveRegistry`;
+- `SessionRegistry`, `SftpRegistry` (each of its sessions has a keep-alive that ends with it),
+  `EditRegistry`;
 - persistent `TransferQueue`.
 
 ## IPC surface
 
-`tauri::generate_handler!` registers **123 commands**. Default Tauri parameter mapping uses
+`tauri::generate_handler!` registers **122 commands**. Default Tauri parameter mapping uses
 camelCase on the JavaScript wire. `mcp_save_server` and `mcp_set_tool_state` explicitly use snake_case;
 `scripts/check-ipc-args.js` is the enforced source of truth and also rejects renderer calls to
 commands absent from `generate_handler!`. A command that takes `Option<T>` silently reads a
@@ -181,7 +182,7 @@ misspelled key as `None`, which is why that check exists.
 | Servers (14) | `server_list`, `server_save`, `putty_list_sessions`, `server_delete`, `quick_connect_open`, `quick_connect_forget`, `handoff_take_pending`, `category_ensure_host_path`, `pmxspan_status`, `pmxspan_pick_path`, `pmxspan_clear_path`, `pmxspan_manage_server`, `pmxspan_add_key`, `deep_link_set_registered` |
 | Terminal/host keys (8) | `terminal_connect`, `terminal_send`, `terminal_resize`, `terminal_disconnect`, `terminal_list`, `server_test`, `known_hosts_list`, `known_hosts_forget` |
 | Activity (1) | `heartbeat` |
-| SFTP (39) | `sftp_open`, `sftp_list_dir`, `sftp_resolve_link`, `sftp_dir_size`, `sftp_mkdir`, `sftp_remove`, `sftp_rename`, `sftp_download`, `sftp_open_for_edit`, `sftp_close_edit`, `sftp_edit_resolve`, `sftp_chmod`, `sftp_get_permissions`, `sftp_touch`, `sftp_fs_info`, `sftp_keepalive_start`, `sftp_queue_add`, `sftp_queue_list`, `sftp_queue_cancel`, `sftp_queue_cancel_all`, `sftp_queue_remove`, `sftp_queue_retry`, `sftp_queue_pause`, `sftp_queue_resume`, `sftp_queue_pause_all`, `sftp_queue_resume_all`, `sftp_queue_set_rate_limit`, `sftp_queue_clear_finished`, `sftp_server_copy`, `sftp_search`, `sftp_search_cancel`, `sftp_bookmarks_list`, `sftp_bookmarks_save`, `sftp_local_list`, `sftp_local_mkdir`, `sftp_local_rename`, `sftp_local_remove`, `sftp_local_open_folder`, `sftp_close` |
+| SFTP (38) | `sftp_open`, `sftp_list_dir`, `sftp_resolve_link`, `sftp_dir_size`, `sftp_mkdir`, `sftp_remove`, `sftp_rename`, `sftp_download`, `sftp_open_for_edit`, `sftp_close_edit`, `sftp_edit_resolve`, `sftp_chmod`, `sftp_get_permissions`, `sftp_touch`, `sftp_fs_info`, `sftp_queue_add`, `sftp_queue_list`, `sftp_queue_cancel`, `sftp_queue_cancel_all`, `sftp_queue_remove`, `sftp_queue_retry`, `sftp_queue_pause`, `sftp_queue_resume`, `sftp_queue_pause_all`, `sftp_queue_resume_all`, `sftp_queue_set_rate_limit`, `sftp_queue_clear_finished`, `sftp_server_copy`, `sftp_search`, `sftp_search_cancel`, `sftp_bookmarks_list`, `sftp_bookmarks_save`, `sftp_local_list`, `sftp_local_mkdir`, `sftp_local_rename`, `sftp_local_remove`, `sftp_local_open_folder`, `sftp_close` |
 | Bitwarden (5) | `bitwarden_get_config`, `bitwarden_save_config`, `bitwarden_test_connection`, `bitwarden_sync`, `bitwarden_allow_sync` |
 | Assistant (8) | `assistant_get_config`, `assistant_save_config`, `assistant_test_connection`, `assistant_chat`, `assistant_set_level`, `assistant_get_level`, `assistant_exec`, `assistant_type_text` |
 | MCP (6) | `mcp_list_servers`, `mcp_save_server`, `mcp_remove_server`, `mcp_test_connection`, `mcp_set_tool_state`, `mcp_call_tool` |
@@ -523,7 +524,7 @@ the database path, refuses every command (`refuse_after_failed_startup`) and exi
 the Argon2id PHC verifier (upgrading a legacy plaintext one), stores a zeroizing password, re-checks
 `VaultGeneration` and audits the unlock. A manual, tray, or watchdog lock first increments
 `VaultGeneration`, then forgets the unsaved Quick connect servers, ends the SSH sessions
-(`end_sessions`), stops SFTP edit/keepalive state, clears SFTP handles and backend assistant levels,
+(`end_sessions`), stops SFTP edits, clears SFTP handles and backend assistant levels,
 drains MCP state and ends each MCP session at the endpoint it was set up with (one task per session;
 the secrets are unsealed on the blocking pool from one zeroizing copy of the password), and clears the
 password. Only then it uses the database, which can keep it waiting: it reads the setting

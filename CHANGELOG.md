@@ -357,6 +357,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A shell ends with its session, also when something else still uses the connection.** While a
   "Download as..." ran, and for up to 30 seconds after the file browser was used, the shell stayed on
   the server after a lock or a Disconnect. It went on with the lines that had been pasted into it.
+- **A connection ends with its session, also when Files was open.** After a lock, a Disconnect or a
+  closed tab it stayed open for up to 30 seconds longer. When a tab closed while Files was still
+  opening, it could stay open until the next lock.
 - **A file that was just being opened for editing when the vault locked is not opened any more.** It
   opened behind the lock, and what was saved in it went to the server.
 - **Quitting during a "Send to" leaves no copy of the file behind.** It could stay in the temp folder

@@ -28,7 +28,7 @@ use commands::terminal::*;
 use commands::updater::*;
 use commands::*;
 use db::Database;
-use sftp::{EditRegistry, KeepaliveRegistry, SftpRegistry};
+use sftp::{EditRegistry, SftpRegistry};
 use ssh_client::SessionRegistry;
 
 /// Application state shared across commands
@@ -117,7 +117,6 @@ pub fn run() {
             app.manage(std::sync::Arc::new(SessionRegistry::new()));
             app.manage(SftpRegistry::new());
             app.manage(EditRegistry::new());
-            app.manage(KeepaliveRegistry::new());
             app.manage(crate::sftp::queue::TransferQueue::new());
 
             // Bring back transfers a previous run left unfinished. They come
@@ -264,7 +263,6 @@ pub fn run() {
             sftp_get_permissions,
             sftp_touch,
             sftp_fs_info,
-            sftp_keepalive_start,
             sftp_queue_add,
             sftp_queue_list,
             sftp_queue_cancel,

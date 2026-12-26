@@ -423,8 +423,6 @@ pub fn terminal_disconnect(
     crate::sftp::queue::tab_closed(&app, &session_id, server_id.as_deref());
     app.state::<crate::sftp::EditRegistry>()
         .stop_all_for_session(&session_id);
-    app.state::<crate::sftp::KeepaliveRegistry>()
-        .stop(&session_id);
     app.state::<crate::sftp::SftpRegistry>().remove(&session_id);
     if let Some(name) = server_name {
         let db = &app.state::<AppState>().db;

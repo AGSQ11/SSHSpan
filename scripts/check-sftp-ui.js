@@ -143,7 +143,7 @@ function installFs(spec) {
   for (const c of ['sftp_queue_cancel', 'sftp_queue_cancel_all', 'sftp_queue_remove', 'sftp_queue_pause', 'sftp_queue_resume', 'sftp_queue_resume_all',
     'sftp_queue_retry', 'sftp_queue_pause_all', 'sftp_queue_clear_finished', 'sftp_remove', 'sftp_rename',
     'sftp_mkdir', 'sftp_touch', 'sftp_local_remove', 'sftp_local_mkdir', 'sftp_local_rename',
-    'sftp_close_edit', 'sftp_close', 'sftp_keepalive_start', 'system_open_external']) {
+    'sftp_close_edit', 'sftp_close', 'system_open_external']) {
     R[c] = { ok: true };
   }
 }

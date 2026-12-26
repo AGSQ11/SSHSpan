@@ -132,8 +132,8 @@ Static checks (no browser):
   too) or in a `catch (...)` clause included). Quoted keys are read, so are calls with spaces, line
   breaks or `?.` before
   the `(`, comments and the text of strings are never taken for code, and its summary says "every
-  argument name was checked" only when no site is listed (none is, today: 178 call sites are
-  read against 123 commands).
+  argument name was checked" only when no site is listed (none is, today: 177 call sites are
+  read against 122 commands).
 - `check-vendor.js`: vendored xterm/addon versions and hashes against
   `src/renderer/vendor/VENDOR.md`;
 - `check-mcp-contract.js`: what an argument-name check cannot see in the renderer's MCP calls:

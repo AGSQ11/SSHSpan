@@ -630,7 +630,6 @@ fn lock_vault(app: &AppHandle, exits: bool) -> bool {
                 .clear_proposals();
             crate::sftp::queue::end_sessions(app);
             app.state::<crate::sftp::EditRegistry>().stop_all();
-            app.state::<crate::sftp::KeepaliveRegistry>().stop_all();
             // SFTP runs on its own channel per session, so ending the shells
             // does not close it. Without this the registry kept live handles
             // and every sftp_* command carried on working against a "locked"

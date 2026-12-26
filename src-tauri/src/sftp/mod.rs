@@ -12,9 +12,12 @@ pub mod queue;
 pub(crate) mod testkit;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Duration;
 
 use russh_sftp::client::SftpSession;
+
+use crate::ssh_client::SessionRegistry;
 
 /// Per-connection SFTP sessions, keyed by SSH session id, plus the recursive
 /// search each session is currently running.
@@ -34,8 +37,17 @@ impl SftpRegistry {
             searches: Mutex::new(HashMap::new()),
         }
     }
-    pub fn insert(&self, id: String, sftp: Arc<SftpSession>) {
-        self.sessions.lock().unwrap().insert(id, sftp);
+    /// Its keep-alive starts here. False when the SSH session has ended meanwhile: nobody
+    /// would close this one then. A session that ends leaves `shells` first.
+    pub fn insert(&self, id: String, sftp: SftpSession, shells: &SessionRegistry) -> bool {
+        let mut sessions = self.sessions.lock().unwrap();
+        let is_live = shells.get_sftp_tx(&id).is_some();
+        if is_live {
+            let sftp = Arc::new(sftp);
+            tauri::async_runtime::spawn(keep_alive(Arc::downgrade(&sftp), KEEP_ALIVE_EVERY));
+            sessions.insert(id, sftp);
+        }
+        is_live
     }
     pub fn get(&self, id: &str) -> Option<Arc<SftpSession>> {
         self.sessions.lock().unwrap().get(id).cloned()
@@ -110,6 +122,20 @@ impl SftpRegistry {
         if let Some((_, cancel)) = self.searches.lock().unwrap().remove(session_id) {
             cancel.store(true, std::sync::atomic::Ordering::SeqCst);
         }
+    }
+}
+
+const KEEP_ALIVE_EVERY: Duration = Duration::from_secs(30);
+
+/// A cheap request every `every`: some servers count only those of SFTP against their idle
+/// limit. It ends with the session and never holds it while it waits, because the session
+/// holds the SSH connection.
+async fn keep_alive(sftp: Weak<SftpSession>, every: Duration) {
+    loop {
+        tokio::time::sleep(every).await;
+        let Some(sftp) = sftp.upgrade() else { return };
+        // This sends the request. The answer does not matter.
+        let _ = tokio::time::timeout(Duration::ZERO, sftp.canonicalize(".")).await;
     }
 }
 
@@ -704,40 +730,6 @@ pub fn prune_stale_stage_files(dir: &std::path::Path, max_age: std::time::Durati
 /// app crashes before the edit watch is closed).
 pub const STAGE_FILE_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
-/// Keep-alive stop flags for open SFTP sessions: a periodic cheap round-trip
-/// keeps NAT/firewall state alive. Setting the flag stops the loop; the entry
-/// is removed when the SFTP session closes.
-#[derive(Default)]
-pub struct KeepaliveRegistry {
-    flags: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
-}
-
-impl KeepaliveRegistry {
-    pub fn new() -> Self {
-        Self {
-            flags: Mutex::new(HashMap::new()),
-        }
-    }
-    pub fn insert(&self, session_id: String, stopped: Arc<std::sync::atomic::AtomicBool>) {
-        // Stop any previous loop for this session first.
-        if let Some(old) = self.flags.lock().unwrap().insert(session_id, stopped) {
-            old.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-    pub fn stop(&self, session_id: &str) {
-        if let Some(f) = self.flags.lock().unwrap().remove(session_id) {
-            f.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-    pub fn stop_all(&self) {
-        let mut guard = self.flags.lock().unwrap();
-        for (_, f) in guard.iter() {
-            f.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-        guard.clear();
-    }
-}
-
 /// Create a local file for a transfer to write into, replacing whatever is
 /// there WITHOUT following a symlink.
 ///
@@ -1079,6 +1071,26 @@ mod tests {
 
         reg.clear();
         assert!(is_cancelled(&b));
+    }
+
+    /// The keep-alive sends one request after the other, also when no answer comes, and
+    /// ends with the session.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_keep_alive_asks_until_the_session_goes() {
+        let (sftp, fx) = testkit::serve().await;
+        fx.knobs.lock().unwrap().silent = true;
+        let sftp = Arc::new(sftp);
+        let every = Duration::from_millis(10);
+        let task = tokio::spawn(keep_alive(Arc::downgrade(&sftp), every));
+        let started = std::time::Instant::now();
+        while fx.knobs.lock().unwrap().realpath_calls < 3 {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        drop(sftp);
+        let end = tokio::time::timeout(Duration::from_secs(5), task).await;
+        end.expect("it ends with the session").unwrap();
     }
 
     #[test]

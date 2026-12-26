@@ -3177,6 +3177,36 @@ mod tests {
         assert!(registry.live_server_sessions().is_empty());
     }
 
+    /// An SFTP session holds the connection. So nothing may hold that of the file browser
+    /// when it leaves its registry, not even its keep-alive, and none may get in behind the
+    /// end of its SSH session.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_browser_goes_when_it_leaves_the_registry() {
+        use crate::sftp::{testkit, SftpRegistry};
+        let (sftp, fx) = testkit::serve().await;
+        let (shells, files) = (SessionRegistry::new(), SftpRegistry::new());
+        shells.insert(session("s1", "srv-a", 10));
+        let open = |sftp| {
+            assert!(files.insert("s1".into(), sftp, &shells));
+            Arc::downgrade(&files.get("s1").unwrap())
+        };
+        let first = open(sftp);
+        assert_eq!(first.weak_count(), 2, "this one and the keep-alive");
+        let again = open(testkit::connect(&fx).await);
+        assert!(first.upgrade().is_none(), "opened again");
+        files.remove("s1");
+        assert!(again.upgrade().is_none(), "closed");
+        let last = open(testkit::connect(&fx).await);
+        files.clear();
+        assert!(last.upgrade().is_none(), "locked");
+
+        let late = testkit::connect(&fx).await;
+        session_disconnect(&shells, "s1");
+        assert!(!files.insert("s1".into(), late, &shells));
+        assert!(files.get("s1").is_none());
+    }
+
     /// A lock ends every session. Of those with files the connection stays, where only the
     /// transfer queue looks: no command finds it, and nobody can type.
     #[test]
@@ -4408,7 +4438,7 @@ mod ru4_tests {
         assert!(disconnect.contains("queue::tab_closed(&app, &session_id, server_id.as_deref());"));
         // The rest goes with every tab, whatever becomes of the files.
         assert!(!disconnect.contains("return") && !disconnect.contains("is_files_only"));
-        for end in ["stop_all_for_session(", ".stop(", ".remove("] {
+        for end in ["stop_all_for_session(", ".remove("] {
             assert!(disconnect.contains(&format!("{end}&session_id);")), "{end}");
         }
         let resize = body(commands, "pub fn terminal_resize(");

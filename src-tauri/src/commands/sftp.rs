@@ -14,8 +14,7 @@ use tokio::io::AsyncWriteExt;
 use std::sync::Arc as StdArc;
 
 use crate::sftp::{
-    edit_temp_dir, staged_file_name, EditRegistry, EditWatch, KeepaliveRegistry, SftpRegistry,
-    STAGE_FILE_MAX_AGE,
+    edit_temp_dir, staged_file_name, EditRegistry, EditWatch, SftpRegistry, STAGE_FILE_MAX_AGE,
 };
 use crate::ssh_client::SessionRegistry;
 use crate::AppState;
@@ -1567,8 +1566,8 @@ pub async fn sftp_open(app: AppHandle, session_id: String) -> CmdResult<serde_js
     // lands while the subsystem request is in flight leaves a live channel
     // registered in the locked vault, usable again after the next unlock.
     let generation = crate::commands::capture_vault_generation(&app)?;
-    let sftp_tx = app
-        .state::<StdArc<SessionRegistry>>()
+    let shells = app.state::<StdArc<SessionRegistry>>();
+    let sftp_tx = shells
         .get_sftp_tx(&session_id)
         .ok_or_else(|| CmdError("No such session.".into()))?;
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1585,8 +1584,12 @@ pub async fn sftp_open(app: AppHandle, session_id: String) -> CmdResult<serde_js
         .await
         .unwrap_or_else(|_| "/".to_string());
     crate::commands::require_generation_current(&app, generation)?;
-    app.state::<SftpRegistry>()
-        .insert(session_id.clone(), Arc::new(sftp));
+    if !app
+        .state::<SftpRegistry>()
+        .insert(session_id, sftp, &shells)
+    {
+        return Err(CmdError("Session closed before SFTP opened.".into()));
+    }
     Ok(serde_json::json!({ "ok": true, "cwd": cwd }))
 }
 
@@ -3695,7 +3698,6 @@ impl Drop for ClosingMark<'_> {
 pub fn sftp_close(app: AppHandle, session_id: String) -> CmdResult<serde_json::Value> {
     app.state::<EditRegistry>()
         .stop_all_for_session(&session_id);
-    app.state::<KeepaliveRegistry>().stop(&session_id);
     app.state::<SftpRegistry>().remove(&session_id);
     Ok(serde_json::json!({ "ok": true }))
 }
@@ -6989,45 +6991,6 @@ async fn remote_sha256_capped(
         log::debug!("[sshspan-sftp] close after comparing {path}: {e}");
     }
     Ok(digest)
-}
-
-// ─── keep-alive ────────────────────────────────────────────────────────────
-
-/// Start a 30 s keep-alive loop for the session's SFTP channel: a cheap
-/// canonicalize round-trip keeps NAT/firewall state alive. The loop exits
-/// silently once the SFTP session leaves the registry.
-#[tauri::command]
-pub async fn sftp_keepalive_start(
-    app: AppHandle,
-    session_id: String,
-) -> CmdResult<serde_json::Value> {
-    // Registry already holds a live session - verify it exists.
-    let sftp = sftp_from_session(&app, &session_id)?;
-    let app_for_loop = app.clone();
-    let sid = session_id.clone();
-    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stopped_loop = stopped.clone();
-    let _handle = tauri::async_runtime::spawn(async move {
-        while !stopped_loop.load(Ordering::SeqCst) {
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-            if stopped_loop.load(Ordering::SeqCst) {
-                break;
-            }
-            // Still the registered session? If it was replaced/closed, stop.
-            let current = match app_for_loop.state::<SftpRegistry>().get(&sid) {
-                Some(s) => s,
-                None => break,
-            };
-            if !Arc::ptr_eq(&current, &sftp) {
-                break;
-            }
-            if sftp.canonicalize(".").await.is_err() {
-                break;
-            }
-        }
-    });
-    app.state::<KeepaliveRegistry>().insert(session_id, stopped);
-    Ok(serde_json::json!({ "ok": true }))
 }
 
 #[cfg(test)]
