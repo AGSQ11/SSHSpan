@@ -2113,7 +2113,8 @@ async fn download_to_hashed(
     // that existed then, so it is replaced and its permissions are kept. It did
     // not say that the file is a link, and it did not ask about a file that
     // turns up during the download.
-    let dest = tfq::local_target(local, OnExists::Overwrite, tfq::SizeTime::default())?
+    let dest = tfq::local_target(local, OnExists::Overwrite, tfq::SizeTime::default())
+        .map_err(|e| CmdError(e.to_string()))?
         .ok_or_else(|| CmdError(format!("{local} was not replaced.")))?;
     begins();
     // Removes the partial on every early exit; disarmed after the rename.
@@ -2176,7 +2177,8 @@ async fn download_to_hashed(
     #[cfg(test)]
     tests::note_download_step(local, "rename");
     super::run_blocking(move || {
-        tfq::put_local_in_place(std::path::Path::new(&part), done, &dest).map_err(CmdError)
+        tfq::put_local_in_place(std::path::Path::new(&part), done, &dest)
+            .map_err(|e| CmdError(e.to_string()))
     })
     .await?;
     part_guard.0 = None;
@@ -4998,7 +5000,7 @@ fn dedupe_local_targets(items: &mut [QueuedItem]) -> Vec<String> {
         }
         let original = item.local_path.clone();
         let renamed = (1u32..)
-            .map(|n| numbered_local_name(&original, n))
+            .map(|n| tfq::numbered(JobKind::Download, &original, n))
             .find(|candidate| taken.insert(key(candidate)))
             .expect("an unbounded counter always yields a free name");
         notes.push(format!(
@@ -5011,24 +5013,6 @@ fn dedupe_local_targets(items: &mut [QueuedItem]) -> Vec<String> {
         }
     }
     notes
-}
-
-/// `dir/name.ext` → `dir/name (n).ext` (`.bashrc` → `.bashrc (1)`,
-/// `x.tar.gz` → `x.tar (1).gz`).
-fn numbered_local_name(path: &str, n: u32) -> String {
-    let p = std::path::Path::new(path);
-    let stem = p
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let name = match p.extension() {
-        Some(ext) => format!("{stem} ({n}).{}", ext.to_string_lossy()),
-        None => format!("{stem} ({n})"),
-    };
-    match p.parent() {
-        Some(dir) => dir.join(name).display().to_string(),
-        None => name,
-    }
 }
 
 /// What a recursive chmod did.
