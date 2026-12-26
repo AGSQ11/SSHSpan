@@ -206,17 +206,17 @@ which lists every accepted risk; the status of every audit finding is in the
   file in its place, so ACLs and hard links are not kept. A transfer needs room for a name 13
   characters longer than the file's. If the connection breaks just as an upload or a "Send to" is
   complete, and SSHSpan is restarted before the transfer goes on, or if you quit just then, the next
-  attempt can say that the file already exists. With OpenSSH (on Windows from version 8.6), and with
-  other servers that can replace a file by posix-rename, the new file takes the place of the old one
-  in one step. On other servers, and when the server refuses that step, the old file is removed just
-  before the new one gets its name. A connection that breaks between the two leaves the new content
-  in `<name>.sshspan-part` until the transfer goes on. And if the server's own process hangs in that
-  step and wakes up only after the file was sent again over a new connection, it can still carry out
-  the old request: the name then holds an unfinished file until the new transfer is complete, or an
-  older save of an edited file, or on servers without posix-rename no file. If that new transfer is
-  cancelled or fails, the unfinished file stays. It counts as newer than its source, so send the
-  file again with Overwrite and not with "If newer". Links to folders on the server are followed, so
-  files can be replaced or added where such a link leads.
+  attempt can ask about the file as if it were another one. With OpenSSH (on Windows from version
+  8.6), and with other servers that can replace a file by posix-rename, the new file takes the place
+  of the old one in one step. On other servers, and when the server refuses that step, the old file
+  is removed just before the new one gets its name. A connection that breaks between the two leaves
+  the new content in `<name>.sshspan-part` until the transfer goes on. And if the server's own
+  process hangs in that step and wakes up only after the file was sent again over a new connection,
+  it can still carry out the old request: the name then holds an unfinished file until the new
+  transfer is complete, or an older save of an edited file, or on servers without posix-rename no
+  file. If that new transfer is cancelled or fails, the unfinished file stays. It counts as newer
+  than its source, so send the file again with Overwrite and not with "If newer". Links to folders
+  on the server are followed, so files can be replaced or added where such a link leads.
 - **"If newer" trusts the clocks of both computers**, so a wrong clock can make it keep an old file
   or replace a new one. Without "Keep file times" (in More), and always after "Send to", a copy has
   the time of its transfer and counts as newer than its source. So a file that you save again while
@@ -272,10 +272,12 @@ which lists every accepted risk; the status of every audit finding is in the
   idle timeout. File transfers go on (Settings, "Keep transferring files when the vault locks"). After
   the unlock their tab is not there any more: open the files of any server to see the list. If their
   connection is lost while the vault is locked, they wait until you unlock and connect again; with a
-  Quick connect server that you did not save they fail, and you send them again. A folder that was
-  still being read then can be missing from the list, or a part of it: a message after the unlock says
-  so. With the setting off, a lock pauses the transfers, also those that waited for a lost connection.
-  After the unlock, reconnect and press Resume all, which also resumes the files that you had paused.
+  Quick connect server that you did not save they fail, and you send them again. Its files that wait
+  for your answer fail as soon as its connection has ended. A folder that was still being read then
+  can be missing from the list, or a part of it: a message after the unlock says so. With the
+  setting off, a lock pauses the transfers, also those that waited for a lost connection or for your
+  answer. After the unlock, reconnect and press Resume all, which also resumes the files that you
+  had paused.
 - **PMXSpan links: registration and discovery.** On Linux the registration writes a desktop entry
   under `~/.local/share/applications` and asks `xdg-mime` to make it the `sshspan` handler; on
   Windows it writes `HKCU\Software\Classes\sshspan`. An AppImage or a moved binary registers the
@@ -619,9 +621,10 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   waiting ones in the order in which they will run, and the other paused ones. Each row has buttons
   to pause, resume, cancel or retry. The line below has three tabs with their counts: queued files,
   failed transfers with the reason, and successful transfers. It also says how much is left and for
-  how long. One message tells you when all transfers are over.
-- **Several transfers at once** - select rows as in a file list, and pause, resume, retry, replace or
-  remove them from the menu. Cancel all empties the queue and asks first. Retry all tries the failed
+  how long, and how many files wait for your answer. One message tells you when all transfers are
+  over.
+- **Several transfers at once** - select rows as in a file list, and pause, resume, retry or remove
+  them from the menu. Cancel all empties the queue and asks first. Retry all tries the failed
   ones again, but not those you cancelled. A file cancelled with the X on its row stays under Failed
   transfers, where Retry starts it again; removed files leave the list.
 - **Straight to the files** - "Open files" in the menu of a server shows its files at once, and you
@@ -722,19 +725,31 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   Sorting, scrolling and changing a width leave the input open. A name that is taken is marked, and a
   rename, a move and a new file are refused when the name is taken. On the server a path as the new
   name moves the file. A name that the list spells out is edited in a dialog.
-- **Files that already exist** - no upload, download or "Send to" replaces a file unless you chose
-  so, also inside folders and also when the file appears during the transfer. The dialog offers
-  Overwrite, "If newer", "If size differs", "If newer or size differs", Skip (the preselected
-  answer) and Rename; one box uses the first answer for the whole batch. Settings can hold a default
-  for each direction. A file nobody was asked about is held back in the Failed tab, stays there
-  after a restart and offers "Replace the existing file". An overwrite keeps the old file's
-  permissions, and its owner where the server allows it. A link stays a link: its target is replaced
-  only when the dialog said that it is a link.
-- **Send only what changed** - the three "If" choices compare each file when its turn comes, also
-  inside a folder, so sending a site again with "If newer" leaves the files that did not change. A
-  file that is left alone is listed as done with the reason. Newer means later by at least one whole
-  second. A file is held back when a time or size that the choice needs is unknown. The "If" choices
-  never replace a link.
+- **Files that already exist** - nothing is replaced unless you chose so. Uploads, downloads and
+  "Send to" start at once. When the turn of a file comes and its name is taken, that file waits in
+  the queue and a dialog asks about it, and the other files go on. It works the same for the files
+  inside a folder, and for a file that appears during the transfer. The dialog shows both files with
+  path, size and date, and says whether the new one is larger, smaller, newer or older. You choose
+  Overwrite, "Overwrite if newer", "Overwrite if size differs", "Overwrite if newer or size
+  differs", Rename with the next free number or a name of your own, or Skip, which is selected at
+  first. A tick box does the same for the other files that you added together with this one, if they
+  exist too; with Rename they get a number, such as "name (1)". If the existing file has changed
+  since the question, SSHSpan asks again before it replaces that file.
+- **Ask later** - with "Ask later" or Escape the files stay in the queue. The line under the
+  transfers says how many wait and opens the questions again, and "Answer..." on a row opens that of
+  its file. After a restart these files are paused, and ask again when you resume them. The dialog
+  opens by itself only over Files or Split, and not while you type, edit a name in its row, drag or
+  have a menu open. Elsewhere a message says how many files wait.
+- **A fixed answer in Settings** - one for uploads and "Send to", and one for downloads. "Rename
+  (auto)" keeps both files: a folder that is there already is merged, and the files in it that exist
+  get a number. SSHSpan still asks when an answer does not say what to do: about a link, except with
+  Skip or Rename, and with the "if" choices when a date or size is not known.
+- **What an overwrite keeps** - the old file's permissions, and its owner where the server allows
+  it. A link stays a link: its target is replaced only when the dialog said that it is a link.
+- **Send only what changed** - the three "if" choices compare each file when its turn comes, also
+  inside a folder, so sending a site again with "Overwrite if newer" leaves the files that did not
+  change. A file that is left alone is listed as done with the reason. Newer means later by at least
+  one whole second. The "if" choices never replace a link.
 - **Pause and resume** - a paused transfer continues from its partial file (`<name>.sshspan-part`),
   also after a restart and a reconnect, and so do Retry and the automatic retries. An upload sends
   the last 2 MB of that file again, because the server may not have stored all of them. A file gets
@@ -747,11 +762,13 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   Disconnect, Restart, a closed tab or the end of the shell (`exit`) nothing goes on by itself: the
   files are paused until you press Resume. A connection that gives no sign of life for two minutes
   counts as lost; for an upload on Windows and macOS the system decides how long that takes.
-- **Transfers go on behind a lock** - when the vault locks, the files that run or wait for their turn
-  go on over the connection that is open, and it closes after the last one. The locked window says
-  how many files are left, and after the unlock a message says what became of them. Pause, or
-  Disconnect in the last tab of the server, stops them then. "Keep transferring files when the vault
-  locks" in Settings switches this off.
+- **Transfers go on behind a lock** - when the vault locks, the files that run or wait for their
+  turn go on over the connection that is open, and it closes after the last one. The locked window
+  says how many files are left and how many wait for your answer, and after the unlock a message
+  says what became of them. Pause, or Disconnect in the last tab of the server, stops them then. A
+  question needs no connection: you can answer it after the unlock, and the file goes on when the
+  server is connected again. "Keep transferring files when the vault locks" in Settings switches
+  this off.
 - **Folders** - folder uploads create the remote directories first; folder downloads skip symlinks
   and cap depth and entry counts.
 - **Compare & synchronized browsing** - diff the local and remote panes and keep them in step. The

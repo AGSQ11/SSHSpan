@@ -132,8 +132,8 @@ Static checks (no browser):
   too) or in a `catch (...)` clause included). Quoted keys are read, so are calls with spaces, line
   breaks or `?.` before
   the `(`, comments and the text of strings are never taken for code, and its summary says "every
-  argument name was checked" only when no site is listed (none is, today: 177 call sites are
-  read against 122 commands).
+  argument name was checked" only when no site is listed (none is, today: 174 call sites are
+  read against 123 commands).
 - `check-vendor.js`: vendored xterm/addon versions and hashes against
   `src/renderer/vendor/VENDOR.md`;
 - `check-mcp-contract.js`: what an argument-name check cannot see in the renderer's MCP calls:
@@ -177,7 +177,7 @@ and say so; `test:assistant` refuses to run.
   lists (keyboard, typing to a name, the filter bar, hidden files, "..", sorting, sending the
   selection, links, 20,000 files), the panel's keys and where they are named, the transfers (their
   order, what an event changes, clicks and focus while rows move, several at once, counts, the
-  message at the end, long paths), conflicts, chmod, shortcuts, drops, edit conflicts (one question
+  message at the end, long paths), the question about a file that exists, chmod, shortcuts, drops, edit conflicts (one question
   per file, vault locks and closed tabs), the layout at 880x560, 1100x720 and 1600x1000 (the More menu, the transfer
   panel's height, the splitters, table cells), the layout that is remembered, the columns, the folder trees, spelled-out names, pointer-based drag and drop with
   its menu alternatives, one `sftp_open` per tab, settings that revert, listings refreshed after a

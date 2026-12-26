@@ -4,7 +4,7 @@
 **Status:** describes v1.10.0, the PuTTY session import, Quick connect and the PMXSpan
 integration, none of which is released yet (Unreleased in the CHANGELOG). Quick connect and the
 PMXSpan integration - their lines in the system diagram, their rows in the module table, the IPC
-count (122) and its groups, the new event, the schema rows and the "Quick connect and PMXSpan
+count (123) and its groups, the new event, the schema rows and the "Quick connect and PMXSpan
 links" section - are described from the working tree that adds them. The import's passages - its line in the system diagram, its row in the module
 table, the IPC count at that commit (111, before Quick connect and the PMXSpan integration
 added theirs) and the Servers group, its mention where the renderer shows
@@ -67,7 +67,7 @@ can use normal development tooling.
 | Module | Purpose | Important dependencies |
 | --- | --- | --- |
 | `src/renderer/app.js` | boot, routing, vault gate and auto-lock, keys, categories, deploy sheet, servers and connect, Quick connect, the PMXSpan link dialogs and actions, settings (Integrations included), Bitwarden, backups, audit view, dialogs, menus, palette, updater | every renderer module; Tauri core/event APIs |
-| `src/renderer/sftp.js` | remote/local browser with its toolbar, path boxes, folder trees, status lines, splitters and pointer drag and drop, the layout that is remembered, what it shows without a connection, the folders last used on each server, names as shown, the activity log, queue UI, overwrite and edit-conflict prompts, chmod, search, bookmarks | `app.js` (menus, dialogs, `beginPointerDrag`), SFTP commands/events |
+| `src/renderer/sftp.js` | remote/local browser with its toolbar, path boxes, folder trees, status lines, splitters and pointer drag and drop, the layout that is remembered, what it shows without a connection, the folders last used on each server, names as shown, the activity log, queue UI, the question about a file that exists, the edit-conflict prompt, chmod, search, bookmarks | `app.js` (menus, dialogs, `beginPointerDrag`), SFTP commands/events |
 | `src/renderer/sftp-list.js` | the rows and the columns of a file list: their widths, order and menu, sorting, the filter bar, the selection, the current row, typing to a name, keys and clicks, the ".." row, the input for a new name in a row, and the windowed drawing of long lists; and `sftpTreeCreate`, the folder tree above it. It calls no backend and knows no tab. Both panes use it, and the list of transfers uses `sftpSelecting` of it, which is what clicks and keys do to a selection; what opening, renaming or deleting an entry means, what a column shows and the Hidden switch are in `sftp.js` | loaded just before `sftp.js`, whose name cell and icons it uses |
 | `src/renderer/terminal.js` | xterm lifecycle, terminal input/output, links, paste, fit and tab records | vendored xterm/addons, terminal commands |
 | `src/renderer/assistant.js` | per-tab conversation, provider loop, built-in tools, approval cards | terminal state, assistant commands, `mcp.js` |
@@ -166,7 +166,7 @@ Tauri-managed state created in `lib.rs`:
 
 ## IPC surface
 
-`tauri::generate_handler!` registers **122 commands**. Default Tauri parameter mapping uses
+`tauri::generate_handler!` registers **123 commands**. Default Tauri parameter mapping uses
 camelCase on the JavaScript wire. `mcp_save_server` and `mcp_set_tool_state` explicitly use snake_case;
 `scripts/check-ipc-args.js` is the enforced source of truth and also rejects renderer calls to
 commands absent from `generate_handler!`. A command that takes `Option<T>` silently reads a
@@ -182,7 +182,7 @@ misspelled key as `None`, which is why that check exists.
 | Servers (14) | `server_list`, `server_save`, `putty_list_sessions`, `server_delete`, `quick_connect_open`, `quick_connect_forget`, `handoff_take_pending`, `category_ensure_host_path`, `pmxspan_status`, `pmxspan_pick_path`, `pmxspan_clear_path`, `pmxspan_manage_server`, `pmxspan_add_key`, `deep_link_set_registered` |
 | Terminal/host keys (8) | `terminal_connect`, `terminal_send`, `terminal_resize`, `terminal_disconnect`, `terminal_list`, `server_test`, `known_hosts_list`, `known_hosts_forget` |
 | Activity (1) | `heartbeat` |
-| SFTP (38) | `sftp_open`, `sftp_list_dir`, `sftp_resolve_link`, `sftp_dir_size`, `sftp_mkdir`, `sftp_remove`, `sftp_rename`, `sftp_download`, `sftp_open_for_edit`, `sftp_close_edit`, `sftp_edit_resolve`, `sftp_chmod`, `sftp_get_permissions`, `sftp_touch`, `sftp_fs_info`, `sftp_queue_add`, `sftp_queue_list`, `sftp_queue_cancel`, `sftp_queue_cancel_all`, `sftp_queue_remove`, `sftp_queue_retry`, `sftp_queue_pause`, `sftp_queue_resume`, `sftp_queue_pause_all`, `sftp_queue_resume_all`, `sftp_queue_set_rate_limit`, `sftp_queue_clear_finished`, `sftp_server_copy`, `sftp_search`, `sftp_search_cancel`, `sftp_bookmarks_list`, `sftp_bookmarks_save`, `sftp_local_list`, `sftp_local_mkdir`, `sftp_local_rename`, `sftp_local_remove`, `sftp_local_open_folder`, `sftp_close` |
+| SFTP (39) | `sftp_open`, `sftp_list_dir`, `sftp_resolve_link`, `sftp_dir_size`, `sftp_mkdir`, `sftp_remove`, `sftp_rename`, `sftp_download`, `sftp_open_for_edit`, `sftp_close_edit`, `sftp_edit_resolve`, `sftp_chmod`, `sftp_get_permissions`, `sftp_touch`, `sftp_fs_info`, `sftp_queue_add`, `sftp_queue_list`, `sftp_queue_cancel`, `sftp_queue_cancel_all`, `sftp_queue_remove`, `sftp_queue_retry`, `sftp_queue_answer`, `sftp_queue_pause`, `sftp_queue_resume`, `sftp_queue_pause_all`, `sftp_queue_resume_all`, `sftp_queue_set_rate_limit`, `sftp_queue_clear_finished`, `sftp_server_copy`, `sftp_search`, `sftp_search_cancel`, `sftp_bookmarks_list`, `sftp_bookmarks_save`, `sftp_local_list`, `sftp_local_mkdir`, `sftp_local_rename`, `sftp_local_remove`, `sftp_local_open_folder`, `sftp_close` |
 | Bitwarden (5) | `bitwarden_get_config`, `bitwarden_save_config`, `bitwarden_test_connection`, `bitwarden_sync`, `bitwarden_allow_sync` |
 | Assistant (8) | `assistant_get_config`, `assistant_save_config`, `assistant_test_connection`, `assistant_chat`, `assistant_set_level`, `assistant_get_level`, `assistant_exec`, `assistant_type_text` |
 | MCP (6) | `mcp_list_servers`, `mcp_save_server`, `mcp_remove_server`, `mcp_test_connection`, `mcp_set_tool_state`, `mcp_call_tool` |
@@ -340,9 +340,9 @@ What the newer commands do:
   return the same `warning` field (the change was made, its audit row was not written; for
   `bitwarden_save_config` it also carries the reasons above), and `vault_lock` returns `{ ok,
   alreadyLocked }` (a lock of a locked vault writes no second audit row). `vault_status` returns `{
-  hasVault, unlocked, filesLeft, filesWaiting }`: the files that run or wait for their turn, with one
-  for each folder that is still being read, and those that wait for a lost connection. A locked page
-  gets nothing else about the transfers.
+  hasVault, unlocked, filesLeft, filesWaiting, filesAsking }`: the files that run or wait for their
+  turn, with one for each folder that is still being read, those that wait for a lost connection,
+  and those that ask the user. A locked page gets nothing else about the transfers.
 - `server_save` returns `{ ok, id, warning }`. `warning` is `null`, or - for a server that signs in
   with a key file (`publickey`, a `pemPath`, no vault key chosen) protected by a passphrase - the
   advice a connect to it would fail with: "This key file is protected by a passphrase, which
@@ -469,7 +469,7 @@ panics on a pooled connection whose schema is older. The principal tables are:
 | `bitwarden_config` | sync configuration as key/value rows; stored password is sealed; the `confirmed_destination` row holds the server and account the user allowed (a JSON array of the server URL and the trimmed, lower-cased email; empty or missing means none) |
 | `assistant_config` | provider/model configuration; API key is sealed |
 | `mcp_servers` | one JSON record per server, sealed auth secret, tool definitions/pins, confirmation state |
-| `transfer_queue` | persistent queue jobs, state/progress, source/target server ids, the choice for an existing destination (`on_exists`; empty means that nobody chose) |
+| `transfer_queue` | persistent queue jobs, state/progress, source/target server ids, the choice for an existing destination (`on_exists`; empty means that nobody chose), the number of the transfer that the file belongs to (`batch`; empty in rows of older versions) |
 | `proposed_host_keys` | host keys PMXSpan proposed per `host:port` (key, rotation time, source); deleted once the host's pin is settled; machine-local, not in backups |
 | `sync_category_marks` | per-row marks (kind, id, changed_at) of a category change waiting for the next Bitwarden sync; machine-local, not in backups |
 
@@ -772,31 +772,31 @@ still have the request and carry it out after the file was sent again over a new
 can prevent that. A REMOVE then leaves no file. A posix-rename, or a RENAME to a free name, gives the
 name to the `.part` that is being written: the file there is unfinished until that transfer is
 complete, and stays so if it is cancelled or fails. By its time such a file is newer than its source.
-So a job that would skip the file, but has opened a `.part` that is gone now, is held back
-(`left_alone_remote`). A new job does not know that, and "If newer" leaves the file alone. An edited
-file has a new temporary name for each save, so there a posix-rename puts the older save over the
-newer one.
+So a job that would skip the file, but has opened a `.part` that is gone now, asks the user
+(`not_our_part`), and no rule and no answer for the rest then leaves the file as it is. A new job
+does not know that, and "If newer" leaves the file alone. An edited file has a new temporary name
+for each save, so there a posix-rename puts the older save over the newer one.
 
 A job whose session ends does not fail. `session_ended` pauses the running and waiting jobs of the
-session. When the connection was lost it also marks them (`waits`), and `dispatch` queues a marked
-job again as soon as its servers are connected (`go_on`). It runs when a session begins or ends and
-when a worker stops, so no event can be missed. Pause and every other end of a session take the mark
-away. It is not saved: a restart brings all jobs back as paused. The task of a session and
-`terminal_disconnect`, which the page also calls for a dead tab that is closed, both end a session
-through `session_ended`; only the lock empties the registry itself (`end_sessions`). A worker that
-fails while its connection is gone waits until its session is over, and then rests like the others
-(`connection_gone`). `run_job` stops a worker within 100 ms wherever it waits (`must_stop`), but not
-in its last step: on a server without posix-rename neither file would be there between the removal of
-the old one and the rename. When an attempt of an upload or a "Send to" has written its whole `.part`
-and did not hear that it is in its place (`placed`), the next one looks whether the file has arrived
-(`arrived`), before a rule judges what is there. Every attempt also looks when its own last step
-fails (`arrived_late`), because the late request of an earlier one can have put its `.part` in place
-meanwhile. Then the whole file is compared with its source, also with SHA-256 checking off: the
-`.part` can also be gone because another program sent another version of the file. One case is left:
-the late request is carried out after an attempt has looked at the name and before it opens its
-`.part`. The complete file then counts as another one, and with a rule or at a free name the job is
-held back. The queue may look at the session registry while the job list is locked, never the other
-way round.
+session, and those that ask. When the connection was lost it also marks them (`waits`), and
+`dispatch` queues a marked job again as soon as its servers are connected (`go_on`). It runs when a
+session begins or ends and when a worker stops, so no event can be missed. Pause and every other end
+of a session take the mark away. It is not saved: a restart brings all jobs back as paused. The task
+of a session and `terminal_disconnect`, which the page also calls for a dead tab that is closed,
+both end a session through `session_ended`; only the lock empties the registry itself
+(`end_sessions`). A worker that fails while its connection is gone waits until its session is over,
+and then rests like the others (`connection_gone`). `run_job` stops a worker within 100 ms wherever
+it waits (`must_stop`), but not in its last step: on a server without posix-rename neither file
+would be there between the removal of the old one and the rename. When an attempt of an upload or a
+"Send to" has written its whole `.part` and did not hear that it is in its place (`placed`), the
+next one looks whether the file has arrived (`arrived`), before a rule judges what is there. Every
+attempt also looks when its own last step fails (`arrived_late`), because the late request of an
+earlier one can have put its `.part` in place meanwhile. Then the whole file is compared with its
+source, also with SHA-256 checking off: the `.part` can also be gone because another program sent
+another version of the file. One case is left: the late request is carried out after an attempt has
+looked at the name and before it opens its `.part`. The complete file then counts as another one:
+with a rule, or when the name was free before, the job asks. The queue may look at the session
+registry while the job list is locked, never the other way round.
 
 A lock of the vault ends all sessions (`end_sessions`), but lets the files go on: `SessionRegistry::lock`
 moves the connection of each session that a file needs to a second map, `files_only`, and drops the
@@ -804,15 +804,16 @@ rest of the session. Only what the queue asks looks there, so no command can fin
 `run_session` then ends the shell, goes on opening file channels, and asks the queue once a second
 whether a file still needs it (`still_needed`); after a no, which also takes it out of the map, it
 ends. Whatever ended the last file, nobody has to say it. A folder that is still being read for the
-queue counts as a file (`collecting`). When `sftpRunWhileLocked` is off or the app exits,
-`vault_locked` empties the map too and calls `pause_all`, which takes the marks away. A connection that
-is lost behind the lock ends through `session_ended` like any other. Files that wait for an unsaved
-Quick connect server that the lock has forgotten fail (`give_up`). After the lock the page closes its
-tabs with `terminal_disconnect`; `tab_closed` leaves the files alone then. After the unlock the page
-has no tab for such a connection, so the end of the last tab of its server ends it too (`left_behind`).
-A tab that has lost its own connection names its server for that when it is closed. In the page the
-answer of a file command that comes behind the lock waits for the unlock (`sftpCall`): what is said of
-it can have a path in it.
+queue counts as a file (`collecting`). A job that asks does not: its question needs no connection.
+When `sftpRunWhileLocked` is off or the app exits, `vault_locked` empties the map too and calls
+`pause_all`, which takes the marks away. A connection that is lost behind the lock ends through
+`session_ended` like any other. Files that wait for an unsaved Quick connect server that the lock
+has forgotten, or ask without a connection to it, fail (`give_up`). After the lock the page closes
+its tabs with `terminal_disconnect`; `tab_closed` leaves the files alone then. After the unlock the
+page has no tab for such a connection, so the end of the last tab of its server ends it too
+(`left_behind`). A tab that has lost its own connection names its server for that when it is closed.
+In the page the answer of a file command that comes behind the lock waits for the unlock
+(`sftpCall`): what is said of it can have a path in it.
 
 `sftp-queue` events can reach the page in another order than they were made in: a thread can be held
 up between its look at the jobs and the send, and Tauri runs an event of the main thread at once but
@@ -821,8 +822,8 @@ locked, and `queueEventJobs` in `app.js` skips a job whose newer state the page 
 list says so (`all`): the page drops the rows that it is without ("Clear finished"), also when an
 older event brings one back. A job that starts or ends sends an event of its own, made with the
 change, and jobs that lose their `.part` send one about themselves. `sftp_queue_clear_finished`
-empties one of the page's two lists of ended jobs (`EndedList`): `failed`, with the cancelled and the
-held-back ones, or `done`.
+empties one of the page's two lists of ended jobs (`EndedList`): `failed`, with the cancelled ones,
+or `done`.
 
 In the table `transfer_queue` no older state replaces a newer one either: a save does not get rows,
 but reads the jobs itself (`TransferQueue::save`), one save at a time, and removes the rows of jobs
@@ -847,40 +848,76 @@ finds the jobs that they have queued, or they find no session.
 #### Existing destinations
 
 `OnExists` in `sftp/queue.rs` is the choice for a destination that already exists: `ask` (the
-default, replaces nothing), `overwrite`, `overwriteLink` (the question said that the file is a
-link), `skip`, or one of three rules: `newer`, `sizeDiffers` and `newerOrSize`. It arrives as
-`onExists` on each item of `sftp_queue_add` and as an argument of `sftp_server_copy` and
-`sftp_queue_retry`. An empty or missing value means `ask`. On a retry it means the choice the job
-has, but a job that was held back asks again, unless its choice is a rule. Any other word is
-refused; in a saved row it reads as `ask`. Rename is not a word: it is another destination
-(`localName` on a download item, which names a file or the folder itself, and `targetName` on
-`sftp_server_copy`).
+default, replaces nothing), `overwrite`, `skip`, `rename` (keep both files) or one of three rules:
+`newer`, `sizeDiffers` and `newerOrSize`. A new job has the word of a setting, `sftpConflictUpload`
+(also for "Send to") or `sftpConflictDownload`, read when its files are queued
+(`choice_in_settings`). A word that is not known, like the `resume` of older versions, means `ask`.
+The page sends no choice with the files, and looks at no destination itself.
 
 `OnExists::judge` applies a rule to the size and the time (whole UTC seconds, `SizeTime`) of the
 source and of the existing file, read when the job looks at its destination. The source is the
 opened local file or what STAT says on the server that is read from; "Send to" asks for it before it
-copies anything. `judge` answers replace, leave alone, or cannot tell, which holds the job back. A
+copies anything. `judge` answers replace, leave alone, or cannot tell, and then the user is asked. A
 file that is left alone ends the job as done, with a note that starts with "Skipped - ". If the job
 has opened a partial file before (its `resume` is set), that file is removed; otherwise one that is
 there belongs to another transfer and stays. "Keep file times" on an upload sets the time that was
 judged, so a file saved during its upload is still newer than the copy.
 
 `remote_target` and `local_target` check the destination before the first byte moves;
-`put_remote_in_place` and `put_local_in_place` check it again before the rename. If the first check
-finds the name free, `answer_used_up` sets the job's `overwrite` or rule back to `ask`, so a file
-that turns up before a later attempt is held back. If a rule chose to replace a file, the second
-check also holds the job back when the size or the time of that file changed. A job that finds a
-file it may not replace fails with `exists: true` in its snapshot. It is saved with the state `held`
-and restored after a restart as the same failed job; other failed jobs are not restored. `next_jobs`
-never starts two jobs that write the same path or each other's partial file, whatever the case of
-their names. It cannot see that two saved servers are one machine, so `put_remote_in_place` also
-refuses a partial file whose size is not what the job wrote.
+`put_remote_in_place` and `put_local_in_place` check it again before the rename. What is there is an
+`Existing`: its size and time, and for a link where it leads and whether it is followed.
+`Target::choose` applies the choice, and `Target::still_covers` is the second check. A rule, and an
+answer for this one file, cover no file with another size or time there. In between `check_answer`
+compares the file with the one that the user was asked about. An `overwrite` after a question that
+was `changed` already is not compared any more, or a file that changes all the time would ask for
+ever. If the name is free, `check_answer` sets an `overwrite` or a rule back to `ask`, so a file that
+turns up later is asked about.
 
-The page asks before it queues (`resolveBatchConflicts`) and sends `ask` for every file it saw
-nothing in the way of. It does not judge a rule: it sends the word. "Use the first answer for all"
-covers that one batch and saves nothing. The defaults for both directions are changed only in
-Settings; a stored `resume`, which older versions offered, reads as `ask`. The rules and their
-limits are in [SECURITY.md](SECURITY.md#replacing-files).
+A name that is taken by a file that the choice does not decide about ends the attempt with
+`Stop::Taken`, and `handle_job_failure` puts the job in the state `asking`. It has no worker then,
+takes no place of the 1 to 4 running ones and needs no connection. Its row has the `question`: `{
+id, sourceSize, sourceModifiedMs, size, modifiedMs, linkTo, replaceable, changed }`, with null for
+what is not known. Pause, Cancel and the end of the session drop the question, and a job that goes
+on after that looks again. An asking job is saved as `paused`. An answer that replaces this one file
+is saved as `ask`, because after a restart nothing would tell whether it is still that file.
+
+`sftp_queue_answer({ questionId, onExists, newName, rest })` settles the question while the job list
+is locked (`settle_question`). It names the question and not the job, and does nothing when that one
+is settled already. Its error is a sentence for the dialog, and the question stays open. One event
+has the rows that it changed.
+
+- "Overwrite" for a link becomes `OverwriteLink`, which replaces the file that the link leads to. It
+  is no word of the page or of the table.
+- `newName` comes with `rename` and replaces the last part of the path. Null is for the name that the
+  dialog has offered: the job takes the first free number (see below). It is a transfer of its own
+  from then on, so that no answer for the rest covers a file that has the new name.
+- `rest` gives the choice to the other files of the transfer too. These are the jobs with the same
+  `batch`: the id of the first job that one `sftp_queue_add` or `sftp_server_copy` has queued. A
+  folder that "Send to" still reads gets it as well (`Collection`). A job that is over, that has an
+  answer of its own (`answered` in its row), or whose question the choice does not decide
+  (`settles`) is left out. For a job that has found its name free (`was_free`) an `overwrite` or a
+  rule becomes `ask`. After a restart a number counts only among rows with the same direction and
+  servers (`part_transfers`), because an older version can write another job into such a row and
+  leaves the number.
+
+`rename` as a setting, for the rest or without a name takes the first free "name (n)" when the turn
+of the file comes (`free_name`), while the job list is locked (`move_job`), so two jobs never take
+one name. The folders of a transfer are merged with those that exist. When one command has two files
+for one path, the second one gets a `batch` of its own and asks, unless its choice is `skip` or
+`rename`. `next_jobs` never starts two jobs that write the same path or each other's partial file,
+whatever the case of their names; of a link that is followed it is the file behind it. It cannot see
+that two saved servers are one machine, so `put_remote_in_place` also refuses a partial file whose
+size is not what the job wrote.
+
+The page asks about one file at a time, in the order of the queue (`sftpQuestionTurn` in `sftp.js`,
+`#conflictModal`). It looks after every event of the queue and once a second, and opens the dialog
+only when the files are on screen and nothing is in the way: no other dialog, menu or drag, no
+pressed mouse button, no text field with the focus, and no name that is edited in its row (`editing`
+in `sftp-list.js`: also while the server has yet to answer, and after an edit that has ended by
+itself until the typing stops). Elsewhere it shows one message. "Ask later" puts off the transfers
+that ask now, and a lock forgets that. A new question takes no answer for 750 ms. In a dialog that
+has just come each key starts that time again, for the next file only a letter, which was for the
+name before. The rules and their limits are in [SECURITY.md](SECURITY.md#replacing-files).
 
 #### Local-path policy
 
@@ -1178,7 +1215,7 @@ because a mechanical split in the same change as the fixes would have made the f
 | `src-tauri/src/bitwarden/sync.rs` | 5,277 | the test module (under half the file) to `bitwarden/sync/tests.rs`; then the pure planning (`plan_key_row_marked`, `plan_server_row_marked`) to `bitwarden/sync/plan.rs`, the pending lists and the approval (`approval_token`, `clean_item_text`) to `bitwarden/sync/approval.rs`, and the server helpers (`SyncIndex`, `server_changes`, `push_local_server`, `pull_remote_server`) to `bitwarden/sync/servers.rs` |
 | `src-tauri/src/sftp/queue.rs` | 3,853 | no seam proposed yet |
 | `src/renderer/app.js` | 8,448 | along its own section banners: category tree and the pointer drag helper that `sftp.js` shares (`beginPointerDrag`), vault gate and auto-lock, keys view and new-key modal, deploy sheet, Bitwarden sync settings, settings and backup, palette, audit view, servers (connect, server modal, host picker) and the update check |
-| `src/renderer/sftp.js` | 5,439 | along its section banners: per-tab state and mode switching, the Split splitter, toolbar and panel construction, names as shown, path boxes, status lines, listing cache, the file lists (cells, columns, what their rows do) and context menu, chmod, search and bookmarks, local pane, downloads and uploads, overwrite conflicts, edit conflicts, queue panel, drag and drop (OS drops and pointer drags), compare and synchronized browsing |
+| `src/renderer/sftp.js` | 5,439 | along its section banners: per-tab state and mode switching, the Split splitter, toolbar and panel construction, names as shown, path boxes, status lines, listing cache, the file lists (cells, columns, what their rows do) and context menu, chmod, search and bookmarks, local pane, downloads and uploads, edit conflicts, queue panel, the question of the queue, drag and drop (OS drops and pointer drags), compare and synchronized browsing |
 | `src/renderer/styles.css` | 3,102 | no seam proposed yet |
 
 Also past 800 lines (counts at `6c19b1b`): in `src-tauri/src`, `assistant/mod.rs` (3,267),

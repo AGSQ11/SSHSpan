@@ -148,7 +148,7 @@ function stubInit(cfg) {
     hasVault: cfg.hasVault, unlocked: cfg.unlocked,
     settings: Object.assign({}, cfg.settings),
     sessions: [], channels: [],
-    filesLeft: 0, filesWaiting: 0, // transfers behind a lock
+    filesLeft: 0, filesWaiting: 0, filesAsking: 0, // transfers behind a lock
   };
   const clone = (v) => {
     try { return JSON.parse(JSON.stringify(v === undefined ? null : v)); } catch (e) { return String(v); }
@@ -172,7 +172,7 @@ function stubInit(cfg) {
   };
 
   const H = {
-    vault_status: () => ({ hasVault: backend.hasVault, unlocked: backend.unlocked, filesLeft: backend.filesLeft, filesWaiting: backend.filesWaiting }),
+    vault_status: () => ({ hasVault: backend.hasVault, unlocked: backend.unlocked, filesLeft: backend.filesLeft, filesWaiting: backend.filesWaiting, filesAsking: backend.filesAsking }),
     vault_lock: () => { backend.unlocked = false; return { ok: true }; },
     vault_unlock: (a) => {
       if (a.password !== cfg.password) throw 'Incorrect master password.';

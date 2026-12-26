@@ -414,6 +414,9 @@ function arrayOrEmpty(value) { return Array.isArray(value) ? value : []; }
 /// "1 transfer", "2 transfers".
 function plural(n, word) { return n + ' ' + word + (n === 1 ? '' : 's'); }
 
+/// Of the files in the transfer queue whose name is taken.
+const filesAskText = (n) => `${plural(n, 'file')} ${n === 1 ? 'waits' : 'wait'} for your answer`;
+
 /// Field-level messages share the same safe rendering and clearing rule.
 function showFieldMessage(id, message) {
   const node = el(id);
@@ -2421,6 +2424,7 @@ async function refreshVaultStatus(silent) {
   state.unlocked = s.unlocked;
   state.filesLeft = s.filesLeft || 0;
   state.filesWaiting = s.filesWaiting || 0;
+  state.filesAsking = s.filesAsking || 0;
 
   const status = el('vaultStatus');
   const info = vaultStatusHTML(s.unlocked, s.hasVault);
@@ -6091,8 +6095,7 @@ async function loadSettings() {
   mkRow('Verify transfers with SHA-256', sftpVerify,
     'Re-reads both sides to compare hashes - roughly doubles the traffic a transfer uses.');
 
-  // Conflict default actions. Values are mirrored into
-  // window.sftpConflictDefaults so sftp.js sees them without a reload.
+  // For a file that exists. The backend reads it when files are queued.
   const conflictOptions = '<option value="ask">Ask every time</option>' +
     '<option value="overwrite">Overwrite</option>' +
     '<option value="newer">Overwrite if newer</option>' +
@@ -6104,8 +6107,7 @@ async function loadSettings() {
     const sel = document.createElement('select');
     sel.innerHTML = conflictOptions;
     const shown = () => {
-      sel.value = (state.settings && state.settings[key]) ||
-        (window.sftpConflictDefaults && window.sftpConflictDefaults[key]) || 'ask';
+      sel.value = (state.settings && state.settings[key]) || 'ask';
       // A stored value that is no longer offered ("resume") reads as "ask".
       if (sel.selectedIndex < 0) sel.value = 'ask';
     };
@@ -6113,16 +6115,14 @@ async function loadSettings() {
     sel.addEventListener('change', async () => {
       const value = sel.value;
       if (!(await save(key, value, shown))) return;
-      if (window.sftpConflictDefaults) window.sftpConflictDefaults[key] = value;
       toast('Saved.', 'ok');
     });
     mkRow(labelText, sel, description);
   };
-  const ruleNote = 'The "if" choices hold a file back when a time or size they need is unknown.';
   mkConflictRow('When an upload would overwrite a file', 'sftpConflictUpload',
-    'Also used by "Send to" and for the files inside a folder that is there already. Rename keeps both copies. ' + ruleNote);
+    'Also used by "Send to" and for the files inside a folder. "Ask every time" asks when SSHSpan gets to the file. Overwrite and the "if" choices still ask about a link, and the "if" choices when a date or size is not known. Rename keeps both files.');
   mkConflictRow('When a download would overwrite a file', 'sftpConflictDownload',
-    'Also used for the files inside a folder that is there already. Rename keeps both copies. ' + ruleNote);
+    'Also used for the files inside a folder. The choices work as for uploads.');
 
   const termScrollback = document.createElement('input');
   termScrollback.type = 'number';
@@ -7427,7 +7427,8 @@ function queueJobGone(id) {
 /// Transfer states as the queue reports them, by job id (sftp-queue events
 /// carry every job or some), for the lock and quit questions. sftp.js
 /// keeps its own copy for its panel, which exists only once a file browser
-/// was opened. 'waits': paused until its lost connection is back.
+/// was opened. 'waits': paused until its lost connection is back. 'asking': it waits for the
+/// user's answer.
 const transferStates = new Map();
 
 function onQueueEvent(ev) {
@@ -7445,7 +7446,7 @@ const transfersIn = (...states) => [...transferStates.values()].filter((s) => st
 const transfersGoOnLocked = () => state.settings?.sftpRunWhileLocked !== 'false';
 
 /// How many transfers a lock would pause.
-const pausedByLock = () => (transfersGoOnLocked() ? 0 : transfersIn('active', 'queued', 'waits'));
+const pausedByLock = () => (transfersGoOnLocked() ? 0 : transfersIn('active', 'queued', 'waits', 'asking'));
 
 /// "3 file transfers go on", or '' when none would run behind a lock.
 function goOnText() {
@@ -7461,7 +7462,7 @@ function liveWorkText(locking) {
     if (window.tabSessionLive && window.tabSessionLive(tabId)) sessions += 1;
   }
   const transfers = locking ? pausedByLock()
-    : state.unlocked ? transfersIn('active', 'queued', 'waits') : state.filesLeft + state.filesWaiting;
+    : state.unlocked ? transfersIn('active', 'queued', 'waits', 'asking') : state.filesLeft + state.filesWaiting + state.filesAsking;
   const parts = [];
   if (sessions) parts.push('closes ' + plural(sessions, 'live SSH session'));
   if (transfers) parts.push('pauses ' + plural(transfers, 'transfer'));
@@ -7556,12 +7557,13 @@ async function lockNow(opts) {
 function onVaultLocked() {
   transfersMissed = true;
   closeDialogsForLock();
+  window.sftpQuestionForget?.();
   cancelAutoLockTimer();
 }
 
 /// The vault was locked, and the whole list of transfers has not come since. The queue
-/// sends no event then, because its events carry paths: only how many files are left, or
-/// wait for a lost connection, comes, with vault_status.
+/// sends no event then, because its events carry paths: only how many files are left, wait
+/// for a lost connection or ask the user comes, with vault_status.
 let transfersMissed = false;
 
 /// Until the next unlock. What a command of the file browser says behind the lock can have a
@@ -7575,6 +7577,7 @@ function paintVaultFiles() {
   line.textContent = state.unlocked ? '' : [
     state.filesLeft && `Still transferring ${plural(state.filesLeft, 'file')}.`,
     state.filesWaiting && `Connection lost: ${plural(state.filesWaiting, 'file')} not transferred yet.`,
+    state.filesAsking && `${filesAskText(state.filesAsking)}.`,
   ].filter(Boolean).join(' ');
   line.hidden = !line.textContent;
 }
@@ -7870,7 +7873,8 @@ function renderVaultCountdown() {
   const sub = el('vaultSub');
   if (!sub) return;
   if (!state.unlocked) {
-    const { filesLeft: left, filesWaiting: wait } = state; // see transfersMissed
+    const { filesLeft: left } = state; // see transfersMissed
+    const wait = state.filesWaiting + state.filesAsking;
     sub.textContent = left ? `${plural(left, 'file')} left` : wait ? `${plural(wait, 'file')} ${wait === 1 ? 'waits' : 'wait'}` : '';
     sub.hidden = !sub.textContent;
   }

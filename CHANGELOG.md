@@ -103,17 +103,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in amber what the server did not keep of a replaced file.
 - **Work with several transfers at once.** Select them as in the file lists: click, Ctrl+click,
   Shift+click, the arrow keys, Ctrl+A. This works in all three tabs, and Ctrl+A also takes the files
-  that have no row. The menu (right click, the Menu key or Shift+F10) then pauses, resumes, retries,
-  replaces or removes all of them and says how many. Delete removes them too. In the queue a question
-  comes first when there is more than one file, or when the file has begun. A file whose row is out
-  of view, or had only just come under the pointer, is named in a question too. Removed files leave
-  the list. The X on a row keeps its file under Failed, where Retry starts it again.
+  that have no row. The menu (right click, the Menu key or Shift+F10) then pauses, resumes, retries
+  or removes all of them and says how many. Delete removes them too. In the queue a question comes
+  first when there is more than one file, or when the file has begun. A file whose row is out of
+  view, or had only just come under the pointer, is named in a question too. Removed files leave the
+  list. The X on a row keeps its file under Failed, where Retry starts it again.
 - **Cancel all and Retry all.** Cancel all stops every transfer and takes it off the list, after a
   question. If a folder is still being read for an upload, a download or "Send to", its other files do
   not come any more, and a message says so.
   Retry all is in the tab of the failed transfers. It leaves out what you cancelled, and files whose
   server is not connected, which a message counts. A running file that was cancelled says "Stopping"
   until it has stopped.
+- **SSHSpan asks about a file that exists when its turn comes.** Uploads, downloads and "Send to"
+  start at once, without a question before. A file whose name is taken waits in the queue, and the
+  others go on. That holds for the files inside a folder too, and for a file that appears during the
+  transfer. The dialog asks about one file at a time and shows both files with path, size and date.
+  A tick box does the same for the other files that you added together with this one, if they exist
+  too. Rename takes the next free number, or the name that you type. "Ask later" leaves the files in
+  the queue: the line under the transfers says how many wait and opens the questions again. If the
+  existing file has changed since the question, SSHSpan asks again before it replaces that file.
+  Closing the dialog used to cancel the whole transfer.
 - **A lost connection no longer fails its transfers.** All files that ran or waited on it used to land
   in the failed ones. Now they say "Waits for connection" in their places, and go on by themselves
   from where they were when the server is connected again, in the same tab or in another one. You can
@@ -124,7 +133,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **How much is left.** The same line says how many files run, how fast, how much is left of all of
   them and for how long, such as "4 active, 27.9 MB/s, 716.3 MB left, under 1 min".
 - **One message when all transfers are over**, such as "Transfers finished: 14 files, 2 failed.". A
-  file that stays paused does not hold it back.
+  file that stays paused does not hold it back. While files wait for your answer and you have the
+  list in view, it comes after the last answer.
 - **Disconnect asks first in Files and Split**, because the shell of the tab ends too and Files does
   not show it. In Shell it asks while transfers run or files are open for editing. It says how many
   transfers will pause and how many open files will no longer be saved, and so do the questions before
@@ -178,13 +188,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to case. Folders come first, and last when the order is reversed. The local list could not be
   sorted, and the remote one kept folders first and put image10 before image2.
 
-- **Overwrite only what changed.** For a file that exists you can now also choose "If newer", "If
-  size differs" or "If newer or size differs". The choices are in the dialog, for uploads, downloads
-  and "Send to", and in both "would overwrite a file" settings. Each file is compared when its turn
-  comes, also inside a folder, so sending a site again with "If newer" sends only what changed. A
-  file that is left alone is listed as done with the reason. Newer means later by at least one whole
-  second. If a time or size that the choice needs is unknown, or the existing file changes during
-  the transfer, it stays, and the transfer is held back with the reason.
+- **Overwrite only what changed.** For a file that exists you can now also choose "Overwrite if
+  newer", "Overwrite if size differs" or "Overwrite if newer or size differs". The choices are in
+  the dialog, for uploads, downloads and "Send to", and in both "would overwrite a file" settings.
+  Each file is compared when its turn comes, also inside a folder, so sending a site again with
+  "Overwrite if newer" sends only what changed. A file that is left alone is listed as done with the
+  reason. Newer means later by at least one whole second. If a time or size that the choice needs is
+  unknown, or the existing file changes during the transfer, SSHSpan asks.
 
 ### Changed
 
@@ -210,8 +220,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Shift+click in a file list selects the range and nothing else.** It added the range to what was
   selected, so a second Shift+click could not make it smaller. Ctrl+Shift+click adds one.
 - **"Clear finished" clears only the tab that is open.** Clearing the successful transfers leaves
-  the failed, cancelled and held-back ones, which have their own "Clear failed". The transfer that
-  ended last is on top, where the first one was.
+  the failed and cancelled ones, which have their own "Clear failed". The transfer that ended last
+  is on top, where the first one was.
 - **The buttons of a transfer take no click for half a second after another row has moved to its
   place**, so that you do not cancel the wrong file. They are dim until then. When your own click has
   moved the row there, it takes a quarter of a second. A list that you have scrolled stays where it
@@ -221,9 +231,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **File transfers go on when the vault locks.** A lock used to pause them, so a long upload stopped
   15 minutes after the last key press. Now files in the queue go on over the connection that is open,
   and it closes after the last one. Terminals end and the vault is locked as before. The locked
-  window says only how many files are left, and after the unlock a message says what became of them.
-  If the connection is lost meanwhile, the files wait until you unlock and connect again. The
-  question and the warning before a lock say whether the transfers go on.
+  window says only how many files are left or wait, and after the unlock a message says what became
+  of them. If the connection is lost meanwhile, the files wait until you unlock and connect again.
+  The question and the warning before a lock say whether the transfers go on.
   This takes back a part of an older security fix, on purpose: the queue reads and writes files while
   the vault is locked. No command can use the connection then, and none can change the queue or the
   bandwidth limit. What stays in memory is listed under
@@ -268,9 +278,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The comparison counts and marks only what the two lists show**, with the Hidden button and the
   filter bars. It writes its line to the activity log when you switch it on or change it, not at every
   refresh.
-- **Enter and a double-click send everything selected**, folders included, in one batch and with one
-  question about files that exist. They sent one file. One selected folder still opens, and a
-  double-click on a row that is not selected acts on that row alone.
+- **Enter and a double-click send everything selected**, folders included. They sent one file. One
+  selected folder still opens, and a double-click on a row that is not selected acts on that row
+  alone.
 - **Links on the server stand with the folders.** The listing does not say what a link leads to, so
   each may be a folder.
 - **"Don't ask again" for deletes covers the menu only.** The Delete key asks every time.
@@ -294,15 +304,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Check both "would overwrite a file" settings after this update.** The tick box in the "Target
   file already exists" dialog used to save its action as the default for every later transfer, so
   an "Overwrite" chosen for one batch may still be stored. Look at Settings, "When an upload would
-  overwrite a file" and "When a download would overwrite a file". The box now uses the first answer
-  for all files of that batch and saves nothing; the defaults are changed only in Settings.
+  overwrite a file" and "When a download would overwrite a file". The dialog now saves nothing; the
+  defaults are changed only in Settings.
 - **"Resume" is no longer an answer for an existing file.** It replaced the whole file unless a
   partial file of SSHSpan's own was there. It is gone from the dialog and from both settings; a
   stored "Resume" now asks. Pausing and resuming a transfer works as before. The setting "Default
   transfer mode when no conflict is detected" had no effect and is removed.
+- **"Rename (auto)" gives a number to files, not to folders.** An uploaded folder whose name was
+  taken became "site (1)". Now a folder goes into the one that exists, and only the files that exist
+  there get a number, such as "index (1).php". A folder that was downloaded went there too, but
+  replaced them.
 - **Partial files are named `<name>.sshspan-part`.** A transfer that was paused before this update
-  starts over once and leaves its old `<name>.part` where it is. If its target exists, it is held
-  back and asks, because the old version did not store the choice.
+  starts over once and leaves its old `<name>.part` where it is. If its target exists, SSHSpan asks,
+  because the old version did not store the choice.
 
 ### Fixed
 
@@ -310,9 +324,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   inside a transferred folder, files in a folder that could not be listed, files whose name was
   changed to fit this computer, and files that appeared during a transfer, or while a transfer that
   had started was paused. "Send to" never asked. The queue now checks the destination before the
-  first byte and again at the end. Such a file stays, and the transfer is listed as failed with the
-  reason, also after a restart. "Replace the existing file" on its row asks once and replaces it.
-  Skip on a folder now keeps its existing files and adds the others.
+  first byte and again at the end. Such a file stays, and SSHSpan asks about it. Skip no longer
+  leaves out a whole folder: its files that exist stay, and the others are added.
 - **A rename, a move and a new file are refused when the name is taken.** On a server whose rename
   replaces, unlike that of OpenSSH, a file with the new name was lost without a question. "New file"
   could empty a file when the server did not say what is there, and it wrote through a link that
@@ -330,9 +343,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and group are kept too where the server allows it; otherwise the transfer succeeds and its row
   says what was not kept. "Download as..." keeps the permissions of the local file.
 - **Overwriting a link updates the file it leads to.** The link was replaced by a plain file. This
-  happens only when the dialog said that the target is a link; otherwise the link is held back, and
-  the reason says where it leads. "Download as..." onto a link is refused, because the save dialog
-  does not say that it is one.
+  happens only when the dialog said that the target is a link and where it leads. An "Overwrite" in
+  Settings or for the other files does not cover a link, and SSHSpan asks. "Download as..." onto a
+  link is refused, because the save dialog does not say that it is one.
 - **Your own `<name>.part` is left alone.** A transfer of `<name>`, "Download as..." included,
   deleted it.
 - **A failed SHA-256 check no longer costs the old file.** The check ran after the old file was
@@ -341,7 +354,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   opened for editing, deleted the old file and then could not put the new one in its place.
 - **"Keep file times" gives an upload the time of the version that was sent.** A file that was saved
   again during its upload left the time of that save on the older copy.
-- **Rename works for a folder download.** The folder was merged into the existing one instead.
 - **An unknown action for an existing file is refused.** The backend read it as "Overwrite".
 - **A download that goes on after a pause notices a replaced file.** If the file was replaced on the
   server meanwhile, the finished copy was the start of the old one joined to the end of the new one.
@@ -475,8 +487,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   name of nothing but spaces is not accepted.
 - **A local rename shows at once.** If the folder could not be listed after it, the old name stayed
   on screen and the next action looked for a file that was gone.
-- **Screen readers name the file in the "already exists" dialog.** The answers of each file are now a
-  group with its name.
+- **Screen readers read both files in the "already exists" dialog**, and say it when the dialog goes
+  on to the next file.
 - **A bookmark leaves no old files in the local pane.** If the pane was closed, the files of the
   folder before stayed on screen until the new folder was listed, and an action took the file of
   the same name in the new folder.

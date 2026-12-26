@@ -1978,8 +1978,8 @@ async function scenarioLockedFiles(browser, server) {
   await withApp(browser, server, { replies: { app_quit: { ok: true } } }, 'how many files are left behind the lock', async (app) => {
     const { page } = app;
     /// The line in the unlock dialog, the one under "Locked", and the name of that box.
-    const said = async (filesLeft, filesWaiting) => {
-      await page.evaluate((now) => { Object.assign(window.__backend, now); return refreshVaultStatus(true); }, { filesLeft, filesWaiting });
+    const said = async (filesLeft, filesWaiting, filesAsking = 0) => {
+      await page.evaluate((now) => { Object.assign(window.__backend, now); return refreshVaultStatus(true); }, { filesLeft, filesWaiting, filesAsking });
       return page.evaluate(() => [...['vaultFiles', 'vaultSub'].map((id) => { const n = document.getElementById(id); return n.hidden ? null : n.textContent; }),
         document.getElementById('vaultStatus').getAttribute('aria-label')]);
     };
@@ -1988,16 +1988,20 @@ async function scenarioLockedFiles(browser, server) {
     yes('unlocked, nothing is said of them', (await said(3, 0)).every((t, i) => (i ? !/file/.test(t) : t === null)));
     await page.evaluate(() => lockNow());
     await waitVisible(page, '#vaultModal');
-    for (const [left, waiting, dialog, box] of [
+    for (const [left, waiting, dialog, box, asking] of [
       [3, 0, 'Still transferring 3 files.', '3 files left'],
       [1, 0, 'Still transferring 1 file.', '1 file left'],
       [3, 12, 'Still transferring 3 files. Connection lost: 12 files not transferred yet.', '3 files left'],
       [0, 12, 'Connection lost: 12 files not transferred yet.', '12 files wait'],
       [0, 1, 'Connection lost: 1 file not transferred yet.', '1 file waits'],
+      [0, 0, '2 files wait for your answer.', '2 files wait', 2],
+      [0, 0, '1 file waits for your answer.', '1 file waits', 1],
+      [3, 12, 'Still transferring 3 files. Connection lost: 12 files not transferred yet. 2 files wait for your answer.', '3 files left', 2],
+      [0, 12, 'Connection lost: 12 files not transferred yet. 2 files wait for your answer.', '14 files wait', 2],
       [0, 0, null, null],
       [10000, 0, 'Still transferring 10000 files.', '10000 files left'],
     ]) {
-      check(`${left} left, ${waiting} wait`, await said(left, waiting), [dialog, box, 'Vault: locked' + (box ? ' - ' + box : '')]);
+      check(`${left} left, ${waiting} wait, ${asking || 0} ask`, await said(left, waiting, asking), [dialog, box, 'Vault: locked' + (box ? ' - ' + box : '')]);
       check('and it fits, in one line under "Locked"', await page.evaluate(() => ['vaultFiles', 'vaultSub', 'vaultStatus'].filter((id) => {
         const n = document.getElementById(id);
         return n.scrollWidth > n.clientWidth || (id === 'vaultSub' && n.offsetHeight > 20);
@@ -2006,11 +2010,11 @@ async function scenarioLockedFiles(browser, server) {
     check('no path and no server on the locked page', await page.evaluate(() => /plan|srv|shop/.test(document.body.innerText + [...document.querySelectorAll('[title], [aria-label]')].map((n) => n.title + n.ariaLabel).join())), false);
 
     await page.click('#vaultCancelBtn');
-    await said(3, 12);
+    await said(3, 12, 2);
     for (const how of ['cancel', 'ok']) {
       await page.keyboard.press('Control+q');
       yes('Quit asks behind the lock too', await waitVisible(page, '#confirmModal', 800));
-      check('it counts what goes on and what waits', (await confirmText(page)).message, 'Quitting pauses 15 transfers.\n\nPress Ctrl+Q again to quit.');
+      check('it counts what goes on, what waits and what asks', (await confirmText(page)).message, 'Quitting pauses 17 transfers.\n\nPress Ctrl+Q again to quit.');
       await answerConfirm(page, how);
       await page.waitForTimeout(100);
       check(`${how}: quit or not`, await app.count('app_quit'), how === 'ok' ? 1 : 0);

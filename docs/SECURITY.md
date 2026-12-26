@@ -225,8 +225,8 @@ watchdog and every exit:
 8. read "Keep transferring files when the vault locks" (on by default), only now, because the database
    can keep a reader waiting. When it is off, or cannot be read, the connections that step 3 has left
    end within about a second (with a file in its last step, when the server has answered), and every
-   transfer pauses, also those that wait for a lost connection, so none goes on by itself after the
-   unlock;
+   transfer pauses, also those that wait for a lost connection or for the user's answer, so none goes
+   on by itself after the unlock;
 9. append `vault.lock` best-effort, with the number of connections that stay open and of their files.
 
 A command of the file browser that already runs, such as "Download as..." or the delete of a folder,
@@ -256,8 +256,8 @@ Locked state protects integrity as well as secret reads, but only where security
   (`ssh_config_list_hosts`) and PuTTY's saved sessions (`putty_list_sessions`). Each checks the
   lock before the file or the registry is read: `require_unlocked` is the first step of
   `ssh_config_hosts_in` and of `putty_sessions_in`;
-- every command of the transfer queue refuses while locked (list, add, pause, resume, retry, cancel,
-  remove, clear and the bandwidth limit), because files can go on there;
+- every command of the transfer queue refuses while locked (list, add, answer, pause, resume, retry,
+  cancel, remove, clear and the bandwidth limit), because files can go on there;
 - `autoLockMinutes`, `confirmDelete`, `autoUpdateCheck`, `confirmMultiLinePaste`,
   `sftpRunWhileLocked` and `sftpMaxBps` cannot change while locked. The last one is the bandwidth
   limit: a very low one would bring a transfer behind the lock to a stop;
@@ -284,8 +284,8 @@ at every lock.
 
 The connection leaves the registry that commands look at, and its shell ends. No terminal, listing,
 search, edit or assistant command can reach it, and nobody can start a new transfer. Only the queue
-opens file channels on it. It ends within about a second after its last file: done, failed, paused or
-cancelled.
+opens file channels on it. It ends within about a second after its last file: done, failed, paused,
+cancelled or waiting for an answer.
 
 A server can refuse the hangup: OpenSSH does so for a login with a forced command. Its shell then gets
 what was pasted before the lock, and can run it until the connection ends.
@@ -294,21 +294,26 @@ A lost connection is not opened again, because that needs the vault. Its files w
 unlocked and the user has connected to the server again. Files of a Quick connect server that was not
 saved fail, because the lock has forgotten the server.
 
-Of the queue the locked page gets only how many files are left and how many wait for a connection. No
-queue event, which would carry paths, is sent to it. The answer of a file command that was running at
-the lock still reaches the page, but nothing of it is shown before the unlock. The page also has in
-memory, but not on screen, the list of transfers from before the lock, and a message that is on screen
-at the lock stays until it goes by itself or is closed. The audit log, which can be read while locked,
-gets one row with the server's name when a connection ends that step 3 had left open, but not when the
-app quits.
+A file whose name is taken waits for the user's answer also behind the lock. The page shows the
+question after the unlock, and no command answers it before. The question needs no connection and
+keeps none open. A file that is answered without one waits for the server like the others. With a
+Quick connect server that was not saved, the file fails when its connection has ended.
+
+Of the queue the locked page gets only how many files are left, how many wait for a connection and
+how many wait for an answer. No queue event, which would carry paths, is sent to it. The answer of a
+file command that was running at the lock still reaches the page, but nothing of it is shown before
+the unlock. The page also has in memory, but not on screen, the list of transfers from before the
+lock, and a message that is on screen at the lock stays until it goes by itself or is closed. The
+audit log, which can be read while locked, gets one row with the server's name when a connection
+ends that step 3 had left open, but not when the app quits.
 
 "Send to" keeps a copy of the file that it sends in the private temp folder until the file is sent,
 also behind the lock.
 
 There is no time limit: a server that hangs, or that is slow on purpose, holds its own connection
-until its files are paused or cancelled, which needs the unlock, or until the app quits. Someone at the
-locked window can change the number of parallel transfers (1 to 4) and the SHA-256 check of files that
-are queued later, and can quit the app.
+until its files are paused or cancelled, which needs the unlock, or until the app quits. Someone at
+the locked window can quit the app, change the number of parallel transfers (1 to 4) and, for files
+that are queued later, the SHA-256 check and the fixed answer about files that exist.
 
 ## Key import and deployment
 
@@ -575,32 +580,41 @@ program running as the user can write, so the listing treats every one as untrus
 
 ### Replacing files
 
-Each queued transfer stores what the user chose for a destination that already exists. Without a
-choice nothing is replaced, so a missed check can make a transfer fail but cannot destroy a file.
+Each queued transfer has a choice for a destination that already exists: what the settings said when
+the file was queued, or the user's answer. Without a choice nothing is replaced, so a missed check
+can make a transfer ask or fail but cannot destroy a file.
 
+- **The question.** When the turn of a file comes, its name is taken and its choice does not say
+  what becomes of the file there, it waits in the queue for the user. Skip is selected in the
+  dialog, and a new question takes no answer for 750 ms, in a dialog that has just come not before
+  the keyboard is quiet, so a key that was meant for something else replaces nothing. Closing the
+  dialog answers nothing. After a restart the file is paused. It looks again when it is resumed.
 - **Two checks.** The destination is checked before the first byte moves and again before the final
-  rename. Only the answer "no such file" counts as free; a check that fails is an error. Without a
-  choice, a file that exists stays. So does one that turns up after the transfer found the name
-  free, during the transfer or while it is paused. The transfer is listed as failed with the reason,
-  also after a restart. "Retry" does not replace the file, unless a rule (below) says so by then;
-  "Replace the existing file" asks once and does. An upload can lose its connection before it hears
-  that its file is in place. The next attempt then takes the file at that name for its own only when
-  the one before had written all of its partial file, that is gone, and the size and the last 64 KiB
-  (with SHA-256 checking on, all of it) are those of the source; it writes nothing. The same is
-  asked once when the last step fails, because a server that hung can have put the partial file in
-  its place meanwhile. Then all of the file must be the source, also with SHA-256 checking off. A
-  transfer that was paused while it still waited in the queue has not looked yet: a folder's
-  "Overwrite" covers what it finds when it starts.
-- **Rules.** "If newer", "If size differs" and "If newer or size differs" replace a regular file
-  only when its source is later by at least one whole second (UTC), has another size, or one of the
-  two. The queue reads both files for this at the first check, at every attempt, and never uses an
-  old listing. If a time or size it needs is unknown, the file is held back, and the reason says
-  what is missing. A time from a server counts as unknown when it is 0, before 1970 or after January
-  2038. For the third rule one "yes" is enough. A rule covers the file it judged: one with another
-  size or time at the final check stays (a same-size change in the same second is not noticed). When
-  a later attempt would leave the file alone, but the partial file of the transfer is gone, the file
-  is held back: a server that hung can have put the partial file there unfinished. A server gives
-  its own times and sizes, so a hostile one can decide which of the chosen files are replaced.
+  rename. Only the answer "no such file" counts as free; a check that fails is an error. About a
+  file that turns up after the transfer found the name free, during the transfer or while it is
+  paused, the user is asked, also when the settings or an answer for the rest say "Overwrite". Only
+  Skip and Rename, which replace nothing, count for it. An upload can lose its connection before it
+  hears that its file is in place. The next attempt then takes the file at that name for its own
+  only when the one before had written all of its partial file, that is gone, and the size and the
+  last 64 KiB (with SHA-256 checking on, all of it) are those of the source; it writes nothing. The
+  same is asked once when the last step fails, because a server that hung can have put the partial
+  file in its place meanwhile. Then all of the file must be the source, also with SHA-256 checking
+  off. A transfer that was paused while it still waited in the queue has not looked yet: "Overwrite"
+  in the settings or for the rest covers what it finds when it starts. After a restart an answer for
+  the rest takes every paused transfer for one that has not looked.
+- **Rules.** "Overwrite if newer", "if size differs" and "if newer or size differs" replace a
+  regular file only when its source is later by at least one whole second (UTC), has another size,
+  or one of the two. The queue reads both files for this at the first check, at every attempt, and
+  never uses an old listing. If a time or size it needs is unknown, the user is asked, and the
+  dialog says what is missing. A time from a server counts as unknown when it is 0, before 1970 or
+  after January 2038. For the third rule one "yes" is enough. A rule covers the file it judged:
+  about one with another size or time at the final check the user is asked (a same-size change in
+  the same second is not noticed). When a later attempt would leave the file alone, but the partial
+  file of the transfer is gone, the user is asked: a server that hung can have put the partial file
+  there unfinished, or in the place of the file that a link leads to. Then only "Skip" for the file
+  that the dialog has shown, or "Rename" for this very file, leaves it as it is. An "if" choice that
+  would do so is refused. A server gives its own times and sizes, so a hostile one can decide which
+  of the chosen files are replaced.
 - **Taking a free name.** On the server this is SFTP v3's RENAME, which refuses an existing name;
   on this computer the name is first claimed with an exclusive create. posix-rename, which replaces
   what is there, is sent only when the user chose to replace the file and the second check found no
@@ -610,19 +624,37 @@ choice nothing is replaced, so a missed check can make a transfer fail but canno
   that fails is an error. A new file on the server is also opened with an exclusive create. A server
   whose RENAME replaces, unlike OpenSSH's, can still lose a file that turns up between the check and
   the rename, and so can this computer when another program puts it there.
-- **What an answer covers.** An answer for a folder covers the files in it. An unknown action word
-  is refused. Transfers saved by an older version have no choice and replace nothing. Two queued
-  transfers to one path run one after the other. SSHSpan cannot see that two saved servers are one
-  machine, so a partial file on a server is not renamed when its size is not what was sent.
+- **What an answer covers.** An answer for one file covers the file that the dialog has shown. The
+  transfer looks again when its turn comes. If the file has another size or time then, or the link
+  leads elsewhere, nothing is replaced before the user is asked again, and the dialog says that the
+  file has changed. The final check looks at size and time once more. "Overwrite" as the answer to a
+  question that says so covers the file with whatever size and time it has by then: one that changes
+  all the time, such as a log, could never be replaced otherwise. A change that keeps both is not
+  noticed, nor is a change of one that the server does not tell. In that case the dialog says so. An
+  answer for the rest covers the other files that the same command has queued, and those that it
+  still finds, with whatever file has their name when their turn comes, also when that one has
+  changed since they have asked. It does not cover those that are over, that have an answer of their
+  own or got another name, or whose question it does not decide. An unknown action word is refused.
+  Transfers saved by an older version have no choice and ask. Two queued transfers to one path run
+  one after the other. When one command has two files for one path, the second one asks also with
+  "Overwrite" in the settings; names that differ only in case count as one path. But if the first
+  one is paused, or waits for an answer, until the second one is done, "Overwrite" in the settings
+  or for the rest then replaces that one. SSHSpan cannot see that two saved servers are one machine,
+  so a partial file on a server is not renamed when its size is not what was sent.
+- **Another name.** What the user types is one name and no path. On this computer it follows the
+  rules for names that come from a server, and the write deny-list applies. A name that another file
+  in the list is to get is refused, and if it is taken, the user is asked about the file there.
+  "Rename" in the settings, for the rest, or with the name that the dialog offers takes the first
+  free "name (1)", and no two files in the list get the same one.
 - **Links.** These rules are about a link at the file's own name. It is followed only when the
-  question before the transfer said that this file is a link, and the answer was "Overwrite". An
-  answer for a folder, the "first answer for all" box (for every file but the first), a rule, a
-  saved default and "Replace the existing file" do not cover links: such a file is held back, and
-  the reason says where the link leads. A link that is followed stays, and the file it leads to is
-  replaced. A link on this computer is followed only to a file inside the link's own folder, and the
-  write deny-list applies to that file. Links to folders on the server, inside or above the
-  destination, are followed, and the question does not mention them. In a folder that others can
-  write to, such a link can make an upload or "Send to" replace or add files elsewhere.
+  question said that this file is a link, and the answer for this file was "Overwrite". The
+  settings, a rule and an answer for the rest do not cover links, except with Skip or Rename: the
+  user is asked about each one, and the question says where it leads. A link that is followed stays,
+  and the file it leads to is replaced. A link on this computer is followed only to a file inside
+  the link's own folder, and the write deny-list applies to that file. A link that is not followed
+  cannot be overwritten. Links to folders on the server, inside or above the destination, are
+  followed, and the question does not mention them. In a folder that others can write to, such a
+  link can make an upload or "Send to" replace or add files elsewhere.
 - **Permissions and owner.** The new file gets the permissions, owner and group of the file it
   replaces. They are set before any data is written, so a private file's new content is private from
   the start, and through the open file handle, so a link swapped in for the partial file cannot pass
@@ -636,7 +668,8 @@ choice nothing is replaced, so a missed check can make a transfer fail but canno
   question does not cover a link or a file that turns up during the download, so both stay and the
   download fails with the reason.
 
-The page sends the choice. The backend enforces it but cannot tell whether a person made it, so a
+The page sends the answer, and names the question by its own number, so an answer that comes late
+counts for no other question. The backend enforces it but cannot tell whether a person gave it, so a
 compromised page can still ask for a replacement.
 
 ### SFTP local-path boundary

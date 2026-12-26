@@ -1250,33 +1250,49 @@
     </div>
   </div>
 
-  <!-- SFTP transfer overwrite-conflict modal (FileZilla "file already exists") -->
+  <!-- The question of the transfer queue: the name that a transfer writes to is taken. One
+       file at a time, and the next one in the same dialog. Filled with text and <bdi> only
+       (sftp.js sftpQuestionShow). One live region says when another file comes, the other one
+       that files wait while the dialog cannot open. -->
+  <p id="conflictWaits" class="sftp-live" role="status"></p>
   <div class="modal-backdrop" id="conflictModal" hidden>
-    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="conflictTitle">
+    <form class="modal" role="dialog" aria-modal="true" aria-labelledby="conflictTitle" aria-describedby="conflictSource conflictTarget conflictWhy" novalidate>
       <header class="modal-header">
         <div class="modal-title">
           <span class="modal-title-ico" data-ico="file-text"></span>
-          <h2 id="conflictTitle">Target file already exists</h2>
+          <h2 id="conflictTitle">File already exists</h2>
         </div>
-        <!-- The shared X (A1-28c): it rendered empty and was named only by
-             its tooltip. -->
-        <button class="icon-btn" id="conflictCloseBtn" title="Close" aria-label="Close" data-ico-x=""></button>
+        <button type="button" class="icon-btn" id="conflictCloseBtn" title="Ask later" aria-label="Ask later" data-ico-x=""></button>
       </header>
       <div class="modal-body">
-        <p id="conflictSummary" class="hint"></p>
-        <div class="conflict-list" id="conflictList"></div>
-        <label class="toggle-chip">
-          <input type="checkbox" id="conflictAlways" />
-          <span class="toggle-box"></span>
-          <span id="conflictAlwaysLabel">Use the first answer for all</span>
-        </label>
+        <div class="conflict-files">
+          <section id="conflictSource"></section>
+          <section id="conflictTarget"></section>
+        </div>
+        <fieldset>
+          <legend>Action</legend>
+          <label><input type="radio" name="choice" value="overwrite" />Overwrite</label>
+          <label><input type="radio" name="choice" value="newer" />Overwrite if newer</label>
+          <label><input type="radio" name="choice" value="sizeDiffers" />Overwrite if size differs</label>
+          <label><input type="radio" name="choice" value="newerOrSize" />Overwrite if newer or size differs</label>
+          <label><input type="radio" name="choice" value="rename" />Rename</label>
+          <input type="text" name="newName" aria-label="New name" spellcheck="false" autocomplete="off" />
+          <label><input type="radio" name="choice" value="skip" />Skip</label>
+        </fieldset>
+        <div id="conflictRest">
+          <label class="toggle-chip"><input type="checkbox" name="rest" /><span class="toggle-box"></span><span id="conflictRestText"></span></label>
+          <span class="hint" id="conflictNumbers">With a number: "name (1)".</span>
+        </div>
+        <p class="field-error" id="conflictError" role="alert" hidden></p>
+        <p class="hint" id="conflictWhy"></p>
+        <p id="conflictLive" class="sftp-live" role="status" aria-live="polite"></p>
       </div>
       <footer class="modal-footer">
-        <span class="hint" id="conflictHint">Skip leaves a file out.</span>
-        <button id="conflictCancelBtn" class="ghost-btn">Cancel</button>
-        <button id="conflictApplyBtn" class="primary-btn">Continue</button>
+        <span class="hint" id="conflictLaterText"></span>
+        <button type="button" id="conflictLaterBtn" class="ghost-btn">Ask later</button>
+        <button type="submit" class="primary-btn">Continue</button>
       </footer>
-    </div>
+    </form>
   </div>
 
   <!-- SFTP edit conflict (A7-19): a file open in an external editor changed,

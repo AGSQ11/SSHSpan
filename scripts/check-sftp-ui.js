@@ -18,7 +18,7 @@
  *   - the transfer queue patches rows in place (a click survives progress),
  *     never loops on sftp_queue_list, never hides running jobs and has a
  *     bucket for cancelled ones;
- *   - local-pane paths on Windows, conflict handling, the chmod dialog, the
+ *   - local-pane paths on Windows, the chmod dialog, the
  *     delete prompts, focus, keyboard shortcuts, OS drops, background tabs,
  *     search ids and edit-in-editor sync reporting;
  * and (unit JU6b):
@@ -68,7 +68,10 @@
  * they show the same place as the path box and the list, clicks that overtake an answer, the
  * keys, what the user changes in the list and in the tree, what fails, folders that come with
  * a transfer, F5, hidden folders, links, odd names, the drives of Windows, drops, and their
- * room, their switch and their border.
+ * room, their switch and their border;
+ * and the question about a file whose name is taken ("the question: ..."): every way to send
+ * queues at once, what the dialog says and can answer, which keys and clicks it takes and
+ * when, "Ask later", when it does not come by itself, a lock, and its room in every window.
  *
  * Run with `npm run test:sftp`. Needs playwright (see check-renderer-ui.js);
  * without it this skips with exit 0. `--only <text>` runs the scenarios whose
@@ -80,7 +83,7 @@
 
 const {
   failures, check, yes, loadChromium, rendererDir, serve, part, delay, PASSWORD, SERVER, pauseClockAhead, nextPicture,
-  withApp, waitVisible, focusIs, answerConfirm, openLiveTab, afterScheduledTimers, toasts, hold, letGo,
+  withApp, waitVisible, focusIs, answerConfirm, openLiveTab, afterScheduledTimers, sends, toasts, hold, letGo,
   emulateWindowsDragDrop, mouseDrag, centreOf, hitAt,
 } = require('./lib/renderer-harness');
 
@@ -632,82 +635,6 @@ async function scenarioLocalPane(browser, server) {
   });
 }
 
-/// A3-06 / A3-19 / A5-47 and the missing-dialog leftover: transfer conflicts.
-async function scenarioConflicts(browser, server) {
-  const remote = { '/home/u': ['a.txt', 'Readme.md'], '/srv': ['a.txt', 'a (1).txt'] };
-
-  await withFiles(browser, server, { remote, local: { '/home/me': ['a.txt', 'a (1).txt'] } }, 'A3-06 rename picks a free name', async (app) => {
-    const { page } = app;
-    await openFilesTab(page, { tab: { sftpPath: '/srv' } });
-    await page.evaluate(() => { window.__q = queueUploads('t1', [{ local: '/tmp/a.txt', remote: '/srv/a.txt' }]); });
-    yes('an existing target asks', await waitVisible(page, '#conflictModal'));
-    await page.check('#conflict-0-rename');
-    await page.click('#conflictApplyBtn');
-    await settle(page, 200);
-    check('A3-06 Rename skips a name that is already taken in the folder',
-      (await queueAdds(app)).map((a) => a.items.map((i) => i.remote)), [['/srv/a (2).txt']]);
-    await page.evaluate(() => { state.settings.sftpConflictUpload = 'rename'; });
-    await page.evaluate(() => queueUploads('t1', [
-      { local: '/tmp/x/a.txt', remote: '/srv/a.txt' },
-      { local: '/tmp/y/a.txt', remote: '/srv/a.txt' },
-      { local: '/tmp/a (2).txt', remote: '/srv/a (2).txt' },
-    ]));
-    await settle(page, 200);
-    check('A3-06 renames in one batch avoid each other and the batch\'s own new files',
-      (await queueAdds(app)).pop().items, [
-        { local: '/tmp/x/a.txt', remote: '/srv/a (3).txt', onExists: 'ask' },
-        { local: '/tmp/y/a.txt', remote: '/srv/a (4).txt', onExists: 'ask' },
-        { local: '/tmp/a (2).txt', remote: '/srv/a (2).txt', onExists: 'ask' },
-      ]);
-    await page.evaluate(() => { state.settings.sftpConflictDownload = 'rename'; });
-    await openDual(page);
-    await page.evaluate(() => queueDownloads('t1', ['/srv/a.txt']));
-    await settle(page, 300);
-    check('A3-06 a renamed download skips the names already in the local folder',
-      (await queueAdds(app)).pop().items, [{ remote: '/srv/a.txt', onExists: 'ask', localName: 'a (2).txt' }]);
-    check('no page errors', app.errors, []);
-  });
-
-  await withFiles(browser, server, { remote, local: { 'C:\\dl': ['README.md'] }, home: 'C:\\dl' }, 'A3-19 / A5-47 Windows case', async (app) => {
-    const { page } = app;
-    await openFilesTab(page);
-    await openDual(page);
-    await page.evaluate(() => { window.__d = queueDownloads('t1', ['/home/u/Readme.md']); });
-    yes('A3-19 a download that differs only in case from a local file asks first on Windows',
-      await waitVisible(page, '#conflictModal'));
-    check('A5-47 every conflicting file starts on Skip',
-      await page.evaluate(() => [...document.querySelectorAll('#conflictList input[type="radio"]:checked')].map((r) => r.value)), ['skip']);
-    yes('A5-47 Cancel has the focus', await focusIs(page, 'conflictCancelBtn'));
-    await page.keyboard.press('Enter');
-    await settle(page, 200);
-    yes('A5-47 a reflexive Enter cancels the batch', !(await app.open('conflictModal')));
-    check('A5-47 and nothing is queued', await queueAdds(app), []);
-    check('no page errors', app.errors, []);
-  });
-
-  await withFiles(browser, server, { remote, local: { '/home/me/dl': ['README.md'] }, home: '/home/me/dl' }, 'A3-19 Linux case', async (app) => {
-    const { page } = app;
-    await openFilesTab(page);
-    await openDual(page);
-    await page.evaluate(() => queueDownloads('t1', ['/home/u/Readme.md']));
-    await settle(page, 300);
-    yes('a Linux folder keeps Readme.md and README.md apart (no prompt)', !(await app.open('conflictModal')));
-    check('and the download is queued', (await queueAdds(app)).map((a) => a.items.map((i) => i.remote)), [['/home/u/Readme.md']]);
-    check('no page errors', app.errors, []);
-  });
-
-  await withFiles(browser, server, { remote, local: HOME_ONLY }, 'conflict dialog missing', async (app) => {
-    const { page } = app;
-    await openFilesTab(page, { tab: { sftpPath: '/srv' } });
-    await page.evaluate(() => document.getElementById('conflictModal').remove());
-    await page.evaluate(() => queueUploads('t1', [{ local: '/tmp/a.txt', remote: '/srv/a.txt' }]));
-    await settle(page, 200);
-    check('with the conflict dialog missing nothing is overwritten', await queueAdds(app), []);
-    yes('and the user is told the transfer was cancelled', (await toasts(page)).some((t) => /cancel/i.test(t)));
-    check('no page errors', app.errors, []);
-  });
-}
-
 /// A3-20: the permissions dialog.
 async function scenarioChmod(browser, server) {
   const remote = { '/srv': ['shared/', 'other/', 'a.txt', 'b.sh', 'nostat.txt'] };
@@ -816,7 +743,7 @@ const JOB = (id, name, state, extra) => Object.assign({
   id, kind: 'download', sessionId: 'sess-t1', serverId: 'srv-t1', serverName: 'host-t1',
   localPath: '/home/me/' + name, remotePath: '/home/u/' + name, size: 1000, bytesDone: 0,
   state, error: null, speed: null, targetSessionId: null, targetServerName: null,
-  targetServerId: null, attempts: 0, retryAt: null, startedAt: null, endedAt: null, verify: false,
+  targetServerId: null, attempts: 0, retryAt: null, startedAt: null, endedAt: null, verify: false, batch: id, question: null,
 }, extra || {});
 const emitJobs = async (page, jobs) => {
   await page.evaluate((j) => window.__emit('sftp-queue', { jobs: j }), jobs);
@@ -1598,19 +1525,6 @@ async function scenarioShownNames(browser, server) {
     check('no page errors', app.errors, []);
   });
 
-  await withFiles(browser, server, { remote: { '/home/u': [RLO] }, local: { '/home/me': [RLO] } }, 'the "already exists" question', async (app) => {
-    const { page } = app;
-    await openFilesTab(page);
-    await openDual(page);
-    const asking = page.evaluate((p) => queueDownloads('t1', [p]), HERE);
-    await waitVisible(page, '#conflictModal');
-    await settle(page, 80);
-    check('a download onto a local file of the same name: the question names it spelled out', await page.textContent('#conflictList .conflict-name'), SPELLED);
-    await page.click('#conflictCancelBtn');
-    await asking;
-    check('no page errors', app.errors, []);
-  });
-
   await withFiles(browser, server, spec, 'lists that name remote files', async (app) => {
     const { page } = app;
     await openFilesTab(page);
@@ -2033,7 +1947,7 @@ async function scenarioPanel(browser, server) {
     await mouseDrag(page, '#sftpLocalTbody-t1 tr.sftp-entry[data-name="l1.txt"]', '#sftpTbody-t1 tr.sftp-entry[data-name="docs"]');
     await settle(page, 300);
     check('A3-01 a local file dropped on a remote folder row is uploaded into that folder',
-      (await queueAdds(app)).map((a) => a.items), [[{ local: '/home/me/l1.txt', remote: '/home/u/docs/l1.txt', onExists: 'ask' }]]);
+      (await queueAdds(app)).map((a) => a.items), [[{ local: '/home/me/l1.txt', remote: '/home/u/docs/l1.txt' }]]);
     await rowEvent(page, 'dblclick', 'a.txt');
     await settle(page, 900);
     check('A3-01 a download then keeps the remote timestamps', (await queueAdds(app)).pop().preserveTs, true);
@@ -2503,16 +2417,16 @@ async function scenarioTableCells(browser, server) {
   await withFiles(browser, server, spec, 'A1-28(c) / A1-34 dialog close buttons and the search box', async (app) => {
     const { page } = app;
     await openFilesTab(page, { tab: { sftpPath: '/srv' } });
-    await page.evaluate(() => { window.__q = queueUploads('t1', [{ local: '/tmp/a.txt', remote: '/srv/a.txt' }]); });
-    await waitVisible(page, '#conflictModal');
+    await emitJobs(page, [ASKS(1)]);
+    await asksOf(page, 'f1');
     const close = await page.evaluate(() => {
       const b = document.getElementById('conflictCloseBtn');
       return { icon: !!b.querySelector('svg'), label: b.getAttribute('aria-label') };
     });
-    check('A1-28(c) the conflict dialog\'s close button shows its icon and has a name', close, { icon: true, label: 'Close' });
+    check('A1-28(c) the X of the question about a file that exists shows its icon and has the name of what it does', close, { icon: true, label: 'Ask later' });
     await page.click('#conflictCloseBtn');
-    await settle(page, 150);
-    check('and closing it that way cancels the batch', [await app.open('conflictModal'), (await queueAdds(app)).length], [false, 0]);
+    check('and closing it that way answers nothing', [await app.open('conflictModal'), await answersOf(app)], [false, []]);
+    await emitJobs(page, [JOB(1, 'f1', 'cancelled')]);
 
     await page.evaluate(() => { window.__fs.modes['/srv/a.txt'] = 0o100644; openChmodDialog('t1', ['/srv/a.txt'], { name: 'a.txt' }); });
     await waitVisible(page, '#chmodModal');
@@ -2613,11 +2527,11 @@ async function scenarioPointerDnd(browser, server) {
     await settle(page, 300);
     check('A3-23 over the remote list (not on a folder) the remote pane is the target', seen && [seen.rows, seen.panes], [[], ['remote']]);
     check('A3-23 a local file dropped on the remote pane uploads into the remote folder',
-      (await queueAdds(app)).map((a) => [a.direction, a.items]), [['upload', [{ local: '/home/me/l1.txt', remote: '/home/u/l1.txt', onExists: 'ask' }]]]);
+      (await queueAdds(app)).map((a) => [a.direction, a.items]), [['upload', [{ local: '/home/me/l1.txt', remote: '/home/u/l1.txt' }]]]);
     await mouseDrag(page, localRow('l1.txt'), remoteRow('docs'));
     await settle(page, 300);
     check('A3-23 dropped on a remote folder it uploads into that folder',
-      (await queueAdds(app)).slice(1).map((a) => a.items), [[{ local: '/home/me/l1.txt', remote: '/home/u/docs/l1.txt', onExists: 'ask' }]]);
+      (await queueAdds(app)).slice(1).map((a) => a.items), [[{ local: '/home/me/l1.txt', remote: '/home/u/docs/l1.txt' }]]);
     await mouseDrag(page, remoteRow('b.txt'), localRow('l1.txt'));
     await settle(page, 400);
     check('A3-23 a remote file dropped on the local pane downloads into the local folder',
@@ -2629,21 +2543,15 @@ async function scenarioPointerDnd(browser, server) {
     check('no page errors', app.errors, []);
   });
 
-  // A drop on the local side goes through the "already exists" question like
-  // every download: the folder-drop path used to queue straight away and
-  // replace a local file of the same name.
+  // A name that is taken there is for the queue, as with every download.
   const CLASH = { remote: { '/home/u': ['a.txt'] }, local: { '/home/me': ['Downloads/', 'a.txt'], '/home/me/Downloads': [] } };
-  await withFiles(browser, server, CLASH, 'A3-23 a drop that would replace a local file', async (app) => {
+  await withFiles(browser, server, CLASH, 'A3-23 a drop on a file with the same name', async (app) => {
     const { page } = app;
     await emulateWindowsDragDrop(page);
     await openFilesTab(page);
     await openDual(page);
     await mouseDrag(page, remoteRow('a.txt'), localRow('a.txt'));
-    yes('A3-23 a drop that would replace a local file asks first', await waitVisible(page, '#conflictModal'));
-    check('and nothing is queued before the answer', (await queueAdds(app)).length, 0);
-    await page.click('#conflictCancelBtn');
-    await settle(page, 200);
-    check('Cancel queues nothing', (await queueAdds(app)).length, 0);
+    await soon('A3-23 a drop on a local file with the same name is queued at once, without a choice', async () => (await queueAdds(app)).map((a) => [a.direction, a.destDir, a.items]), [['download', '/home/me', [{ remote: '/home/u/a.txt' }]]]);
     check('no page errors', app.errors, []);
   });
 
@@ -3147,422 +3055,55 @@ async function scenarioSettingsRevert(browser, server) {
   });
 }
 
-/// Nothing is replaced that nobody was asked about: what the page sends when
-/// it saw nothing in the way, the answers for one batch, folders, "Send to",
-/// and the row of a transfer the backend held back.
-async function scenarioNothingReplacedUnasked(browser, server) {
-  const remote = { '/srv': ['a.txt', 'b.txt', 'c.txt', 'site/', { name: 'link.txt', isDir: false, isLink: true, size: 3, modifiedMs: 1 }], '/home/u': ['site/', 'new.txt'] };
-  const local = { '/home/me': ['site/', 'other.txt'] };
-  await withFiles(browser, server, { remote, local }, 'exists: only an answer replaces', async (app) => {
+/// What becomes of a file that exists, in Settings. The backend reads it when files are
+/// queued: the page sends no choice with them, and does not ask.
+async function scenarioExistsSettings(browser, server) {
+  const names = ['site/', 'a.txt'];
+  await withFiles(browser, server, { remote: { '/home/u': names }, local: { '/home/me': names }, app: { settings: { sftpConflictUpload: 'resume' } } }, 'the settings for a file that exists', async (app) => {
     const { page } = app;
-    await openFilesTab(page, { tab: { sftpPath: '/srv' } });
-    const up = (names, dir = '/srv') => page.evaluate(([n, d]) => { window.__q = queueUploads('t1', n.map((x) => ({ local: '/tmp/' + x, remote: d + '/' + x }))); }, [names, dir]);
-    const last = async () => (await queueAdds(app)).pop().items.map((i) => [i.remote, i.onExists]);
-
-    await up(['new.txt']);
-    await settle(page, 200);
-    check('a free name is sent as "ask"', await last(), [['/srv/new.txt', 'ask']]);
-
-    await page.evaluate(() => { window.__fs.errors['/locked'] = 'Permission denied'; });
-    await up(['a.txt'], '/locked');
-    await settle(page, 200);
-    check('a folder that cannot be listed: "ask" too, never overwrite', await last(), [['/locked/a.txt', 'ask']]);
-
-    await up(['a.txt', 'b.txt', 'c.txt', 'd.txt']);
-    await waitVisible(page, '#conflictModal');
-    check('the tick box is about this batch', await page.textContent('#conflictAlwaysLabel'), 'Use the first answer for all 3');
-    await page.check('#conflict-0-overwrite');
-    await page.click('#conflictModal label:has(#conflictAlways)');
-    await page.click('#conflictApplyBtn');
-    await settle(page, 200);
-    check('and applies to it', await last(), [['/srv/a.txt', 'overwrite'], ['/srv/b.txt', 'overwrite'], ['/srv/c.txt', 'overwrite'], ['/srv/d.txt', 'ask']]);
-    check('nothing is saved as a default', await app.count('settings_set'), 0);
-    await up(['a.txt']);
-    yes('the next batch asks again', await waitVisible(page, '#conflictModal'));
-    await page.click('#conflictCancelBtn');
-    await up(['link.txt']);
-    await waitVisible(page, '#conflictModal');
-    yes('a link is said to be one', (await page.textContent('#conflictList .conflict-cmp')).includes('a link: Overwrite replaces the file it leads to'));
-    await page.check('#conflict-0-overwrite');
-    await page.click('#conflictApplyBtn');
-    await settle(page, 200);
-    check('and its own answer covers it', await last(), [['/srv/link.txt', 'overwriteLink']]);
-    for (const [order, sent] of [
-      [['a.txt', 'link.txt'], [['/srv/a.txt', 'overwrite'], ['/srv/link.txt', 'overwrite']]],
-      [['link.txt', 'a.txt'], [['/srv/link.txt', 'overwriteLink'], ['/srv/a.txt', 'overwrite']]],
-    ]) {
-      await up(order);
-      await waitVisible(page, '#conflictModal');
-      const hint = await page.textContent('#conflictHint');
-      await page.check('#conflict-0-overwrite');
-      await page.click('#conflictModal label:has(#conflictAlways)');
-      await page.click('#conflictApplyBtn');
-      await settle(page, 200);
-      check(`"first answer for all" covers a link only when it is the first (${order.join(', ')})`, await last(), sent);
-      check('and the question says so when a later one is a link', hint.includes('does not cover links after the first file'), order[1] === 'link.txt');
-    }
-    await up(['a.txt', 'link.txt', 'site']);
-    await waitVisible(page, '#conflictModal');
-    const [hintH, ...buttonsH] = await page.evaluate(() => ['conflictHint', 'conflictCancelBtn', 'conflictApplyBtn']
-      .map((id) => document.getElementById(id).getBoundingClientRect().height));
-    yes('the buttons keep their height while the hint wraps', hintH >= 48 && buttonsH.every((h) => h < 48),
-      JSON.stringify({ hintH, buttonsH }));
-    await page.click('#conflictCancelBtn');
-    // "resume" replaced the whole file unless a partial file of ours was there.
-    await page.evaluate(() => {
-      state.settings.sftpConflictUpload = 'resume';
-      window.__replies.settings_get = { sftpConflictUpload: 'resume' };
-    });
-    await up(['a.txt']);
-    yes('a stored "resume" reads as "ask"', await waitVisible(page, '#conflictModal'));
-    check('and is no answer', await page.$$eval('#conflictList input[type="radio"]', (r) => r.map((x) => x.value)),
-      ['overwrite', 'newer', 'sizeDiffers', 'newerOrSize', 'skip', 'rename']);
-    await page.click('#conflictCancelBtn');
+    await page.setViewportSize({ width: 1600, height: 1000 });
+    const rows = page.locator('#settingsRows .settings-row', { hasText: 'would overwrite a file' });
+    await openFilesTab(page);
+    await openDual(page);
     await page.evaluate(() => switchView('settings'));
-    const rows = page.locator('#settingsRows .settings-row', { hasText: 'would overwrite a file' });
-    const offered = ['Ask every time', 'Overwrite', 'Overwrite if newer', 'Overwrite if size differs',
-      'Overwrite if newer or size differs', 'Skip', 'Rename (auto)'];
-    check('the settings do not offer it, and show "ask" for it',
-      [await rows.locator('option').allTextContents(), await rows.first().locator('select').inputValue()],
-      [[...offered, ...offered], 'ask']);
-    await page.evaluate(() => { state.settings.sftpConflictUpload = 'overwrite'; });
-    await up(['link.txt']);
-    await settle(page, 200);
-    check('nor does the saved default', await last(), [['/srv/link.txt', 'overwrite']]);
-    await page.evaluate(() => { delete state.settings.sftpConflictUpload; });
-    await up(['a.txt']);
-    await waitVisible(page, '#conflictModal');
-    yes('one file: no "all"', await page.evaluate(() => !document.getElementById('conflictAlways').offsetParent));
-    await page.click('#conflictCancelBtn');
-
-    await up(['site']);
-    await waitVisible(page, '#conflictModal');
-    await page.click('#conflictApplyBtn');
-    await settle(page, 200);
-    check('Skip on a folder merges it: its existing files are skipped', await last(), [['/srv/site', 'skip']]);
-
-    // A link can lead to a folder anywhere: a folder sent with "skip" would
-    // put its new files there.
-    const before = (await queueAdds(app)).length;
-    await up(['link.txt']);
-    await waitVisible(page, '#conflictModal');
-    await page.click('#conflictApplyBtn');
-    await settle(page, 200);
-    check('Skip on a link sends nothing', (await queueAdds(app)).length, before);
-    await page.evaluate(() => { state.settings.sftpConflictUpload = 'skip'; });
-    await up(['link.txt']);
-    await settle(page, 200);
-    check('nor does a saved default "skip"', [await app.open('conflictModal'), (await queueAdds(app)).length], [false, before]);
-    check('no page errors', app.errors, []);
-  });
-
-  await withFiles(browser, server, { remote, local }, 'exists: a renamed folder download, Send to, and the held-back row', async (app) => {
-    const { page } = app;
-    await openFilesTab(page);
-    await openDual(page);
-    await page.evaluate(() => { window.__d = queueDownloads('t1', ['/home/u/site']); });
-    await waitVisible(page, '#conflictModal');
-    await page.check('#conflict-0-rename');
-    await page.click('#conflictApplyBtn');
-    await settle(page, 200);
-    check('Rename of a folder download names the folder', (await queueAdds(app)).pop().items, [{ remote: '/home/u/site', onExists: 'ask', localName: 'site (1)' }]);
-
-    const send = (name) => page.evaluate((n) => {
-      window.__s = sftpSendTo('t1', '/home/u/' + n, { sessionId: 'sess-2', serverName: 'two', sftpPath: '/srv' }, { name: n, size: 1, modifiedMs: 1 });
-    }, name);
-    const sent = async () => (await app.calls('sftp_server_copy')).map((c) => [c.args.targetName, c.args.onExists]);
-    await send('new.txt');
-    await settle(page, 200);
-    check('Send to a free name', await sent(), [[null, 'ask']]);
-    await send('site');
-    yes('Send to asks when the name is taken there', await waitVisible(page, '#conflictModal'));
-    check('and sends nothing before the answer', (await sent()).length, 1);
-    check('and says where the file is that would be replaced', await page.textContent('#conflictSummary'),
-      `${inText('site')} already exists in ${inText('/srv')} on ${inText('two')}. Choose what to do:`);
-    await page.check('#conflict-0-rename');
-    await page.click('#conflictApplyBtn');
-    await settle(page, 200);
-    check('its Rename sends the new name', (await sent()).pop(), ['site (1)', 'ask']);
-    await send('site');
-    await waitVisible(page, '#conflictModal');
-    await page.click('#conflictCancelBtn');
-    await settle(page, 200);
-    check('Cancel sends nothing', (await sent()).length, 2);
-    for (const [name, saved] of [['a.txt', false], ['link.txt', false], ['a.txt', true]]) {
-      await clearToasts(page);
-      if (saved) await page.evaluate(() => { state.settings.sftpConflictUpload = 'skip'; });
-      await send(name);
-      if (!saved) {
-        await waitVisible(page, '#conflictModal');
-        await page.click('#conflictApplyBtn');
-      }
-      await settle(page, 200);
-      check(`Skip sends nothing and says so (${name}${saved ? ', saved default' : ''})`, [(await sent()).length, await toasts(page)],
-        [2, [`Not sent: ${inText(name)} already exists on ${inText('two')}.`]]);
-    }
-
-    const held = (job) => page.evaluate((j) => {
-      queueTab = 'failed';
-      window.__emit('sftp-queue', { jobs: [{ sessionId: 'sess-t1', serverName: 'one', size: 5, bytesDone: 0, state: 'failed', ...j }] });
-    }, job);
-    await held({ id: 7, kind: 'upload', localPath: '/tmp/a.txt', remotePath: '/srv/a.txt', exists: true, error: 'Not replaced: /srv/a.txt already exists.' });
-    await held({ id: 8, kind: 'download', localPath: '/home/me/b.txt', remotePath: '/srv/b.txt', exists: true, error: 'Not replaced: /home/me/b.txt already exists.' });
-    await held({ id: 9, kind: 'serverCopy', localPath: '', remotePath: '/srv/c.txt', targetServerName: 'two', targetRemotePath: '/dst/c.txt', exists: true, error: 'Not replaced: /dst/c.txt already exists.' });
-    await held({ id: 10, kind: 'upload', localPath: '/tmp/z.txt', remotePath: '/srv/z.txt', error: 'Permission denied' });
-    await settle(page, 200);
-    const replaceBtn = (name) => page.locator('#sftpQueueList .sftp-queueitem', { hasText: name }).locator('button[title="Replace the existing file"]');
-    const retried = async () => (await app.calls('sftp_queue_retry')).map((c) => c.args);
-    check('only a held-back transfer offers to replace', await replaceBtn('z.txt').count(), 0);
-    check('with a line icon no other button has', await page.evaluate(() => {
-      const shown = [...document.querySelectorAll('#sftpQueueList button[title="Replace the existing file"] svg')].map((x) => x.outerHTML);
-      const twins = Object.keys(ICONS).filter((k) => k !== 'replace' && ICONS[k] === ICONS.replace);
-      const probe = document.createElement('i');
-      probe.innerHTML = ico('replace');
-      return [shown.length, shown.every((x) => x === probe.innerHTML && x.includes('stroke="currentColor"')), twins];
-    }), [3, true, []]);
-    for (const [name, target, id] of [
-      ['a.txt', `${inText('/srv/a.txt')} on ${inText('one')}`, 7],
-      ['b.txt', `${inText('/home/me/b.txt')} on this computer`, 8],
-      ['c.txt', `${inText('/dst/c.txt')} on ${inText('two')}`, 9],
-    ]) {
-      const before = (await retried()).length;
-      await replaceBtn(name).click();
-      await waitVisible(page, '#confirmModal');
-      check(`it asks once, naming the file (${name})`, await page.textContent('#confirmMessage'), `Replace ${target}? Its present content is lost.`);
-      await page.click('#confirmCancelBtn');
-      await settle(page, 100);
-      check('Cancel replaces nothing', (await retried()).length, before);
-      await replaceBtn(name).click();
-      await waitVisible(page, '#confirmModal');
-      await page.click('#confirmOkBtn');
-      await settle(page, 100);
-      check('Replace sends "overwrite", which follows no link', (await retried()).slice(before), [{ jobIds: [id], onExists: 'overwrite' }]);
-      check('and asks nothing more', await app.open('confirmModal'), false);
-    }
-    await page.locator('#sftpQueueList .sftp-queueitem', { hasText: 'a.txt' }).locator('button[title="Retry"]').click();
-    check('Retry chooses nothing', (await retried()).pop(), { jobIds: [7] });
-    check('no page errors', app.errors, []);
-  });
-}
-
-/// "Overwrite" only if newer, if the size differs, or either: the words that
-/// reach the backend from real clicks in the lists and in the dialog, the saved
-/// settings, and what the dialog says about it.
-async function scenarioExistsRules(browser, server) {
-  const RULES = [['If newer', 'newer'], ['If size differs', 'sizeDiffers'], ['If newer or size differs', 'newerOrSize']];
-  const LINK = { name: 'link.txt', isDir: false, isLink: true, size: 3, modifiedMs: 1700000000000, permissions: 0o120777, uid: 0, gid: 0 };
-  const names = ['site/', 'a.txt', 'b.txt', 'c.txt'];
-  const spec = {
-    remote: { '/home/u': [...names, 'remote-only.txt'], '/srv': [...names, LINK] },
-    local: { '/home/me': [...names, 'link.txt', 'local-only.txt'] },
-  };
-  const answer = (page, i, label) => page.locator('#conflictList .conflict-item').nth(i).locator('.conflict-action').getByText(label, { exact: true }).click();
-  const go = async (page) => { await page.click('#conflictApplyBtn'); await settle(page, 200); };
-  const row = (page, side, name) => page.locator(`#${side === 'local' ? 'sftpLocalTbody-t1' : 'sftpTbody-t1'} tr.sftp-entry[data-name="${name}"]`);
-  const lastItems = async (app) => { const a = (await queueAdds(app)).pop(); return a && [a.direction, ...a.items.map((i) => [i.remote.split('/').pop(), i.onExists])]; };
-
-  await withFiles(browser, server, spec, 'exists rules: the words that are sent', async (app) => {
-    const { page } = app;
-    await page.setViewportSize({ width: 1600, height: 1000 });
-    await openFilesTab(page);
-    await openDual(page);
-    /// Send rows of a list with the mouse and the keyboard.
-    const send = async (side, picked) => {
-      await row(page, side, picked[0]).click();
-      for (const name of picked.slice(1)) await row(page, side, name).click({ modifiers: ['Control'] });
-      if (picked.length > 1) await page.keyboard.press('Enter');
-      else await row(page, side, picked[0]).dblclick();
-      await waitVisible(page, '#conflictModal');
-    };
-    for (const [side, direction] of [['local', 'upload'], ['remote', 'download']]) {
-      for (const [label, word] of RULES) {
-        await send(side, ['a.txt']);
-        await answer(page, 0, label);
-        await go(page);
-        check(`${direction}, one file, "${label}"`, await lastItems(app), [direction, ['a.txt', word]]);
-      }
-      await send(side, ['a.txt', 'b.txt', 'c.txt', 'site', side === 'local' ? 'local-only.txt' : 'remote-only.txt']);
-      const order = await page.$$eval('#conflictList .conflict-name', (n) => n.map((x) => x.textContent));
-      const said = Object.fromEntries(order.map((name, i) => [name, [...RULES, RULES[0]][i]]));
-      for (const [i, name] of order.entries()) await answer(page, i, said[name][0]);
-      await go(page);
-      const items = (await queueAdds(app)).pop().items;
-      check(`${direction}, an answer for each, a folder among them`, Object.fromEntries(items.map((i) => [i.remote.split('/').pop(), i.onExists])),
-        Object.assign(Object.fromEntries(order.map((name) => [name, said[name][1]])), { [side === 'local' ? 'local-only.txt' : 'remote-only.txt']: 'ask' }));
-      for (const [label, word] of RULES) {
-        await send(side, ['a.txt', 'site', 'b.txt']);
-        await answer(page, 0, label);
-        await page.click('#conflictModal label:has(#conflictAlways)');
-        await go(page);
-        check(`${direction}, "${label}" for all, the folder too`, (await lastItems(app)).slice(1).map((i) => i[1]), [word, word, word]);
-      }
-    }
-    check('nothing is saved as a default', (await app.calls('settings_set')).filter((c) => c.args.key.startsWith('sftpConflict')), []);
-
-    // "Send to", from the file's menu.
-    await page.evaluate(() => {
-      state.sessions.set('t2', { tabId: 't2', sessionId: 'sess-t2', serverId: 'srv-t2', serverName: 'host-t2', host: '10.0.0.2', port: 22, mode: 'sftp', sftpReady: true, sftpPath: '/srv', _startPath: '/srv', ended: false });
-      window.createTabTerminal('t2');
-      window.setTabSession('t2', 'sess-t2');
-      activateSessionSurface('t1');
-    });
-    for (const [name, [label, word]] of [['a.txt', RULES[0]], ['b.txt', RULES[1]], ['c.txt', RULES[2]], ['site', RULES[0]]]) {
-      await row(page, 'remote', name).click(); // alone: the menu of several has no "Send to"
-      await row(page, 'remote', name).click({ button: 'right' });
-      await page.locator('#keyConnectMenu .ctx-item', { hasText: 'Send to' }).click();
-      await waitVisible(page, '#conflictModal');
-      await answer(page, 0, label);
-      await go(page);
-      const sent = (await app.calls('sftp_server_copy')).pop().args;
-      check(`"Send to", ${name}, "${label}"`, [sent.remote, sent.targetName, sent.onExists], ['/home/u/' + name, null, word]);
-    }
-    check('no page errors', app.errors, []);
-  });
-
-  await withFiles(browser, server, spec, 'exists rules: links, and what the question says', async (app) => {
-    const { page } = app;
-    await page.setViewportSize({ width: 1600, height: 1000 });
-    await openFilesTab(page, { tab: { sftpPath: '/srv' } });
-    await openDual(page);
-    const UNKNOWN = 'If a time or size it needs is unknown, an "If" answer holds the file back.';
-    await row(page, 'local', 'link.txt').dblclick();
-    await waitVisible(page, '#conflictModal');
-    const cell = await page.textContent('#conflictList .conflict-cmp');
-    yes('a link: the row says what each answer does with it', cell.includes('a link: Overwrite replaces the file it leads to, an "If" answer holds it back'), cell);
-    await answer(page, 0, 'If newer');
-    await go(page);
-    check('a rule given for a link does not become the answer that follows it', await lastItems(app), ['upload', ['link.txt', 'newer']]);
-
-    await row(page, 'local', 'a.txt').dblclick();
-    await waitVisible(page, '#conflictModal');
-    check('a rule on its own is read out in full',
-      await page.$$eval('#conflictList input[aria-label]', (r) => r.map((x) => x.getAttribute('aria-label'))), RULES.map(([label]) => 'Overwrite if' + label.slice(2)));
-    let hint = await page.textContent('#conflictHint');
-    yes('the question says what happens without a time or size', hint.includes(UNKNOWN), hint);
-    await page.click('#conflictCancelBtn');
-    await row(page, 'local', 'site').click({ button: 'right' });
-    await page.locator('#keyConnectMenu .ctx-item', { hasText: 'Upload' }).click();
-    await waitVisible(page, '#conflictModal');
-    hint = await page.textContent('#conflictHint');
-    yes('a folder: what a rule means for the files in it',
-      hint.includes('an "If" answer compares each file') && hint.includes('Overwrite replaces') && hint.includes('Skip keeps') && hint.includes(UNKNOWN), hint);
-    await page.click('#conflictCancelBtn');
-
-    // The note beside the times goes by whole seconds, like the rule.
-    const note = async (source, target) => {
-      await page.evaluate(([s, t]) => {
-        window.__fs.local['/home/me'].find((e) => e.name === 'a.txt').modifiedMs = s;
-        window.__fs.remote['/srv'].find((e) => e.name === 'a.txt').modifiedMs = t;
-      }, [source, target]);
-      await row(page, 'local', 'a.txt').dblclick();
-      await waitVisible(page, '#conflictModal');
-      await settle(page, 150);
-      const said = await page.$$eval('#conflictList .conflict-note', (n) => n.map((x) => x.textContent));
-      await page.click('#conflictCancelBtn');
-      return said;
-    };
-    check('the same second is not "newer"', await note(1700000000900, 1700000000000), []);
-    check('one second later is', await note(1700000001000, 1700000000000), ['Source is newer']);
-    check('and one earlier is older', await note(1699999999900, 1700000000000), ['Source is older']);
-    check('no page errors', app.errors, []);
-  });
-
-  await withFiles(browser, server, spec, 'exists rules: a saved setting applies silently', async (app) => {
-    const { page } = app;
-    await page.setViewportSize({ width: 1600, height: 1000 });
-    const rows = page.locator('#settingsRows .settings-row', { hasText: 'would overwrite a file' });
-    await openFilesTab(page);
-    await openDual(page);
-    for (const [word, words] of [['newer', 'overwrite if newer'], ['sizeDiffers', 'overwrite if size differs'], ['newerOrSize', 'overwrite if newer or size differs']]) {
+    const offered = ['Ask every time', 'Overwrite', 'Overwrite if newer', 'Overwrite if size differs', 'Overwrite if newer or size differs', 'Skip', 'Rename (auto)'];
+    check('what is offered, and a stored "resume", which is no choice any more, reads as "ask"',
+      [await rows.locator('option').allTextContents(), await rows.locator('select').evaluateAll((all) => all.map((x) => x.value))], [[...offered, ...offered], ['ask', 'ask']]);
+    check('what they say', await rows.locator('.settings-row-sub').allTextContents(), [
+      'Also used by "Send to" and for the files inside a folder. "Ask every time" asks when SSHSpan gets to the file. Overwrite and the "if" choices still ask about a link, and the "if" choices when a date or size is not known. Rename keeps both files.',
+      'Also used for the files inside a folder. The choices work as for uploads.']);
+    for (const [word, words] of [['newer', 'Overwrite if newer'], ['sizeDiffers', 'Overwrite if size differs'], ['newerOrSize', 'Overwrite if newer or size differs'], ['overwrite', 'Overwrite'], ['rename', 'Rename (auto)']]) {
       await page.evaluate(() => switchView('settings'));
       for (const [i, key] of ['sftpConflictUpload', 'sftpConflictDownload'].entries()) {
-        await rows.nth(i).locator('select').selectOption({ label: words[0].toUpperCase() + words.slice(1) });
+        await rows.nth(i).locator('select').selectOption({ label: words });
         await settle(page, 100);
         check(`Settings saves "${words}" (${key})`, (await app.calls('settings_set')).pop().args, { key, value: word });
       }
       await page.evaluate(() => switchView('connect'));
-      for (const [side, direction] of [['local', 'upload'], ['remote', 'download']]) {
-        await row(page, side, 'a.txt').click();
-        await row(page, side, 'site').click({ modifiers: ['Control'] });
+      for (const [side, items] of [
+        ['sftpLocalTbody-t1', [{ local: '/home/me/a.txt', remote: '/home/u/a.txt' }, { local: '/home/me/site', remote: '/home/u/site' }]],
+        ['sftpTbody-t1', [{ remote: '/home/u/a.txt' }, { remote: '/home/u/site' }]],
+      ]) {
+        await page.click(`#${side} tr[data-name="a.txt"]`);
+        await page.click(`#${side} tr[data-name="site"]`, { modifiers: ['Control'] });
         await page.keyboard.press('Enter');
         await settle(page, 250);
-        check(`${direction}: "${words}" is applied without a question, to a folder too`,
-          [await app.open('conflictModal'), (await lastItems(app)).slice(1).map((i) => i[1])], [false, [word, word]]);
-        const log = (await logOf(page)).filter((l) => l.includes('as set in Settings')).pop();
-        check('and the log says which rule in words', log, `2 items already on the other side: ${words}, as set in Settings`);
+        const sent = (await queueAdds(app)).pop();
+        check(`"${words}", ${sent.direction}: the files are sent without a choice, and nothing is asked`,
+          [await app.open('conflictModal'), sent.items.sort((x, y) => (x.remote < y.remote ? -1 : 1))], [false, items]);
       }
     }
-    check('the settings say when a rule holds a file back',
-      (await rows.locator('.settings-row-sub').allTextContents()).map((t) => t.includes('hold a file back when a time or size they need is unknown.')), [true, true]);
-    const cut = await page.evaluate(() => switchView('settings')).then(() => rows.locator('select').evaluateAll((all) => all.map((sel) => {
+    await page.evaluate(() => switchView('settings'));
+    const cut = await rows.locator('select').evaluateAll((all) => all.map((sel) => {
       const c = document.createElement('canvas').getContext('2d');
       const cs = getComputedStyle(sel);
       c.font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
       const text = Math.max(...[...sel.options].map((o) => c.measureText(o.text).width));
       return text > sel.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
-    })));
+    }));
     check('the longest choice fits its box', cut, [false, false]);
     check('no page errors', app.errors, []);
   });
-
-  // The dialog: nothing cut, one line for a file's answers where there is room,
-  // the buttons on screen, Skip preselected and the focus on Cancel.
-  const thirty = Array.from({ length: 30 }, (_, i) => `file-${String(i + 1).padStart(2, '0')}.txt`);
-  const big = { remote: { '/home/u': [...thirty, 'site/', LINK] }, local: { '/home/me': [...thirty, 'site/', 'link.txt'] } };
-  for (const [w, h] of [[880, 560], [1100, 720], [1600, 1000]]) {
-    await withFiles(browser, server, big, `exists rules: the dialog at ${w}x${h}`, async (app) => {
-      const { page } = app;
-      await page.setViewportSize({ width: w, height: h });
-      await openFilesTab(page);
-      const up = (list) => page.evaluate((n) => { window.__q = queueUploads('t1', n.map((x) => ({ local: '/home/me/' + x, remote: '/home/u/' + x }))); }, list);
-      for (const [what, list] of [['one file', thirty.slice(0, 1)], ['thirty', thirty], ['a folder, a link and thirty', ['site', ...thirty, 'link.txt']]]) {
-        await up(list);
-        await waitVisible(page, '#conflictModal');
-        await settle(page, 200);
-        const m = await page.evaluate(() => {
-          const box = (el) => el.getBoundingClientRect();
-          const modal = box(document.querySelector('#conflictModal .modal'));
-          const listEl = document.getElementById('conflictList');
-          const inside = (r, o) => r.left >= o.left - 0.5 && r.right <= o.right + 0.5;
-          const items = [...listEl.querySelectorAll('.conflict-item')];
-          const labels = [...listEl.querySelectorAll('.conflict-action')];
-          const text = (l) => {
-            const range = document.createRange();
-            range.selectNodeContents(l.lastChild);
-            return range.getClientRects();
-          };
-          const tops = (item) => new Set([...item.querySelectorAll('.conflict-action')].map((l) => Math.round(box(l).top))).size;
-          return {
-            names: [...items[0].querySelectorAll('.conflict-action')].map((l) => l.textContent),
-            cut: labels.filter((l) => l.scrollWidth > l.clientWidth || text(l).length !== 1
-              || !inside(text(l)[0], box(l)) || !inside(box(l), box(l.closest('.conflict-item')))).length,
-            lines: Math.max(...items.map(tops)),
-            onScreen: modal.top >= 0 && modal.bottom <= innerHeight && modal.left >= 0 && modal.right <= innerWidth,
-            footer: ['conflictHint', 'conflictCancelBtn', 'conflictApplyBtn'].every((id) => {
-              const r = box(document.getElementById(id));
-              return inside(r, modal) && r.bottom <= modal.bottom && r.height > 0;
-            }),
-            sideways: listEl.scrollWidth > listEl.clientWidth,
-            listHeight: box(listEl).height,
-            first: box(items[0]).height,
-            skip: items.every((i) => i.querySelector('input:checked').value === 'skip'),
-          };
-        });
-        const at = `${w}x${h}, ${what}`;
-        check(`${at}: the answers in order, Overwrite beside its three rules`, m.names, ['Overwrite', 'If newer', 'If size differs', 'If newer or size differs', 'Skip', 'Rename']);
-        check(`${at}: no label is cut, nothing scrolls sideways`, [m.cut, m.sideways], [0, false]);
-        check(`${at}: the answers of a file stand on one line`, m.lines, 1);
-        check(`${at}: the dialog, its hint and its buttons are on screen`, [m.onScreen, m.footer], [true, true]);
-        yes(`${at}: at least one whole file shows`, m.listHeight >= m.first, JSON.stringify(m));
-        yes(`${at}: every file starts on Skip`, m.skip);
-        yes(`${at}: Cancel has the focus`, await focusIs(page, 'conflictCancelBtn'));
-        await page.keyboard.press('Enter');
-        await settle(page, 150);
-        check(`${at}: Enter cancels and sends nothing`, [await app.open('conflictModal'), (await queueAdds(app)).length], [false, 0]);
-      }
-      check('no page errors', app.errors, []);
-    });
-  }
 }
 
 /// Item 8 (final review): EVERY switch of the file browser that is saved - the
@@ -6371,24 +5912,13 @@ async function scenarioListSend(browser, server, P) {
     check('no page errors', app.errors, []);
   });
 
-  await withFiles(browser, server, spec, 'the file-exists question of a batch', async (app) => {
+  await withFiles(browser, server, spec, 'a batch with a file that exists on the other side', async (app) => {
     const { page } = app;
     await openList(page, P);
     await page.click(P.row('b.txt'));
     await press(page, 'Shift+ArrowDown', 'Shift+ArrowDown', 'Enter');
-    yes('a file that exists on the other side asks', await waitVisible(page, '#conflictModal'));
-    check('about that one', await page.locator('.conflict-item').count(), 1);
-    check('with nothing sent yet', await batches(app), []);
-    await press(page, 'Escape');
-    await settle(page, 200);
-    check('Escape sends none of the batch, and the list has the focus again', [await batches(app), (await listAt(page, P)).focus], [[], true]);
-    await press(page, 'Enter');
-    await waitVisible(page, '#conflictModal');
-    await page.check('#conflict-0-overwrite');
-    await page.click('#conflictApplyBtn');
-    await settle(page, 300);
-    check('an answer sends all three, each with its rule', [await batches(app), (await queueAdds(app)).map((a) => a.items.map((i) => i.onExists))],
-      [[['b.txt', 'c.txt', 'd.txt'].map(pair)], [['ask', 'overwrite', 'ask']]]);
+    await soon('it is sent at once, with the others', () => batches(app), [['b.txt', 'c.txt', 'd.txt'].map(pair)]);
+    check('without a choice, a question or a new focus', [(await queueAdds(app)).flatMap((a) => a.items.map((i) => i.onExists === undefined)), await app.open('conflictModal'), (await listAt(page, P)).focus], [[true, true, true], false, true]);
     check('no page errors', app.errors, []);
   });
 
@@ -8470,22 +8000,6 @@ async function scenarioPathFocus(browser, server) {
   });
 }
 
-/// The answers of a file in the file-exists dialog are one named group.
-async function scenarioExistsGroups(browser, server) {
-  await withFiles(browser, server, { remote: { '/home/u': ['a.txt', '\u202Eb.txt'] }, local: { '/home/me': ['a.txt', '\u202Eb.txt'] } }, 'the answers of each file', async (app) => {
-    const { page } = app;
-    await openList(page, LOCAL, '/home/u');
-    await press(page, 'ArrowDown', 'Shift+ArrowDown', 'Enter');
-    await waitVisible(page, '#conflictModal');
-    const groups = await page.locator('#conflictModal').getByRole('radiogroup').count();
-    const named = [];
-    for (const name of ['a.txt', '<U+202E>b.txt']) named.push(await page.locator('#conflictModal').getByRole('radiogroup', { name, exact: true }).getByRole('radio').count());
-    check('are a group with its name, spelled out', [groups, named], [2, [6, 6]]);
-    await press(page, 'Escape');
-    check('no page errors', app.errors, []);
-  });
-}
-
 /// Links on the server: with the folders, and looked up when one is opened.
 async function scenarioRemoteLinks(browser, server) {
   const L = (name) => ({ name, isDir: false, isLink: true, size: 7, modifiedMs: 1700000000000, permissions: 0o120777, uid: 0, gid: 0 });
@@ -8855,7 +8369,7 @@ async function scenarioLocalLinks(browser, server) {
     await page.click(localRow('in-current.txt'));
     await press(page, 'Enter');
     await settle(page, 250);
-    check('a file in it goes to the server by the path shown', (await queueAdds(app)).pop().items, [{ local: '/home/me/current/in-current.txt', remote: '/home/u/in-current.txt', onExists: 'ask' }]);
+    check('a file in it goes to the server by the path shown', (await queueAdds(app)).pop().items, [{ local: '/home/me/current/in-current.txt', remote: '/home/u/in-current.txt' }]);
     await press(page, 'Backspace');
     await settle(page);
 
@@ -9369,7 +8883,7 @@ async function scenarioDownloadWaits(browser, server) {
     const got = await download(page);
     yes('a download with the local pane closed does not wait 600 ms', got.ms >= 0 && got.ms < 400, JSON.stringify(got));
     check('it goes to the folder the pane opens in', got.dir, '/home/me');
-    check('which was listed once for the pane and once for the names in it', await app.count('sftp_local_list'), 2);
+    check('which was listed once, for the pane', await app.count('sftp_local_list'), 1);
     check('no page errors', app.errors, []);
   });
   await withFiles(browser, server, spec, 'a slow local folder', async (app) => {
@@ -12551,7 +12065,7 @@ async function scenarioTransferCounts(browser, server) {
       const { page } = app;
       await connect(page);
       const jobs = [FILE(1, 'active'), FILE(2, 'queued'), FILE(3, 'paused'), FILE(4, 'failed', { endedAt: 9, error: 'Permission denied' }), FILE(5, 'cancelled', { endedAt: 8 }),
-        FILE(6, 'failed', { endedAt: 7, exists: true, error: 'Not replaced: /home/me/f6 already exists.' }), FILE(7, 'done', { startedAt: 1, endedAt: 6 })];
+        FILE(6, 'failed', { endedAt: 7, error: 'quota exceeded' }), FILE(7, 'done', { startedAt: 1, endedAt: 6 })];
       await tellAll(page, ...jobs);
       await clearReplies(page, jobs);
       const shown = async () => {
@@ -12559,7 +12073,7 @@ async function scenarioTransferCounts(browser, server) {
         for (const t of ['queued', 'failed', 'done']) { await showQueueTab(page, t); rows[t] = await queueRowNames(page); }
         return rows;
       };
-      check('(set-up) three wait or run, one failed, one is held back, one was cancelled, one is done', await shown(), { queued: ['f1', 'f2', 'f3'], failed: ['f4', 'f6', 'f5'], done: ['f7'] });
+      check('(set-up) three wait or run, two have failed, one was cancelled, one is done', await shown(), { queued: ['f1', 'f2', 'f3'], failed: ['f4', 'f6', 'f5'], done: ['f7'] });
       await showQueueTab(page, first);
       await page.click(`#sftpQueuePanel .sftp-queueall button:has-text("${word}")`);
       check('the backend is asked for that list', (await app.calls('sftp_queue_clear_finished')).map((c) => c.args), [{ list: first }]);
@@ -12833,7 +12347,7 @@ async function scenarioTransferFit(browser, server) {
     const one = [
       FILE(1, 'active', { ...run, size: 450 * MB, speed: 1023.9 * 1024 }), FILE(2, 'active', { ...run, size: 3.825e9, speed: 988.8 * 1024, kind: 'upload' }), FILE(3, 'active', { ...run, size: 1238.4 * 1024 * MB, speed: 900 * MB, verify: true }),
       FILE(4, 'queued', { retryAt: Date.now() + 99000, attempts: 1, error: 'connection reset - retrying (1/3)' }), FILE(5, 'paused', { size: 1023.9 * MB, bytesDone: MB }), FILE(6, 'paused', { serverId: null, sessionId: 'gone' }), FILE(15, 'active', { bytesDone: 1e6 }),
-      FILE(7, 'failed', { endedAt: now, exists: true, error: 'Not replaced: /home/me/f7 already exists.' }), FILE(8, 'cancelled', { endedAt: now }), FILE(9, 'done', { endedAt: now, startedAt: now - 9e6 }), FILE(10, 'done', { endedAt: now, startedAt: now - 36e5, resume: 'resume' }),
+      FILE(7, 'failed', { endedAt: now, error: 'Permission denied' }), FILE(8, 'cancelled', { endedAt: now }), FILE(9, 'done', { endedAt: now, startedAt: now - 9e6 }), FILE(10, 'done', { endedAt: now, startedAt: now - 36e5, resume: 'resume' }),
     ];
     const two = [...one, FILE(11, 'queued', ON_DB), FILE(12, 'failed', { ...ON_DB, endedAt: now, error: 'Permission denied' }), FILE(13, 'done', { ...ON_DB, endedAt: now, startedAt: now - 1000 }),
       COPY(14, 'copy.iso', 'web-1', '', { size: 450 * MB })]; // its servers can be hidden or have no name
@@ -12923,7 +12437,6 @@ async function scenarioTransferTexts(browser, server) {
       return row();
     };
     const note = 'connection reset - retrying (1/3)';
-    const exists = 'Not replaced: /home/me/f1 already exists and is a link to /etc.';
     const skipped = 'Skipped - it already exists.';
     const lost = 'Replaced, but the server did not keep the old file\'s owner (0:0).';
     const [here, there] = [{ localPath: '/home/me/f1' }, { remotePath: '/srv/www/f1' }];
@@ -12941,7 +12454,6 @@ async function scenarioTransferTexts(browser, server) {
       ['that time has come, and it waits for its turn', 'queued', { attempts: 1, retryAt: now - 9000, error: note }, ['Queued', note, '1000 B', null]],
       ['it is paused, and its server is not connected', 'paused', { bytesDone: 299, error: 'Session closed before restart' }, ['Paused, not connected', 'Session closed before restart', '1000 B', '29%']],
       ['it failed', 'failed', { endedAt: now, error: 'Permission denied' }, ['Permission denied', 'Permission denied', '1000 B', null, 'bad']],
-      ['it is held back: the row has the path already', 'failed', { endedAt: now, exists: true, error: exists }, ['Not replaced: it already exists and is a link to /etc.', exists, '1000 B', null, 'bad']],
       ['a folder is in its place', 'failed', { kind: 'upload', ...there, error: '/srv/www/f1 is a folder on the server, so a file cannot replace it.' },
         ['It is a folder on the server, so a file cannot replace it.', '/srv/www/f1 is a folder on the server, so a file cannot replace it.', '1000 B', null, 'bad']],
       ['what is to be downloaded is no file', 'failed', { ...here, ...there, error: '/srv/www/f1 is not a regular file (a pipe, socket or device), so it cannot be downloaded.' },
@@ -12974,8 +12486,8 @@ async function scenarioTransferTexts(browser, server) {
     await shown('failed', { startedAt: now - 96000, endedAt: now, error: 'Permission denied' });
     const [text, title] = await ended();
     check('Ended is short; its tooltip has the start and the end, with seconds', [text, title.split('\n').map((l, i) => [l.split(':')[0], l.includes(long[i])])], [short, [['Started', true], ['Ended', true]]]);
-    await shown('failed', { exists: true, error: exists });
-    check('one that was held back before the app started has no times', await ended(), ['-', 'Started: unknown\nEnded: unknown']);
+    await shown('failed', { error: 'Permission denied' });
+    check('one that has no times says so', await ended(), ['-', 'Started: unknown\nEnded: unknown']);
 
     const summary = async (...jobs) => { await tellAll(page, ...jobs); return page.textContent('#sftpQueueSummary'); };
     const [KB, MB] = [1024, 1048576];
@@ -13132,14 +12644,14 @@ async function scenarioTransferBurst(browser, server) {
 // ─── several transfers at once ──────────────────────────────────────────────
 
 /// The queue behind the page, with these jobs and the rules of queue.rs: one event per
-/// command. A running file that is paused or cancelled goes on until transferIs says
-/// what became of it.
+/// command, which for an answer has only the files that it changed. A running file that is
+/// paused or cancelled goes on until transferIs says what became of it.
 const serveTransfers = async (page, ...jobs) => {
   await page.evaluate((all) => {
     const queue = window.__transfers = { jobs: all };
     const tell = (whole, list) => {
       window.__queueSeq = (window.__queueSeq || 0) + 1;
-      window.__emit('sftp-queue', { seq: window.__queueSeq, all: whole, jobs: JSON.parse(JSON.stringify(list)) });
+      window.__emit('sftp-queue', { seq: window.__queueSeq, all: whole, jobs: JSON.parse(JSON.stringify(list.map((j) => ({ answered: !!j.shown, ...j })))) });
     };
     const over = (j) => ['done', 'failed', 'cancelled'].includes(j.state);
     /// `f` changes a job. What it answers is true for a changed one, 'gone' for one that leaves.
@@ -13151,9 +12663,10 @@ const serveTransfers = async (page, ...jobs) => {
         return answer !== 'gone';
       });
       if (changed) tell(true, queue.jobs);
+      if (queue.step) queue.step();
       return { ok: true };
     };
-    const to = (j, state) => { Object.assign(j, { state, waits: false, error: null, endedAt: state === 'cancelled' ? 9 : null }); return true; };
+    const to = (j, state) => { Object.assign(j, { state, waits: false, question: null, error: null, endedAt: state === 'cancelled' ? 9 : null }); return true; };
     queue.tell = tell;
     queue.add = (list) => { queue.jobs.push(...list); tell(true, queue.jobs); };
     queue.set = (id, now) => {
@@ -13172,14 +12685,142 @@ const serveTransfers = async (page, ...jobs) => {
     R.sftp_queue_cancel_all = () => R.sftp_queue_cancel({ jobIds: null, remove: true });
     R.sftp_queue_remove = ({ jobIds }) => change(jobIds, (j) => over(j) && 'gone');
     R.sftp_queue_clear_finished = ({ list }) => change(null, (j) => over(j) && (j.state === 'done') === (list === 'done') && 'gone');
-    R.sftp_queue_pause = ({ jobIds }) => change(jobIds, (j) => (j.state === 'queued' || j.waits) && to(j, 'paused'));
+    R.sftp_queue_pause = ({ jobIds }) => change(jobIds, (j) => (['queued', 'asking'].includes(j.state) || j.waits) && to(j, 'paused'));
     R.sftp_queue_resume = ({ jobIds }) => change(jobIds, (j) => j.state === 'paused' && to(j, 'queued'));
     R.sftp_queue_pause_all = () => R.sftp_queue_pause({ jobIds: null });
     R.sftp_queue_resume_all = () => change(null, (j) => j.state === 'paused' && sftpQueueJobResumable(j) && to(j, 'queued'));
-    R.sftp_queue_retry = ({ jobIds, onExists }) => change(jobIds, (j) => ['failed', 'cancelled'].includes(j.state) && (!onExists || j.exists) && to(Object.assign(j, { exists: false }), 'queued'));
+    R.sftp_queue_retry = ({ jobIds }) => change(jobIds, (j) => ['failed', 'cancelled'].includes(j.state) && to(j, 'queued'));
+
+    /// Whether `choice` replaces the file of the question `q`; null when it does not settle it.
+    /// A link is covered only by an answer that was given for it.
+    queue.judge = (choice, q, own) => {
+      const newer = q.modifiedMs == null || q.sourceModifiedMs == null ? null : q.sourceModifiedMs > q.modifiedMs;
+      const differs = q.size == null || q.sourceSize == null ? null : q.size !== q.sourceSize;
+      const isLink = q.linkTo != null;
+      if (choice === 'skip') return false;
+      if (choice === 'overwrite') return q.replaceable && (own || !isLink) ? true : null;
+      if (isLink) return null;
+      return { newer, sizeDiffers: differs, newerOrSize: newer || differs || (newer === false && differs === false ? false : null) }[choice] ?? null;
+    };
+    const target = (j) => ({ upload: 'remotePath', download: 'localPath', serverCopy: 'targetRemotePath' })[j.kind];
+    queue.name = (j, now) => {
+      const at = j[target(j)].lastIndexOf('/') + 1;
+      if (now) j[target(j)] = j[target(j)].slice(0, at) + now;
+      return j[target(j)].slice(at);
+    };
+    R.sftp_queue_answer = ({ questionId, onExists, newName, rest }) => {
+      const j = queue.jobs.find((x) => x.state === 'asking' && x.question.id === questionId);
+      if (!j) return { ok: true }; // settled meanwhile
+      const { question, batch } = j;
+      /// Without its connection an answered file waits for it.
+      const goOn = (x) => { to(x, 'queued'); if (!sftpQueueJobResumable(x)) Object.assign(x, { state: 'paused', waits: true }); return x; };
+      if (onExists === 'rename' && newName !== null) {
+        if (!newName) throw 'Type a name.';
+        if (newName === '..' || newName.includes('/')) throw `"${newName}" cannot be used as a file name.`;
+        if (newName === queue.name(j)) throw `${newName} already exists. Type another one.`;
+        const was = queue.name(j);
+        const path = (x) => x.kind + x[target(x)];
+        queue.name(j, newName);
+        if (queue.jobs.some((x) => x !== j && !over(x) && path(x) === path(j))) { queue.name(j, was); throw 'Another file in the list gets this name. Type another one.'; }
+        Object.assign(j, { choice: 'ask', shown: null }); // this name can be taken, too
+      } else {
+        if (onExists !== 'rename' && queue.judge(onExists, question, true) === null) throw 'This cannot be decided for this file. Choose another action.';
+        Object.assign(j, { choice: onExists, shown: question });
+      }
+      // An answer for the rest is not for it any more.
+      if (onExists === 'rename') j.batch = Math.max(...queue.jobs.flatMap((x) => [x.id, x.batch || 0])) + 1;
+      const changed = [goOn(j)];
+      for (const x of rest ? queue.jobs : []) {
+        if (x === j || x.batch !== batch || over(x) || x.shown) continue;
+        x.choice = onExists;
+        if (x.state === 'asking' && (onExists === 'rename' || queue.judge(onExists, x.question) !== null)) changed.push(goOn(x));
+      }
+      tell(false, changed);
+      if (queue.step) queue.step();
+      return { ok: true };
+    };
     tell(true, all);
   }, jobs);
   await nextPicture(page);
+};
+/// This queue, over the fake file systems and running by itself: up to 4 files at a time.
+/// A file whose name is taken asks, unless there is a choice for it. A file with a name of
+/// `held` is not done until release() gets the name.
+const runTransfers = async (page, held = []) => {
+  await serveTransfers(page);
+  await page.evaluate((hold) => {
+    const [fs, R, queue] = [window.__fs, window.__replies, window.__transfers];
+    queue.lookMs = 20;
+    let last = 0; // of the numbers of jobs, transfers and questions
+    const next = () => { last = Math.max(last, ...queue.jobs.flatMap((j) => [j.id, j.batch])) + 1; return last; };
+    const find = (side, path) => (fs[side][path.slice(0, path.lastIndexOf('/')) || '/'] || []).find((e) => e.name === path.split('/').pop());
+    const source = (j) => (j.kind === 'upload' ? find('local', j.localPath) : find('remote', j.remotePath));
+    const to = (j) => (j.kind === 'download' ? j.localPath : j.targetRemotePath || j.remotePath);
+    const there = (j) => find(j.kind === 'download' ? 'local' : 'remote', to(j));
+    const end = (j, how) => {
+      if (j.state !== 'active') return;
+      queue.set(j.id, j.stopping ? { state: 'cancelled', endedAt: Date.now() } : how);
+      queue.step();
+    };
+    const copied = (j) => {
+      const old = there(j);
+      const now = { ...source(j), name: queue.name(j) };
+      if (old) Object.assign(old, now);
+      else fs[j.kind === 'download' ? 'local' : 'remote'][to(j).slice(0, to(j).lastIndexOf('/')) || '/'].push(now);
+      end(j, { state: 'done', bytesDone: j.size, endedAt: Date.now() });
+    };
+    const look = (j) => {
+      const [mine, old] = [source(j), there(j)];
+      if (old && j.choice === 'rename') {
+        const [, base, ext = ''] = /^(.+?)(\.[^.]*)?$/.exec(queue.name(j));
+        for (let n = 1; there(j); n++) queue.name(j, `${base} (${n})${ext}`);
+        j.shown = null;
+      } else if (old) {
+        const q = {
+          sourceSize: mine.size, sourceModifiedMs: mine.modifiedMs, size: old.size, modifiedMs: old.modifiedMs,
+          linkTo: old.linkTo ?? null, replaceable: old.replaceable !== false,
+        };
+        const whatever = j.shown?.changed && j.choice === 'overwrite'; // the user was told that it changes
+        const changed = !!j.shown && !whatever && ['size', 'modifiedMs', 'linkTo'].some((k) => j.shown[k] !== q[k]);
+        const replaces = changed ? null : queue.judge(j.choice, q, !!j.shown);
+        if (replaces === null) { Object.assign(j, { choice: 'ask', shown: null }); end(j, { state: 'asking', question: { id: next(), ...q, changed } }); return; }
+        if (!replaces) { end(j, { state: 'done', error: 'Skipped - it already exists.', endedAt: Date.now() }); return; }
+      }
+      if (!hold.includes(queue.name(j))) copied(j);
+    };
+    queue.step = () => {
+      for (;;) {
+        const j = queue.jobs.find((x) => x.state === 'queued');
+        if (!j || queue.jobs.filter((x) => x.state === 'active').length >= 4) return;
+        queue.set(j.id, { state: 'active', startedAt: Date.now(), endedAt: null });
+        setTimeout(look, queue.lookMs, j);
+      }
+    };
+    window.__release = (name) => {
+      hold.splice(hold.indexOf(name), 1);
+      for (const j of queue.jobs) if (j.state === 'active' && queue.name(j) === name) copied(j);
+    };
+    /// The files of one command are one transfer. Its number is that of its first file.
+    const add = (kind, sessionId, targetSessionId, paths) => {
+      const of = (id) => [...state.sessions.values()].find((t) => t.sessionId === id) || {};
+      const choice = window.__backend.settings[kind === 'download' ? 'sftpConflictDownload' : 'sftpConflictUpload'] || 'ask';
+      const batch = next();
+      const jobs = paths.map((path, i) => ({
+        id: i ? next() : batch, batch, choice, kind, state: 'queued', sessionId, serverId: of(sessionId).serverId, serverName: of(sessionId).serverName,
+        targetSessionId, targetServerId: of(targetSessionId).serverId || null, targetServerName: of(targetSessionId).serverName || null, targetRemotePath: null,
+        bytesDone: 0, speed: null, error: null, question: null, attempts: 0, retryAt: null, startedAt: null, endedAt: null, verify: false, ...path,
+      }));
+      for (const j of jobs) j.size = source(j).size;
+      setTimeout(() => { queue.add(jobs); queue.step(); });
+      return { ok: true, added: jobs.length, warnings: [] };
+    };
+    const name = (path) => path.split('/').pop();
+    R.sftp_queue_add = (a) => add(a.direction, a.sessionId, null, a.items.map((i) => (
+      a.direction === 'upload' ? { localPath: i.local, remotePath: i.remote } : { remotePath: i.remote, localPath: `${a.destDir}/${name(i.remote)}` })));
+    R.sftp_server_copy = (a) => add('serverCopy', a.fromSessionId, a.targetSessionId, [{ localPath: '', remotePath: a.remote, targetRemotePath: `${a.targetDir}/${name(a.remote)}` }]);
+    const count = (...states) => queue.jobs.filter((j) => states.includes(j.state)).length;
+    R.vault_status = () => ({ hasVault: true, unlocked: window.__backend.unlocked, filesLeft: count('active', 'queued'), filesWaiting: queue.jobs.filter((j) => j.waits).length, filesAsking: count('asking') });
+  }, [...held]);
 };
 /// The backend says that a transfer is something else now.
 const transferIs = async (page, id, now) => {
@@ -13244,11 +12885,11 @@ const transferButtonAll = async (page, text) => { await page.click(`#sftpQueuePa
 const transferButtonsOn = (page) => page.evaluate(() => [...document.querySelectorAll('#sftpQueuePanel .sftp-queueall button')].filter((b) => b.getClientRects().length && !b.disabled).map((b) => b.textContent));
 
 /// f1 and f2 run, f3 to f5 wait, f6 is paused half way, f7 is on a server that is not
-/// connected. f11 has failed, f12 and f13 are held back, f14 was cancelled, f15 has
-/// failed on that other server. f21 to f23 are done. As listed: f1, f2, f6, f3, f4, f5, f7.
+/// connected. f11 to f13 have failed, f14 was cancelled, f15 has failed on that other server.
+/// f21 to f23 are done. As listed: f1, f2, f6, f3, f4, f5, f7.
 const SOME = () => [
   ...FILES(1, 2, 'active', { bytesDone: 4e5, speed: 1e5 }), ...FILES(3, 5, 'queued'), FILE(6, 'paused', { bytesDone: 5e5 }), FILE(7, 'paused', ON_OLD),
-  FILE(11, 'failed', { error: 'Permission denied', endedAt: 5 }), ...FILES(12, 13, 'failed', (n) => ({ error: `Not replaced: /home/me/f${n} already exists.`, exists: true, endedAt: 16 - n })),
+  FILE(11, 'failed', { error: 'Permission denied', endedAt: 5 }), ...FILES(12, 13, 'failed', (n) => ({ error: 'No space left', endedAt: 16 - n })),
   FILE(14, 'cancelled', { endedAt: 9 }), FILE(15, 'failed', { error: 'quota exceeded', endedAt: 2, ...ON_OLD }), ...FILES(21, 23, 'done', (n) => ({ startedAt: 1, endedAt: 30 - n })),
 ];
 
@@ -13688,7 +13329,7 @@ async function scenarioTransferMenu(browser, server) {
     const FAILED = ['-', 'Retry all failed', 'Remove all'];
     for (const [tab, name, want] of [
       ['queued', 'f1', ['Pause', 'Remove', ...QUEUED]], ['queued', 'f3', ['Pause', 'Remove', ...QUEUED]], ['queued', 'f6', ['Resume', 'Remove', ...QUEUED]], ['queued', 'f7', ['Resume (off)', 'Remove', ...QUEUED]],
-      ['failed', 'f11', ['Retry', 'Remove', ...FAILED]], ['failed', 'f12', ['Retry', 'Replace the existing file', 'Remove', ...FAILED]], ['failed', 'f14', ['Retry', 'Remove', ...FAILED]],
+      ['failed', 'f11', ['Retry', 'Remove', ...FAILED]], ['failed', 'f12', ['Retry', 'Remove', ...FAILED]], ['failed', 'f14', ['Retry', 'Remove', ...FAILED]],
       ['done', 'f22', ['Remove', '-', 'Remove all']],
     ]) {
       await showQueueTab(page, tab);
@@ -13715,7 +13356,7 @@ async function scenarioTransferMenu(browser, server) {
     await keys(page, 'Shift+F10');
     check('nothing is selected: what is for the whole list', await transferMenu(page), FAILED.slice(1));
     await keys(page, 'Control+a', 'Shift+F10');
-    check('all of Failed: each item counts those that it fits', await transferMenu(page), ['Retry 5 transfers', 'Replace 2 existing files', 'Remove 5 transfers', ...FAILED]);
+    check('all of Failed: each item counts those that it fits', await transferMenu(page), ['Retry 5 transfers', 'Remove 5 transfers', ...FAILED]);
     await showQueueTab(page, 'done');
     await transferClick(page, 'f21');
     await keys(page, 'Shift+ArrowDown', 'Shift+F10');
@@ -13760,7 +13401,7 @@ async function scenarioTransferMenu(browser, server) {
     await keys(page, 'ArrowRight');
     await tabToList();
     await keys(page, 'End', 'Shift+F10', 'Enter');
-    check('Failed: the last one, which was cancelled, is tried again', await argsOf(app, 'sftp_queue_retry'), [{ jobIds: [14], onExists: null }]);
+    check('Failed: the last one, which was cancelled, is tried again', await argsOf(app, 'sftp_queue_retry'), [{ jobIds: [14] }]);
   });
 
   await withSessions(browser, server, 'files that begin and end while their menu is open', async (app) => {
@@ -13805,7 +13446,7 @@ async function scenarioTransferSeveral(browser, server) {
   await withSessions(browser, server, 'several transfers at once', async (app) => {
     const { page } = app;
     await connect(page);
-    await serveTransfers(page, ...SOME(), FILE(16, 'failed', { error: 'Not replaced: /home/me/f16 already exists.', exists: true, endedAt: 1, ...ON_OLD }));
+    await serveTransfers(page, ...SOME(), FILE(16, 'failed', { error: 'No space left', endedAt: 1, ...ON_OLD }));
     await manyRowsInView(page);
     const all = async () => { await page.focus('#sftpQueueList'); await keys(page, 'Control+a'); };
     const status = async (...names) => Promise.all(names.map((n) => statusCell(page, n).textContent()));
@@ -13819,33 +13460,19 @@ async function scenarioTransferSeveral(browser, server) {
 
     await showQueueTab(page, 'failed');
     await all();
-    await chooseTransferItem(page, 'f11', 'Replace 3 existing files');
-    check('Replace asks once, about those that are connected', await asks(page), ['Replace files', 'Replace 2 files? Their present content is lost.', '[Cancel]', 'Replace']);
-    await keys(page, 'Escape');
-    check('Escape: nothing is sent', await argsOf(app, 'sftp_queue_retry'), []);
-    await chooseTransferItem(page, 'f11', 'Replace 3 existing files');
-    await answer(page);
-    check('one call; the third one keeps its reason, and a message counts it', [await argsOf(app, 'sftp_queue_retry'), await status('f16'), await toasts(page)],
-      [[{ jobIds: [12, 13], onExists: 'overwrite' }], ['Not replaced: it already exists.'], ['Retried 2 - 1 more need a reconnect first.']]);
-    await clearToasts(page);
-    await transferButton(page, 'f16', 'Replace the existing file').focus();
-    await keys(page, 'Enter');
-    check('its own button asks nothing and names the server', [await asks(page), await toasts(page), (await argsOf(app, 'sftp_queue_retry')).length], [null, [`Reconnect to "${inText('old-1')}" to retry.`], 1]);
-    await clearToasts(page);
-
     await transferButtonAll(page, 'Retry all');
     check('Retry all: not the cancelled one, nor those that are not connected, which keep their reason', [(await argsOf(app, 'sftp_queue_retry')).pop(), await status('f16', 'f15', 'f14'), await toasts(page)],
-      [{ jobIds: [11], onExists: null }, ['Not replaced: it already exists.', 'quota exceeded', 'Cancelled'], ['Retried 1 - 2 more need a reconnect first.']]);
+      [{ jobIds: [11, 12, 13] }, ['No space left', 'quota exceeded', 'Cancelled'], ['Retried 3 - 2 more need a reconnect first.']]);
     await transferClick(page, 'f14');
     await chooseTransferItem(page, 'f14', 'Retry');
-    check('a cancelled one can be tried again on its own', (await argsOf(app, 'sftp_queue_retry')).pop(), { jobIds: [14], onExists: null });
+    check('a cancelled one can be tried again on its own', (await argsOf(app, 'sftp_queue_retry')).pop(), { jobIds: [14] });
     await clearToasts(page);
     await transferIs(page, 1, { state: 'failed', error: 'x', endedAt: 5 });
     await transferIs(page, 2, { state: 'cancelled', endedAt: 5 });
     await all();
     await chooseTransferItem(page, 'f1', 'Retry 4 transfers');
     check('Retry of several, for the cancelled one was selected too', [(await argsOf(app, 'sftp_queue_retry')).pop(), await queueRowNames(page), await toasts(page)],
-      [{ jobIds: [1, 2], onExists: null }, ['f15', 'f16'], ['Retried 2 - 2 more need a reconnect first.']]);
+      [{ jobIds: [1, 2] }, ['f15', 'f16'], ['Retried 2 - 2 more need a reconnect first.']]);
     await clearToasts(page);
     await transferIs(page, 1, { state: 'failed', error: 'x', endedAt: 5 });
     await page.evaluate(() => { for (const c of ['sftp_queue_retry', 'sftp_queue_pause']) window.__replies[c] = () => { throw 'The queue is closed.'; }; });
@@ -16523,12 +16150,12 @@ const withDrops = (browser, server, title, jobs, fn, o = {}) => withCuts(browser
       let changed = false;
       for (const j of all.filter((x) => x.sessionId === id || x.targetSessionId === id)) {
         const runs = j.state === 'active';
-        const stopped = j.state === 'queued' || (runs && !stops.has(j.id));
+        const stopped = ['queued', 'asking'].includes(j.state) || (runs && !stops.has(j.id));
         if (!stopped && j.state !== 'paused') continue;
         const waits = lost && (stopped || !!j.waits);
         changed = changed || stopped || waits !== !!j.waits;
         if (runs) stops.set(j.id, waits);
-        else Object.assign(j, stopped ? { state: 'paused', retryAt: null, error: null } : {}, { waits });
+        else Object.assign(j, stopped ? { state: 'paused', question: null, retryAt: null, error: null } : {}, { waits });
       }
       if (changed) tell(true, all);
       dispatch();
@@ -16553,8 +16180,8 @@ const withDrops = (browser, server, title, jobs, fn, o = {}) => withCuts(browser
       return { ok: true };
     };
     R.terminal_disconnect = ({ sessionId, serverId: ofTab }) => {
-      if (kept.includes(sessionId)) return { ok: true }; // the page closes its tabs after a lock
       const live = window.__backend.sessions;
+      if (kept.includes(sessionId) || (!window.__backend.unlocked && !live.includes(sessionId))) return { ok: true }; // the page closes its tabs after a lock
       const serverId = live.includes(sessionId) ? sessions[sessionId].serverId : ofTab; // a dead tab says it itself
       const last = !live.some((id) => id !== sessionId && sessions[id].serverId === serverId);
       ended(sessionId, false);
@@ -16562,13 +16189,14 @@ const withDrops = (browser, server, title, jobs, fn, o = {}) => withCuts(browser
       setTimeout(window.__rest);
       return { ok: true };
     };
-    R.vault_status = () => ({ hasVault: true, unlocked: window.__backend.unlocked, filesLeft: count(moves), filesWaiting: count((j) => j.waits) });
+    R.vault_status = () => ({ hasVault: true, unlocked: window.__backend.unlocked, filesLeft: count(moves), filesWaiting: count((j) => j.waits), filesAsking: count((j) => j.state === 'asking') });
     R.vault_lock = () => {
       const on = window.__backend.settings.sftpRunWhileLocked !== 'false';
       window.__backend.unlocked = false;
       if (!on) for (const j of window.__transfers.jobs) j.waits = false;
       for (const id of window.__backend.sessions) {
-        if (on && needed(id)) kept.push(id); else ended(id, false);
+        if (!on) ended(id, false);
+        else if (needed(id)) kept.push(id); // no file loses its place without it: one that asks needs none
       }
       window.__backend.sessions = [];
       if (!on) window.__rest();
@@ -16674,7 +16302,7 @@ async function scenarioDrop(browser, server) {
       check('none of them has moved', await order(), [DROPPED, []]);
       check('the tabs, the line beside them, and its buttons', [await transferTabs(page), await summaryOf(page), await transferButtonsOn(page), await pauseInToolbar(page)],
         [['Queued files (10)', 'Failed transfers', 'Successful transfers'], '7 wait for connection \u00B7 3 paused, not connected', ['Pause all', 'Resume all', 'Cancel all'], 'Pause']);
-      check('the tooltip says what comes next', await statusCell(page, 'f1').getAttribute('title'), `The connection was lost. This file goes on by itself when "${inText('web-1')}" is connected again.`);
+      check('the tooltip says what comes next', await statusCell(page, 'f1').getAttribute('title'), `This file goes on by itself when "${inText('web-1')}" is connected again.`);
       await showsPlace(page, 'the files of this computer stay, with the line and Reconnect', [mode, LOST_LINE, HOME_L, cutOff(HOME_R)]);
       check('no message, for nothing has ended', await toasts(page), []);
 
@@ -17159,14 +16787,14 @@ async function scenarioDropMore(browser, server) {
     const tip = (name) => statusCell(page, name).getAttribute('title');
     const row = async (name) => (await waitRows(page)).find((r) => r.startsWith(name)).split(' | ')[1];
     await lose(page);
-    const goesOn = (who) => `The connection was lost. This file goes on by itself when ${who} connected again.`;
+    const goesOn = (who) => `This file goes on by itself when ${who} connected again.`;
     const [W, D] = ['web-1', 'db-1'].map((n) => `"${inText(n)}"`);
     check('its target is lost: it waits for that one, and the other file goes on', [await row('a.iso'), await tip('a.iso'), await row('f2')], [WAITS, goesOn(D + ' is'), 'Starting']);
     const cutsOff = () => page.evaluate((id) => window.sftpCutOff(state.sessions.get(id)), web);
     check('the question before the other server is disconnected counts both', await cutsOff(), '2 transfers will pause until you resume them');
     await lose(page, { tab: web });
     check('so is its source', [await row('a.iso'), await tip('a.iso'), await row('f2')], [WAITS, goesOn(`${W} and ${D} are`), WAITS]);
-    check('the name of a server is text: markup, and a direction override spelled out', await tip('f2'), `The connection was lost. This file goes on by itself when "${inText('<img src=x><U+202E>gnp')}" is connected again.`);
+    check('the name of a server is text: markup, and a direction override spelled out', await tip('f2'), `This file goes on by itself when "${inText('<img src=x><U+202E>gnp')}" is connected again.`);
     await page.click(chip(web) + ' .term-tab-name');
     await comeBack(page);
     check('one of them is back: only the other file goes on', [await row('a.iso'), await tip('a.iso'), await row('f2'), await summaryOf(page)], [WAITS, goesOn(D + ' is'), 'Starting', '1 waits for connection \u00B7 1 active \u00B7 976.6 KB left']);
@@ -18757,7 +18385,6 @@ async function scenarioLockLateAnswers(browser, server) {
   const [SECRET, A] = [inText('secret'), inText('a.txt')];
   const down = () => queueDownloads('t1', ['/home/u/secret']);
   const up = () => queueUploads('t1', [{ local: '/home/me/secret', remote: '/home/u/new' }]);
-  const upOver = () => queueUploads('t1', [{ local: '/home/me/a.txt', remote: '/home/u/a.txt' }]);
   const pick = () => sftpUploadSelected('t1', '/home/u');
   const send = () => sftpSendTo('t1', '/home/u/secret', state.sessions.get('t2'), { name: 'secret', isDir: true });
   const as = () => sftpDownloadTo('t1', '/home/u/secret', { name: 'secret', size: 1 });
@@ -18786,8 +18413,6 @@ async function scenarioLockLateAnswers(browser, server) {
     ['a download whose connection is lost', 'sftp_queue_add', { $reject: ENDED }, down, [`Could not queue "${SECRET}": ${ENDED}`]],
     ['an upload', 'sftp_queue_add', { ok: true, added: 2 }, up, ['2 upload(s) queued.']],
     ['an upload whose connection is lost', 'sftp_queue_add', { $reject: ENDED }, up, [`Could not queue "${inText('new')}": ${ENDED}`]],
-    ['an upload that still looks at the folder', 'sftp_list_dir', undefined, up, [`Could not queue "${inText('new')}": ${ENDED}`]],
-    ['an upload that finds the file there', 'sftp_list_dir', undefined, upOver, [`Could not queue "${A}": ${ENDED}`]],
     ['the files of the picker', 'sftp_queue_add', PICKED, pick, ['1 file queued for upload - /home/u/secret/x: could not be read. (and 1 more)']],
     ['the picker is still open', 'system_pick_files', { canceled: false, paths: ['/home/me/a.txt', '/home/me/b.txt'] }, pick, [`Could not queue "${A}", "${inText('b.txt')}": ${ENDED}`]],
     ['a "Send to"', 'sftp_server_copy', { ok: true }, send, [`Queued ${SECRET} for sending to ${inText('host-t2')} - see Transfers.`]],
@@ -18924,14 +18549,1046 @@ async function scenarioLockTrees(browser, server, P) {
 
 // ─── runner ─────────────────────────────────────────────────────────────────
 
+// ─── the question of the queue ──────────────────────────────────────────────
+
+const NEW_AT = Date.parse('2026-05-04T10:00:00Z');
+const OLD_AT = Date.parse('2026-05-03T09:30:00Z');
+/// A file that asks: of an upload of 2,000 bytes over an older one of 1,500 on WEB. `q`: what
+/// its question has instead.
+const ASKS = (n, q, extra) => FILE(n, 'asking', { kind: 'upload', batch: 1, size: 2000, ...extra, question: {
+  id: 1000 + n, sourceSize: 2000, sourceModifiedMs: NEW_AT, size: 1500, modifiedMs: OLD_AT, linkTo: null, replaceable: true, changed: false, ...q,
+} });
+/// The dialog as it reads, or null: each file, the choice and those that are off, the line
+/// about both, the box for the others, the words for "Ask later", and an error.
+const asked = (page) => page.evaluate(() => {
+  if (document.getElementById('conflictModal').hidden) return null;
+  const text = (id) => { const n = document.getElementById(id); return n.hidden || getComputedStyle(n).visibility === 'hidden' ? null : n.textContent.trim().replace(/\s+/g, ' '); };
+  const file = (id) => [...document.getElementById(id).children].map((n) => n.textContent.trim().replace(/\s+/g, ' '));
+  const { choice } = document.querySelector('#conflictModal form').elements;
+  return {
+    from: file('conflictSource'), to: file('conflictTarget'), choice: choice.value, off: [...choice].filter((r) => r.disabled).map((r) => r.value),
+    why: text('conflictWhy'), rest: text('conflictRestText'),
+    later: text('conflictLaterText'), error: text('conflictError'),
+  };
+});
+/// The name of the file that the dialog asks about, or null.
+const askedOf = (page) => page.evaluate(() => (document.getElementById('conflictModal').hidden ? null : document.querySelector('#conflictTarget .conflict-path b').textContent));
+/// Wait until the question of `name` takes an answer.
+const asksOf = async (page, name) => {
+  await page.waitForFunction((n) => !document.getElementById('conflictModal').hidden && document.querySelector('#conflictTarget .conflict-path b').textContent === n
+    && document.querySelector('#conflictModal form').dataset.takes === 'all', name, { polling: 20 });
+};
+const choiceOf = (page) => page.evaluate(() => document.querySelector('#conflictModal form').elements.choice.value);
+const pick = (page, value) => page.click(`#conflictModal label:has([value="${value}"])`);
+const GO_ON = '#conflictModal [type="submit"]';
+const NAME = '#conflictModal [name="newName"]';
+const answersOf = async (app) => (await app.calls('sftp_queue_answer')).map((c) => c.args);
+/// What it says of the choice in the words of the command.
+const saysOf = async (app) => (await answersOf(app)).map((a) => [a.onExists, a.newName, a.rest]);
+const WAIT_LINE = '.sftp-queueask';
+/// The line under the transfers about files that ask, or null.
+const waitLine = (page) => page.evaluate((s) => { const b = document.querySelector(s); return b && b.getClientRects().length ? b.textContent : null; }, WAIT_LINE);
+/// Longer than a question takes to come by itself: it is looked at once a second.
+const mayCome = (page) => settle(page, 1200);
+/// The files of a scenario: each of `taken` is on both sides.
+const BOTH = (...taken) => {
+  const at = (size, modifiedMs) => taken.map((name) => ({ name, isDir: false, isLink: false, size, modifiedMs, permissions: 0o100644, uid: 1000, gid: 1000 }));
+  return { remote: { '/home/u': ['docs/', ...at(1500, OLD_AT)], '/home/u/docs': [], '/srv': [] }, local: { '/home/me': ['new.txt', 'more.txt', ...at(2000, NEW_AT)], '/tmp': ['drop.txt'] } };
+};
+/// Sessions with both lists and this queue (runTransfers), and the keyboard on the local list.
+const withQueue = (browser, server, title, names, fn, o = {}) => withSessions(browser, server, title, async (app) => {
+  const { page } = app;
+  await connect(page, WEB, o.mode);
+  await runTransfers(page, o.held);
+  await page.focus('.sftp-local .sftp-tablewrap:visible');
+  await fn(app);
+}, { spec: BOTH(...names), ...o });
+/// Upload files of the local list, as Enter in it does.
+const upload = (page, ...names) => page.evaluate((list) => queueUploads(state.activeTabId, list.map((n) => ({ local: '/home/me/' + n, remote: '/home/u/' + n }))), names);
+/// Take all files off the list, also those of the last command.
+const emptyQueue = async (page) => {
+  await page.waitForFunction(() => window.__transfers.jobs.length, null, { polling: 20 });
+  await page.evaluate(() => window.__replies.sftp_queue_cancel_all());
+  await page.waitForFunction(() => document.getElementById('conflictModal').hidden && [...queueJobs.values()].every((j) => sftpQueueTabOf(j) !== 'queued'), null, { polling: 20 });
+};
+/// The transfers behind the page: each file with its state.
+const behind = (page) => page.evaluate(() => window.__transfers.jobs.map((j) => `${window.__transfers.name(j)} ${j.state}${j.error ? ' ' + j.error : ''}`));
+
+/// Every way to send files queues them at once: one command, and no folder is read before it.
+async function scenarioQuestionQueued(browser, server) {
+  await withQueue(browser, server, 'the ways to send', ['a.txt', 'b.txt'], async (app) => {
+    const { page } = app;
+    const two = await connect(page, DB);
+    await page.evaluate((t) => { state.sessions.get(t).sftpPath = '/srv'; }, two);
+    await page.click(chip(await page.evaluate((t) => [...state.sessions.keys()].find((id) => id !== t), two)) + ' .term-tab-name');
+    const row = (side, name) => `.sftp-${side} tr[data-name="${name}"]:visible`;
+    const item = async (text) => { yes(`(set-up) the menu has ${text}`, await clickMenuItem(page, text)); };
+    const [add, first] = ['sftp_queue_add', 'conn-1'];
+    const up = { sessionId: first, direction: 'upload', items: [{ local: '/home/me/a.txt', remote: '/home/u/a.txt' }], preserveTs: false };
+    const down = { sessionId: first, direction: 'download', items: [{ remote: '/home/u/a.txt' }], destDir: '/home/me', preserveTs: false };
+    const ways = [
+      ['a double-click on a local file', () => page.dblclick(row('local', 'a.txt')), add, up],
+      ['Enter on a file of the server', async () => { await page.click(row('remote', 'a.txt')); await page.keyboard.press('Enter'); }, add, down],
+      ['Upload in the menu', async () => { await page.click(row('local', 'a.txt'), { button: 'right' }); await item('Upload'); }, add, up],
+      ['Download in the menu', async () => { await page.click(row('remote', 'a.txt'), { button: 'right' }); await item('Download'); }, add, down],
+      ['a drag to the server', () => mouseDrag(page, row('local', 'a.txt'), row('remote', 'b.txt')), add, up],
+      ['a drag to this computer', () => mouseDrag(page, row('remote', 'a.txt'), row('local', 'b.txt')), add, down],
+      ['a drop from the desktop', async () => {
+        const { x, y } = await page.locator(row('remote', 'b.txt')).boundingBox();
+        await page.evaluate((position) => window.__dragDrop({ payload: { type: 'drop', paths: ['/tmp/drop.txt', '/home/me/a.txt'], position } }), { x: x + 5, y: y + 5 });
+      }, add, { ...up, items: [{ local: '/tmp/drop.txt', remote: '/home/u/drop.txt' }, up.items[0]] }],
+      ['"Send to"', async () => { await page.click(row('remote', 'a.txt'), { button: 'right' }); await item('Send to ' + inText('db-1')); },
+        'sftp_server_copy', { fromSessionId: first, remote: '/home/u/a.txt', targetSessionId: 'conn-2', targetDir: '/srv' }],
+    ];
+    for (const [what, act, cmd, args] of ways) {
+      const from = (await app.calls()).length;
+      await act();
+      await soon(`${what}: the first thing that is sent is the command`, async () => {
+        const [call] = (await app.calls()).slice(from).filter((c) => /^sftp_/.test(c.cmd));
+        return call && [call.cmd, call.args];
+      }, [cmd, args]);
+      await emptyQueue(page);
+      await page.evaluate(() => document.activeElement.blur());
+    }
+  });
+}
+
+/// What the dialog says of the two files, and what cannot be chosen.
+async function scenarioQuestionShows(browser, server) {
+  await withSessions(browser, server, 'the two files', async (app) => {
+    const { page } = app;
+    await connect(page);
+    await page.focus('.sftp-local .sftp-tablewrap:visible');
+    await clearToasts(page);
+    const time = (ms) => page.evaluate((t) => new Date(t).toLocaleString(), ms);
+    const [now, before] = [await time(NEW_AT), await time(OLD_AT)];
+    const NEW = ['New file on this computer', '/home/me/f1', 'Size 2.0 KB (2,000 bytes) larger', `Modified ${now} newer`];
+    const OLD = ['Existing file on web-1', '/home/u/f1', 'Size 1.5 KB (1,500 bytes)', `Modified ${before}`];
+    const IFS = ['newer', 'sizeDiffers', 'newerOrSize'];
+    const all = { from: NEW, to: OLD, choice: 'skip', off: [], why: '', rest: null, later: 'Ask later: the file stays in the queue until you answer.', error: null };
+    const LATER = 'and SSHSpan may not notice a later change.';
+    const cases = [
+      ['an upload', ASKS(1), {}],
+      ['a download', ASKS(1, {}, { kind: 'download' }), { from: ['New file on web-1', '/home/u/f1', ...NEW.slice(2)], to: ['Existing file on this computer', '/home/me/f1', ...OLD.slice(2)] }],
+      ['a "Send to"', { ...COPY(1, 'f1', 'web-1', 'db-1', { state: 'asking' }), question: ASKS(1).question },
+        { from: ['New file on web-1', '/var/www/shop/f1', ...NEW.slice(2)], to: ['Existing file on db-1', '/srv/backup/shop/f1', ...OLD.slice(2)] }],
+      ['the new file is older and smaller', ASKS(1, { sourceSize: 900, sourceModifiedMs: OLD_AT, size: 1024, modifiedMs: NEW_AT }),
+        { from: [...NEW.slice(0, 2), 'Size 900 B smaller', `Modified ${before} older`], to: [...OLD.slice(0, 2), 'Size 1.0 KB (1,024 bytes)', `Modified ${now}`] }],
+      ['both are alike', ASKS(1, { sourceSize: 1500, sourceModifiedMs: OLD_AT }), { from: [...NEW.slice(0, 2), 'Size 1.5 KB (1,500 bytes)', `Modified ${before}`] }],
+      ['the date of the new file is not known', ASKS(1, { sourceModifiedMs: null }),
+        { from: [...NEW.slice(0, 3), 'Modified not known'], off: ['newer'], why: 'The date of the new file is not known, so it cannot be compared.' }],
+      ['nor of an existing one of the same size', ASKS(1, { modifiedMs: null, sourceSize: 1500 }),
+        { from: [...NEW.slice(0, 2), 'Size 1.5 KB (1,500 bytes)', `Modified ${now}`], to: [...OLD.slice(0, 3), 'Modified not known'], off: ['newer', 'newerOrSize'],
+          why: `The date of the existing file is not known, so it cannot be compared, ${LATER}` }],
+      ['the size is not known, but the date decides', ASKS(1, { size: null }),
+        { from: [...NEW.slice(0, 2), 'Size 2.0 KB (2,000 bytes)', NEW[3]], to: [...OLD.slice(0, 2), 'Size not known', OLD[3]], off: ['sizeDiffers'],
+          why: `The size of the existing file is not known, so it cannot be compared, ${LATER}` }],
+      ['nothing is known of the existing file', ASKS(1, { size: null, modifiedMs: null }),
+        { from: [...NEW.slice(0, 2), 'Size 2.0 KB (2,000 bytes)', `Modified ${now}`], to: [...OLD.slice(0, 2), 'Size not known', 'Modified not known'], off: IFS,
+          why: `The date and size of the existing file are not known, so they cannot be compared, ${LATER}` }],
+      ['a link', ASKS(1, { linkTo: '/srv/shared/f1' }), { to: [...OLD.slice(0, 2), 'Link /srv/shared/f1', ...OLD.slice(2)], off: IFS,
+        why: 'This is a link. Overwrite replaces the file it leads to. The "if" choices cannot be used for links.' }],
+      ['a link that is not followed', ASKS(1, { linkTo: '', replaceable: false, size: null, modifiedMs: null }),
+        { from: [...NEW.slice(0, 2), 'Size 2.0 KB (2,000 bytes)', `Modified ${now}`], to: [...OLD.slice(0, 2), 'Link does not say where it leads', 'Size not known', 'Modified not known'],
+          off: ['overwrite', ...IFS], why: 'This is a link that SSHSpan does not follow, so it cannot be overwritten.' }],
+      ['the file has changed since it was asked about', ASKS(1, { changed: true }), { why: 'The existing file has changed meanwhile.' }],
+    ];
+    for (const [what, job, differs] of cases) {
+      await tellAll(page, { ...job, question: { ...job.question, id: job.question.id + cases.findIndex((c) => c[0] === what) } });
+      check(what, await asked(page), { ...all, ...differs });
+    }
+    check('the title, and the name for assistive tools', [await page.textContent('#conflictTitle'), await page.evaluate(() => document.querySelector('#conflictModal form').getAttribute('aria-describedby').split(' ').every((id) => document.getElementById(id)))],
+      ['File already exists', true]);
+    check('Skip has the focus', await page.evaluate(() => document.activeElement.value), 'skip');
+
+    const other = (n, extra) => FILE(n, 'queued', { kind: 'upload', batch: 1, ...extra });
+    await tellAll(page, ASKS(1), other(2), other(3, { state: 'active' }), other(4, { state: 'paused' }), ASKS(5), FILE(6, 'done', { batch: 1 }), FILE(7, 'failed', { batch: 1 }), ASKS(8, {}, { batch: 8 }), other(9, { state: 'active', answered: true }));
+    const words = async () => { const { rest, later } = await asked(page); return [rest, later]; };
+    check('the others of its transfer that are not over and have no answer of their own, and all that ask', await words(),
+      ['Do the same for the 4 other files that you added with this one, if they already exist', 'Ask later: 3 files stay in the queue until you answer.']);
+    await tellAll(page, ASKS(1), other(2));
+    check('one other', await words(), ['Do the same for the other file that you added with this one, if it already exists', 'Ask later: the file stays in the queue until you answer.']);
+    await tellAll(page, ASKS(1));
+    check('none', await words(), [null, 'Ask later: the file stays in the queue until you answer.']);
+  });
+}
+
+/// The answers, in the words of the command, and what becomes of the files.
+async function scenarioQuestionAnswers(browser, server) {
+  const names = ['a.txt', 'b.txt', 'c.txt', 'd.txt', 'e.txt', 'f.txt'];
+  await withQueue(browser, server, 'one answer for each file', names, async (app) => {
+    const { page } = app;
+    const live = async () => (await page.textContent('#conflictLive')).trim();
+    await upload(page, 'new.txt', ...names);
+    await asksOf(page, 'a.txt');
+    await soon('(set-up) the file that is not in the way has gone', () => behind(page), ['new.txt done', ...names.map((n) => n + ' asking')]);
+    check('a new dialog says all itself', await live(), '');
+    const words = ['overwrite', 'newer', 'sizeDiffers', 'newerOrSize', 'skip'];
+    for (const [i, word] of words.entries()) {
+      if (word !== 'skip') await pick(page, word);
+      await page.click(GO_ON);
+      await asksOf(page, names[i + 1]);
+      check(`${word}: the call, and the dialog goes on to the next file with Skip again`, [(await saysOf(app)).at(-1), await live(), await choiceOf(page), await page.evaluate(() => document.activeElement.value)],
+        [[word, null, false], `Next file: ${names[i + 1]} already exists.`, 'skip', 'skip']);
+    }
+    const taken = () => page.evaluate(() => window.__fs.remote['/home/u'].filter((e) => /^[a-f]\.txt$/.test(e.name)).map((e) => [e.name, e.size]).sort());
+    await soon('what is on the server then', taken, [...names.slice(0, 4).map((n) => [n, 2000]), ['e.txt', 1500], ['f.txt', 1500]]);
+    await pick(page, 'overwrite');
+    await page.click(GO_ON);
+    await soon('the last answer closes it', () => app.open('conflictModal'), false);
+    check('and the focus goes back to the list', await focusOf(page), 'local list');
+  });
+
+  await withQueue(browser, server, 'another name', ['a.txt', 'a (1).txt', 'b.tar.gz', 'c.txt', 'taken.txt'], async (app) => {
+    const { page } = app;
+    await upload(page, 'a.txt', 'b.tar.gz', 'c.txt');
+    await asksOf(page, 'a.txt');
+    const field = () => page.evaluate((s) => { const n = document.querySelector(s); return [n.value, n.value.slice(n.selectionStart, n.selectionEnd), document.activeElement === n]; }, NAME);
+    check('the name that is offered', await field(), ['a (1).txt', '', false]);
+    await pick(page, 'rename');
+    check('a click on Rename goes to the name, with the part before its ending selected', await field(), ['a (1).txt', 'a (1)', true]);
+    for (const [typed, why] of [['', 'Type a name.'], ['../x', '"../x" cannot be used as a file name.'], ['a.txt', 'a.txt already exists. Type another one.'], ['c.txt', 'Another file in the list gets this name. Type another one.']]) {
+      await page.fill(NAME, typed);
+      await page.keyboard.press('Enter');
+      await soon(`"${typed}" is refused, and the dialog stays`, async () => { const q = await asked(page); return [q.error, q.choice, await field()]; }, [why, 'rename', [typed, '', true]]);
+    }
+    await page.evaluate(() => { window.__transfers.lookMs = 500; }); // the next file is on screen before the new name is looked at
+    await page.fill(NAME, 'taken.txt');
+    await page.keyboard.press('Enter');
+    await soon('the next file has no error', async () => { const q = await asked(page); return [q.to[1], q.error]; }, ['/home/u/b.tar.gz', null]);
+    check('the call has the name as it was typed', (await saysOf(app)).at(-1), ['rename', 'taken.txt', false]);
+    check('the next number is offered before the last ending', (await field())[0], 'b.tar (1).gz');
+    await soon('the new name is taken, too: it asks again, and stands alone', () => page.evaluate(() => window.__transfers.jobs.map((j) => [window.__transfers.name(j), j.state, j.batch === window.__transfers.jobs[1].batch])),
+      [['taken.txt', 'asking', false], ['b.tar.gz', 'asking', true], ['c.txt', 'asking', true]]);
+    await soon('the row has the new name', () => queueRowNames(page), ['taken.txt', 'b.tar.gz', 'c.txt']);
+    await asksOf(page, 'b.tar.gz');
+
+    await page.click(NAME);
+    check('a click in the field chooses Rename', [await choiceOf(page), (await field()).slice(1)], ['rename', ['b.tar (1)', true]]);
+    await page.click('#conflictRest label');
+    check('for the others it says what they are called', await page.isVisible('#conflictNumbers'), true);
+    await pick(page, 'skip');
+    check('not with another choice', await page.isVisible('#conflictNumbers'), false);
+    await page.keyboard.press('Shift+Tab');
+    check('(set-up) the keyboard is in the field, and the choice as it was', [(await field())[2], await choiceOf(page)], [true, 'skip']);
+    await page.keyboard.type('x');
+    check('typing in it chooses Rename, too', await choiceOf(page), 'rename');
+
+    await emptyQueue(page);
+    await page.evaluate(() => { window.__transfers.lookMs = 20; });
+    await upload(page, 'a.txt');
+    await asksOf(page, 'a.txt');
+    await pick(page, 'rename');
+    await page.keyboard.press('Enter');
+    await soon('the name that was offered is taken: the file gets the next free number, without another question',
+      async () => [await saysOf(app).then((all) => all.at(-1)), (await behind(page)).at(-1), await askedOf(page)], [['rename', null, false], 'a (2).txt done', null]);
+  });
+
+  await withQueue(browser, server, 'a change of mind while a name is typed', ['a.txt'], async (app) => {
+    const { page } = app;
+    for (const [what, act] of [
+      ['Escape', () => page.keyboard.press('Escape')], ['a press beside it', () => page.mouse.click(3, 3)],
+      ['the end of its connection', () => page.evaluate(() => window.__transfers.set(window.__transfers.jobs.at(-1).id, { state: 'paused', waits: true, question: null }))],
+    ]) {
+      await upload(page, 'a.txt');
+      await asksOf(page, 'a.txt');
+      await pick(page, 'rename');
+      await page.keyboard.type('another');
+      await act();
+      await soon(`${what}: it closes`, () => askedOf(page), null);
+      check(`${what}: without an error`, [app.errors, await saysOf(app)], [[], []]);
+      await emptyQueue(page);
+    }
+  });
+
+  await withQueue(browser, server, 'the file goes while its name is typed', ['a.txt', 'b.txt'], async (app) => {
+    const { page } = app;
+    await upload(page, 'a.txt', 'b.txt');
+    await asksOf(page, 'a.txt');
+    await pick(page, 'rename');
+    await page.keyboard.type('sty', { delay: 100 });
+    check('the next file has the focus on Skip before another key can come', await page.evaluate(() => {
+      window.__transfers.set(window.__transfers.jobs[0].id, { state: 'paused', waits: true, question: null });
+      sftpQuestionTurn();
+      return document.activeElement.value;
+    }), 'skip');
+    await page.keyboard.type('les-december', { delay: 100 });
+    await page.keyboard.press('Enter');
+    await drawn(page);
+    check('what is typed on is no name and no answer for the next file', [await askedOf(page), await choiceOf(page), await page.inputValue(NAME), await saysOf(app)], ['b.txt', 'skip', 'b (1).txt', []]);
+    await asksOf(page, 'b.txt');
+    await page.keyboard.press('Enter');
+    await soon('after that it takes one', () => saysOf(app), [['skip', null, false]]);
+  });
+
+  await withQueue(browser, server, 'one answer for the rest', ['a.txt', 'b.txt', 'c.txt', 'link.txt'], async (app) => {
+    const { page } = app;
+    await page.evaluate(() => Object.assign(window.__fs.remote['/home/u'].find((e) => e.name === 'link.txt'), { linkTo: '/srv/x', isLink: true }));
+    await upload(page, 'a.txt', 'b.txt', 'c.txt', 'link.txt');
+    await asksOf(page, 'a.txt');
+    await pick(page, 'overwrite');
+    await page.click('#conflictRest label');
+    await page.click(GO_ON);
+    await soon('the call', () => saysOf(app), [['overwrite', null, true]]);
+    await soon('then only the link asks, alone', async () => { const q = await asked(page); return [await askedOf(page), q.rest, q.choice]; }, ['link.txt', null, 'skip']);
+    check('a screen reader says what is special about it', await page.textContent('#conflictLive'), `Next file: link.txt already exists. ${(await asked(page)).why}`);
+    await soon('the others are sent', () => behind(page), ['a.txt done', 'b.txt done', 'c.txt done', 'link.txt asking']);
+  });
+
+  await withQueue(browser, server, 'an answer that takes long', ['a.txt', 'b.txt'], async (app) => {
+    const { page } = app;
+    await upload(page, 'a.txt', 'b.txt');
+    await asksOf(page, 'a.txt');
+    await pick(page, 'overwrite');
+    await hold(page, 'sftp_queue_answer');
+    await page.click(GO_ON);
+    await drawn(page);
+    yes('until it is there the dialog looks as if it takes nothing', await page.evaluate(() => ['fieldset', '#conflictRest', '[type="submit"]'].every((s) => Number(getComputedStyle(document.querySelector('#conflictModal ' + s)).opacity) < 1)));
+    await pick(page, 'skip');
+    await page.click(GO_ON);
+    for (const key of ['ArrowDown', 'Enter', 'Escape']) await page.keyboard.press(key);
+    await settle(page, 900);
+    check('and it takes nothing', [await choiceOf(page), await askedOf(page), await saysOf(app)], ['overwrite', 'a.txt', [['overwrite', null, false]]]);
+    await letGo(page, 'sftp_queue_answer');
+    await asksOf(page, 'b.txt');
+    await page.evaluate(() => { window.__replies.sftp_queue_answer = { $reject: 'The queue is gone\u202E.' }; });
+    await page.click(GO_ON);
+    await soon('an answer that fails says why, and can be given again', async () => [(await asked(page)).error, await page.evaluate(() => document.querySelector('#conflictModal form').dataset.takes)], ['The queue is gone<U+202E>.', 'all']);
+  });
+}
+
+/// Keys and clicks that were meant for what was there before. The clock stands: a question is
+/// as old as the check says.
+async function scenarioQuestionFirst(browser, server) {
+  await withFiles(browser, server, { remote: { '/home/u': ['a.txt'] }, local: HOME_ONLY, app: { clock: true } }, 'the first moment of a question', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    await page.focus('#sftpPanel-t1 .sftp-remote .sftp-tablewrap');
+    const now = async () => [await askedOf(page), await choiceOf(page), await saysOf(app)];
+    const list = (n, m) => [FILE(90, 'queued', { batch: 90 }), ...Array.from({ length: m - n + 1 }, (_, i) => ASKS(n + i))];
+    const click = async (sel) => { const { x, y } = await centreOf(page, sel); await page.mouse.click(x, y); };
+    await page.evaluate(() => { window.__replies.sftp_queue_answer = () => ({ ok: true }); });
+    await tellAll(page, ...list(1, 4));
+    await app.tick(1);
+    check('it is there, with Skip', await now(), ['f1', 'skip', []]);
+    yes('and looks as if it takes nothing', await page.evaluate(() => Number(getComputedStyle(document.querySelector('#conflictModal fieldset')).opacity) < 1));
+    await app.tick(700); // it came up to 17 ms before that
+    await click('#conflictModal [value="overwrite"]');
+    await click('#conflictModal .primary-btn');
+    await click('#conflictLaterBtn');
+    await click('#conflictCloseBtn');
+    await page.mouse.click(3, 3);
+    check('a click in it, on its buttons or beside it does nothing', await now(), ['f1', 'skip', []]);
+    await app.tick(60);
+    await click('#conflictModal [value="newer"]');
+    check('a click does not make the moment longer', await now(), ['f1', 'newer', []]);
+    await click('#conflictModal .primary-btn');
+    check('and then it takes the answer', await now(), ['f1', 'newer', [['newer', null, false]]]);
+
+    await tellAll(page, ...list(2, 4));
+    await app.tick(1);
+    check('the next file, with Skip again', (await now()).slice(0, 2), ['f2', 'skip']);
+    await click('#conflictModal [value="overwrite"]');
+    await click('#conflictRest label');
+    await click('#conflictModal .primary-btn');
+    await click('#conflictLaterBtn');
+    await page.mouse.click(3, 3);
+    check('here a click on a choice and on the box counts at once, one on a button or beside it does not', [...await now(), await page.isChecked('#conflictModal [name="rest"]')], ['f2', 'overwrite', [['newer', null, false]], true]);
+    await app.tick(751);
+    await click('#conflictModal .primary-btn');
+    check('after 750 ms it takes the answer, as it was chosen', (await saysOf(app)).at(-1), ['overwrite', null, true]);
+
+    await tellAll(page, ...list(3, 4));
+    await app.tick(1);
+    check('the box is for one answer', await page.isChecked('#conflictModal [name="rest"]'), false);
+    await page.keyboard.press('ArrowUp');
+    check('so does an arrow key', (await now()).slice(0, 2), ['f3', 'rename']);
+    for (const key of ['Enter', 'Escape']) {
+      await app.tick(300);
+      await page.keyboard.press(key);
+    }
+    check('Enter and Escape do nothing at first', [(await now()).slice(0, 2), (await saysOf(app)).length], [['f3', 'rename'], 2]);
+    await app.tick(150);
+    await page.keyboard.press('Enter');
+    check('they do not make the moment longer: a steady Enter answers one file after another', (await saysOf(app)).at(-1), ['rename', null, false]);
+
+    await tellAll(page, FILE(90, 'queued', { batch: 90 }));
+    check('(set-up) it closes', await askedOf(page), null);
+    await tellAll(page, ...list(4, 5));
+    await app.tick(1);
+    for (const key of ['Enter', 'Escape', 'Enter', 'Escape']) {
+      await app.tick(600);
+      await page.keyboard.press(key);
+    }
+    check('in a dialog that has just come they do: it waits for a quiet keyboard', [(await now()).slice(0, 2), (await saysOf(app)).length], [['f4', 'skip'], 3]);
+    await app.tick(751);
+    await page.keyboard.press('Enter');
+    check('and then it takes the answer', (await saysOf(app)).at(-1), ['skip', null, false]);
+    check('no page errors', app.errors, []);
+  });
+}
+
+/// The user works with the keyboard in the list when the question comes.
+async function scenarioQuestionKeys(browser, server) {
+  const names = ['a.txt', 'b.txt', 'c.txt', 'service-worker.js'];
+  const down = (page, key, repeat) => page.keyboard.down(key).then(() => repeat && page.keyboard.down(key));
+  await withQueue(browser, server, 'an arrow key that is held down', names, async (app) => {
+    const { page } = app;
+    await upload(page, 'a.txt', 'b.txt');
+    for (let i = 0; i < 45; i++) { await page.keyboard.down('ArrowDown'); await delay(30); }
+    check('it does not move the choice, however long', [await askedOf(page), await choiceOf(page)], ['a.txt', 'skip']);
+    await page.keyboard.up('ArrowDown');
+    await page.keyboard.press('Enter');
+    await drawn(page);
+    check('and Enter after it is no answer', await saysOf(app), []);
+    await asksOf(page, 'a.txt');
+    await down(page, 'ArrowUp', true);
+    await down(page, 'ArrowUp', true);
+    await page.keyboard.up('ArrowUp');
+    check('a key that is held in the dialog counts once', await choiceOf(page), 'rename');
+    await down(page, 'ArrowUp', true);
+    await page.keyboard.up('ArrowUp');
+    check('(set-up) one choice further', await choiceOf(page), 'newerOrSize');
+    await page.click(NAME);
+    await page.keyboard.press('End');
+    for (let i = 0; i < 4; i++) await page.keyboard.down('Backspace');
+    await page.keyboard.up('Backspace');
+    check('in the name it writes', await page.inputValue(NAME), 'a (1)');
+    for (let i = 0; i < 12; i++) { await page.keyboard.down('Enter'); await delay(100); }
+    await page.keyboard.up('Enter');
+    check('Enter that is held answers one question', [await saysOf(app), await askedOf(page)], [[['rename', 'a (1)', false]], 'b.txt']);
+  });
+
+  await withQueue(browser, server, 'a name that is typed in the list', names, async (app) => {
+    const { page } = app;
+    await upload(page, 'a.txt');
+    for (const key of 'service-worker') { await page.keyboard.press(key); await delay(130); }
+    await page.keyboard.press('Enter');
+    await drawn(page);
+    check('it does not choose, and Enter after it is no answer', [await askedOf(page), await choiceOf(page), await saysOf(app)], ['a.txt', 'skip', []]);
+  });
+
+  await withQueue(browser, server, 'the keys of the choices', names, async (app) => {
+    const { page } = app;
+    await upload(page, 'a.txt', 'b.txt');
+    await asksOf(page, 'a.txt');
+    const walk = async (key, n) => { const seen = []; for (let i = 0; i < n; i++) { await page.keyboard.press(key); seen.push(await choiceOf(page)); } return seen; };
+    check('Down and Right on Skip do nothing', [await walk('ArrowDown', 1), await walk('ArrowRight', 1)], [['skip'], ['skip']]);
+    check('Up goes to Overwrite and no further, over Rename without going to the name', await walk('ArrowUp', 6), ['rename', 'newerOrSize', 'sizeDiffers', 'newer', 'overwrite', 'overwrite']);
+    check('nor does Left', await walk('ArrowLeft', 1), ['overwrite']);
+    await walk('ArrowDown', 4);
+    const stops = [];
+    for (let i = 0; i < 5; i++) { await page.keyboard.press('Tab'); stops.push(await page.evaluate(() => document.activeElement.name || document.activeElement.textContent || document.activeElement.title)); }
+    check('Tab goes from Rename to the name, the box, the buttons, and round', stops, ['newName', 'rest', 'Ask later', 'Continue', 'Ask later']);
+    await page.evaluate(() => { const job = window.__transfers.jobs[0]; Object.assign(job.question, { linkTo: '', replaceable: false, id: 5000 }); window.__transfers.tell(false, [job]); });
+    await soon('(set-up) it is a link now', async () => (await asked(page)).off.length, 4);
+    await asksOf(page, 'a.txt');
+    check('of a link that is not followed there are two choices', [await walk('ArrowUp', 2), await walk('ArrowDown', 2)], [['rename', 'rename'], ['skip', 'skip']]);
+    await page.keyboard.press('Control+l');
+    yes('Ctrl+L locks from here, too: it asks', (await question(page) || '').startsWith('Locking closes'), await question(page));
+  });
+}
+
+/// "Ask later": the files wait, and there is a way back for all of them, and for each.
+async function scenarioQuestionLater(browser, server) {
+  const names = ['a.txt', 'b.txt', 'c.txt', 'd.txt', 'e.txt', 'f.txt'];
+  await withQueue(browser, server, 'Ask later, the line and the rows', names, async (app) => {
+    const { page } = app;
+    const hidden = async (what) => { await mayCome(page); check(what, [await askedOf(page), await saysOf(app)], [null, []]); };
+    for (const [what, act] of [
+      ['Ask later', () => page.click('#conflictLaterBtn')], ['the X', () => page.click('#conflictCloseBtn')],
+      ['Escape', () => page.keyboard.press('Escape')], ['a press beside it', () => page.mouse.click(3, 3)],
+    ]) {
+      await upload(page, 'a.txt', 'b.txt');
+      await asksOf(page, 'a.txt');
+      await act();
+      await hidden(`${what} closes it, answers nothing, and it does not come back by itself`);
+      check(`${what}: the focus is back in the list`, await focusOf(page), 'local list');
+      await emptyQueue(page);
+    }
+    await upload(page, 'a.txt', 'b.txt', 'c.txt');
+    await asksOf(page, 'a.txt');
+    await upload(page, 'd.txt', 'e.txt');
+    await soon('it says how many files stay', async () => (await asked(page)).later, 'Ask later: 5 files stay in the queue until you answer.');
+    await page.click('#conflictLaterBtn');
+    await hidden('one press is for the files of both transfers');
+    check('the line under the list says it', await waitLine(page), '5 files wait for your answer');
+    await upload(page, 'f.txt');
+    await asksOf(page, 'f.txt');
+    await page.click(GO_ON);
+    await soon('files that are added later ask by themselves, and only these', async () => [await askedOf(page), await waitLine(page)], [null, '5 files wait for your answer']);
+
+    await settle(page, 600); // a button of a row that has moved takes no click
+    await transferButton(page, 'c.txt', 'Answer...').click();
+    await asksOf(page, 'c.txt');
+    check('from a row it is for this file alone', (await asked(page)).later, 'Ask later: the file stays in the queue until you answer.');
+    await page.click(GO_ON);
+    await mayCome(page);
+    check('and then it closes', [await askedOf(page), await waitLine(page)], [null, '4 files wait for your answer']);
+    await chooseTransferItem(page, 'e.txt', 'Answer...');
+    await asksOf(page, 'e.txt');
+    await page.keyboard.press('Escape');
+    await page.click(WAIT_LINE);
+    await asksOf(page, 'a.txt');
+    for (const next of ['b.txt', 'd.txt', 'e.txt']) { await page.click(GO_ON); await asksOf(page, next); }
+    await page.click(GO_ON);
+    await soon('from the line it is for all, one after another', async () => [await askedOf(page), await waitLine(page)], [null, null]);
+    check('(set-up) each was skipped', await behind(page), names.map((n) => n + ' done Skipped - it already exists.'));
+  });
+
+  await withQueue(browser, server, 'a press in the name that ends beside the dialog', names, async (app) => {
+    const { page } = app;
+    await upload(page, 'a.txt', 'b.txt');
+    await asksOf(page, 'a.txt');
+    await page.click(NAME);
+    await page.keyboard.type('another-name');
+    const box = await page.locator(NAME).boundingBox();
+    await page.mouse.move(box.x + 60, box.y + box.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(5, box.y, { steps: 4 });
+    await page.mouse.up();
+    await drawn(page);
+    check('it only marks the name', [await askedOf(page), await page.inputValue(NAME)], ['a.txt', 'another-name.txt']);
+    await page.mouse.click(3, 300, { button: 'right' });
+    await drawn(page);
+    check('a right click beside the dialog does nothing', [await askedOf(page), await menuItems(page)], ['a.txt', null]);
+  });
+
+  await withQueue(browser, server, 'an answer from a row while the others have not asked', names, async (app) => {
+    const { page } = app;
+    await page.focus('#sftpQueuePanel').catch(() => {});
+    await page.evaluate(() => sftpToggleFilter(state.activeTabId));
+    await upload(page, 'a.txt', 'b.txt', 'c.txt');
+    await soon('(set-up) three wait, and the filter bar has the keyboard', async () => [await waitLine(page), await askedOf(page)], ['3 files wait for your answer', null]);
+    await settle(page, 600); // a button that is new takes no click
+    await transferButton(page, 'b.txt', 'Answer...').click();
+    await asksOf(page, 'b.txt');
+    await page.click(GO_ON);
+    await mayCome(page);
+    check('no other one follows', [await askedOf(page), await waitLine(page)], [null, '2 files wait for your answer']);
+  });
+
+  await withQueue(browser, server, 'an answer from a row that does not do', ['a.txt', 'b.txt', 'c.txt', 'link.txt'], async (app) => {
+    const { page } = app;
+    await page.evaluate(() => Object.assign(window.__fs.remote['/home/u'].find((e) => e.name === 'link.txt'), { linkTo: '/srv/x', isLink: true }));
+    await upload(page, 'a.txt', 'b.txt', 'c.txt', 'link.txt');
+    await asksOf(page, 'a.txt');
+    await page.click('#conflictLaterBtn');
+    await settle(page, 600); // a button of a row that has moved takes no click
+    await transferButton(page, 'b.txt', 'Answer...').click();
+    await asksOf(page, 'b.txt');
+    await page.evaluate(() => { window.__fs.remote['/home/u'].find((e) => e.name === 'b.txt').size = 1600; });
+    await pick(page, 'overwrite');
+    await page.click(GO_ON);
+    await asksOf(page, 'b.txt');
+    check('the file has changed meanwhile: it asks again by itself, alone', [(await asked(page)).why, (await asked(page)).later],
+      ['The existing file has changed meanwhile.', 'Ask later: the file stays in the queue until you answer.']);
+    await page.click('#conflictLaterBtn');
+    await mayCome(page);
+    check('not after Ask later', [await askedOf(page), await waitLine(page)], [null, '4 files wait for your answer']);
+    await transferButton(page, 'a.txt', 'Answer...').click();
+    await asksOf(page, 'a.txt');
+    await pick(page, 'overwrite');
+    await page.click('#conflictRest label');
+    await page.click(GO_ON);
+    await soon('the answer for the rest from a row: the link that it is not for asks next', () => askedOf(page), 'link.txt');
+    await soon('(set-up) the others are sent', () => behind(page), ['a.txt done', 'b.txt done', 'c.txt done', 'link.txt asking']);
+  });
+}
+
+/// When it does not come by itself: while something is typed, held or open, and away from the
+/// files. What was meant for that goes there.
+async function scenarioQuestionWaits(browser, server) {
+  const names = ['a.txt', 'b.txt', 'c.txt'];
+  const comes = (page) => soon('and then it comes', () => askedOf(page), 'a.txt');
+  const list = '.sftp-local .sftp-tablewrap:visible';
+  await withQueue(browser, server, 'something else is going on', names, async (app) => {
+    const { page } = app;
+    /// `begin` something, add a file that exists, `during` it, and `finish`.
+    const during = async (what, begin, finish) => {
+      await begin();
+      await upload(page, 'a.txt');
+      await mayCome(page);
+      check(`${what}: it does not come, and the line says so`, [await askedOf(page), await waitLine(page)], [null, '1 file waits for your answer']);
+      await finish();
+      await comes(page);
+      await emptyQueue(page);
+      await page.focus(list);
+    };
+    await during('the filter bar', () => page.keyboard.press('Control+f'), () => page.keyboard.press('Escape'));
+    await during('the path box', () => page.focus('[id^="sftpPath-"]:visible'), () => page.focus(list));
+    await during('a menu', () => page.click('.sftp-local tr[data-name="a.txt"]:visible', { button: 'right' }), () => page.keyboard.press('Escape'));
+    await during('a dialog', async () => { await page.click('.sftp-local tr[data-name="c.txt"]:visible'); await page.keyboard.press('Delete'); }, async () => {
+      yes('(set-up) the dialog is there, and no field of it has the keyboard', await focusIs(page, 'deleteCancelBtn'));
+      await page.keyboard.press('Escape');
+    });
+    await during('the servers over the files', () => page.evaluate(() => setServerDrawer(true)), () => page.evaluate(() => setServerDrawer(false)));
+
+    const width = () => page.evaluate(() => Math.round(document.querySelector('.sftp-local').getBoundingClientRect().width));
+    const wide = await width();
+    await during('a border that is dragged', async () => {
+      const { x, y } = await centreOf(page, '.sftp-splitter');
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + 20, y);
+    }, async () => {
+      const { x, y } = await centreOf(page, '.sftp-splitter');
+      await page.mouse.move(x + 40, y);
+      await page.mouse.up();
+    });
+    check('and the border went where it was dragged', await width() - wide > 50, true);
+
+    const desk = (type, o = {}) => page.evaluate((payload) => window.__dragDrop({ payload }), { type, position: { x: 900, y: 300 }, ...o });
+    await upload(page, 'a.txt');
+    await desk('enter', { paths: ['/tmp/drop.txt'] });
+    for (let i = 0; i < 12; i++) { await desk('over'); await delay(100); }
+    check('a file from the desktop over the window: it does not come', await askedOf(page), null);
+    await desk('drop', { paths: ['/tmp/drop.txt'] });
+    await comes(page);
+    await soon('and the file is not lost', async () => (await behind(page)).at(-1), 'drop.txt done');
+    await clearToasts(page);
+    const before = (await behind(page)).length;
+    for (const type of ['enter', 'over', 'drop']) await desk(type, { paths: ['/tmp/drop.txt'] });
+    await drawn(page);
+    check('files that are dropped onto the dialog are not added, and it is said', [(await behind(page)).length, await toasts(page), await askedOf(page)],
+      [before, ['Nothing was added, because a question is open. Answer it, then drop the files again.'], 'a.txt']);
+  }, { settings: { serverPanelOpen: 'false' } });
+
+  await withQueue(browser, server, 'the terminal beside the files', names, async (app) => {
+    const { page } = app;
+    await page.click('.xterm-screen');
+    yes('(set-up) the terminal has the keyboard', await page.evaluate(() => document.activeElement.matches('.xterm-helper-textarea')));
+    await upload(page, 'a.txt');
+    await mayCome(page);
+    await page.keyboard.type('ls');
+    await page.keyboard.press('Enter');
+    check('it does not come, and what is typed goes to the shell', [await askedOf(page), (await sends(app)).join(''), await saysOf(app)], [null, 'ls\r', []]);
+    check('no message, for the line under the files says it', [await saidOfFiles(page), await waitLine(page)], [[], '1 file waits for your answer']);
+    const heard = () => page.textContent('#conflictWaits');
+    check('a screen reader says so', await heard(), 'Files wait for your answer.');
+    await page.click(list);
+    await comes(page);
+    check('and not when the dialog is there', await heard(), '');
+  }, { mode: 'split' });
+
+  await withQueue(browser, server, 'away from the files', names, async (app) => {
+    const { page } = app;
+    const said = async () => (await toasts(page)).filter((t) => !/queued/.test(t));
+    const stays = () => page.evaluate(() => [...document.querySelectorAll('#toast .toast-item')].filter((n) => /Open/.test(n.textContent)).every((n) => !n._timer));
+    const TOLD = (n) => `${n === 1 ? '1 file waits' : `${n} files wait`} for your answer. Open Files to answer.`;
+    await page.click(navBtn('keys'));
+    await upload(page, 'new.txt', 'a.txt');
+    await mayCome(page);
+    check('on another page: no dialog, one message for the file, and one for the end of the others', [await askedOf(page), await said()], [null, ['Transfers finished: 1 file.', TOLD(1)]]);
+    check('the message stays', await stays(), true);
+    await upload(page, 'b.txt');
+    await soon('it is one message, with the new number', async () => (await said()).filter((t) => /Open/.test(t)), [TOLD(2)]);
+    await page.click('#toast .toast-item:has-text("Open Files") .toast-dismiss');
+    await mayCome(page);
+    check('closed, it does not come again', (await said()).filter((t) => /Open/.test(t)), []);
+    await page.evaluate(() => window.__emit('sftp-queue', { seq: ++window.__queueSeq, all: false, jobs: window.__transfers.jobs.slice(-1) }));
+    await upload(page, 'c.txt');
+    await soon('but for another transfer', async () => (await said()).filter((t) => /Open/.test(t)), [TOLD(3)]);
+    await page.click(navBtn('connect'));
+    await comes(page);
+    await soon('on Files the dialog takes its place', async () => (await said()).filter((t) => /Open/.test(t)), []);
+
+    await emptyQueue(page);
+    await upload(page, 'b.txt');
+    await asksOf(page, 'b.txt');
+    await page.click('#conflictLaterBtn');
+    await page.click(modeBtn('ssh'));
+    await clearToasts(page);
+    await mayCome(page);
+    check('in the shell nothing is said of a file that was put off', await said(), []);
+    await emptyQueue(page);
+    await upload(page, 'a.txt');
+    await mayCome(page);
+    check('of a new one it is', [await askedOf(page), await said()], [null, [TOLD(1)]]);
+    await emptyQueue(page);
+    await soon('and no more when nothing waits', said, []);
+  });
+
+  await withQueue(browser, server, 'the end of a run on Files, and in a hidden window', names, async (app) => {
+    const { page } = app;
+    const over = async () => (await toasts(page)).filter((t) => /finished/.test(t));
+    await upload(page, 'new.txt', 'a.txt');
+    await asksOf(page, 'a.txt');
+    check('on Files the end is not said while a file asks', await over(), []);
+    await page.click(GO_ON);
+    await soon('but with it, once', over, ['Transfers finished: 2 files, 1 skipped.']);
+    await clearToasts(page);
+    const visible = (is) => page.evaluate((v) => { Object.defineProperty(document, 'hidden', { configurable: true, get: () => !v }); }, is);
+    await visible(false);
+    await upload(page, 'more.txt', 'b.txt');
+    await mayCome(page);
+    check('in a hidden window it comes at once, and the dialog waits', [await askedOf(page), await over()], [null, ['Transfers finished: 1 file, 1 file waits for your answer.']]);
+    await visible(true);
+    await soon('until the window is there again', () => askedOf(page), 'b.txt');
+  });
+}
+
+/// A name that is edited in its row, and a file that asks meanwhile.
+async function scenarioQuestionRowName(browser, server, P) {
+  const cmd = P === LOCAL ? 'sftp_local_rename' : 'sftp_rename';
+  const ANSWER = ['1 file waits for your answer', null];
+  /// The line under the transfers and the file that the dialog asks about, when it could have come.
+  const waits = async (page) => { await mayCome(page); return [await waitLine(page), await askedOf(page)]; };
+  const comes = (page) => soon('and then it comes', () => askedOf(page), 'f1');
+
+  await withNames(browser, server, P, 'a name that is typed', async (app) => {
+    const { page } = app;
+    await typeName(page, P, 'a.txt', 'half');
+    await tellAll(page, ASKS(1));
+    check('the question waits', await waits(page), ANSWER);
+    // The button that has the focus goes with the message.
+    await page.evaluate(() => toast('Something else.', 'info', { sticky: true }));
+    await page.click('#toast .toast-item:has-text("Something else.") .toast-dismiss');
+    check('also while the input does not have the focus', [await waits(page), (await nameNow(page, P))[0], await P.renamed(app)], [ANSWER, 'half', []]);
+    await page.click(nameBox(P));
+    await press(page, 'End');
+    await page.keyboard.type('-done');
+    check('and the text is typed to its end', [await nameNow(page, P), await askedOf(page)], [['half-done', '', true, false], null]);
+    await hold(page, cmd);
+    await page.click(P.row('m.txt'));
+    check('it waits for the answer of the server too', [await waits(page), (await nameNow(page, P))[0]], [ANSWER, 'half-done']);
+    await letGo(page, cmd);
+    await comes(page);
+    check('the file has the whole name', [await P.renamed(app), await nameNow(page, P), await P.selected(page)], [[['/home/me/a.txt', '/home/me/half-done']], null, ['m.txt']]);
+  });
+
+  await withNames(browser, server, P, 'a name that is refused', async (app) => {
+    const { page } = app;
+    await typeName(page, P, 'a.txt', 'm.txt');
+    await press(page, 'Enter');
+    await tellAll(page, ASKS(1));
+    check('the input is marked, and the question waits', [await waits(page), await nameNow(page, P)], [ANSWER, ['m.txt', '', true, true]]);
+    await press(page, 'Escape');
+    await comes(page);
+    await page.click('#conflictLaterBtn');
+    check('nothing was sent', [await P.renamed(app), await saysOf(app)], [[], []]);
+  });
+
+  await withNames(browser, server, P, 'the user opens the question', async (app) => {
+    const { page } = app;
+    await page.evaluate(() => { window.__replies.sftp_queue_answer = () => ({ ok: true }); });
+    await hold(page, cmd);
+    await typeName(page, P, 'a.txt', 'new.txt');
+    await tellAll(page, ASKS(1));
+    await page.click(WAIT_LINE);
+    await asksOf(page, 'f1');
+    check('the press on its line saves the name', [await P.renamed(app), (await nameNow(page, P))[0]], [[['/home/me/a.txt', '/home/me/new.txt']], 'new.txt']);
+    await pick(page, 'rename');
+    await page.keyboard.type('other');
+    await letGo(page, cmd);
+    await settle(page);
+    await page.keyboard.type('-name');
+    check('the answer of the server takes no key from the dialog', [await page.inputValue(NAME), await askedOf(page), await nameNow(page, P)], ['other-name', 'f1', null]);
+    await page.click(GO_ON);
+    check('one rename, one answer', [(await P.renamed(app)).length, await saysOf(app)], [1, [['rename', 'other-name', false]]]);
+  });
+
+  await withNames(browser, server, P, 'the question is opened without a press of the mouse', async (app) => {
+    const { page } = app;
+    await typeName(page, P, 'a.txt', 'half');
+    await tellAll(page, ASKS(1));
+    await page.evaluate((s) => document.querySelector(s).click(), WAIT_LINE); // as a screen reader does it
+    await asksOf(page, 'f1');
+    await pick(page, 'newer');
+    await pick(page, 'rename');
+    await page.keyboard.type('other');
+    check('clicks and keys in it are not for the input', [await nameNow(page, P), await P.renamed(app)], [['half', '', false, false], []]);
+    await page.click('#conflictLaterBtn');
+    await page.keyboard.type('-done');
+    check('after it the user types on', [await nameNow(page, P), await askedOf(page)], [['half-done', '', true, false], null]);
+    await press(page, 'Enter');
+    await settle(page);
+    check('and saves the whole name', [await P.renamed(app), await saysOf(app)], [[['/home/me/a.txt', '/home/me/half-done']], []]);
+  });
+
+  await withNames(browser, server, P, 'the file is gone while its name is typed', async (app) => {
+    const { page } = app;
+    await typeName(page, P, 'a.txt', 'new');
+    await tellAll(page, ASKS(1));
+    await relist(page, P, '/home/me', { without: ['a.txt'] });
+    await P.refresh(page);
+    check('(set-up) the input is gone', await nameNow(page, P), null);
+    const was = await listAt(page, P);
+    let early = 0;
+    for (const key of ['b', 'i', 'g', '-', 'm', '.', 't', 'x', 't', 'Enter', 'b', 'Enter']) {
+      await press(page, key);
+      await delay(150);
+      if (await askedOf(page)) early += 1;
+    }
+    check('what the user types on is for nobody, and the question waits for its end', [early, await listAt(page, P), await queueAdds(app), await saysOf(app)], [0, was, [], []]);
+    await comes(page);
+    await press(page, 'm', 'Enter');
+    await asksOf(page, 'f1');
+    check('and does not take the last keys for an answer', [await choiceOf(page), await saysOf(app), await P.renamed(app)], ['skip', [], []]);
+  });
+}
+
+/// The file on screen is settled in another way, or another dialog is above the question.
+async function scenarioQuestionElsewhere(browser, server) {
+  await withSessions(browser, server, 'the file on screen', async (app) => {
+    const { page } = app;
+    await connect(page);
+    await page.focus('.sftp-local .sftp-tablewrap:visible');
+    const four = (first) => [first, ASKS(2), ASKS(3), ASKS(4)];
+    for (const [what, now] of [
+      ['paused', FILE(1, 'paused', { batch: 1 })], ['cancelled', FILE(1, 'cancelled', { batch: 1 })],
+      ['answered, and it waits for its connection', FILE(1, 'paused', { batch: 1, waits: true })], ['gone from the list', null],
+    ]) {
+      await tellAnew(page, ...four(ASKS(1)));
+      check(`(set-up) f1 asks before it is ${what}`, await askedOf(page), 'f1');
+      await pick(page, 'overwrite');
+      if (now) await tell(page, now); else await tellAll(page, ...four(ASKS(1)).slice(1));
+      check(`${what}: the dialog goes on to the next one, with Skip`, [await askedOf(page), await choiceOf(page)], ['f2', 'skip']);
+      await tellAll(page, FILE(2, 'paused', { batch: 1 }));
+      check(`${what}: and closes when none is left`, await askedOf(page), null);
+    }
+    check('nothing was answered', await answersOf(app), []);
+
+    await page.evaluate(() => { window.__replies.sftp_queue_answer = { $reject: 'Type a name.' }; });
+    await tellAnew(page, ...four(ASKS(1)));
+    await asksOf(page, 'f1');
+    await page.click(GO_ON);
+    await soon('(set-up) an answer is refused', async () => (await asked(page)).error, 'Type a name.');
+    await tell(page, FILE(1, 'paused', { batch: 1 }));
+    check('the error does not stay for the next file', [await askedOf(page), (await asked(page)).error], ['f2', null]);
+    await page.evaluate(() => { window.__calls.length = 0; });
+
+    await tellAnew(page, ...four(ASKS(1)));
+    await asksOf(page, 'f1');
+    await page.keyboard.press('Control+q');
+    await soon('(set-up) a question above it has the focus', () => page.evaluate(() => document.activeElement.id), 'confirmCancelBtn');
+    await tell(page, FILE(1, 'paused', { batch: 1 }));
+    await settle(page, 60);
+    check('the one below goes on to the next file, and does not take the focus', [await askedOf(page), await page.evaluate(() => document.activeElement.id)], ['f2', 'confirmCancelBtn']);
+    await settle(page, 800);
+    await page.keyboard.press('Tab');
+    await page.keyboard.press('Shift+Tab');
+    await page.keyboard.press('Enter');
+    await page.keyboard.press('Enter');
+    await page.keyboard.press('Escape');
+    await drawn(page);
+    check('the keys for the one above answer nothing below it', [await question(page), await askedOf(page), await answersOf(app)], [null, 'f2', []]);
+    await asksOf(page, 'f2');
+    await soon('(set-up) and the focus is in it again', () => page.evaluate(() => !!document.activeElement.closest('#conflictModal')), true);
+  });
+}
+
+/// A lock answers nothing. After the unlock the file asks again.
+async function scenarioQuestionLock(browser, server) {
+  const TOLD = (n) => `${n === 1 ? '1 file waits' : `${n} files wait`} for your answer. Open the files of any server to answer.`;
+  await withQueue(browser, server, 'a lock with the question open', ['a.txt', 'b.txt'], async (app) => {
+    const { page } = app;
+    await upload(page, 'a.txt', 'b.txt');
+    await asksOf(page, 'a.txt');
+    const text = await lockTwice(page);
+    check('the question of the lock does not count them, for they stay', text, 'Locking closes 1 live SSH session.\n\nPress Ctrl+L again to lock.');
+    check('the dialog is gone, and nothing is answered', [await askedOf(page), await answersOf(app)], [null, []]);
+    await page.evaluate(() => refreshVaultStatus(true));
+    check('the locked page says how many wait, and for what', await lockedSays(page), ['2 files wait for your answer.', '2 files wait']);
+    await unlockVault(page);
+    await soon('no tab is left: the message says where to answer', () => saidOfFiles(page), [TOLD(2)]);
+    await mayCome(page);
+    check('(set-up) no dialog without the files', [await askedOf(page), await page.evaluate(() => state.sessions.size)], [null, 0]);
+    await connect(page, DB);
+    await soon('over the files of another server it asks', () => askedOf(page), 'a.txt');
+    await soon('and the message goes', () => saidOfFiles(page), []);
+    await asksOf(page, 'a.txt');
+    await pick(page, 'overwrite');
+    await page.click(GO_ON);
+    await asksOf(page, 'b.txt');
+    await soon('(set-up) the answered file waits for its server', () => page.evaluate(() => window.__transfers.jobs.map((j) => [j.state, !!j.waits])), [['paused', true], ['asking', false]]);
+    check('and says so, without a lost connection', await statusCell(page, 'a.txt').getAttribute('title'), `This file goes on by itself when "${inText('web-1')}" is connected again.`);
+  });
+
+  await withDrops(browser, server, 'files that ask and files that have lost their connection', [ASKS(1), ASKS(2), FILE(3, 'paused', { waits: true, ...ON_DB, sessionId: 'gone' })], async (app) => {
+    const { page } = app;
+    await asksOf(page, 'f1');
+    await page.click('#conflictLaterBtn');
+    await lockTwice(page);
+    await page.evaluate(() => refreshVaultStatus(true));
+    check('the locked page has a sentence for each', await lockedSays(page), ['Connection lost: 1 file not transferred yet. 2 files wait for your answer.', '3 files wait']);
+    await keys(page, 'Control+q');
+    check('Quit counts them all', await question(page), 'Quitting pauses 3 transfers.\n\nPress Ctrl+Q again to quit.');
+    await page.click('#confirmCancelBtn');
+    await unlockVault(page);
+    await connect(page);
+    await soon('what was put off before the lock asks again', () => askedOf(page), 'f1');
+  });
+
+  await withDrops(browser, server, 'the transfers stop at a lock', [ASKS(1), FILE(2, 'queued', { startedAt: null })], async (app) => {
+    const { page } = app;
+    await asksOf(page, 'f1');
+    check('the question of the lock counts the file that asks', await lockTwice(page), 'Locking closes 1 live SSH session and pauses 2 transfers.\n\nPress Ctrl+L again to lock.');
+    await unlockVault(page);
+    await connect(page);
+    await soon('(set-up) and it is paused', async () => (await waitRows(page)).map((r) => r.split(' | ').slice(0, 2)), [['f1', 'Paused'], ['f2', 'Paused']]);
+    check('(set-up) nothing asks', await askedOf(page), null);
+  }, { settings: { sftpRunWhileLocked: 'false' } });
+}
+
+/// A file that asks in the list of transfers, in the line under it and in the log.
+async function scenarioQuestionRows(browser, server) {
+  await withQueue(browser, server, 'the rows', ['a.txt', 'b.txt'], async (app) => {
+    const { page } = app;
+    await page.evaluate(() => { window.__fs.local['/home/me'].push(...['w1', 'w2', 'w3', 'w4', 'w5'].map(window.__fs.entry)); });
+    await upload(page, 'w1', 'a.txt', 'w2', 'w3', 'w4', 'w5', 'b.txt');
+    await asksOf(page, 'a.txt');
+    await page.click('#conflictLaterBtn');
+    await drawn(page);
+    check('those that run are first, then those that ask, then those that wait', await waitRows(page), [
+      ...['w1', 'w2', 'w3', 'w4'].map((n) => `${n} | Starting | 0% | Pause, Cancel`), 'a.txt | Waits for your answer (amber) |  | Answer..., Cancel', 'w5 | Queued |  | Pause, Cancel', 'b.txt | Queued |  | Pause, Cancel']);
+    check('the tooltip has the whole path', await statusCell(page, 'a.txt').getAttribute('title'), `${inText('/home/u/a.txt')} on ${inText('web-1')} already exists. The other transfers go on.`);
+    check('the tab counts it with those in the queue', (await transferTabs(page))[0], 'Queued files (7)');
+    check('Pause all is on while others run', (await transferButtonsOn(page)).includes('Pause all'), true);
+    await transferClick(page, 'a.txt', { button: 'right' });
+    check('its menu', await transferMenu(page), ['Answer...', 'Remove', '-', 'Cancel all']);
+    await transferClick(page, 'w5', { modifiers: ['Control'] });
+    await transferClick(page, 'w5', { button: 'right' });
+    check('with a file that does not ask', await transferMenu(page), ['Answer...', 'Pause 1 transfer', 'Remove 2 transfers', '-', 'Cancel all']);
+    for (const n of ['w1', 'w2', 'w3', 'w4', 'w5']) await page.evaluate((x) => window.__release(x), n);
+    await soon('(set-up) only those that ask are left', async () => (await waitRows(page)).map((r) => r.split(' | ')[0]), ['a.txt', 'b.txt']);
+    check('then Pause all and Resume all are off', await transferButtonsOn(page), ['Cancel all']);
+    await transferClick(page, 'a.txt');
+    await transferClick(page, 'b.txt', { modifiers: ['Control'] });
+    await transferClick(page, 'b.txt', { button: 'right' });
+    check('"Answer..." is for one file, so not in the menu of two that ask', await transferMenu(page), ['Remove 2 transfers', '-', 'Cancel all']);
+    check('the question before Disconnect counts them', await page.evaluate(() => window.sftpCutOff(state.sessions.get(state.activeTabId))), '2 transfers will pause until you resume them');
+    await clearToasts(page);
+    await page.focus('.sftp-local .sftp-tablewrap:visible');
+    await page.keyboard.press('Control+p');
+    check('and Ctrl+P says why it does nothing', [await toasts(page), (await sentOfFiles(app)).filter(([cmd]) => /pause|resume/.test(cmd))], [['Nothing runs. 2 files wait for your answer.'], []]);
+    await settle(page, 600);
+    await transferButton(page, 'b.txt', 'Cancel').click();
+    await soon('Cancel puts it with the cancelled ones', async () => [(await waitRows(page)).length, await transferTabs(page), await waitLine(page)], [1, ['Queued files (1)', 'Failed transfers (1)', 'Successful transfers (5)'], '1 file waits for your answer']);
+    check('the log says once that a file asks', (await logOf(page, await page.evaluate(() => state.activeTabId))).filter((l) => /a\.txt|b\.txt/.test(l)), [
+      ...['a.txt', 'b.txt'].flatMap((n) => [`Upload started: ${inText('/home/me/' + n)}`, `Upload waits for your answer: ${inText('/home/u/' + n)} on ${inText('web-1')} already exists`]),
+      `Upload cancelled: ${inText('/home/me/b.txt')}`]);
+  }, { held: ['w1', 'w2', 'w3', 'w4', 'w5'] });
+
+  await withDrops(browser, server, 'a lost connection', [ASKS(1)], async (app) => {
+    const { page } = app;
+    await asksOf(page, 'f1');
+    await page.click('#conflictLaterBtn');
+    await lose(page);
+    check('the file waits for that like the others, and no answer is asked for', [(await waitRows(page))[0], await waitLine(page)], [`f1 | ${WAITS} |  | Pause, Cancel`, null]);
+  });
+}
+
+/// Names that a server chooses, and paths of Windows.
+async function scenarioQuestionNames(browser, server) {
+  await withSessions(browser, server, 'names in the dialog', async (app) => {
+    const { page } = app;
+    await connect(page);
+    await page.focus('.sftp-local .sftp-tablewrap:visible');
+    const shows = () => page.evaluate(() => [...document.querySelectorAll('#conflictModal .conflict-path')].map((p) => [p.textContent, p.querySelector('b').textContent, p.querySelectorAll('bdi').length]));
+    let id = 0;
+    const ask = async (extra, q) => { id += 1; await tellAll(page, { ...ASKS(id, q, extra) }); return [...await shows(), await page.inputValue(NAME)]; };
+    await ask();
+    const evil = 'inv\u202Efdp.exe';
+    check('a direction mark is spelled out', await ask({ localPath: '/home/me/' + evil, remotePath: '/home/u/' + evil }),
+      [['/home/me/inv<U+202E>fdp.exe', 'inv<U+202E>fdp.exe', 2], ['/home/u/inv<U+202E>fdp.exe', 'inv<U+202E>fdp.exe', 2], 'inv\u202Efdp (1).exe']);
+    check('for the next file it is said the same way', (await page.textContent('#conflictLive')).trim(), 'Next file: inv<U+202E>fdp.exe already exists.');
+    const markup = '<img src=x onerror=alert(1)>.txt';
+    check('markup is text', [await ask({ remotePath: '/home/u/' + markup }, { linkTo: '/x/' + markup }), await page.evaluate(() => document.querySelectorAll('#conflictModal img').length)],
+      [[['/home/me/f3', 'f3', 2], ['/home/u/' + markup, markup, 2], '<img src=x onerror=alert(1)> (1).txt'], 0].map((x, i) => (i ? x : [['/home/me/f3', 'f3', 2], x[1], x[2]])));
+    check('a path of Windows', await ask({ kind: 'download', localPath: 'C:\\Users\\me\\new report.v2.docx', remotePath: '/srv/new report.v2.docx' }),
+      [['/srv/new report.v2.docx', 'new report.v2.docx', 2], ['C:\\Users\\me\\new report.v2.docx', 'new report.v2.docx', 2], 'new report.v2 (1).docx']);
+    check('a "\\" in a name on Linux and on a server is part of it', await ask({ kind: 'download', localPath: '/home/me/a\\b.txt', remotePath: '/srv/a\\b.txt' }),
+      [['/srv/a\\b.txt', 'a\\b.txt', 2], ['/home/me/a\\b.txt', 'a\\b.txt', 2], 'a\\b (1).txt']);
+    const offered = [];
+    for (const name of ['README', '.bashrc', 'a.tar.gz', 'Report (2025).pdf', 'a (9)', '(1).txt', 'a (1)b.txt']) offered.push((await ask({ remotePath: '/home/u/' + name })).at(-1));
+    check('the names that are offered', offered, ['README (1)', '.bashrc (1)', 'a.tar (1).gz', 'Report (2025) (1).pdf', 'a (9) (1)', '(1) (1).txt', 'a (1)b (1).txt']);
+    await ask({ serverName: 'web\u202E1' });
+    check('the name of a server is spelled out, too', await page.textContent('#conflictTarget h3'), 'Existing file on web<U+202E>1');
+  });
+}
+
+/// In every window all of the dialog can be reached, nothing is cut, and the buttons stay
+/// where they are from file to file.
+async function scenarioQuestionRoom(browser, server) {
+  await withSessions(browser, server, 'the room of the dialog', async (app) => {
+    const { page } = app;
+    await connect(page);
+    await page.focus('.sftp-local .sftp-tablewrap:visible');
+    await clearToasts(page);
+    const long = 'product-catalogue-winter-2026-final-v3-approved-by-marketing-'.repeat(4).slice(0, 196) + '.pdf';
+    const others = [2, 3].map((n) => FILE(n, 'queued', { batch: 1 }));
+    const kinds = [
+      ['short', {}, {}], ['a link, and no date', { linkTo: '/srv/shared/themes/winter/styles.css', modifiedMs: null }, {}],
+      ['a deep folder', {}, { remotePath: '/home/u' + '/a-folder-with-a-rather-long-name'.repeat(8) + '/f1' }],
+      ['200 characters', {}, { localPath: '/home/me/' + long, remotePath: '/home/u/' + long }],
+      ['all at once', { linkTo: `/srv/${long}/${long}`, modifiedMs: null, sourceSize: null, sourceModifiedMs: null, changed: true }, { localPath: '/home/me/' + long, remotePath: '/home/u/' + long }],
+    ];
+    let id = 100;
+    // The last two are 1600x1000 and 1100x720 at 150%.
+    for (const [w, h] of [[1600, 1000], [1100, 720], [880, 560], [704, 448], [440, 280], [1067, 667], [733, 480]]) {
+      await resize(page, w, h);
+      const places = [];
+      for (const [kind, q, extra] of kinds) {
+        await tellAll(page, { ...ASKS(1, q, extra), question: { ...ASKS(1, q).question, id: ++id } }, ...others);
+        await page.waitForFunction(() => document.querySelector('#conflictModal .modal').getAnimations().every((a) => a.playState === 'finished'));
+        const m = await page.evaluate(() => {
+          const piece = (s) => document.querySelector('#conflictModal ' + s);
+          const box = (n) => { const r = n.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom].map(Math.round); };
+          const body = piece('.modal-body');
+          const view = body.getBoundingClientRect();
+          const inView = (n) => { const r = n.getBoundingClientRect(); return r.top >= view.top - 0.5 && r.bottom <= view.bottom + 0.5; };
+          const all = [...document.querySelectorAll('#conflictModal .modal *')].filter((n) => n.getClientRects().length && !n.matches('.sftp-live, input'));
+          const paths = [...document.querySelectorAll('.conflict-path')];
+          const { height } = paths[0].getBoundingClientRect();
+          return {
+            place: ['.modal', '#conflictLaterBtn', '[type="submit"]'].map((s) => box(piece(s))),
+            sideways: all.filter((n) => n.scrollWidth > n.clientWidth + 1 && getComputedStyle(n).display !== 'inline').map((n) => n.id || n.className || n.tagName),
+            rest: inView(piece('#conflictRest')), skip: inView(piece('[value="skip"]')), overflows: body.scrollHeight - body.clientHeight,
+            lines: Math.round(height / parseFloat(getComputedStyle(paths[0]).lineHeight)),
+            named: paths.every((p) => { const [b, r] = [p.querySelector('b').getClientRects()[0], p.getBoundingClientRect()]; return b.top >= r.top - 1 && b.bottom <= r.bottom + 1; }),
+          };
+        });
+        places.push(JSON.stringify(m.place));
+        const is = `${w}x${h}, ${kind}: `;
+        const [, top, , bottom] = m.place[0];
+        yes(is + 'the dialog is in the window, and nothing is cut at its side', top >= 0 && bottom <= h && !m.sideways.length, JSON.stringify(m));
+        yes(is + 'Skip is in view, and the name of each file', m.skip && m.named && m.lines <= 3, JSON.stringify(m));
+        if (h >= 560) yes(is + 'the box for the others is in view', m.rest, JSON.stringify(m));
+        if (h >= 560 && kind !== 'all at once') check(is + 'all is in view', m.overflows, 0);
+      }
+      check(`${w}x${h}: the buttons stay in their places`, new Set(places).size, 1);
+    }
+    await resize(page, 704, 448);
+    await page.click(NAME);
+    await page.evaluate(() => { window.__replies.sftp_queue_answer = { $reject: 'a.txt already exists. Type another one.' }; });
+    await page.waitForFunction(() => document.querySelector('#conflictModal form').dataset.takes === 'all');
+    await page.keyboard.press('Enter');
+    await waitVisible(page, '#conflictError');
+    yes('in a low window the error comes into view', await page.evaluate(() => {
+      const [r, v] = ['#conflictError', '#conflictModal .modal-body'].map((s) => document.querySelector(s).getBoundingClientRect());
+      return r.top >= v.top - 0.5 && r.bottom <= v.bottom + 0.5;
+    }));
+    await tellAll(page);
+    for (const [w, h] of [[704, 448], [880, 560], [1100, 720]]) {
+      await resize(page, w, h);
+      await tellAnew(page, ...Array.from({ length: 40 }, (_, i) => ASKS(200 + i)), FILE(300, 'active', { bytesDone: 5e5, speed: 1e6 }), FILE(301, 'failed'));
+      const foot = await page.evaluate((s) => {
+        const [f, b] = ['.sftp-queuefoot', s].map((x) => document.querySelector(x).getBoundingClientRect());
+        return [f.height <= 28, b.left >= f.left && b.right <= f.right, document.querySelector(s).title];
+      }, WAIT_LINE);
+      check(`${w}x${h}: the line under the transfers stays one line, with the button in it`, foot, [true, true, '40 files wait for your answer']);
+      await tellAll(page);
+    }
+  });
+}
+
 const SCENARIOS = [
   ['navigation: transactional, sequenced, path box, dot segments (A3-04 A3-09 A3-15 A3-16)', scenarioNavigation],
   ['selection: only what is on screen in this folder (A3-05)', scenarioSelection],
   ['focus: refreshes do not steal it (A3-07)', scenarioFocus],
   ['local pane: Windows paths, listing errors, delete prompts (A3-17 A3-18 A3-29)', scenarioLocalPane],
-  ['conflicts: free names, case, safe defaults, fail closed (A3-06 A3-19 A5-47)', scenarioConflicts],
-  ['a file that exists is replaced only by an answer', scenarioNothingReplacedUnasked],
-  ['exists: overwrite only if newer or if the size differs', scenarioExistsRules],
+  ['a file that exists: the settings', scenarioExistsSettings],
   ['chmod dialog (A3-20)', scenarioChmod],
   ['transfer queue (A3-02 A3-03 A3-12 A3-21 A3-33 A3-34)', scenarioQueue],
   ['transfer queue: names a server chooses, spelled out', scenarioQueueNames],
@@ -19005,7 +19662,6 @@ const SCENARIOS = [
   ['the question before a delete', onBoth(scenarioDeleteAsks)],
   ['permissions: the keys and Recurse', scenarioChmodKeys],
   ['remote path: the focus after a choice in its drop-down', scenarioPathFocus],
-  ['file-exists dialog: the answers of a file are a named group', scenarioExistsGroups],
   ['local list: ways up from odd places', scenarioLocalUpOdd],
   ['local list: where a Windows path has a way up', scenarioLocalUpWindows],
   ['local list: links', scenarioLocalLinks],
@@ -19139,6 +19795,19 @@ const SCENARIOS = [
   ['a lock: what Disconnect pauses then', scenarioLockLeftovers],
   ['a lock: what comes after it is said after the unlock', scenarioLockLateAnswers],
   ['a lock: a folder tree at work', onBoth(scenarioLockTrees)],
+  ['the question: files are queued at once', scenarioQuestionQueued],
+  ['the question: what it says of the two files', scenarioQuestionShows],
+  ['the question: the answers', scenarioQuestionAnswers],
+  ['the question: the first moment', scenarioQuestionFirst],
+  ['the question: keys', scenarioQuestionKeys],
+  ['the question: Ask later', scenarioQuestionLater],
+  ['the question: when it waits', scenarioQuestionWaits],
+  ['the question: a name that is edited in its row', onBoth(scenarioQuestionRowName)],
+  ['the question: the file is settled elsewhere', scenarioQuestionElsewhere],
+  ['the question: a lock', scenarioQuestionLock],
+  ['the question: the list of transfers', scenarioQuestionRows],
+  ['the question: names', scenarioQuestionNames],
+  ['the question: its room', scenarioQuestionRoom],
 ];
 
 (async () => {

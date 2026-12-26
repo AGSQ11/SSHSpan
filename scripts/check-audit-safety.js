@@ -993,17 +993,19 @@ async function scenarioModals(browser, server) {
   });
 }
 
-/// The SFTP delete, chmod, conflict and edit-conflict dialogs have no Escape
-/// handler of their own: the central one closes them, and so does a vault
-/// lock, and each settles whatever it was holding.
+/// The SFTP delete, chmod and edit-conflict dialogs and the question about a file that
+/// exists have no Escape handler of their own: the central one closes them, and so does a
+/// vault lock, and each settles whatever it was holding.
 async function scenarioSftpDialogs(browser, server) {
   const modalId = { delete: 'deleteModal', chmod: 'chmodModal', conflict: 'conflictModal', editConflict: 'editConflictModal' };
   const opener = {
     delete: () => { window.__yes = 0; sftpConfirmDelete('Delete 1 item?', () => { window.__yes += 1; }); },
     chmod: () => { openChmodDialog('tm', ['/srv/a.txt'], { name: 'a.txt' }); },
     conflict: () => {
-      window.__batch = resolveBatchConflicts('tm', 'upload',
-        [{ local: '/home/u/a.txt', remote: '/srv/a.txt', destEntry: { size: 1, modifiedMs: 1 } }]);
+      wireQueueEvents();
+      window.__emit('sftp-queue', { jobs: [{ id: 1, batch: 1, kind: 'upload', state: 'asking', localPath: '/home/u/a.txt', remotePath: '/srv/a.txt', serverId: 's1', serverName: 'files',
+        question: { id: 2, size: 1, modifiedMs: 1000, sourceSize: 2, sourceModifiedMs: 2000, linkTo: null, replaceable: true, changed: false } }] });
+      sftpQuestionOpen({ id: 1 });
     },
     // A file open in an editor changed on the server (A7-19, RU6a contract).
     editConflict: () => {
@@ -1021,14 +1023,13 @@ async function scenarioSftpDialogs(browser, server) {
         });
         await page.evaluate(opener[kind]);
         yes(`${kind}: the dialog opens`, await waitVisible(page, '#' + modalId[kind]));
+        // A new question takes no Escape for a moment. A lock it always takes.
+        if (kind === 'conflict' && how === 'escape') await page.waitForFunction(() => document.querySelector('#conflictModal form').dataset.takes === 'all');
         await page.keyboard.press(how === 'escape' ? 'Escape' : 'Control+l');
         await page.waitForTimeout(150);
         yes(`${kind}: ${how} closes it`, !(await app.open(modalId[kind])));
         if (kind === 'delete') check(`delete: ${how} deletes nothing`, await page.evaluate(() => window.__yes), 0);
-        if (kind === 'conflict') {
-          check(`conflict: ${how} cancels the whole batch (the awaiting transfer is released)`,
-            await settled(page, () => window.__batch, null, 800), null);
-        }
+        if (kind === 'conflict') check(`conflict: ${how} answers nothing`, await app.count('sftp_queue_answer'), 0);
         if (kind === 'editConflict') check(`editConflict: ${how} settles nothing on the server`, await app.count('sftp_edit_resolve'), 0);
         if (how === 'escape') {
           yes(`${kind}: and the page behind it is untouched (the vault is still unlocked)`, await page.evaluate(() => state.unlocked));
@@ -1488,9 +1489,8 @@ async function scenarioSettingsRevert(browser, server) {
 
     await settingsRow(page, 'When an upload would overwrite a file').locator('select').selectOption('overwrite');
     await page.waitForTimeout(80);
-    check('A5-32 a refused conflict default goes back, and the transfer code keeps the old one',
-      [await settingsRow(page, 'When an upload would overwrite a file').locator('select').inputValue(),
-        await page.evaluate(() => window.sftpConflictDefaults.sftpConflictUpload)], ['ask', 'ask']);
+    check('A5-32 a refused choice for a file that exists goes back',
+      await settingsRow(page, 'When an upload would overwrite a file').locator('select').inputValue(), 'ask');
 
     await settingsRow(page, 'Interface scale').locator('select').selectOption('150');
     await page.waitForTimeout(80);

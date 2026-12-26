@@ -269,6 +269,7 @@ pub fn run() {
             sftp_queue_cancel_all,
             sftp_queue_remove,
             sftp_queue_retry,
+            sftp_queue_answer,
             sftp_queue_pause,
             sftp_queue_resume,
             sftp_queue_pause_all,

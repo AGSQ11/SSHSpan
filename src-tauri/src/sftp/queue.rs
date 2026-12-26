@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::io::SeekFrom;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use russh_sftp::protocol::OpenFlags;
 use serde::{Deserialize, Serialize};
@@ -62,6 +62,9 @@ pub enum JobState {
     /// an auto-retry backoff) is simply parked. Never started by `dispatch`;
     /// only [`resume_jobs`] moves a job out of this state.
     Paused,
+    /// Its name is taken, and the user has yet to say what becomes of the file there
+    /// ([`answer`]). It has no worker, takes no place of the others and needs no connection.
+    Asking,
     Done,
     Failed,
     Cancelled,
@@ -74,7 +77,8 @@ impl JobState {
         match self {
             JobState::Queued => "queued",
             JobState::Active => "active",
-            JobState::Paused => "paused",
+            // One that asks looks again after a restart, when the user has resumed it.
+            JobState::Paused | JobState::Asking => "paused",
             JobState::Done => "done",
             JobState::Failed => "failed",
             JobState::Cancelled => "cancelled",
@@ -87,7 +91,7 @@ impl JobState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum EndedList {
-    /// With the cancelled jobs, and those held back because their destination exists.
+    /// With the cancelled jobs.
     Failed,
     Done,
 }
@@ -103,7 +107,7 @@ impl EndedList {
     /// The same jobs in the table, by `transfer_queue.state`.
     fn saved_states(self) -> &'static [&'static str] {
         match self {
-            EndedList::Failed => &["failed", HELD_STATE, "cancelled"],
+            EndedList::Failed => &["failed", "cancelled"],
             EndedList::Done => &["done"],
         }
     }
@@ -154,7 +158,7 @@ pub enum OnExists {
     /// of the user's, and in a folder others can write to anyone can plant one.
     Overwrite,
     /// The user was asked about this very file and told that it is a link:
-    /// replace the file it leads to.
+    /// replace the file it leads to. Only an answer can say it, and it is not saved.
     OverwriteLink,
     /// The three rules: replace a regular file only when the source is newer,
     /// has another size, or one of the two (see [`OnExists::judge`]). Like
@@ -162,6 +166,8 @@ pub enum OnExists {
     Newer,
     SizeDiffers,
     NewerOrSize,
+    /// Keep both: take the first free "name (n)".
+    Rename,
     Skip,
 }
 
@@ -171,10 +177,10 @@ impl OnExists {
         match s {
             "ask" => Some(OnExists::Ask),
             "overwrite" => Some(OnExists::Overwrite),
-            "overwriteLink" => Some(OnExists::OverwriteLink),
             "newer" => Some(OnExists::Newer),
             "sizeDiffers" => Some(OnExists::SizeDiffers),
             "newerOrSize" => Some(OnExists::NewerOrSize),
+            "rename" => Some(OnExists::Rename),
             "skip" => Some(OnExists::Skip),
             _ => None,
         }
@@ -182,56 +188,46 @@ impl OnExists {
 
     fn as_db_str(self) -> &'static str {
         match self {
-            OnExists::Ask => "ask",
+            OnExists::Ask | OnExists::OverwriteLink => "ask",
             OnExists::Overwrite => "overwrite",
-            OnExists::OverwriteLink => "overwriteLink",
             OnExists::Newer => "newer",
             OnExists::SizeDiffers => "sizeDiffers",
             OnExists::NewerOrSize => "newerOrSize",
+            OnExists::Rename => "rename",
             OnExists::Skip => "skip",
         }
     }
 
-    /// The choice for the files inside a folder it was made for: nobody was
-    /// asked about a link among them.
-    pub fn for_contents(self) -> Self {
-        match self {
-            OnExists::OverwriteLink => OnExists::Overwrite,
-            other => other,
-        }
-    }
-
     /// What is left of a choice that turned out not to cover the file: the user
-    /// is asked again. A Skip stays, because it replaces nothing.
-    fn once_used(self) -> Self {
+    /// is asked again. A Skip or a Rename stays, because it replaces nothing.
+    pub(crate) fn once_used(self) -> Self {
         match self {
-            OnExists::Skip => OnExists::Skip,
+            OnExists::Skip | OnExists::Rename => self,
             _ => OnExists::Ask,
         }
     }
 
-    /// The words for a choice that depends on the two files; `None` for the
-    /// choices that do not. The dialog and the settings use the same words.
-    fn rule(self) -> Option<&'static str> {
-        match self {
-            OnExists::Newer => Some("overwrite if newer"),
-            OnExists::SizeDiffers => Some("overwrite if size differs"),
-            OnExists::NewerOrSize => Some("overwrite if newer or size differs"),
-            _ => None,
-        }
+    /// Whether it depends on the two files.
+    fn is_rule(self) -> bool {
+        matches!(
+            self,
+            OnExists::Newer | OnExists::SizeDiffers | OnExists::NewerOrSize
+        )
     }
 
-    /// Whether the choice replaces the regular file `there` with `source`.
-    /// `None`: that is for the user to say, because nobody chose or because a
-    /// rule needs a time or a size that is not known. "Newer" is later by a
+    /// Whether the choice replaces the file `there` with `source`. `None`: that is for the
+    /// user to say, because nobody chose, because the choice does not cover a link, or
+    /// because a rule needs a time or a size that is not known. "Newer" is later by a
     /// whole second, all that SFTP v3 times can tell.
-    fn judge(self, source: SizeTime, there: SizeTime) -> Option<bool> {
-        let newer = source.secs.zip(there.secs).map(|(s, t)| s > t);
-        let differs = source.size.zip(there.size).map(|(s, t)| s != t);
+    fn judge(self, source: SizeTime, there: &Existing) -> Option<bool> {
+        let newer = source.secs.zip(there.at.secs).map(|(s, t)| s > t);
+        let differs = source.size.zip(there.at.size).map(|(s, t)| s != t);
         match self {
-            OnExists::Ask => None,
-            OnExists::Overwrite | OnExists::OverwriteLink => Some(true),
+            OnExists::Ask | OnExists::Rename => None,
             OnExists::Skip => Some(false),
+            OnExists::OverwriteLink => there.replaceable.then_some(true),
+            _ if there.link_to.is_some() => None,
+            OnExists::Overwrite => Some(true),
             OnExists::Newer => newer,
             OnExists::SizeDiffers => differs,
             // One "yes" is enough, a "no" needs both.
@@ -358,77 +354,34 @@ fn is_incomplete_transfer(err: &str) -> bool {
     err.starts_with(INCOMPLETE_TRANSFER)
 }
 
-/// Start of the error of a transfer whose destination exists while the user did
-/// not choose to replace it. Matched on by text like the sentinels above. It
-/// comes first because the queue shows a long error cut short.
-const NOT_REPLACED: &str = "Not replaced: ";
-
-fn target_exists_error(path: &str) -> String {
-    format!("{NOT_REPLACED}{path} already exists.")
-}
-
-/// [`target_exists_error`] for a link, which says where it leads.
-fn link_exists_error(path: &str, leads_to: Option<&str>) -> String {
-    match leads_to {
-        Some(real) => format!("{NOT_REPLACED}{path} already exists and is a link to {real}."),
-        None => format!("{NOT_REPLACED}{path} already exists and is a link."),
-    }
-}
-
-/// [`target_exists_error`] for `there`, which `choice` could not judge.
-fn undecided_error(path: &str, choice: OnExists, source: SizeTime, there: SizeTime) -> String {
-    let Some(rule) = choice.rule() else {
-        return target_exists_error(path);
-    };
-    let missing = |file: &str, at: SizeTime| {
-        let time = at.secs.is_none() && choice != OnExists::SizeDiffers;
-        let size = at.size.is_none() && choice != OnExists::Newer;
-        let what = match (time, size) {
-            (true, true) => "time and size",
-            (true, false) => "time",
-            (false, true) => "size",
-            (false, false) => return None,
-        };
-        Some(format!("the {what} of the {file} file"))
-    };
-    let missing: Vec<String> = [missing("source", source), missing("existing", there)]
-        .into_iter()
-        .flatten()
-        .collect();
-    format!(
-        "{NOT_REPLACED}{path} already exists, and SSHSpan does not know {} ({rule}).",
-        missing.join(" and ")
-    )
-}
-
-/// A rule judged the file that was there, and it is not that file any more.
-fn target_changed_error(path: &str, rule: &str) -> String {
-    format!("{NOT_REPLACED}{path} changed during the transfer ({rule}).")
-}
-
-/// The file that has the name a transfer writes to.
+/// The file that has the name a transfer writes to: what the user is asked about, and what
+/// an answer covers.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Existing {
+    /// For a link, of the file that it leads to.
     at: SizeTime,
     /// Where a link leads, empty when that is not known. `None`: it is no link.
     link_to: Option<String>,
+    /// Not so for a link that is not followed: no choice replaces that.
+    replaceable: bool,
 }
 
-/// A name that is taken, and what the choice of the job says of the file there.
+/// A name that is taken.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Taken {
     path: String,
     source: SizeTime,
     there: Existing,
-    choice: OnExists,
     /// It is not the file any more that the choice was about.
     changed: bool,
+    /// It can be the job's own partial file ([`not_our_part`]).
+    unfinished: bool,
 }
 
 /// Why an attempt ends without its file.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Stop {
-    /// It is for the user to say what becomes of the file there.
+    /// The user has to say what becomes of the file there.
     Taken(Box<Taken>),
     Error(String),
 }
@@ -439,25 +392,46 @@ impl From<String> for Stop {
     }
 }
 
+/// For "Download as...", which cannot ask again.
 impl std::fmt::Display for Stop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let taken = match self {
             Stop::Error(error) => return f.write_str(error),
             Stop::Taken(taken) => taken,
         };
-        let Taken { path, there, .. } = &**taken;
-        f.write_str(&match (&there.link_to, taken.choice.rule()) {
-            (Some(to), _) => link_exists_error(path, Some(to.as_str()).filter(|to| !to.is_empty())),
-            (None, Some(rule)) if taken.changed => target_changed_error(path, rule),
-            _ => undecided_error(path, taken.choice, taken.source, there.at),
-        })
+        write!(f, "Not replaced: {} already exists", taken.path)?;
+        match taken.there.link_to.as_deref() {
+            Some("") => f.write_str(" and is a link."),
+            Some(to) => write!(f, " and is a link to {to}."),
+            None => f.write_str("."),
+        }
     }
 }
 
-/// The `transfer_queue.state` of a job held back because its destination exists
-/// (`TransferJob::exists`). Unlike `failed` rows these are restored at the next
-/// start: the user has yet to answer.
-const HELD_STATE: &str = "held";
+/// The question about a [`Taken`] name. After the answer it says which file that is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Question {
+    /// An answer names it: a question that was asked since is another one.
+    id: u64,
+    about: Taken,
+}
+
+impl Question {
+    fn snapshot(&self) -> serde_json::Value {
+        let Taken { source, there, .. } = &self.about;
+        let ms = |at: &SizeTime| at.secs.map(|secs| secs.saturating_mul(1000));
+        serde_json::json!({
+            "id": self.id,
+            "sourceSize": source.size,
+            "sourceModifiedMs": ms(source),
+            "size": there.at.size,
+            "modifiedMs": ms(&there.at),
+            "linkTo": there.link_to,
+            "replaceable": there.replaceable,
+            "changed": self.about.changed,
+        })
+    }
+}
 
 /// The note of a transfer that was left out because its destination exists. The
 /// notes of the rules start alike (see [`OnExists::skip_note`]), and the page counts
@@ -725,11 +699,12 @@ pub(crate) struct Target<M> {
     /// The file the user chose to replace. `None`: the name was free, and then
     /// nothing is replaced, whatever turns up there meanwhile.
     pub(crate) old: Option<M>,
-    /// The size and the time of `old`.
-    at: SizeTime,
+    /// `old` as the user is asked about it.
+    there: Existing,
     source: SizeTime,
-    /// A rule judged `old` only, so it does not cover one that changed since.
-    choice: OnExists,
+    /// A rule judged `old`, or the user was asked about it. So the choice does not cover a
+    /// file that changed since.
+    exact: bool,
 }
 
 type RemoteTarget = Target<russh_sftp::protocol::FileAttributes>;
@@ -737,103 +712,74 @@ type RemoteTarget = Target<russh_sftp::protocol::FileAttributes>;
 pub(crate) type LocalTarget = Target<std::fs::Metadata>;
 
 impl<M> Target<M> {
-    /// A name that is free.
-    fn free(path: &str, source: SizeTime, choice: OnExists) -> Self {
-        Target {
-            path: path.to_string(),
-            old: None,
-            at: SizeTime::default(),
-            source,
-            choice,
-        }
-    }
-
-    /// Apply the user's choice to the file `old` at `path`, which is `there`.
-    /// `Ok(None)`: skip this file.
+    /// Apply the user's choice to `found`, what is at `path`. `Ok(None)`: skip this file.
     fn choose(
         path: &str,
-        choice: OnExists,
+        on_exists: OnExists,
         source: SizeTime,
-        there: Existing,
-        old: M,
+        found: Option<(Existing, M)>,
     ) -> Result<Option<Self>, Stop> {
-        let target = Self::free(path, source, choice);
-        let judged = match there.link_to {
-            Some(_) => None,
-            None => choice.judge(source, there.at),
+        let mut target = Target {
+            path: path.to_string(),
+            old: None,
+            there: Existing::default(),
+            source,
+            exact: on_exists.is_rule(),
         };
-        match judged {
-            Some(true) => Ok(Some(Target {
-                old: Some(old),
-                at: there.at,
-                ..target
-            })),
-            Some(false) => Ok(None),
-            None => Err(target.taken(there, choice, false)),
+        let Some((there, old)) = found else {
+            return Ok(Some(target));
+        };
+        match on_exists.judge(source, &there) {
+            Some(false) => return Ok(None),
+            None => return Err(target.taken(there, false)),
+            Some(true) => {}
         }
+        // A link the user was asked about is followed, as an editor save does: its
+        // target is updated and the link stays.
+        if let Some(to) = &there.link_to {
+            target.path = to.clone();
+        }
+        (target.there, target.old) = (there, Some(old));
+        Ok(Some(target))
     }
 
-    fn taken(&self, there: Existing, choice: OnExists, changed: bool) -> Stop {
+    fn taken(&self, there: Existing, changed: bool) -> Stop {
         Stop::Taken(Box::new(Taken {
             path: self.path.clone(),
             source: self.source,
             there,
-            choice,
             changed,
+            unfinished: false,
         }))
     }
 
-    /// A file that was not there when the choice was made.
-    fn turned_up(&self, there: Existing) -> Stop {
-        self.taken(there, OnExists::Ask, false)
-    }
-
     /// At the last step: whether the choice covers `there`, what is at the name now.
-    fn still_covers(&self, there: Existing) -> Result<(), Stop> {
-        if self.old.is_none() || there.link_to.is_some() {
-            return Err(self.turned_up(there));
+    fn still_covers(&self, mut there: Existing) -> Result<(), Stop> {
+        let is_same = !self.exact || there.at == self.there.at;
+        if self.old.is_some() && is_same && there.link_to.is_none() {
+            return Ok(());
         }
-        match self.choice.rule() {
-            Some(_) if there.at != self.at => Err(self.taken(there, self.choice, true)),
-            _ => Ok(()),
-        }
+        // The job still writes to the file that a link leads to.
+        there.link_to = there.link_to.or_else(|| self.there.link_to.clone());
+        Err(self.taken(there, self.old.is_some()))
     }
 }
 
 /// Look at the destination before the first byte moves (LSTAT) and apply the
-/// user's choice. `Ok(None)`: skip this file. A link the user was asked about
-/// is followed, as an editor save does: its target is updated and the link
-/// stays. A destination that cannot be checked is an error, not "free": only
-/// the server's "no such file" means free. `source`: the file to send, which only
-/// a rule looks at.
+/// user's choice. `Ok(None)`: skip this file. A destination that cannot be checked is an
+/// error, not "free": only the server's "no such file" means free. `source`: the file to send.
 async fn remote_target(
     sftp: &russh_sftp::client::SftpSession,
     remote: &str,
     on_exists: OnExists,
     source: SizeTime,
 ) -> Result<Option<RemoteTarget>, Stop> {
-    use crate::commands::sftp::{regular_file_attrs, remote_entry, sftp_error_detail, EntryKind};
-    let Some((kind, md)) = remote_entry(sftp, remote).await? else {
-        return Ok(Some(Target::free(remote, source, on_exists)));
+    let found = match crate::commands::sftp::remote_entry(sftp, remote).await? {
+        Some(_) if on_exists == OnExists::Skip => return Ok(None),
+        Some((kind, md)) => Some(remote_existing(sftp, remote, kind, md).await?),
+        None => None,
     };
-    if on_exists == OnExists::Skip {
-        return Ok(None);
-    }
-    if kind == EntryKind::Symlink && on_exists == OnExists::OverwriteLink {
-        let path = sftp.canonicalize(remote).await.map_err(|e| {
-            let why = sftp_error_detail(e);
-            format!("{remote} is a link that leads nowhere ({why})")
-        })?;
-        let md = regular_file_attrs(sftp, &path, None)
-            .await
-            .map_err(|why| format!("{remote} is a link, and {why}"))?;
-        return Ok(Some(Target {
-            old: Some(md),
-            ..Target::free(&path, source, on_exists)
-        }));
-    }
-    let there = remote_existing(sftp, remote, kind, &md).await?;
-    Target::choose(remote, on_exists, source, there, md)
+    Target::choose(remote, on_exists, source, found)
 }
 
 /// What is at `path`, for the user's choice. `Err`: a folder or a special file, which no
@@ -842,33 +788,43 @@ async fn remote_existing(
     sftp: &russh_sftp::client::SftpSession,
     path: &str,
     kind: crate::commands::sftp::EntryKind,
-    md: &russh_sftp::protocol::FileAttributes,
-) -> Result<Existing, String> {
-    use crate::commands::sftp::EntryKind;
-    let link_to = match kind {
+    md: russh_sftp::protocol::FileAttributes,
+) -> Result<(Existing, russh_sftp::protocol::FileAttributes), String> {
+    use crate::commands::sftp::{regular_file_attrs, EntryKind};
+    match kind {
         // `Unknown`: not a link, but the server does not say what it is. REMOVE
         // cannot remove a folder.
-        EntryKind::File | EntryKind::Unknown => None,
-        // REALPATH fails on some dangling links; READLINK does not.
-        EntryKind::Symlink => Some(match sftp.canonicalize(path).await {
-            Ok(real) => real,
-            Err(_) => sftp.read_link(path).await.unwrap_or_default(),
-        }),
-        EntryKind::Dir => {
-            return Err(format!(
-                "{path} is a folder on the server, so a file cannot replace it."
-            ))
+        EntryKind::File | EntryKind::Unknown => {
+            let there = Existing {
+                at: SizeTime::of_remote(&md),
+                link_to: None,
+                replaceable: true,
+            };
+            Ok((there, md))
         }
-        EntryKind::Other => {
-            return Err(format!(
-                "{path} is not a regular file on the server, so it was not replaced."
-            ))
+        EntryKind::Symlink => {
+            // REALPATH fails on some dangling links; READLINK does not.
+            let (to, file) = match sftp.canonicalize(path).await {
+                Ok(real) => {
+                    let file = regular_file_attrs(sftp, &real, None).await.ok();
+                    (real, file)
+                }
+                Err(_) => (sftp.read_link(path).await.unwrap_or_default(), None),
+            };
+            let there = Existing {
+                at: file.as_ref().map(SizeTime::of_remote).unwrap_or_default(),
+                link_to: Some(to),
+                replaceable: file.is_some(),
+            };
+            Ok((there, file.unwrap_or(md)))
         }
-    };
-    Ok(Existing {
-        at: SizeTime::of_remote(md),
-        link_to,
-    })
+        EntryKind::Dir => Err(format!(
+            "{path} is a folder on the server, so a file cannot replace it."
+        )),
+        EntryKind::Other => Err(format!(
+            "{path} is not a regular file on the server, so it was not replaced."
+        )),
+    }
 }
 
 /// Put a complete `.part` at its final name: over the file the user chose to
@@ -902,7 +858,7 @@ async fn put_remote_in_place(
         }
     }
     if let Some((kind, md)) = now? {
-        target.still_covers(remote_existing(sftp, to, kind, &md).await?)?;
+        target.still_covers(remote_existing(sftp, to, kind, md).await?.0)?;
         return rename_over(sftp, part, to, written).await.map_err(|d| {
             format!("final rename failed: {d} (the new content is at {part})").into()
         });
@@ -911,7 +867,10 @@ async fn put_remote_in_place(
         return Ok(());
     };
     match remote_entry(sftp, to).await {
-        Ok(Some((kind, md))) => Err(target.turned_up(remote_existing(sftp, to, kind, &md).await?)),
+        Ok(Some((kind, md))) => {
+            let (there, _) = remote_existing(sftp, to, kind, md).await?;
+            Err(target.taken(there, false))
+        }
         _ => Err(format!("final rename failed: {}", sftp_error_detail(e)).into()),
     }
 }
@@ -1010,53 +969,30 @@ pub(crate) fn local_target(
     on_exists: OnExists,
     source: SizeTime,
 ) -> Result<Option<LocalTarget>, Stop> {
-    let to = std::path::Path::new(path);
-    let Some(md) = local_entry(to)? else {
-        return Ok(Some(Target::free(path, source, on_exists)));
+    let found = match local_entry(std::path::Path::new(path))? {
+        Some(_) if on_exists == OnExists::Skip => return Ok(None),
+        Some(md) => Some(local_existing(path, md)?),
+        None => None,
     };
-    if on_exists == OnExists::Skip {
-        return Ok(None);
-    }
-    if md.is_symlink() && on_exists == OnExists::OverwriteLink {
-        let (path, old) = follow_local_link(to)?;
-        return Ok(Some(Target {
-            old: Some(old),
-            ..Target::free(&path, source, on_exists)
-        }));
-    }
-    let there = local_existing(to, &md)?;
-    Target::choose(path, on_exists, source, there, md)
+    Target::choose(path, on_exists, source, found)
 }
 
 /// The file a link leads to, for a download whose user was asked about that
-/// link. The caller checked it against the write deny-list. As when the
-/// download was queued, it must be inside the folder the user chose, which is
+/// link; `None` when it is not followed. The caller checked it against the write deny-list.
+/// As when the download was queued, it must be inside the folder the user chose, which is
 /// the link's own.
-fn follow_local_link(link: &std::path::Path) -> Result<(String, std::fs::Metadata), String> {
-    let shown = link.display();
-    let real = dunce::canonicalize(link)
-        .map_err(|e| format!("{shown} is a link that leads nowhere ({e})"))?;
-    let leads_to = real.display().to_string();
-    let inside = link
-        .parent()
-        .and_then(|dir| dunce::canonicalize(dir).ok())
-        .is_some_and(|dir| crate::commands::path_starts_with(&real, &dir));
-    if !inside {
-        return Err(format!(
-            "{shown} is a link that leads out of its folder, to {leads_to}, so it was not followed."
-        ));
+fn follow_local_link(link: &std::path::Path) -> Option<(String, std::fs::Metadata)> {
+    let real = dunce::canonicalize(link).ok()?;
+    let dir = dunce::canonicalize(link.parent()?).ok()?;
+    if !crate::commands::path_starts_with(&real, &dir) {
+        return None;
     }
-    let md = local_entry(&real)?.filter(|md| md.is_file());
-    let (Some(old), Some(path)) = (md, real.to_str()) else {
-        return Err(format!(
-            "{shown} is a link, and {leads_to} is not a regular file."
-        ));
-    };
-    Ok((path.to_string(), old))
+    let md = local_entry(&real).ok()??;
+    Some((real.to_str()?.to_string(), md)).filter(|(_, md)| md.is_file())
 }
 
 /// What is at `path` itself, never a link's target; `None` when it is free.
-fn local_entry(path: &std::path::Path) -> Result<Option<std::fs::Metadata>, String> {
+pub(crate) fn local_entry(path: &std::path::Path) -> Result<Option<std::fs::Metadata>, String> {
     match std::fs::symlink_metadata(path) {
         Ok(md) => Ok(Some(md)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -1065,25 +1001,47 @@ fn local_entry(path: &std::path::Path) -> Result<Option<std::fs::Metadata>, Stri
 }
 
 /// [`remote_existing`] for a download.
-fn local_existing(path: &std::path::Path, md: &std::fs::Metadata) -> Result<Existing, String> {
-    let shown = path.display();
+fn local_existing(
+    path: &str,
+    md: std::fs::Metadata,
+) -> Result<(Existing, std::fs::Metadata), String> {
     if md.is_dir() {
         return Err(format!(
-            "{shown} is a folder on this computer, so a file cannot replace it."
+            "{path} is a folder on this computer, so a file cannot replace it."
         ));
     }
-    if !md.is_file() && !md.is_symlink() {
+    if md.is_file() {
+        let there = Existing {
+            at: SizeTime::of_local(&md),
+            link_to: None,
+            replaceable: true,
+        };
+        return Ok((there, md));
+    }
+    if !md.is_symlink() {
         return Err(format!(
-            "{shown} is not a regular file, so it was not replaced."
+            "{path} is not a regular file, so it was not replaced."
         ));
     }
-    let leads_to = || {
-        let to = dunce::canonicalize(path).or_else(|_| std::fs::read_link(path));
-        to.map_or_else(|_| String::new(), |to| to.display().to_string())
-    };
-    Ok(Existing {
-        at: SizeTime::of_local(md),
-        link_to: md.is_symlink().then(leads_to),
+    let link = std::path::Path::new(path);
+    Ok(match follow_local_link(link) {
+        Some((to, file)) => {
+            let there = Existing {
+                at: SizeTime::of_local(&file),
+                link_to: Some(to),
+                replaceable: true,
+            };
+            (there, file)
+        }
+        None => {
+            let to = dunce::canonicalize(link).or_else(|_| std::fs::read_link(link));
+            let to = to.map_or_else(|_| String::new(), |to| to.display().to_string());
+            let there = Existing {
+                link_to: Some(to),
+                ..Existing::default()
+            };
+            (there, md)
+        }
     })
 }
 
@@ -1112,23 +1070,24 @@ pub(crate) fn put_local_in_place(
         Err(e) => return Err(left(format!("could not be checked ({e})"))),
     }
     let now = local_entry(to)?;
-    if let Some(md) = &now {
-        target.still_covers(local_existing(to, md)?)?;
+    let is_free = now.is_none();
+    if let Some(md) = now {
+        target.still_covers(local_existing(&target.path, md)?.0)?;
     }
-    if now.is_none() {
+    if is_free {
         let claim = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(to);
         if let Err(e) = claim {
             return Err(match local_entry(to) {
-                Ok(Some(md)) => target.turned_up(local_existing(to, &md)?),
+                Ok(Some(md)) => target.taken(local_existing(&target.path, md)?.0, false),
                 _ => format!("final name could not be created: {e}").into(),
             });
         }
     }
     std::fs::rename(part, to).map_err(|e| {
-        if now.is_none() {
+        if is_free {
             let _ = std::fs::remove_file(to);
         }
         format!("final rename failed: {e}").into()
@@ -1181,35 +1140,54 @@ async fn remove_remote_part(sftp: &russh_sftp::client::SftpSession, rpart: &str)
     }
 }
 
-/// The note of an upload that was left out. A rule judges at every attempt, so an
-/// earlier one can have left a `.part`: it is of no use any more. If the job never
-/// opened one (`resume` is `None`), a `.part` there is another transfer's and stays.
-///
-/// If it did open one and that is gone, the file at the name can be that `.part`,
-/// unfinished: a late rename put it there ([`over`]). Then the job is held back.
+/// The note of an upload that was left out. An earlier attempt can have left a `.part`: it
+/// is of no use any more. If the job never opened one (`resume` is `None`), a `.part` there
+/// is another transfer's and stays.
 async fn left_alone_remote(
     sftp: &russh_sftp::client::SftpSession,
     remote: &str,
     on_exists: OnExists,
     resume: Option<ResumeMode>,
-) -> Result<String, Stop> {
+) -> String {
     if resume.is_some() {
-        let part = part_path(remote);
-        let there = crate::commands::sftp::remote_entry(sftp, &part).await?;
-        if there.is_none() {
-            let target = RemoteTarget::free(remote, SizeTime::default(), on_exists);
-            return Err(target.taken(Existing::default(), on_exists, true));
-        }
-        if on_exists.rule().is_some() {
-            remove_remote_part(sftp, &part).await;
+        remove_remote_part(sftp, &part_path(remote)).await;
+    }
+    on_exists.skip_note().into()
+}
+
+/// If the job has opened a `.part` and that is gone, the file at the name, or the one that a
+/// link there leads to, can be that `.part`, unfinished: a late rename put it there ([`over`]).
+/// Then it does not stay without a word, whatever the choice is: the question, as an `Err`,
+/// says that the file has changed.
+async fn not_our_part(
+    sftp: &russh_sftp::client::SftpSession,
+    remote: &str,
+    source: SizeTime,
+    resume: Option<ResumeMode>,
+) -> Result<(), Stop> {
+    let has_part = |path: &str| {
+        let part = part_path(path);
+        async move { crate::commands::sftp::remote_entry(sftp, &part).await }
+    };
+    if resume.is_none() || has_part(remote).await?.is_some() {
+        return Ok(());
+    }
+    let look = remote_target(sftp, remote, OnExists::Ask, source).await;
+    let Err(Stop::Taken(mut taken)) = look else {
+        return Ok(());
+    };
+    if let Some(file) = &taken.there.link_to {
+        if has_part(file).await?.is_some() {
+            return Ok(());
         }
     }
-    Ok(on_exists.skip_note().into())
+    (taken.changed, taken.unfinished) = (true, true);
+    Err(Stop::Taken(taken))
 }
 
 /// [`left_alone_remote`] for a download.
 async fn left_alone_local(local: &str, on_exists: OnExists, resume: Option<ResumeMode>) -> String {
-    if on_exists.rule().is_some() && resume.is_some() {
+    if resume.is_some() {
         let _ = tokio::fs::remove_file(part_path(local)).await;
     }
     on_exists.skip_note().into()
@@ -1566,11 +1544,19 @@ pub struct TransferJob {
     /// job's, and the job starts over.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resume: Option<ResumeMode>,
-    /// What the user chose for a destination that already exists.
+    /// What becomes of a file that has the name: as the settings say, or the user's answer.
     pub on_exists: OnExists,
-    /// The job failed because its destination exists and nobody chose to
-    /// replace it: the queue row then offers to.
-    pub exists: bool,
+    /// The question that is open while the job is [`JobState::Asking`]. After that the one
+    /// that the user has answered for this file: the choice covers no other. Not saved.
+    #[serde(skip)]
+    question: Option<Question>,
+    /// The name was free when a worker looked, and nobody was asked since. A file that turns
+    /// up there is not one that an answer for the rest replaces, also after a pause.
+    #[serde(skip)]
+    was_free: bool,
+    /// The same for the files that one command of the user has put in the list: a drop, an
+    /// upload, a "Send to". An answer can be for all of them.
+    pub batch: u64,
     /// Preserve timestamps (FileZilla "Preserve timestamps of transferred
     /// files"): after a successful transfer, carry the source mtime over to
     /// the destination - onto the REMOTE file via setstat after an upload /
@@ -1663,6 +1649,28 @@ impl TransferJob {
         (self.stopping() || self.pausing()) && (!self.finishing || cut_off)
     }
 
+    /// The path that it writes to.
+    fn destination(&mut self) -> &mut String {
+        match (self.kind, &mut self.target_remote_path) {
+            (JobKind::Download, _) => &mut self.local_path,
+            (JobKind::ServerCopy, Some(path)) => path,
+            _ => &mut self.remote_path,
+        }
+    }
+
+    /// It writes to another path. A `.part` beside the old one stays, as after a cancel.
+    fn move_to(&mut self, path: String) {
+        *self.destination() = path;
+        self.question = None;
+        self.lose_part();
+    }
+
+    /// It rests until the user, or its connection, lets it go on.
+    fn pause_now(&mut self) {
+        self.settle(JobState::Paused);
+        self.retry_at = None;
+    }
+
     /// The next attempt goes on from the job's own `.part`, if it has opened one.
     fn continue_part(&mut self) {
         self.resume = self.resume.map(|_| ResumeMode::Resume);
@@ -1698,14 +1706,22 @@ impl TransferJob {
         }
     }
 
-    /// Put the job in a state, with the time if that state ends it.
-    fn settle(&mut self, state: JobState) {
-        self.state = state;
-        let ended = matches!(
-            state,
+    /// Whether it is over: done, failed or cancelled.
+    fn is_over(&self) -> bool {
+        matches!(
+            self.state,
             JobState::Done | JobState::Failed | JobState::Cancelled
-        );
-        self.ended_at = ended.then(std::time::SystemTime::now);
+        )
+    }
+
+    /// Put the job in a state, with the time if that state ends it. A question that is open
+    /// was not answered then, and is asked again if the job goes on.
+    fn settle(&mut self, state: JobState) {
+        if self.state == JobState::Asking {
+            self.question = None;
+        }
+        self.state = state;
+        self.ended_at = self.is_over().then(std::time::SystemTime::now);
         self.waits &= state == JobState::Paused;
     }
 
@@ -1731,7 +1747,13 @@ impl TransferJob {
             "targetServerId": self.target_server_id,
             "targetRemotePath": self.target_remote_path,
             "resume": self.resume,
-            "exists": self.exists,
+            "batch": self.batch,
+            "question": match (self.state, &self.question) {
+                (JobState::Asking, Some(question)) => question.snapshot(),
+                _ => serde_json::Value::Null,
+            },
+            // By the user, for this file alone. An answer for the rest is not for it.
+            "answered": self.state != JobState::Asking && self.question.is_some(),
             "attempts": self.attempts,
             // Millis-since-epoch (or null) rather than SystemTime's default
             // {secs_since_epoch, nanos_since_epoch} shape - a plain number is
@@ -1764,9 +1786,7 @@ impl TransferJob {
             // Only those of a `.part`: `job_from_row` takes bytes for the sign of one. A
             // "Send to" has some from its first leg, which starts over after a restart.
             bytes_done: self.resume.map_or(0, |_| self.bytes_done) as i64,
-            state: if self.exists {
-                HELD_STATE.to_string()
-            } else if self.stopping() {
+            state: if self.stopping() {
                 // Should the app end before its worker does.
                 JobState::Cancelled.as_db_str().to_string()
             } else {
@@ -1782,28 +1802,46 @@ impl TransferJob {
             verify: self.verify,
             server_id: self.server_id.clone(),
             target_server_id: self.target_server_id.clone(),
-            on_exists: Some(self.on_exists.as_db_str().to_string()),
+            // An answer about one file does not outlive the app: nothing would tell whether
+            // it is still that file.
+            on_exists: Some(
+                match self.question.is_some() && self.state != JobState::Asking {
+                    true => self.on_exists.once_used(),
+                    false => self.on_exists,
+                }
+                .as_db_str()
+                .to_string(),
+            ),
+            batch: Some(self.batch as i64),
         }
     }
 
-    /// The files this job writes. Two running jobs must not share one, and only one job
-    /// may go on from a `.part` ([`part_opened`]).
-    fn writes(&self) -> [Written; 2] {
-        let (place, path) = match self.kind {
-            JobKind::Download => (None, self.local_path.as_str()),
-            JobKind::Upload => (
-                Some(self.server_id.as_deref().unwrap_or(&self.session_id)),
-                self.remote_path.as_str(),
-            ),
-            JobKind::ServerCopy => (
-                self.target_server_id
-                    .as_deref()
-                    .or(self.target_session_id.as_deref())
-                    .or(Some("")),
-                self.target_remote_path.as_deref().unwrap_or_default(),
-            ),
+    /// The path of the file that it writes: of a link that it follows, the one it leads to.
+    fn writes_to(&self) -> &str {
+        let followed = match (self.on_exists, &self.question) {
+            (OnExists::OverwriteLink, Some(question)) => question.about.there.link_to.as_deref(),
+            _ => None,
         };
-        written(place, path)
+        followed.unwrap_or(match self.kind {
+            JobKind::Download => &self.local_path,
+            JobKind::Upload => &self.remote_path,
+            JobKind::ServerCopy => self.target_remote_path.as_deref().unwrap_or_default(),
+        })
+    }
+
+    /// The files this job writes: that one, and its `.part`. Two running jobs must not share
+    /// one, and only one job may go on from a `.part` ([`part_opened`]).
+    fn writes(&self) -> [Written; 2] {
+        let place = match self.kind {
+            JobKind::Download => None,
+            JobKind::Upload => Some(self.server_id.as_deref().unwrap_or(&self.session_id)),
+            JobKind::ServerCopy => self
+                .target_server_id
+                .as_deref()
+                .or(self.target_session_id.as_deref())
+                .or(Some("")),
+        };
+        written(place, self.writes_to())
     }
 }
 
@@ -1906,14 +1944,16 @@ pub struct TransferQueue {
     jobs: Mutex<Vec<TransferJob>>,
     /// Held while the saved rows are changed (see [`TransferQueue::alone`]).
     saving: Mutex<()>,
+    /// Of a job, or of a transfer ([`TransferJob::batch`]).
     next_id: AtomicU64,
+    next_question: AtomicU64,
     /// The next [`QueueEvent::seq`].
     next_event: AtomicU64,
     /// How often [`pause_all`] and [`cancel_all`] ran (see [`TransferQueue::add`]).
     pauses: AtomicU64,
     cancels: AtomicU64,
-    /// The sessions of the files that are being collected for the list (see [`collecting`]).
-    collecting: Mutex<Vec<Weak<Vec<String>>>>,
+    /// What is being collected for the list now.
+    collecting: Mutex<Vec<Weak<Collection>>>,
     /// Generation counter - dispatcher restart when jobs are added.
     generation: AtomicU64,
     /// Shared bytes/sec cap for every worker combined (0 = unlimited). Lives
@@ -1925,12 +1965,37 @@ pub struct TransferQueue {
     rate_bucket: Mutex<RateBucket>,
 }
 
+/// The files of one command of the user, while it looks for them (see [`collecting`]).
+#[derive(Default)]
+pub struct Collection {
+    sessions: Vec<String>,
+    /// How often all transfers were cancelled before it began (see [`TransferQueue::add`]).
+    cancels: u64,
+    /// Of its jobs, as soon as it has some ([`TransferJob::batch`]).
+    batch: OnceLock<u64>,
+    /// The files that its jobs write.
+    names: Mutex<HashSet<Written>>,
+    /// The user's answer for all of them. It is also for those that are still to come.
+    rest: Mutex<Option<OnExists>>,
+}
+
+impl Collection {
+    fn begin(q: &TransferQueue, sessions: Vec<String>) -> Self {
+        Self {
+            sessions,
+            cancels: q.cancels.load(Ordering::SeqCst),
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for TransferQueue {
     fn default() -> Self {
         Self {
             jobs: Mutex::new(Vec::new()),
             saving: Mutex::new(()),
             next_id: AtomicU64::new(0),
+            next_question: AtomicU64::new(0),
             next_event: AtomicU64::new(0),
             generation: AtomicU64::new(0),
             pauses: AtomicU64::new(0),
@@ -1969,10 +2034,10 @@ impl TransferQueue {
         }
     }
 
-    /// What is being collected now: the sessions of each.
-    fn collections(&self) -> Vec<Arc<Vec<String>>> {
+    /// What is being collected now.
+    fn collections(&self) -> Vec<Arc<Collection>> {
         let mut all = self.collecting.lock().unwrap();
-        all.retain(|sessions| sessions.strong_count() > 0);
+        all.retain(|collection| collection.strong_count() > 0);
         all.iter().filter_map(Weak::upgrade).collect()
     }
 
@@ -1983,8 +2048,7 @@ impl TransferQueue {
             || self
                 .collections()
                 .iter()
-                .flat_map(|c| c.iter())
-                .any(|id| id == session_id)
+                .any(|c| c.sessions.iter().any(|id| id == session_id))
     }
 
     /// How many files are left for the connections that are open, without those whose worker
@@ -1997,6 +2061,12 @@ impl TransferQueue {
     /// How many files wait until their server is connected again.
     pub fn waiting(&self) -> usize {
         self.jobs.lock().unwrap().iter().filter(|j| j.waits).count()
+    }
+
+    /// How many files wait for an answer of the user.
+    pub fn asking(&self) -> usize {
+        let asks = |j: &&TransferJob| j.state == JobState::Asking;
+        self.jobs.lock().unwrap().iter().filter(asks).count()
     }
 
     /// Wait until every worker has stopped, but not longer than `at_most`. For the exit: the
@@ -2014,12 +2084,12 @@ impl TransferQueue {
     /// Saving many takes a moment: jobs that were all paused meanwhile, by the user
     /// or by a lock that stops them, are added paused. Their rows still say queued, which a
     /// restart brings back as paused too. An error, and none is added, if all jobs were
-    /// cancelled since `cancels` was read, or if a session is not `open` any more: its end
+    /// cancelled since the `collection` began, or if a session is not `open` any more: its end
     /// may have missed these jobs. The caller then removes their rows.
     fn add(
         &self,
         mut new: Vec<TransferJob>,
-        cancels: u64,
+        collection: &Collection,
         open: impl Fn(&str) -> bool,
         save: impl FnOnce(&[crate::db::QueueJobRow]),
     ) -> Result<(), &'static str> {
@@ -2027,7 +2097,7 @@ impl TransferQueue {
         let rows: Vec<_> = new.iter().map(TransferJob::to_row).collect();
         save(&rows);
         let mut jobs = self.jobs.lock().unwrap();
-        if self.cancels.load(Ordering::SeqCst) != cancels {
+        if self.cancels.load(Ordering::SeqCst) != collection.cancels {
             return Err("Cancel all removed these files too, while they were looked up.");
         }
         if self.pauses.load(Ordering::SeqCst) != pauses {
@@ -2036,6 +2106,13 @@ impl TransferQueue {
             }
         } else if !new.iter().flat_map(TransferJob::sessions).all(open) {
             return Err(HAS_ENDED);
+        }
+        // With `jobs` locked, as in `settle_question`: no file misses the answer.
+        if let Some(rest) = *collection.rest.lock().unwrap() {
+            let its_own = |j: &&mut TransferJob| Some(&j.batch) == collection.batch.get();
+            for job in new.iter_mut().filter(its_own) {
+                job.on_exists = rest;
+            }
         }
         jobs.extend(new);
         Ok(())
@@ -2124,22 +2201,22 @@ impl TransferQueue {
     }
 
     /// How an attempt begins that finds this `source`: with `resume`, or anew when its
-    /// `.part` was made from another version. And whether the attempt before it can have
+    /// `.part` was made from another version. And the file, if the attempt before it can have
     /// put this version in its place already.
     fn begin(
         &self,
         job_id: u64,
         source: Version,
         resume: Option<ResumeMode>,
-    ) -> (Option<ResumeMode>, bool) {
+    ) -> (Option<ResumeMode>, Option<String>) {
         let jobs = self.jobs.lock().unwrap();
         let Some(job) = jobs.iter().find(|j| j.id == job_id) else {
-            return (resume, false);
+            return (resume, None);
         };
         if job.source.is_some_and(|then| then != source) {
-            return (resume.map(|_| ResumeMode::Overwrite), false);
+            return (resume.map(|_| ResumeMode::Overwrite), None);
         }
-        (resume, job.placed)
+        (resume, job.placed.then(|| job.writes_to().to_string()))
     }
 
     /// See [`TransferJob::placed`].
@@ -2166,16 +2243,48 @@ impl TransferQueue {
         }
     }
 
-    /// See [`answer_used_up`]. Whether that changed the job.
-    fn use_up_answer(&self, job_id: u64) -> bool {
+    /// Whether the user's answer for this one file was about the file that is `there` now.
+    /// `None`: there is no such answer, or it covers whatever file is there. That is so for the
+    /// "Overwrite" of a user who was told that the file has changed: a file that changes all the
+    /// time could never be replaced.
+    fn answer_covers(&self, job_id: u64, there: &Existing) -> Option<bool> {
+        let jobs = self.jobs.lock().unwrap();
+        let job = jobs.iter().find(|j| j.id == job_id)?;
+        let about = &job.question.as_ref()?.about;
+        let whatever = about.changed && job.on_exists == OnExists::Overwrite;
+        (!whatever).then(|| about.there == *there)
+    }
+
+    /// The name of a job is free (see [`check_answer`]). Whether that changed the job.
+    fn name_is_free(&self, job_id: u64) -> bool {
         let mut jobs = self.jobs.lock().unwrap();
         let Some(job) = jobs.iter_mut().find(|j| j.id == job_id) else {
             return false;
         };
         let left = job.on_exists.once_used();
         let changed = left != job.on_exists;
-        job.on_exists = left;
+        (job.on_exists, job.question, job.was_free) = (left, None, true);
         changed
+    }
+
+    /// Give a job another destination, if no other one is to write there. The event about it.
+    fn move_job(&self, job_id: u64, path: &str) -> Option<QueueEvent> {
+        let mut jobs = self.jobs.lock().unwrap();
+        let at = jobs.iter().position(|j| j.id == job_id)?;
+        let mut moved = jobs[at].clone();
+        moved.move_to(path.to_string());
+        if is_spoken_for(&jobs, &moved) {
+            return None;
+        }
+        // A file that another command still finds can have this name of its own, and must not
+        // replace this one without a word ([`enqueue_more`]).
+        let other = |c: &Arc<Collection>| c.batch.get() != Some(&moved.batch);
+        for collection in self.collections().into_iter().filter(other) {
+            let [file, _] = moved.writes();
+            collection.names.lock().unwrap().insert(file);
+        }
+        jobs[at] = moved;
+        Some(self.event(&jobs[at..=at], None))
     }
 
     /// Pace one chunk against the shared cap, sleeping only when this call
@@ -2318,13 +2427,81 @@ pub fn local_part_taken<R: tauri::Runtime>(app: &tauri::AppHandle<R>, local: &st
     change_jobs(app, None, |j| j.part_taken(&files));
 }
 
-/// The name was free when the job looked, so its answer had no file to cover.
-/// It must not cover one that turns up later either: every further attempt
-/// (after a pause, a restart or a lost connection) looks again.
-fn answer_used_up<R: tauri::Runtime>(app: &tauri::AppHandle<R>, job_id: u64) {
-    if app.state::<TransferQueue>().use_up_answer(job_id) {
-        persist_jobs(app, &[job_id]);
+/// Whether another job that is not over writes one of the files of `job`.
+fn is_spoken_for(jobs: &[TransferJob], job: &TransferJob) -> bool {
+    let files = job.writes();
+    let writes = |j: &TransferJob| j.writes().iter().any(|file| files.contains(file));
+    jobs.iter()
+        .any(|j| j.id != job.id && !j.is_over() && writes(j))
+}
+
+/// Every leg tells what it has found at its destination, before it begins. An answer that the
+/// user gave for this very file covers no other: that one is asked about.
+///
+/// If the name is free, the choice had no file to cover. It must not cover one that turns up
+/// later either: every further attempt (after a pause, a restart or a lost connection) looks
+/// again.
+fn check_answer<R: tauri::Runtime, M>(
+    app: &tauri::AppHandle<R>,
+    job_id: u64,
+    dest: &mut Target<M>,
+) -> Result<(), Stop> {
+    let q = app.state::<TransferQueue>();
+    if dest.old.is_none() {
+        if q.name_is_free(job_id) {
+            persist_jobs(app, &[job_id]);
+        }
+        return Ok(());
     }
+    let same = q.answer_covers(job_id, &dest.there);
+    dest.exact |= same.is_some();
+    match same {
+        Some(false) => Err(dest.taken(dest.there.clone(), true)),
+        _ => Ok(()),
+    }
+}
+
+/// The new destination of a job whose choice is to keep both files: the first free
+/// "name (n)". `None` when its own name is free, or for any other choice.
+async fn free_name<R, F>(
+    app: &tauri::AppHandle<R>,
+    job_id: u64,
+    kind: JobKind,
+    on_exists: OnExists,
+    path: &str,
+    is_free: impl Fn(String) -> F,
+) -> Result<Option<String>, String>
+where
+    R: tauri::Runtime,
+    F: std::future::Future<Output = Result<bool, String>>,
+{
+    if on_exists != OnExists::Rename || is_free(path.into()).await? {
+        return Ok(None);
+    }
+    for n in 1..1000 {
+        let to = numbered(kind, path, n);
+        if !is_free(to.clone()).await? {
+            continue;
+        }
+        let moved = app.state::<TransferQueue>().move_job(job_id, &to);
+        if let Some(event) = moved {
+            tell(app, event);
+            persist_jobs(app, &[job_id]);
+            return Ok(Some(to));
+        }
+    }
+    Err(format!("{path} exists, and so do 999 numbered names."))
+}
+
+/// What the settings say of a file that exists on the other side.
+pub fn choice_in_settings<R: tauri::Runtime>(app: &tauri::AppHandle<R>, kind: JobKind) -> OnExists {
+    let key = match kind {
+        JobKind::Download => "setting.sftpConflictDownload",
+        JobKind::Upload | JobKind::ServerCopy => "setting.sftpConflictUpload",
+    };
+    let word = app.state::<crate::AppState>().db.get_config(key);
+    let word = word.ok().flatten().unwrap_or_default();
+    OnExists::parse(&word).unwrap_or_default()
 }
 
 /// Mirror `clear_finished`'s in-memory retain: drop the persisted rows of that list.
@@ -2421,7 +2598,7 @@ pub struct QueuedItem {
     /// ServerCopy only: target session id, server name, and absolute remote
     /// destination path on the target server.
     pub target: Option<ServerCopyTarget>,
-    /// What the user chose for a destination that already exists.
+    /// What becomes of a destination that already exists (see [`choice_in_settings`]).
     pub on_exists: OnExists,
     /// Keep the source mtime on the destination (default false): the remote
     /// file's on an upload / server-copy target leg, the local file's on a
@@ -2466,7 +2643,8 @@ pub fn enqueue<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     items: Vec<QueuedItem>,
 ) -> Result<(), String> {
-    enqueue_more(app, items, cancels(app))
+    let all = Collection::begin(&app.state::<TransferQueue>(), Vec::new());
+    enqueue_more(app, items, &all)
 }
 
 /// Files for these sessions are being collected. As long as the answer lives, a lock of the
@@ -2475,29 +2653,27 @@ pub fn enqueue<R: tauri::Runtime>(
 pub fn collecting<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     sessions: Vec<String>,
-) -> Arc<Vec<String>> {
-    let sessions = Arc::new(sessions);
+) -> Arc<Collection> {
     let q = app.state::<TransferQueue>();
-    q.collecting.lock().unwrap().push(Arc::downgrade(&sessions));
-    sessions
+    let collection = Arc::new(Collection::begin(&q, sessions));
+    let weak = Arc::downgrade(&collection);
+    q.collecting.lock().unwrap().push(weak);
+    collection
 }
 
 const HAS_ENDED: &str = "The connection has ended.";
 
-/// How often all transfers were cancelled, for [`enqueue_more`].
-pub fn cancels<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> u64 {
-    let q = app.state::<TransferQueue>();
-    q.cancels.load(Ordering::SeqCst)
-}
-
 /// [`enqueue`] for the files of folders, which take a while to find. The connection can
 /// be gone by then: a job without a known server could never go on. And the user can have
-/// cancelled all transfers since `cancels` was read, which is when the search began. The
-/// error is the reason, as a sentence: the user reads it after what was not queued.
+/// cancelled all transfers since the search began. The error is the reason, as a sentence:
+/// the user reads it after what was not queued.
+///
+/// Two files can have one name there, from two folders. A choice that replaces files is not for
+/// the second one, or the first would be gone without a word. It stands alone, and asks.
 pub fn enqueue_more<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     items: Vec<QueuedItem>,
-    cancels: u64,
+    collection: &Collection,
 ) -> Result<(), String> {
     let q = app.state::<TransferQueue>();
     let verify = verify_enabled(app);
@@ -2513,16 +2689,25 @@ pub fn enqueue_more<R: tauri::Runtime>(
     let mut jobs = Vec::new();
     for (item, (server_id, target_server_id)) in items.into_iter().zip(server_ids) {
         let id = q.next_id.fetch_add(1, Ordering::SeqCst);
-        jobs.push(new_job(id, item, server_id, target_server_id, verify));
+        let mut job = new_job(id, item, server_id, target_server_id, verify);
+        let [file, _] = job.writes();
+        if collection.names.lock().unwrap().insert(file) {
+            job.batch = *collection.batch.get_or_init(|| id);
+        } else {
+            job.on_exists = job.on_exists.once_used();
+        }
+        jobs.push(job);
     }
     let ids: Vec<u64> = jobs.iter().map(|j| j.id).collect();
     let state = app.state::<crate::AppState>();
     // One that is lost can still be in the registry. Of a folder on it only a part was read.
     let open = |session: &str| registry.is_lost(session) == Some(false);
-    if let Err(why) = q.add(jobs, cancels, open, |rows| write_rows(&state.db, rows, &[])) {
-        persist_jobs(app, &ids);
-        return Err(why.into());
+    let save = |rows: &[_]| write_rows(&state.db, rows, &[]);
+    let added = q.add(jobs, collection, open, save);
+    if added.is_err() || collection.rest.lock().unwrap().is_some() {
+        persist_jobs(app, &ids); // the rows go, or get the answer
     }
+    added?;
     q.generation.fetch_add(1, Ordering::SeqCst);
     drop(q);
     emit_queue(app);
@@ -2586,7 +2771,9 @@ fn new_job(
         target_remote_path: item.target.as_ref().map(|t| t.remote_path.clone()),
         resume: None,
         on_exists: item.on_exists,
-        exists: false,
+        question: None,
+        was_free: false,
+        batch: id,
         preserve_ts: item.preserve_ts,
         attempts: 0,
         retry_at: None,
@@ -2654,8 +2841,8 @@ fn go_on(jobs: &mut [TransferJob], live: &[LiveSession]) -> bool {
 const NOT_SAVED: &str = "The connection has ended, and this file belongs to a Quick connect that \
      was not saved then. Connect and send it again.";
 
-/// End the jobs that wait for a server that was not saved and that nobody `knows` any more: a
-/// lock of the vault forgets it. Their ids.
+/// End the jobs that wait for a server, or for an answer, when that server was not saved and
+/// nobody `knows` it any more: a lock of the vault forgets it. Their ids.
 fn give_up(
     jobs: &mut [TransferJob],
     live: &[LiveSession],
@@ -2667,7 +2854,10 @@ fn give_up(
             && !live.iter().any(|s| s.server_id == *id)
     };
     let mut failed = Vec::new();
-    let waiting = |j: &&mut TransferJob| j.waits && j.state == JobState::Paused;
+    let waiting = |j: &&mut TransferJob| match j.state {
+        JobState::Paused => j.waits,
+        state => state == JobState::Asking,
+    };
     for j in jobs.iter_mut().filter(waiting) {
         let ends = [&j.server_id, &j.target_server_id];
         if ends.into_iter().flatten().any(is_gone) {
@@ -3227,14 +3417,13 @@ async fn copy_arrived(
     source_remote: &str,
     md: &russh_sftp::protocol::FileAttributes,
     sftp: &russh_sftp::client::SftpSession,
-    target: &ServerCopyTarget,
+    there: &str,
     verify: bool,
     cancel: &AtomicBool,
 ) -> bool {
     let (Some(size), Ok(mut file)) = (md.size, source.open(source_remote).await) else {
         return false;
     };
-    let there = &target.remote_path;
     let hash = async {
         crate::commands::sftp::remote_sha256(source, source_remote, Some(cancel))
             .await
@@ -3279,13 +3468,14 @@ async fn run_server_copy<RT: tauri::Runtime>(
         })?;
         Ok::<_, String>((sftp, md))
     };
-    // The destination first, before the source is copied to this computer. Only a
-    // rule needs to know the source for that, and the look for a copy that has arrived.
+    // The destination first, before the source is copied to this computer. A question and a
+    // rule need to know the source for that, and the look for a copy that has arrived.
     let placed = app.state::<TransferQueue>().placed(job_id);
-    let judged = match placed || on_exists.rule().is_some() {
+    let judged = match placed || resume.is_some() || on_exists != OnExists::Skip {
         true => Some(open_source().await?),
         false => None,
     };
+    let mut resume = resume;
     let dest = {
         let source = judged.as_ref().map(|(_, md)| SizeTime::of_remote(md));
         let source = source.unwrap_or_default();
@@ -3295,23 +3485,20 @@ async fn run_server_copy<RT: tauri::Runtime>(
         // Before the look at what is there, as for an upload.
         if let Some((from, md)) = judged.as_ref().filter(|_| placed) {
             let version = Version::of_remote(md);
-            let (_, placed) = app.state::<TransferQueue>().begin(job_id, version, resume);
-            if placed && copy_arrived(from, source_remote, md, &sftp, target, verify, &cancel).await
-            {
-                return Ok(None);
+            let (_, there) = app.state::<TransferQueue>().begin(job_id, version, resume);
+            if let Some(there) = there {
+                if copy_arrived(from, source_remote, md, &sftp, &there, verify, &cancel).await {
+                    return Ok(None);
+                }
             }
         }
-        match remote_target(&sftp, &target.remote_path, on_exists, source).await? {
-            Some(dest) => dest,
-            None => {
-                let note = left_alone_remote(&sftp, &target.remote_path, on_exists, resume).await?;
-                return Ok(Some(note));
-            }
+        let (to, resume) = (&target.remote_path, &mut resume);
+        let kind = JobKind::ServerCopy;
+        match look_at_remote(app, job_id, kind, &sftp, to, on_exists, source, resume).await? {
+            Ok(dest) => dest,
+            Err(note) => return Ok(Some(note)),
         }
     };
-    if dest.old.is_none() {
-        answer_used_up(app, job_id);
-    }
     let file_name = source_remote.rsplit('/').next().unwrap_or("file");
     // Staged copy lives in the same 0700 temp dir + unpredictable-name
     // convention as edit/"Send to" staging (see sftp::staged_file_name).
@@ -3597,6 +3784,52 @@ async fn run_server_copy<RT: tauri::Runtime>(
     Ok(note)
 }
 
+/// The look at what is there, for an upload or a server copy, before it begins: where it
+/// writes, or as an `Err` the note of a file that is left alone. When both files are to be kept
+/// the job gets another name first, and then it has no `.part` to go on from.
+#[allow(clippy::too_many_arguments)]
+async fn look_at_remote<RT: tauri::Runtime>(
+    app: &tauri::AppHandle<RT>,
+    job_id: u64,
+    kind: JobKind,
+    sftp: &russh_sftp::client::SftpSession,
+    remote: &str,
+    on_exists: OnExists,
+    source: SizeTime,
+    resume: &mut Option<ResumeMode>,
+) -> Result<Result<RemoteTarget, String>, Stop> {
+    if on_exists == OnExists::Rename {
+        not_our_part(sftp, remote, source, *resume).await?;
+    }
+    let is_free = |path: String| async move {
+        let there = crate::commands::sftp::remote_entry(sftp, &path).await?;
+        Ok(there.is_none())
+    };
+    let free = free_name(app, job_id, kind, on_exists, remote, is_free).await?;
+    if free.is_some() {
+        *resume = None;
+    }
+    let remote = free.as_deref().unwrap_or(remote);
+    let found = remote_target(sftp, remote, on_exists, source).await;
+    if matches!(found, Ok(None) | Err(Stop::Taken(_))) {
+        // The user can skip the file that he has seen, whatever it is.
+        let seen = |there| {
+            let q = app.state::<TransferQueue>();
+            on_exists == OnExists::Skip && q.answer_covers(job_id, there) == Some(true)
+        };
+        match not_our_part(sftp, remote, source, *resume).await {
+            Err(Stop::Taken(taken)) if seen(&taken.there) => {}
+            other => other?,
+        }
+    }
+    let Some(mut dest) = found? else {
+        let note = left_alone_remote(sftp, remote, on_exists, *resume).await;
+        return Ok(Err(note));
+    };
+    check_answer(app, job_id, &mut dest)?;
+    Ok(Ok(dest))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_job<RT: tauri::Runtime + 'static>(
     app: tauri::AppHandle<RT>,
@@ -3672,7 +3905,7 @@ async fn run_job<RT: tauri::Runtime + 'static>(
             if connection_gone(&app, &sessions).await {
                 pause.store(true, Ordering::SeqCst);
             }
-            handle_job_failure(&app, job_id, why)
+            handle_job_failure(&app, job_id, on_exists, why)
         }
     }
     let _ = size;
@@ -3741,28 +3974,28 @@ async fn transfer<RT: tauri::Runtime + 'static>(
                         let kept = source.secs.and_then(|secs| u32::try_from(secs).ok());
                         let kept = kept.filter(|_| preserve_ts);
                         let version = Version::of_local(&lmd);
-                        let (resume, placed) =
+                        let (resume, there) =
                             app.state::<TransferQueue>().begin(job_id, version, resume);
                         let hash = || local_sha256(std::path::Path::new(&local), cancel.clone());
                         // Before the look at what is there: a rule would judge our own file.
-                        if placed
-                            && arrived(&sftp, &remote, &mut lf, lsize).await
-                            && (!verify || same_content(&sftp, &remote, hash(), &cancel).await)
-                        {
-                            if let Some(secs) = kept {
-                                set_remote_mtime(&sftp, &remote, secs).await;
+                        if let Some(there) = there {
+                            if arrived(&sftp, &there, &mut lf, lsize).await
+                                && (!verify || same_content(&sftp, &there, hash(), &cancel).await)
+                            {
+                                if let Some(secs) = kept {
+                                    set_remote_mtime(&sftp, &there, secs).await;
+                                }
+                                return Ok(None);
                             }
-                            return Ok(None);
                         }
-                        let Some(dest) =
-                            remote_target(&sftp, &remote, on_exists, source).await?
-                        else {
-                            let note = left_alone_remote(&sftp, &remote, on_exists, resume).await?;
-                            return Ok(Some(note));
+                        let mut resume = resume;
+                        let look = look_at_remote(
+                            &app, job_id, kind, &sftp, &remote, on_exists, source, &mut resume,
+                        );
+                        let dest = match look.await? {
+                            Ok(dest) => dest,
+                            Err(note) => return Ok(Some(note)),
                         };
-                        if dest.old.is_none() {
-                            answer_used_up(&app, job_id);
-                        }
                         // Stage into `<remote>.sshspan-part`; the rename to the final
                         // name happens only after a complete upload, so an
                         // interrupted upload leaves a resumable partial (never
@@ -3851,14 +4084,23 @@ async fn transfer<RT: tauri::Runtime + 'static>(
                                 )
                             })
                         };
-                        // Only a rule needs to know the source for the look at
-                        // what is there.
-                        let judged = match on_exists.rule() {
-                            Some(_) => Some(stat().await?),
-                            None => None,
+                        // A question and a rule need to know the source for the
+                        // look at what is there.
+                        let judged = match on_exists {
+                            OnExists::Skip => None,
+                            _ => Some(stat().await?),
                         };
                         let source = judged.as_ref().map(SizeTime::of_remote);
                         let source = source.unwrap_or_default();
+                        let is_free = |path: String| async move {
+                            let look = move || local_entry(std::path::Path::new(&path));
+                            let there = tokio::task::spawn_blocking(look).await;
+                            Ok(there.map_err(|e| e.to_string())??.is_none())
+                        };
+                        let free = free_name(&app, job_id, kind, on_exists, &local, is_free);
+                        let free = free.await?;
+                        let resume = resume.filter(|_| free.is_none());
+                        let local = free.unwrap_or(local);
                         // The write deny-list on the final path, again, before
                         // anything is opened: the job may run long after it
                         // was queued (resumed after a reconnect, restored
@@ -3878,16 +4120,14 @@ async fn transfer<RT: tauri::Runtime + 'static>(
                             })
                             .await
                         };
-                        let Some(dest) = target.unwrap_or_else(|e| {
+                        let Some(mut dest) = target.unwrap_or_else(|e| {
                             let why = format!("{local}: the local path could not be checked ({e})");
                             Err(why.into())
                         })?
                         else {
                             return Ok(Some(left_alone_local(&local, on_exists, resume).await));
                         };
-                        if dest.old.is_none() {
-                            answer_used_up(&app, job_id);
-                        }
+                        check_answer(&app, job_id, &mut dest)?;
                         let local = dest.path.clone();
                         // Stat first: the size clamp and resume-alignment
                         // check both rely on it, and the mtime is what
@@ -4120,7 +4360,6 @@ fn classify_error(msg: &str) -> ErrorClass {
         "not a directory",
         "is a directory",
         "checksum mismatch",
-        "not replaced: ", // NOT_REPLACED, whatever the file is called
         NO_ANSWER,
     ];
     const RETRYABLE: &[&str] = &[
@@ -4168,9 +4407,21 @@ fn backoff_delay(attempt: u32) -> std::time::Duration {
 /// just the sentinel this attempt happened to return) decides whether the
 /// job is actually cancelled/paused rather than genuinely failed - auto-retry
 /// must never resurrect a job the user just stopped.
-fn handle_job_failure<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, job_id: u64, why: Stop) {
+///
+/// When the name is taken and the choice of the job, `used`, does not say what becomes of
+/// the file there, the user is asked. An answer for the rest of its transfer can have come
+/// meanwhile: with that one the job looks again.
+fn handle_job_failure<RT: tauri::Runtime>(
+    app: &tauri::AppHandle<RT>,
+    job_id: u64,
+    used: OnExists,
+    why: Stop,
+) {
     let q = app.state::<TransferQueue>();
-    let error = why.to_string();
+    let (error, taken) = match why {
+        Stop::Error(error) => (error, None),
+        Stop::Taken(taken) => (String::new(), Some(*taken)),
+    };
     let event = {
         let mut guard = q.jobs.lock().unwrap();
         let Some(j) = guard.iter_mut().find(|j| j.id == job_id) else {
@@ -4185,6 +4436,26 @@ fn handle_job_failure<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, job_id: u6
         } else if j.pausing() {
             j.state = JobState::Paused;
             j.error = None;
+        } else if let Some(about) = taken {
+            j.error = None;
+            let is_settled = match j.on_exists {
+                OnExists::Ask => false,
+                // They ask only about a file that can be unfinished. Any other one has turned
+                // up during the transfer.
+                OnExists::Skip | OnExists::Rename => !about.unfinished,
+                now => now != used,
+            };
+            if is_settled {
+                queue_again(j);
+            } else {
+                if j.question.is_some() {
+                    j.on_exists = j.on_exists.once_used(); // it was for another file
+                }
+                let id = q.next_question.fetch_add(1, Ordering::SeqCst);
+                j.question = Some(Question { id, about });
+                j.was_free = false;
+                j.settle(JobState::Asking);
+            }
         } else {
             let retryable =
                 classify_error(&error) == ErrorClass::Retryable && j.attempts < MAX_AUTO_RETRIES;
@@ -4214,7 +4485,6 @@ fn handle_job_failure<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, job_id: u6
                 });
             } else {
                 j.settle(JobState::Failed);
-                j.exists = matches!(why, Stop::Taken(_));
                 j.error = Some(error);
             }
         }
@@ -4228,6 +4498,153 @@ fn handle_job_failure<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, job_id: u6
     // once dispatched again), but Failed/Cancelled/Paused all do - cheap to
     // call unconditionally, same as `finish_job`.
     dispatch(app);
+}
+
+const UNFINISHED: &str = "The existing file can be an unfinished part of this transfer, and this \
+     would leave it as it is. Choose another action.";
+
+/// The user's answer to the question `id`: for that file only, or with `rest` also for the
+/// other files of its transfer that are not over. Those that have an answer of their own keep
+/// it, and those whose question it does not settle are still asked about. With Rename a `name`
+/// is the new one of this file; the others, and without it this one too, get a number. Nothing
+/// happens when the question was settled in the same moment. The error is for the user: the
+/// answer does not do, and the question stays.
+pub fn answer<RT: tauri::Runtime>(
+    app: &tauri::AppHandle<RT>,
+    id: u64,
+    on_exists: OnExists,
+    name: Option<&str>,
+    rest: bool,
+) -> Result<(), String> {
+    let (event, changed) = {
+        let q = app.state::<TransferQueue>();
+        let mut jobs = q.jobs.lock().unwrap();
+        let live = live_sessions(app);
+        let changed = q.settle_question(&mut jobs, &live, id, on_exists, name, rest)?;
+        let of_them = jobs.iter().filter(|j| changed.contains(&j.id));
+        (q.event(of_them, None), changed)
+    };
+    if !changed.is_empty() {
+        tell(app, event);
+        persist_jobs(app, &Vec::from_iter(changed));
+        dispatch(app);
+    }
+    Ok(())
+}
+
+impl TransferQueue {
+    /// See [`answer`]. The jobs that it changed.
+    fn settle_question(
+        &self,
+        jobs: &mut [TransferJob],
+        live: &[LiveSession],
+        id: u64,
+        on_exists: OnExists,
+        name: Option<&str>,
+        rest: bool,
+    ) -> Result<HashSet<u64>, String> {
+        let open = |(i, j): (usize, &TransferJob)| match (j.state, &j.question) {
+            (JobState::Asking, Some(q)) if q.id == id => Some((i, q.about.clone())),
+            _ => None,
+        };
+        let Some((at, about)) = jobs.iter().enumerate().find_map(open) else {
+            return Ok(HashSet::new());
+        };
+        let collections = self.collections();
+        let mut asked = jobs[at].clone();
+        let batch = asked.batch;
+        if let (OnExists::Rename, Some(name)) = (on_exists, name) {
+            if let Some(why) = crate::commands::sftp::name_refusal(asked.kind, name) {
+                return Err(why);
+            }
+            let path = asked.destination().clone();
+            let to = renamed(asked.kind, &path, |_| name.to_string());
+            if to == path {
+                return Err(format!("{name} already exists. Type another one."));
+            }
+            asked.move_to(to);
+            let [file, _] = asked.writes();
+            // Also of a file in a folder that is still being read.
+            let is_new = |c: &Arc<Collection>| c.names.lock().unwrap().insert(file.clone());
+            if is_spoken_for(jobs, &asked) || !collections.iter().all(is_new) {
+                return Err("Another file in the list gets this name. Type another one.".into());
+            }
+            asked.on_exists = OnExists::Ask;
+        } else {
+            asked.on_exists = match on_exists {
+                // The question says that it is a link, and where it leads.
+                OnExists::Overwrite if about.there.link_to.is_some() => OnExists::OverwriteLink,
+                choice => choice,
+            };
+            // With these two this very file stays, because the user says so.
+            let stays = matches!(on_exists, OnExists::Skip | OnExists::Rename);
+            if !stays && !settles(asked.on_exists, &about) {
+                return Err(match about.unfinished {
+                    true => UNFINISHED.into(),
+                    false => "This cannot be decided for this file. Choose another action.".into(),
+                });
+            }
+            // The file that a link leads to has a `.part` of its own, and so has a new name.
+            if matches!(asked.on_exists, OnExists::OverwriteLink | OnExists::Rename) {
+                asked.lose_part();
+            }
+        }
+        if on_exists == OnExists::Rename {
+            // The user has not seen what has the new name. So from here on the file is a
+            // transfer of its own: no answer for the rest is for it.
+            asked.batch = self.next_id.fetch_add(1, Ordering::SeqCst);
+        }
+        go_on_with_answer(&mut asked, live);
+        let mut changed = HashSet::from([asked.id]);
+        jobs[at] = asked;
+        if !rest {
+            return Ok(changed);
+        }
+        for c in collections.iter().filter(|c| c.batch.get() == Some(&batch)) {
+            *c.rest.lock().unwrap() = Some(on_exists);
+        }
+        for j in jobs.iter_mut().filter(|j| j.batch == batch) {
+            let is_open = j.state == JobState::Asking;
+            let is_for_it = match &j.question {
+                Some(question) => is_open && settles(on_exists, &question.about),
+                None => !j.is_over(),
+            };
+            if !is_for_it {
+                continue;
+            }
+            j.on_exists = if j.was_free {
+                on_exists.once_used()
+            } else {
+                on_exists
+            };
+            if is_open {
+                j.question = None;
+                go_on_with_answer(j, live);
+            }
+            changed.insert(j.id);
+        }
+        Ok(changed)
+    }
+}
+
+/// Whether the choice says what becomes of the file that the user is asked about. One that can
+/// be unfinished is replaced, or it stays because the user has said so of this very file.
+fn settles(on_exists: OnExists, about: &Taken) -> bool {
+    match on_exists.judge(about.source, &about.there) {
+        Some(true) => true,
+        Some(false) => !about.unfinished,
+        None => on_exists == OnExists::Rename && !about.unfinished,
+    }
+}
+
+/// A job whose question is settled takes its turn again. A lock of the vault can have ended
+/// its connection meanwhile: then it goes on as soon as the server is connected.
+fn go_on_with_answer(j: &mut TransferJob, live: &[LiveSession]) {
+    queue_again(j);
+    if rebind_job(j, live) == Rebind::NeedsReconnect {
+        j.state = JobState::Paused;
+        j.waits = true;
+    }
 }
 
 /// Change jobs for the user (see [`TransferQueue::change`]), with one event and one
@@ -4287,8 +4704,8 @@ fn cancel(j: &mut TransferJob, remove: bool) -> Change {
         // No worker to wind down. Paused matters especially for a job restored from a
         // previous run whose session is gone: resume cannot start it, so without this
         // it could never leave the queue at all.
-        JobState::Queued | JobState::Paused if remove => Change::Remove,
-        JobState::Queued | JobState::Paused => {
+        JobState::Queued | JobState::Paused | JobState::Asking if remove => Change::Remove,
+        JobState::Queued | JobState::Paused | JobState::Asking => {
             j.settle(JobState::Cancelled);
             j.error = None; // the note of its retry or its pause
             Change::Made
@@ -4314,9 +4731,9 @@ pub fn remove_jobs<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, ids: &[u64]) 
 }
 
 fn remove_ended(j: &mut TransferJob) -> Change {
-    match j.state {
-        JobState::Done | JobState::Failed | JobState::Cancelled => Change::Remove,
-        JobState::Queued | JobState::Active | JobState::Paused => Change::Nothing,
+    match j.is_over() {
+        true => Change::Remove,
+        false => Change::Nothing,
     }
 }
 
@@ -4327,13 +4744,7 @@ fn remove_ended(j: &mut TransferJob) -> Change {
 /// reconnected session of the same saved server (see [`rebind_job`]); if there
 /// is none it stays as it is with a reconnect note, since a retry could only
 /// fail again with "Session closed.".
-///
-/// `on_exists`: the user's answer for a job that was held back because its
-/// destination exists. It counts only when the job is really queued again: one
-/// that waits for a reconnect asks again. So does a held-back job that is
-/// retried without an answer: the choice it has did not cover the file. A rule
-/// stays, because it judges the file that is there then.
-fn retry_failed(j: &mut TransferJob, live: &[LiveSession], on_exists: Option<OnExists>) {
+fn retry_failed(j: &mut TransferJob, live: &[LiveSession]) {
     if rebind_job(j, live) == Rebind::NeedsReconnect {
         j.error = Some(reconnect_note(j, live, "retry"));
         return;
@@ -4342,13 +4753,6 @@ fn retry_failed(j: &mut TransferJob, live: &[LiveSession], on_exists: Option<OnE
     j.remove = false;
     j.started_at = None;
     j.error = None;
-    let had = if j.exists && j.on_exists.rule().is_none() {
-        j.on_exists.once_used()
-    } else {
-        j.on_exists
-    };
-    j.exists = false;
-    j.on_exists = on_exists.unwrap_or(had);
     // Its own `.part` is continued, so the row keeps its position.
     j.continue_part();
     if j.resume.is_none() {
@@ -4372,7 +4776,7 @@ fn resume_paused(j: &mut TransferJob, live: &[LiveSession]) {
     queue_again(j);
 }
 
-/// Paused → Queued, to go on from its own `.part`: the whole point of pausing is that it
+/// To the queue, to go on from its own `.part`: the whole point of pausing is that it
 /// survives. What failed before that, maybe because the line was dying, does not count.
 fn queue_again(j: &mut TransferJob) {
     j.state = JobState::Queued;
@@ -4383,20 +4787,15 @@ fn queue_again(j: &mut TransferJob) {
     j.continue_part();
 }
 
-/// Re-queue failed/cancelled jobs - see [`retry_failed`]. An answer is only for those
-/// that were held back: of no other one was the user told which file it replaces.
-pub fn retry_jobs<RT: tauri::Runtime>(
-    app: &tauri::AppHandle<RT>,
-    ids: &[u64],
-    on_exists: Option<OnExists>,
-) {
-    run_again(app, Some(ids), |j, live| retry(j, live, on_exists));
+/// Re-queue failed/cancelled jobs - see [`retry_failed`].
+pub fn retry_jobs<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, ids: &[u64]) {
+    run_again(app, Some(ids), retry);
 }
 
-fn retry(j: &mut TransferJob, live: &[LiveSession], on_exists: Option<OnExists>) -> Change {
+fn retry(j: &mut TransferJob, live: &[LiveSession]) -> Change {
     match j.state {
-        JobState::Failed | JobState::Cancelled if j.exists || on_exists.is_none() => {
-            retry_failed(j, live, on_exists);
+        JobState::Failed | JobState::Cancelled => {
+            retry_failed(j, live);
             Change::Made
         }
         _ => Change::Nothing,
@@ -4558,9 +4957,8 @@ fn stop_jobs(jobs: &mut [TransferJob], session_id: &str, lost: bool) -> bool {
         let stopped = match (j.state, &j.pause) {
             // Its worker puts it to rest. One that the user has paused stays paused.
             (JobState::Active, Some(flag)) => !flag.swap(true, Ordering::SeqCst),
-            (JobState::Queued, _) => {
-                j.state = JobState::Paused;
-                j.retry_at = None;
+            (JobState::Queued | JobState::Asking, _) => {
+                j.pause_now();
                 j.error = None;
                 true
             }
@@ -4641,10 +5039,10 @@ pub fn still_needed<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, session_id: 
 /// Pause jobs, or all. Of an Active job only the flag is raised here: its worker stops
 /// ([`TransferJob::must_stop`]), leaving its `.part` (or partial ServerCopy leg) exactly
 /// where it stood, and `run_job` finalizes the state to `Paused`. A Queued job
-/// (including one sitting out an auto-retry backoff) has no worker to observe a flag,
-/// so it is paused immediately. One that waits for its connection does not go on by
-/// itself any more. Any other state (Done/Failed/Cancelled/already Paused) is left
-/// untouched.
+/// (including one sitting out an auto-retry backoff) and one that asks have no worker to
+/// observe a flag, so they are paused immediately. One that waits for its connection does
+/// not go on by itself any more. Any other state (Done/Failed/Cancelled/already Paused) is
+/// left untouched.
 pub fn pause_jobs<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, ids: Option<&[u64]>) {
     change_jobs(app, ids, pause);
 }
@@ -4658,9 +5056,8 @@ fn pause(j: &mut TransferJob) -> Change {
             }
             Change::Nothing
         }
-        JobState::Queued => {
-            j.state = JobState::Paused;
-            j.retry_at = None;
+        JobState::Queued | JobState::Asking => {
+            j.pause_now();
             Change::Made
         }
         JobState::Paused if waited => Change::Made,
@@ -4692,25 +5089,19 @@ fn resume(j: &mut TransferJob, live: &[LiveSession]) -> Change {
 }
 
 /// Rebuild a job from its persisted row as a PAUSED job carrying a "needs
-/// reconnect" note - or, when it was held back because its destination exists,
-/// as that same failed job with its reason. Pure (no app needed) so the row ↔ job mapping - above all
-/// that the saved-server ids survive, which is what makes the job resumable
-/// after a reconnect - is unit-testable. `Err` says why a row cannot be
-/// restored.
+/// reconnect" note. One that was asking looks again when it is resumed, and asks about what
+/// is there then; an earlier build of this version has saved it as "held". Pure (no app
+/// needed) so the row ↔ job mapping - above all that the saved-server ids survive, which is
+/// what makes the job resumable after a reconnect - is unit-testable. `Err` says why a row
+/// cannot be restored.
 fn job_from_row(row: crate::db::QueueJobRow) -> Result<TransferJob, String> {
     let Some(kind) = JobKind::from_db_str(&row.kind) else {
         return Err(format!("has unknown kind {:?}", row.kind));
     };
-    let held = row.state == HELD_STATE;
-    let (state, error) = if held {
-        (JobState::Failed, row.error)
-    } else {
-        let note = format!(
-            "Session closed before restart - reconnect to \"{}\" and resume.",
-            row.server_name
-        );
-        (JobState::Paused, Some(note))
-    };
+    let note = format!(
+        "Session closed before restart - reconnect to \"{}\" and resume.",
+        row.server_name
+    );
     let first_leg = match kind {
         JobKind::ServerCopy => row.size,
         _ => 0,
@@ -4725,8 +5116,8 @@ fn job_from_row(row: crate::db::QueueJobRow) -> Result<TransferJob, String> {
         remote_path: row.remote_path,
         size: row.size.max(0) as u64,
         bytes_done: row.bytes_done.max(0) as u64,
-        state,
-        error,
+        state: JobState::Paused,
+        error: Some(note),
         cancel: None,
         pause: None,
         remove: false,
@@ -4753,7 +5144,10 @@ fn job_from_row(row: crate::db::QueueJobRow) -> Result<TransferJob, String> {
             .as_deref()
             .and_then(OnExists::parse)
             .unwrap_or_default(),
-        exists: held,
+        question: None,
+        was_free: false,
+        // A row of an older version does not say it: its file is asked about alone.
+        batch: row.batch.unwrap_or(row.id).max(0) as u64,
         preserve_ts: row.preserve_ts,
         attempts: row.attempts.max(0) as u32,
         retry_at: None,
@@ -4780,9 +5174,22 @@ fn share_no_part(jobs: &mut [TransferJob]) {
     }
 }
 
+/// The files of one transfer have one direction and one server, or two. A row that differs from
+/// the first one with its number stands alone: an older version of the app has written another
+/// job into it, and left the number, which it does not know. `next`: a number that is free.
+fn part_transfers(jobs: &mut [TransferJob], next: &mut u64) {
+    let mut first = std::collections::HashMap::new();
+    for j in jobs {
+        let ends = (j.kind, j.server_id.clone(), j.target_server_id.clone());
+        if *first.entry(j.batch).or_insert_with(|| ends.clone()) != ends {
+            j.batch = *next;
+            *next += 1;
+        }
+    }
+}
+
 /// Reload jobs left `Queued`/`Active`/`Paused` from a previous run and bring
-/// them back as `Paused` - never auto-started - and the held-back ones as they
-/// were. The previous run's SSH
+/// them back as `Paused` - never auto-started. The previous run's SSH
 /// sessions no longer exist (a new run has fresh, differently-numbered
 /// ones), so silently reconnecting and resuming writes at startup would
 /// surprise a user who never asked for it; surfacing the job as Paused with
@@ -4815,10 +5222,20 @@ pub fn restore_pending<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> usize {
     let mut restored = Vec::new();
     {
         let mut guard = q.jobs.lock().unwrap();
-        let mut max_id = q.next_id.load(Ordering::SeqCst);
-        for row in rows {
+        let above = |row: &crate::db::QueueJobRow| {
+            let number = row.id.max(row.batch.unwrap_or(0));
+            number.max(0) as u64 + 1
+        };
+        let first = q.next_id.load(Ordering::SeqCst);
+        let mut max_id = rows.iter().map(above).fold(first, u64::max);
+        for mut row in rows {
             let id = row.id.max(0) as u64;
-            max_id = max_id.max(id + 1);
+            // The id of a row that an older version has written can be the number of a file with
+            // a typed name.
+            if row.batch.is_none() {
+                row.batch = Some(max_id as i64);
+                max_id += 1;
+            }
             let job = match job_from_row(row) {
                 Ok(job) => job,
                 Err(why) => {
@@ -4830,6 +5247,7 @@ pub fn restore_pending<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> usize {
             guard.push(job);
         }
         share_no_part(&mut guard);
+        part_transfers(&mut guard, &mut max_id);
         q.next_id.store(max_id, Ordering::SeqCst);
     }
     drop(q);
@@ -4850,6 +5268,9 @@ pub(crate) use tests::{download_file, upload_file};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How a [`Taken`] name reads.
+    const NOT_REPLACED: &str = "Not replaced: ";
 
     #[test]
     fn part_path_appends_suffix_in_same_directory() {
@@ -5068,8 +5489,8 @@ mod tests {
         assert_eq!(count(".emit(\"sftp-queue\", event)"), 1);
         assert_eq!(
             count("    tell("),
-            6,
-            "list, start, lost partial file, progress, end and failure of a job"
+            8,
+            "list, start, lost partial file, new name, progress, end and failure of a job, answer"
         );
         assert_eq!(count("q.event(std::slice::from_ref(j), "), 3);
         assert_eq!(count("= q.list_event();"), 1);
@@ -5108,7 +5529,8 @@ mod tests {
             assert_eq!(listed(), [], "they could run already");
             saved.extend(rows.iter().map(|row| (row.id, row.state.clone())));
         };
-        q.add(new([1, 2]), 0, |_| true, save).unwrap();
+        q.add(new([1, 2]), &Collection::default(), |_| true, save)
+            .unwrap();
         assert_eq!(saved, [(1, "queued".into()), (2, "queued".into())]);
         let queued = [(1, JobState::Queued), (2, JobState::Queued)];
         assert_eq!(listed(), queued);
@@ -5116,7 +5538,8 @@ mod tests {
         let pause = |_: &[_]| {
             q.pauses.fetch_add(1, Ordering::SeqCst);
         };
-        q.add(new([3, 4]), 0, |_| true, pause).unwrap();
+        q.add(new([3, 4]), &Collection::default(), |_| true, pause)
+            .unwrap();
         assert_eq!(listed()[..2], queued);
         assert_eq!(
             listed()[2..],
@@ -5125,8 +5548,7 @@ mod tests {
         let source = include_str!("queue.rs");
         let code = source.split("\nmod tests {").next().unwrap();
         assert_eq!(
-            code.matches("q.add(jobs, cancels, open, |rows| write_rows(&state.db, rows, &[]))")
-                .count(),
+            code.matches("q.add(jobs, collection, open, save)").count(),
             1
         );
         let pause_all = code.split("pub fn pause_all<").nth(1).unwrap();
@@ -5147,7 +5569,11 @@ mod tests {
                 q.cancels.fetch_add(meanwhile, Ordering::SeqCst);
             };
             let job = test_job(id, JobState::Queued);
-            q.add(vec![job], cancels, |_| true, save).is_ok()
+            let collection = Collection {
+                cancels,
+                ..Collection::default()
+            };
+            q.add(vec![job], &collection, |_| true, save).is_ok()
         };
         assert!(add(2, began, 0));
         assert!(!add(3, began, 1), "cancelled while it was saved");
@@ -5172,11 +5598,10 @@ mod tests {
             "pub async fn sftp_queue_add(",
         );
         let at = |text| add.find(text).expect(text);
-        assert!(at("let cancels = tfq::cancels(&app);") < at("expand_upload_batch("));
-        assert!(at("expand_download_batch(") < at("tfq::enqueue_more(&app, jobs, cancels)"));
+        assert!(at("expand_download_batch(") < at("tfq::enqueue_more(&app, jobs, &collecting)"));
         // What a lock of the vault takes away it has before it waits for anything.
         let first_wait = at(".await");
-        assert!(at("let _collecting = tfq::collecting(&app, ") < first_wait);
+        assert!(at("let collecting = tfq::collecting(&app, ") < first_wait);
         assert!(at("sftp_from_session(") < first_wait && at(".list()") < first_wait);
     }
 
@@ -5233,8 +5658,13 @@ mod tests {
         let db = crate::db::Database::open_at(dir.join("queue.db")).expect("open test db");
         let q = TransferQueue::new();
         let jobs = (1..=n).map(|id| test_job(id, JobState::Active)).collect();
-        q.add(jobs, 0, |_| true, |rows| write_rows(&db, rows, &[]))
-            .unwrap();
+        q.add(
+            jobs,
+            &Collection::default(),
+            |_| true,
+            |rows| write_rows(&db, rows, &[]),
+        )
+        .unwrap();
         (q, db, dir)
     }
 
@@ -5346,8 +5776,7 @@ mod tests {
         let (q, db, dir) = saved_queue(3);
         let held_back = |id| {
             let mut jobs = q.jobs.lock().unwrap();
-            let job = jobs.iter_mut().find(|j| j.id == id).unwrap();
-            (job.state, job.exists) = (JobState::Failed, true);
+            jobs.iter_mut().find(|j| j.id == id).unwrap().state = JobState::Failed;
         };
         held_back(1);
         let delete = || {
@@ -5363,7 +5792,8 @@ mod tests {
             wait_for_a_turn(&q);
         });
         q.save(&[1, 2], |rows, gone| write_rows(&db, rows, gone));
-        assert_eq!(unfinished(&db), [(2, "held".into()), (3, "active".into())]);
+        assert_eq!(unfinished(&db), [(3, "active".into())]);
+        assert_eq!(db.count_queue_jobs_in("failed"), 1);
         let source = include_str!("queue.rs");
         let code = source.split("\nmod tests {").next().unwrap();
         for text in [
@@ -5403,28 +5833,20 @@ mod tests {
     }
 
     /// "Clear finished" empties one list, in memory and in the table, and leaves the
-    /// other. A held-back job is a failed one, and so is a cancelled one.
+    /// other. A cancelled job is a failed one. One that asks is not over, and is saved as
+    /// paused.
     #[test]
     fn clearing_one_list_leaves_the_other() {
         use JobState::*;
-        let states = [Queued, Active, Paused, Done, Failed, Cancelled, Failed];
-        let saved = [
-            "queued",
-            "active",
-            "paused",
-            "done",
-            "failed",
-            "cancelled",
-            "held",
-        ];
+        let states = [Queued, Active, Paused, Done, Failed, Cancelled, Asking];
+        let saved = ["queued", "active", "paused", "done", "failed", "cancelled"];
         for (list, left) in [
             (EndedList::Done, [1, 1, 1, 0, 1, 1, 1]),
-            (EndedList::Failed, [1, 1, 1, 1, 0, 0, 0]),
+            (EndedList::Failed, [1, 1, 1, 1, 0, 0, 1]),
         ] {
             let (q, db, dir) = saved_queue(states.len() as u64);
             for (job, state) in q.jobs.lock().unwrap().iter_mut().zip(states) {
                 job.settle(state);
-                job.exists = job.id == 7;
             }
             let all: Vec<u64> = (1..=7).collect();
             q.save(&all, |rows, gone| write_rows(&db, rows, gone));
@@ -5433,8 +5855,10 @@ mod tests {
             });
             let listed = |id| q.jobs.lock().unwrap().iter().filter(|j| j.id == id).count();
             assert_eq!([1, 2, 3, 4, 5, 6, 7].map(listed), left, "{list:?}");
+            let mut left = Vec::from(left);
+            left[2] += left.pop().unwrap();
             let rows = saved.map(|state| db.count_queue_jobs_in(state) as usize);
-            assert_eq!(rows, left, "{list:?} in the table");
+            assert_eq!(rows.as_slice(), left, "{list:?} in the table");
             drop(db);
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -5545,7 +5969,7 @@ mod tests {
         let mut job = test_job(5, Active);
         cancel(&mut job, true);
         job.settle(Cancelled);
-        retry(&mut job, &[live("s1", "server-1", 0)], None);
+        retry(&mut job, &[live("s1", "server-1", 0)]);
         job.settle(Active);
         cancel(&mut job, false);
         job.settle(Cancelled);
@@ -5580,34 +6004,30 @@ mod tests {
         assert!(body(code, "fn finish_job<").contains("let state = j.end_state(state);"));
     }
 
-    /// Pause, Resume and Retry of a selection change only what they fit. The answer to
-    /// "Replace" is only for files that were held back.
+    /// Pause, Resume and Retry of a selection change only what they fit.
     #[test]
     fn pause_resume_and_retry_take_only_the_jobs_that_they_fit() {
         use JobState::*;
         let here = [live("s1", "server-1", 0)];
         let run = |change: &dyn Fn(&mut TransferJob) -> Change| {
             let q = TransferQueue::new();
-            let states = [Queued, Active, Paused, Done, Failed, Cancelled, Failed];
+            let states = [Queued, Active, Paused, Done, Failed, Cancelled, Asking];
             let mut jobs: Vec<_> = (1..).zip(states).map(|(id, s)| test_job(id, s)).collect();
             jobs[1].pause = Some(Arc::default());
-            jobs[6].exists = true;
             q.jobs.lock().unwrap().extend(jobs);
             let changed = q.change(None, change);
             let jobs = q.jobs.lock().unwrap().clone();
             (changed, jobs)
         };
         let (changed, jobs) = run(&pause);
-        assert_eq!((changed, jobs[0].state), (vec![1], Paused));
+        assert_eq!((changed, jobs[0].state), (vec![1, 7], Paused));
+        assert_eq!(jobs[6].state, Paused, "it is asked again when it goes on");
         assert!(jobs[1].pause.as_ref().unwrap().load(Ordering::SeqCst));
         let (changed, jobs) = run(&|j| resume(j, &here));
         assert_eq!((changed, jobs[2].state), (vec![3], Queued));
-        let (changed, jobs) = run(&|j| retry(j, &here, None));
-        assert_eq!(changed, [5, 6, 7]);
-        assert!(jobs[4..].iter().all(|j| j.state == Queued));
-        let (changed, jobs) = run(&|j| retry(j, &here, Some(OnExists::Overwrite)));
-        assert_eq!(changed, [7], "no other one was asked about");
-        assert_eq!(jobs[6].on_exists, OnExists::Overwrite);
+        let (changed, jobs) = run(&|j| retry(j, &here));
+        assert_eq!(changed, [5, 6]);
+        assert!(jobs[4..6].iter().all(|j| j.state == Queued));
     }
 
     /// The page asks for a list by one of two words. Any other is refused before the
@@ -5648,7 +6068,7 @@ mod tests {
             assert_eq!(shown["endedAt"].is_u64(), ended, "{state:?}");
             assert!(shown["startedAt"].is_u64(), "{state:?}");
         }
-        retry_failed(&mut job, &[live("s1", "server-1", 0)], None);
+        retry_failed(&mut job, &[live("s1", "server-1", 0)]);
         let shown = job.snapshot(None);
         assert_eq!(
             (&shown["state"], &shown["startedAt"], &shown["endedAt"]),
@@ -5951,7 +6371,7 @@ mod tests {
             jobs[0].resume
         };
         let resumed: fn(&mut TransferJob, &[LiveSession]) = resume_paused;
-        let retried: fn(&mut TransferJob, &[LiveSession]) = |j, live| retry_failed(j, live, None);
+        let retried: fn(&mut TransferJob, &[LiveSession]) = |j, live| retry_failed(j, live);
         // Paused while it waited, or failed at once; with a restart in between.
         assert_eq!(again(&q, resumed), None);
         assert_eq!(again(&q, retried), None);
@@ -6089,7 +6509,10 @@ mod tests {
             fx.knobs.lock().unwrap().appears_before_rename = Some(b"theirs".to_vec());
             let dest = dest.unwrap().unwrap();
             let put = put_remote_in_place(&sftp, "/a.sshspan-part", &dest, Some(3)).await;
-            assert_eq!(put.unwrap_err().to_string(), target_exists_error("/a"));
+            let Err(Stop::Taken(taken)) = put else {
+                panic!("{put:?}");
+            };
+            assert_eq!((taken.path.as_str(), taken.changed), ("/a", false));
             assert_eq!(fx.read("/a"), b"theirs");
             std::fs::remove_file(fx.path("/a")).unwrap();
         }
@@ -6319,8 +6742,9 @@ mod tests {
             None => {
                 let part = crate::commands::sftp::remote_entry(sftp, &part_path(remote)).await?;
                 let resume = part.map(|_| ResumeMode::Overwrite);
-                let note = left_alone_remote(sftp, remote, on_exists, resume).await;
-                note.map(Some).map_err(|e| e.to_string())
+                Ok(Some(
+                    left_alone_remote(sftp, remote, on_exists, resume).await,
+                ))
             }
         }
     }
@@ -6406,10 +6830,8 @@ mod tests {
                 fx.write("/d/a", b"theirs");
             }
 
-            let err = put_remote_in_place(&sftp, "/d/a.sshspan-part", &dest, Some(3))
-                .await
-                .unwrap_err()
-                .to_string();
+            let err = put_remote_in_place(&sftp, "/d/a.sshspan-part", &dest, Some(3)).await;
+            let err = err.unwrap_err().to_string();
 
             assert!(err.starts_with(NOT_REPLACED), "{err}");
             assert_eq!(fx.read("/d/a"), b"theirs");
@@ -6427,7 +6849,7 @@ mod tests {
     }
 
     /// The user chose to replace a file, and a link took its place during the
-    /// upload: it is held back, and the message says where the link leads.
+    /// upload: it is asked about, and the question says where the link leads.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_link_that_takes_the_files_place_during_the_upload_is_kept() {
@@ -6444,10 +6866,8 @@ mod tests {
             std::fs::remove_file(fx.path("/d/a")).unwrap();
             fx.symlink("../victim", "/d/a");
 
-            let err = put_remote_in_place(&sftp, "/d/a.sshspan-part", &dest, Some(3))
-                .await
-                .unwrap_err()
-                .to_string();
+            let err = put_remote_in_place(&sftp, "/d/a.sshspan-part", &dest, Some(3)).await;
+            let err = err.unwrap_err().to_string();
 
             assert!(err.contains("is a link to /victim."), "{err}");
             assert!(err.starts_with(NOT_REPLACED), "{err}");
@@ -6477,11 +6897,10 @@ mod tests {
 
             let err = put_remote_in_place(&sftp, &part, &dest, Some(5))
                 .await
-                .unwrap_err()
-                .to_string();
+                .unwrap_err();
 
             assert_eq!(
-                err,
+                err.to_string(),
                 format!("{part} holds 3 of 5 bytes, so {to} was left as it was")
             );
         }
@@ -6642,7 +7061,6 @@ mod tests {
                 assert!(err.contains("is a link to /shared/app.conf."), "{err}");
                 assert!(err.starts_with(NOT_REPLACED), "{err}");
             }
-            assert_eq!(OnExists::OverwriteLink.for_contents(), OnExists::Overwrite);
             assert_eq!(fx.read("/shared/app.conf"), b"old");
             upload(&sftp, "/etc/app.conf", b"new", OnExists::OverwriteLink)
                 .await
@@ -6728,8 +7146,9 @@ mod tests {
         keep_local_mode(&file, dest.old.as_ref(), 0).await;
         drop(file);
         let size = bytes.len() as u64;
-        let put = put_local_in_place(std::path::Path::new(&part), size, &dest);
-        put.map(Some).map_err(|e| e.to_string())
+        put_local_in_place(std::path::Path::new(&part), size, &dest)
+            .map(Some)
+            .map_err(|e| e.to_string())
     }
 
     /// The download side, on every platform: the look at the destination and
@@ -6788,7 +7207,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// A link on this computer is treated like one on the server: held back,
+    /// A link on this computer is treated like one on the server: asked about,
     /// or followed when the user was asked about it - but only to a file in its
     /// own folder, the one the user chose for the download.
     #[cfg(unix)]
@@ -6910,14 +7329,14 @@ mod tests {
     /// file nobody had looked at, so it replaces nothing.
     #[test]
     fn the_choice_survives_pause_retry_and_restart_and_old_rows_have_none() {
-        use OnExists::{Ask, Newer, NewerOrSize, Overwrite, OverwriteLink, SizeDiffers, Skip};
+        use OnExists::*;
         for (choice, word) in [
             (Ask, "ask"),
             (Overwrite, "overwrite"),
-            (OverwriteLink, "overwriteLink"),
             (Newer, "newer"),
             (SizeDiffers, "sizeDiffers"),
             (NewerOrSize, "newerOrSize"),
+            (Rename, "rename"),
             (Skip, "skip"),
         ] {
             assert_eq!(OnExists::parse(word), Some(choice));
@@ -6925,12 +7344,17 @@ mod tests {
             job.on_exists = choice;
             resume_paused(&mut job, &[live("s1", "server-1", 1)]);
             assert_eq!((job.state, job.on_exists), (JobState::Queued, choice));
-            retry_failed(&mut job, &[live("s1", "server-1", 1)], None);
+            retry_failed(&mut job, &[live("s1", "server-1", 1)]);
             assert_eq!(job.on_exists, choice);
             let row = job.to_row();
             assert_eq!(row.on_exists.as_deref(), Some(word));
             assert_eq!(job_from_row(row).unwrap().on_exists, choice);
         }
+        assert_eq!(
+            OnExists::parse("overwriteLink"),
+            None,
+            "only a question knows"
+        );
         let mut old = test_job(2, JobState::Queued).to_row();
         old.resume = Some("overwrite".into());
         old.on_exists = None;
@@ -6939,108 +7363,9 @@ mod tests {
         assert_eq!(job_from_row(old).unwrap().on_exists, OnExists::Ask);
     }
 
-    /// A job that was held back because its destination exists comes back after
-    /// a restart as it was - failed, with its reason and still replacing
-    /// nothing - until the list is cleared. Any other failed job does not.
-    #[test]
-    fn a_held_back_job_is_still_there_after_a_restart() {
-        let dir = scratch();
-        let db = crate::db::Database::open_at(dir.join("queue.db")).expect("open test db");
-        let reason = target_exists_error("/remote/a");
-        for (id, exists) in [(1, true), (2, false)] {
-            let mut job = test_job(id, JobState::Failed);
-            job.exists = exists;
-            job.error = Some(reason.clone());
-            db.save_queue_jobs(&[job.to_row()], &[]).unwrap();
-        }
-
-        let mut rows = db.list_pending_queue_jobs().unwrap();
-        assert_eq!(rows.len(), 1);
-        let job = job_from_row(rows.remove(0)).unwrap();
-        assert_eq!((job.id, job.state, job.exists), (1, JobState::Failed, true));
-        assert_eq!(job.error, Some(reason));
-        assert_eq!(job.on_exists, OnExists::Ask);
-
-        db.delete_queue_jobs_in(EndedList::Done.saved_states())
-            .unwrap();
-        assert_eq!(db.list_pending_queue_jobs().unwrap().len(), 1);
-        db.delete_queue_jobs_in(EndedList::Failed.saved_states())
-            .unwrap();
-        assert!(db.list_pending_queue_jobs().unwrap().is_empty());
-        drop(db);
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    /// "Replace the existing file" on a held-back row counts once the job is
-    /// queued again: one whose server is not connected stays held back and asks
-    /// again. If the file has become a link by then, it is held back again.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn replacing_a_held_back_file_does_not_follow_a_link() {
-        let (sftp, fx) = crate::sftp::testkit::serve().await;
-        fx.write("/remote/a", b"theirs");
-        let mut job = test_job(1, JobState::Failed);
-        job.exists = true;
-        retry_failed(&mut job, &[], Some(OnExists::Overwrite));
-        assert_eq!((job.state, job.exists), (JobState::Failed, true));
-        assert_eq!(job.on_exists, OnExists::Ask);
-        let live = [live("s1", "server-1", 1)];
-        retry_failed(&mut job, &live, Some(OnExists::Overwrite));
-        assert_eq!((job.state, job.exists), (JobState::Queued, false));
-        upload(&sftp, "/remote/a", b"new", job.on_exists)
-            .await
-            .unwrap();
-        assert_eq!(fx.read("/remote/a"), b"new");
-
-        fx.write("/victim", b"precious");
-        std::fs::remove_file(fx.path("/remote/a")).unwrap();
-        fx.symlink("../victim", "/remote/a");
-        let err = upload(&sftp, "/remote/a", b"new", job.on_exists)
-            .await
-            .unwrap_err();
-        assert!(err.contains("is a link to /victim."), "{err}");
-        assert!(err.starts_with(NOT_REPLACED), "{err}");
-        assert_eq!(fx.read("/victim"), b"precious");
-    }
-
-    /// A job was held back because its answer did not cover the file, so a
-    /// plain Retry must not use that answer: it replaced the file, or the one a
-    /// link leads to by now. A Skip stays a Skip.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_plain_retry_of_a_held_back_job_replaces_nothing() {
-        let (sftp, fx) = crate::sftp::testkit::serve().await;
-        fx.write("/remote/a", b"theirs");
-        fx.write("/victim", b"precious");
-        fx.symlink("victim", "/link");
-        let live = [live("s1", "server-1", 1)];
-        let retried = |choice| {
-            let mut held = test_job(1, JobState::Failed);
-            held.exists = true;
-            held.on_exists = choice;
-            // Also after a restart.
-            let mut job = job_from_row(held.to_row()).unwrap();
-            retry_failed(&mut job, &live, None);
-            assert_eq!((job.state, job.exists), (JobState::Queued, false));
-            job.on_exists
-        };
-        for (path, choice) in [
-            ("/remote/a", OnExists::Overwrite),
-            ("/link", OnExists::OverwriteLink),
-        ] {
-            let err = upload(&sftp, path, b"new", retried(choice))
-                .await
-                .expect_err(path);
-            assert!(err.starts_with(NOT_REPLACED), "{err}");
-        }
-        assert_eq!(fx.read("/remote/a"), b"theirs");
-        assert_eq!(fx.read("/victim"), b"precious");
-        assert_eq!(retried(OnExists::Skip), OnExists::Skip);
-    }
-
     /// An answer covers the file that is there when the transfer looks. If the
     /// name is free, it is used up: a file that turns up while the transfer is
-    /// paused, or after a restart, is held back. It used to be replaced.
+    /// paused, or after a restart, is asked about. It used to be replaced.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_file_that_turns_up_during_a_pause_is_not_replaced() {
@@ -7066,8 +7391,8 @@ mod tests {
             let dest = local_target(local.to_str().unwrap(), choice, SizeTime::default()).unwrap();
             assert!(dest.unwrap().old.is_none());
 
-            assert!(q.use_up_answer(1), "a change to save");
-            assert!(!q.use_up_answer(1), "saved once");
+            assert!(q.name_is_free(1), "a change to save");
+            assert!(!q.name_is_free(1), "saved once");
             let row = q.jobs.lock().unwrap()[0].to_row();
             let mut job = job_from_row(row).unwrap();
             assert_eq!(job.state, JobState::Paused);
@@ -7085,12 +7410,12 @@ mod tests {
             std::fs::remove_file(&local).unwrap();
         }
         // These replace nothing, so there is nothing to save.
-        for choice in [OnExists::Ask, OnExists::Skip] {
+        for choice in [OnExists::Ask, OnExists::Skip, OnExists::Rename] {
             let q = TransferQueue::new();
             let mut job = test_job(1, JobState::Active);
             job.on_exists = choice;
             q.jobs.lock().unwrap().push(job);
-            assert!(!q.use_up_answer(1));
+            assert!(!q.name_is_free(1));
         }
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -7102,14 +7427,27 @@ mod tests {
         let source = include_str!("queue.rs");
         let code = source.split("\nmod tests {").next().unwrap();
         let count = |call: &str| code.matches(call).count();
-        let looks = count("remote_target(&sftp,") + count("local_target(&local,");
-        assert_eq!(looks, 3, "upload, download, server copy");
-        assert_eq!(count("answer_used_up("), looks);
+        // An upload and a server copy have one look in common.
+        assert_eq!(count("= look_at_remote("), 1);
+        assert_eq!(count("match look_at_remote("), 1);
+        let looks = 3;
         let sources = count("SizeTime::of_local(&lmd)") + count("= judged.as_ref().map(");
         assert_eq!(sources, looks);
-        assert_eq!(count("on_exists, source)"), looks);
-        let left = count("left_alone_remote(&sftp,") + count("left_alone_local(&local,");
-        assert_eq!(left, looks);
+        for (leg, look) in [
+            (
+                "async fn look_at_remote<",
+                "remote_target(sftp, remote, on_exists, source)",
+            ),
+            (
+                "async fn transfer<",
+                "local_target(&local, on_exists, source)",
+            ),
+        ] {
+            let leg = body(code, leg);
+            for text in [" free_name(", look, "check_answer(", "left_alone_"] {
+                assert_eq!(leg.matches(text).count(), 1, "{text}");
+            }
+        }
         // Each compares the end of its partial file with the source before it goes on.
         let opens = count("open_upload_part(&sftp,")
             + count("open_upload_part(&target_sftp,")
@@ -7232,6 +7570,15 @@ mod tests {
         OnExists::NewerOrSize,
     ];
 
+    /// A regular file.
+    fn regular(at: SizeTime) -> Existing {
+        Existing {
+            at,
+            link_to: None,
+            replaceable: true,
+        }
+    }
+
     fn size_time(size: impl Into<Option<u64>>, secs: impl Into<Option<i64>>) -> SizeTime {
         SizeTime {
             size: size.into(),
@@ -7240,7 +7587,7 @@ mod tests {
     }
 
     /// The whole table. `Some(true)`: replace, `Some(false)`: leave alone,
-    /// `None`: it cannot be told, so the file is held back. One known "yes" is
+    /// `None`: it cannot be told, so the user is asked. One known "yes" is
     /// enough for "newer or size differs"; a "no" needs both.
     #[test]
     fn a_rule_compares_whole_seconds_and_sizes_and_never_guesses() {
@@ -7266,7 +7613,8 @@ mod tests {
             (size_time(None, None), size_time(5, 100), [None; 3]),
         ];
         for (source, there, wanted) in table {
-            let got = RULES.map(|rule| rule.judge(source, there));
+            let there = regular(there);
+            let got = RULES.map(|rule| rule.judge(source, &there));
             assert_eq!(got, wanted, "{source:?} over {there:?}");
         }
     }
@@ -7382,7 +7730,7 @@ mod tests {
                 "{rule:?}"
             );
             let note = left_alone_remote(&sftp, "/d/a", rule, None).await;
-            assert_eq!(note, Ok(rule.skip_note().into()));
+            assert_eq!(note, rule.skip_note());
         }
         assert_eq!(fx.ops(), Vec::<String>::new());
     }
@@ -7405,11 +7753,11 @@ mod tests {
             });
             for stays in [true, false] {
                 let mut job = q.jobs.lock().unwrap()[0].clone();
-                retry_failed(&mut job, &[live("s1", "server-1", 1)], None);
+                retry_failed(&mut job, &[live("s1", "server-1", 1)]);
                 fx.write("/a.sshspan-part", b"half");
                 std::fs::write(&part, b"half").unwrap();
                 let note = left_alone_remote(&sftp, "/a", rule, job.resume).await;
-                assert_eq!(note, Ok(rule.skip_note().into()));
+                assert_eq!(note, rule.skip_note());
                 left_alone_local(&local, rule, job.resume).await;
                 assert_eq!(fx.exists("/a.sshspan-part"), stays, "{rule:?}");
                 assert_eq!(part.exists(), stays, "{rule:?}");
@@ -7423,66 +7771,32 @@ mod tests {
     }
 
     /// A rule that does not know a time or a size it needs transfers nothing. The
-    /// file is held back like one nobody was asked about, and the row says what
-    /// is missing.
+    /// user is asked, and the question has what is known.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_rule_that_cannot_tell_holds_the_file_back() {
+    async fn a_rule_that_cannot_tell_asks() {
         use OnExists::{Newer, NewerOrSize, SizeDiffers};
         let (sftp, fx) = crate::sftp::testkit::serve().await;
         fx.write("/d/a", b"old");
         fx.write("/d/zero", b"old");
         set_local_mtime(&fx.path("/d/zero"), 0).unwrap();
-        for (rule, source, target, missing) in [
-            (
-                Newer,
-                size_time(3, 100),
-                "/d/zero",
-                "the time of the existing file",
-            ),
-            (
-                NewerOrSize,
-                size_time(3, 100),
-                "/d/zero",
-                "the time of the existing file",
-            ),
-            (
-                Newer,
-                size_time(3, None),
-                "/d/a",
-                "the time of the source file",
-            ),
-            (
-                SizeDiffers,
-                size_time(None, 100),
-                "/d/a",
-                "the size of the source file",
-            ),
-            (
-                Newer,
-                size_time(3, None),
-                "/d/zero",
-                "the time of the source file and the time of the existing file",
-            ),
-            (
-                NewerOrSize,
-                size_time(None, None),
-                "/d/a",
-                "the time and size of the source file",
-            ),
+        for (rule, source, target) in [
+            (Newer, size_time(3, 100), "/d/zero"),
+            (NewerOrSize, size_time(3, 100), "/d/zero"),
+            (Newer, size_time(3, None), "/d/a"),
+            (SizeDiffers, size_time(None, 100), "/d/a"),
+            (NewerOrSize, size_time(None, None), "/d/a"),
         ] {
-            let err = upload_judged(&sftp, target, b"new", rule, source)
-                .await
-                .unwrap_err();
-            let words = rule.rule().unwrap();
-            assert_eq!(
-                err,
-                format!(
-                    "{NOT_REPLACED}{target} already exists, and SSHSpan does not know {missing} \
-                     ({words})."
-                )
-            );
-            assert_eq!(classify_error(&err), ErrorClass::Terminal);
+            let there = SizeTime::of_remote(&sftp.metadata(target).await.unwrap());
+            let stop = remote_target(&sftp, target, rule, source).await;
+            let about = Taken {
+                path: target.into(),
+                source,
+                there: regular(there),
+                changed: false,
+                unfinished: false,
+            };
+            assert_eq!(stop.unwrap_err(), Stop::Taken(Box::new(about)));
         }
         // One known "yes" is enough.
         upload_judged(&sftp, "/d/zero", b"longer", NewerOrSize, size_time(6, 100))
@@ -7510,8 +7824,7 @@ mod tests {
     }
 
     /// A rule is about a regular file. A link, a folder and a special file are
-    /// held back with the words a plain "Overwrite" gets, whatever the times
-    /// say.
+    /// treated as with a plain "Overwrite", whatever the times say.
     #[cfg(unix)]
     #[tokio::test]
     async fn no_rule_covers_a_link_a_folder_or_a_special_file() {
@@ -7539,7 +7852,10 @@ mod tests {
                         }
                     };
                     let [up, down] = refused("/link").await;
-                    assert_eq!(up, link_exists_error("/link", Some("/real")));
+                    assert_eq!(
+                        up,
+                        "Not replaced: /link already exists and is a link to /real."
+                    );
                     assert!(down.contains("already exists and is a link to "), "{down}");
                     for why in refused("/folder").await {
                         assert!(why.contains("is a folder on "), "{why}");
@@ -7588,14 +7904,16 @@ mod tests {
                 set(&remote, theirs, secs);
                 set(&local, theirs, secs);
 
-                let words = rule.rule().unwrap();
-                let why = |path: &str| {
-                    format!("{NOT_REPLACED}{path} changed during the transfer ({words}).")
+                // The question has the file that is there now, and says that it changed.
+                let changed = |stop: Result<(), Stop>| match stop {
+                    Err(Stop::Taken(taken)) => (taken.changed, taken.source, taken.there.at),
+                    other => panic!("{other:?}"),
                 };
-                let err = put_remote_in_place(&sftp, &part_path("/a"), &up, Some(4)).await;
-                assert_eq!(err.unwrap_err().to_string(), why("/a"));
-                let err = put_local_in_place(std::path::Path::new(&part), 4, &down);
-                assert_eq!(err.unwrap_err().to_string(), why(local.to_str().unwrap()));
+                let now = size_time(theirs.len() as u64, secs as i64);
+                let up = put_remote_in_place(&sftp, &part_path("/a"), &up, Some(4)).await;
+                assert_eq!(changed(up), (true, source, now));
+                let down = put_local_in_place(std::path::Path::new(&part), 4, &down);
+                assert_eq!(changed(down), (true, source, now));
 
                 assert_eq!(std::fs::read(&remote).unwrap(), theirs.as_bytes());
                 assert_eq!(std::fs::read(&local).unwrap(), theirs.as_bytes());
@@ -7604,11 +7922,6 @@ mod tests {
                 assert!(!fx.ops().iter().any(|op| op.starts_with("remove")));
             }
         }
-        // Whatever the file is called, it is held back and not tried again.
-        assert_eq!(
-            classify_error(&target_changed_error("/timeout.txt", "overwrite if newer")),
-            ErrorClass::Terminal
-        );
 
         let (sftp, fx) = crate::sftp::testkit::serve().await;
         fx.write("/a", b"old");
@@ -7653,8 +7966,8 @@ mod tests {
     }
 
     /// A rule survives a restart as a word of its own, and every attempt judges
-    /// with fresh values: a file that was held back or changed is looked at
-    /// again on a plain Retry, and one that became newer while the transfer was
+    /// with fresh values: a file that was asked about or changed is looked at
+    /// again after a pause, and one that became newer while the transfer was
     /// paused stays. What the paused attempt had sent goes.
     #[cfg(unix)]
     #[tokio::test]
@@ -7670,21 +7983,14 @@ mod tests {
         let mut job = test_job(1, JobState::Active);
         job.on_exists = OnExists::Newer;
 
-        // The server does not know the time: held back, also after a restart.
+        // The server does not know the time.
         there(0);
-        let err = upload_file(&sftp, &local, "/remote/a", job.on_exists)
-            .await
-            .unwrap_err();
-        job.state = JobState::Failed;
-        job.exists = err.starts_with(NOT_REPLACED);
-        assert!(job.exists, "{err}");
-        job.error = Some(err.clone());
-        let mut job = job_from_row(job.to_row()).unwrap();
-        assert_eq!((job.exists, &job.error), (true, &Some(err)));
-        // Now it does, and Retry is enough.
+        let err = upload_file(&sftp, &local, "/remote/a", job.on_exists).await;
+        assert!(err.unwrap_err().starts_with(NOT_REPLACED));
+        // Now it does.
         there(100);
-        retry_failed(&mut job, &live, None);
-        assert_eq!((job.state, job.exists), (JobState::Queued, false));
+        let mut job = job_from_row(job.to_row()).unwrap();
+        resume_paused(&mut job, &live);
         assert_eq!(job.on_exists, OnExists::Newer);
         let note = upload_file(&sftp, &local, "/remote/a", job.on_exists).await;
         assert_eq!(note, Ok(None));
@@ -7703,12 +8009,6 @@ mod tests {
         assert!(note.unwrap().is_some_and(|n| n.contains("not newer")));
         assert_eq!(fx.read("/remote/a"), b"theirs");
         assert!(!fx.exists("/remote/a.sshspan-part"));
-
-        // "Replace the existing file" is an answer of its own.
-        job.state = JobState::Failed;
-        job.exists = true;
-        retry_failed(&mut job, &live, Some(OnExists::Overwrite));
-        assert_eq!(job.on_exists, OnExists::Overwrite);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -8301,7 +8601,9 @@ mod tests {
             target_remote_path: None,
             resume: None,
             on_exists: OnExists::Ask,
-            exists: false,
+            question: None,
+            was_free: false,
+            batch: id,
             preserve_ts: None,
             attempts: 0,
             retry_at: None,
@@ -8347,7 +8649,8 @@ mod tests {
         jobs[2].retry_at = Some(std::time::SystemTime::now());
         jobs[2].error = Some("Timeout - retrying (2/3)".into());
         let q = TransferQueue::new();
-        q.add(jobs, 0, |_| true, |_| ()).unwrap();
+        q.add(jobs, &Collection::default(), |_| true, |_| ())
+            .unwrap();
         q
     }
 
@@ -8476,7 +8779,7 @@ mod tests {
         assert_eq!(after[..4], ["1 waits", "2 waits", "3 waits", "4 paused"]);
         assert_eq!(back[..3], ["1 queued", "2 queued", "3 queued"]);
 
-        let (changed, after, _) = run(&|j| retry(j, &other, None));
+        let (changed, after, _) = run(&|j| retry(j, &other));
         assert_eq!(changed, [8]);
         assert_eq!(after[..3], ["1 waits", "2 waits", "3 waits"]);
     }
@@ -8489,7 +8792,7 @@ mod tests {
         workers_stop(&q);
         let mut jobs = q.jobs.lock().unwrap();
         jobs[0].settle(JobState::Cancelled);
-        retry_failed(&mut jobs[0], &[live("s9", "server-1", 9)], None);
+        retry_failed(&mut jobs[0], &[live("s9", "server-1", 9)]);
         assert_eq!((jobs[0].state, jobs[0].waits), (JobState::Queued, false));
     }
 
@@ -8504,7 +8807,8 @@ mod tests {
                 copy.target_session_id = Some("s2".into());
                 copy.target_server_id = Some("server-2".into());
                 let q = TransferQueue::new();
-                q.add(vec![copy], 0, |_| true, |_| ()).unwrap();
+                q.add(vec![copy], &Collection::default(), |_| true, |_| ())
+                    .unwrap();
                 q
             };
             let both = [live("s9", "server-1", 9), live("s8", "server-2", 9)];
@@ -8869,13 +9173,15 @@ mod tests {
         /// How many jobs are in each state: "4 active, 6 queued".
         fn count(&self) -> String {
             let listed = self.listed();
-            ["active", "queued", "waits", "paused", "done", "failed"]
-                .into_iter()
-                .map(|state| (listed.iter().filter(|j| j.ends_with(state)).count(), state))
-                .filter(|(n, _)| *n > 0)
-                .map(|(n, state)| format!("{n} {state}"))
-                .collect::<Vec<_>>()
-                .join(", ")
+            [
+                "active", "queued", "waits", "paused", "asking", "done", "failed",
+            ]
+            .into_iter()
+            .map(|state| (listed.iter().filter(|j| j.ends_with(state)).count(), state))
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, state)| format!("{n} {state}"))
+            .collect::<Vec<_>>()
+            .join(", ")
         }
 
         /// All jobs with their notes, for a wait that has failed.
@@ -9037,6 +9343,1350 @@ mod tests {
     #[cfg(unix)]
     const HALF_WAY: usize = 3_000_000;
 
+    // ── the question ─────────────────────────────────────────────────────────
+
+    #[cfg(unix)]
+    impl Rig {
+        /// The open questions: the job, and what the page gets of it.
+        fn questions(&self) -> Vec<(u64, serde_json::Value)> {
+            let jobs = self.app.state::<TransferQueue>().list_event().jobs;
+            let asks = jobs.into_iter().filter(|j| !j["question"].is_null());
+            asks.map(|j| (j["id"].as_u64().unwrap(), j["question"].clone()))
+                .collect()
+        }
+
+        /// Answer the question of a job.
+        fn answer(
+            &self,
+            job: u64,
+            choice: OnExists,
+            name: Option<&str>,
+            rest: bool,
+        ) -> Result<(), String> {
+            let asked = self.questions().into_iter().find(|(id, _)| *id == job);
+            let id = asked.expect("a question").1["id"].as_u64().unwrap();
+            answer(self.app.handle(), id, choice, name, rest)
+        }
+
+        /// Until no file runs or waits for its turn.
+        async fn settled(&self) {
+            let start = std::time::Instant::now();
+            let busy = |j: &String| j.ends_with("active") || j.ends_with("queued");
+            while self.listed().iter().any(busy) {
+                assert!(start.elapsed().as_secs() < 20, "{}", self.reasons());
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+
+        /// All places are taken as long as the server stalls: every other file waits for its
+        /// turn.
+        async fn fill(&self, session: &str) {
+            self.stall(true);
+            self.send_files(session, 900..904, HALF_WAY, OnExists::Ask);
+            let start = std::time::Instant::now();
+            while self.app.state::<TransferQueue>().left() < 4
+                || self
+                    .listed()
+                    .iter()
+                    .filter(|j| j.ends_with("active"))
+                    .count()
+                    < 4
+            {
+                assert!(start.elapsed().as_secs() < 20, "{}", self.reasons());
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+
+        async fn until_there(&self, file: &str) {
+            let start = std::time::Instant::now();
+            while !self.fx.exists(file) {
+                assert!(start.elapsed().as_secs() < 20, "{}", self.reasons());
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+
+        /// How many files wait for an answer, for the locked page.
+        fn asking(&self) -> usize {
+            self.app.state::<TransferQueue>().asking()
+        }
+
+        /// The number of the transfer that a job belongs to.
+        fn batch(&self, job: u64) -> u64 {
+            let q = self.app.state::<TransferQueue>();
+            let jobs = q.jobs.lock().unwrap();
+            jobs.iter().find(|j| j.id == job).unwrap().batch
+        }
+
+        /// The names in the server's root.
+        fn files(&self) -> Vec<String> {
+            let mut names: Vec<_> = std::fs::read_dir(self.fx.path("/"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        }
+
+        /// The note of a job.
+        fn note(&self, job: u64) -> String {
+            let jobs = self.app.state::<TransferQueue>().list_event().jobs;
+            let job = jobs.iter().find(|j| j["id"] == job).unwrap();
+            job["error"].as_str().unwrap_or_default().to_string()
+        }
+    }
+
+    /// Two of four files exist. They ask, with both files, while the other two are sent, and
+    /// each answer is for its own file. What the user was shown is what is replaced.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_taken_name_asks_and_the_other_files_go_on() {
+        let rig = Rig::new().await;
+        rig.fx.write("/f1", b"theirs");
+        rig.fx.write("/f2", b"theirs too");
+        set_local_mtime(&rig.fx.path("/f2"), 0).unwrap();
+        rig.connect("s1");
+        rig.upload("s1", 4, 1000);
+        rig.until(&["0 done", "1 asking", "2 asking", "3 done"])
+            .await;
+        assert_eq!(
+            rig.numbers(),
+            (0, 0),
+            "none runs, or waits for its connection"
+        );
+        assert_eq!(rig.asking(), 2);
+        let asked = rig.questions();
+        let there = SizeTime::of_local(&std::fs::metadata(rig.fx.path("/f1")).unwrap());
+        assert_eq!(asked[0].1["size"], 6);
+        assert_eq!(asked[0].1["modifiedMs"], there.secs.unwrap() * 1000);
+        assert_eq!(asked[0].1["sourceSize"], 1000);
+        assert_eq!(
+            asked[1].1["modifiedMs"],
+            serde_json::Value::Null,
+            "not known"
+        );
+        assert_eq!(asked[1].1["linkTo"], serde_json::Value::Null);
+
+        // A rule that needs the time that is not known does not settle it.
+        assert!(rig.answer(2, OnExists::Newer, None, false).is_err());
+        assert_eq!(rig.questions(), asked);
+        rig.answer(1, OnExists::Overwrite, None, false).unwrap();
+        rig.until(&["0 done", "1 done", "2 asking", "3 done"]).await;
+        rig.assert_sent([0, 1, 3], 1000);
+        rig.answer(2, OnExists::Skip, None, false).unwrap();
+        rig.until(&["0 done", "1 done", "2 done", "3 done"]).await;
+        assert_eq!(rig.fx.read("/f2"), b"theirs too");
+        assert_eq!(rig.note(2), SKIPPED);
+        // An answer that comes twice, or late, does nothing.
+        let old = asked[0].1["id"].as_u64().unwrap();
+        answer(rig.app.handle(), old, OnExists::Overwrite, None, true).unwrap();
+        rig.stays("4 done").await;
+    }
+
+    /// The answer covers the file that the user was shown. One that changed since is asked
+    /// about again, and the question says so. After a restart it is asked in any case.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_file_that_changed_since_the_question_is_asked_about_again() {
+        let rig = Rig::new().await;
+        rig.fx.write("/f0", b"theirs");
+        rig.connect("s1");
+        rig.upload("s1", 1, 1000);
+        rig.until(&["0 asking"]).await;
+        assert_eq!(rig.questions()[0].1["changed"], false);
+        rig.fx.write("/f0", b"theirs, saved again");
+        rig.answer(0, OnExists::Overwrite, None, false).unwrap();
+        rig.until(&["0 asking"]).await;
+        assert_eq!(rig.questions()[0].1["changed"], true);
+        assert_eq!(rig.fx.read("/f0"), b"theirs, saved again");
+        // The old answer does not come back with a pause.
+        pause_all(rig.app.handle());
+        resume_jobs(rig.app.handle(), None);
+        rig.until(&["0 asking"]).await;
+        assert_eq!(rig.questions()[0].1["changed"], false);
+
+        // The answer is on its way when the app ends: the next start asks again.
+        let q = rig.app.state::<TransferQueue>();
+        let row = {
+            let mut jobs = q.jobs.lock().unwrap();
+            jobs[0].on_exists = OnExists::Overwrite;
+            jobs[0].state = JobState::Active;
+            jobs[0].to_row()
+        };
+        assert_eq!(job_from_row(row).unwrap().on_exists, OnExists::Ask);
+    }
+
+    /// A log, or the file of a database, can change more often than anybody can answer. Who was
+    /// told so and still says "Overwrite" gets it, whatever the file is by then. A link that
+    /// takes its place is something else, and the first answer covers only what was shown.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_file_that_changes_all_the_time_can_be_replaced() {
+        for link in [false, true] {
+            let rig = Rig::new().await;
+            rig.fx.write("/f0", b"1");
+            rig.connect("s1");
+            rig.upload("s1", 1, HALF_WAY);
+            for (round, now) in [b"1, 2".as_slice(), b"1, 2, 3, 4"].into_iter().enumerate() {
+                rig.until_count("1 asking").await;
+                assert_eq!(rig.questions()[0].1["changed"], round > 0);
+                rig.stall(true);
+                if round > 0 {
+                    rig.fx.write("/f0", b"1, 2, 3"); // before the look, too
+                }
+                rig.answer(0, OnExists::Overwrite, None, false).unwrap();
+                rig.until_there("/f0.sshspan-part").await;
+                rig.fx.write("/f0", now);
+                if link && round > 0 {
+                    std::fs::rename(rig.fx.path("/f0"), rig.fx.path("/log")).unwrap();
+                    rig.fx.symlink("log", "/f0");
+                }
+                rig.stall(false);
+            }
+            if link {
+                rig.until_count("1 asking").await;
+                assert_eq!(rig.questions()[0].1["linkTo"], "/log");
+                assert_eq!(rig.fx.read("/log"), b"1, 2, 3, 4");
+            } else {
+                rig.until_count("1 done").await;
+                rig.assert_sent([0], HALF_WAY);
+            }
+        }
+    }
+
+    /// Every file of a transfer exists. One answer with "rest" settles all of them: those
+    /// that ask, those that wait for their turn, those that look at their file at this
+    /// moment and those that the user has paused. Another transfer asks for itself.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_answer_is_for_the_rest_of_its_transfer() {
+        const FILES: u32 = 40;
+        let rig = Rig::new().await;
+        for i in 0..FILES + 1 {
+            rig.fx.write(&format!("/f{i}"), b"theirs");
+        }
+        rig.connect("s1");
+        rig.upload("s1", FILES, 1000);
+        rig.send_files("s1", [FILES], 1000, OnExists::Ask);
+        pause_jobs(rig.app.handle(), Some(&[u64::from(FILES) - 1]));
+        // The first question comes while most files have not had their turn.
+        while rig.questions().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let first = rig.questions()[0].0;
+        rig.answer(first, OnExists::Overwrite, None, true).unwrap();
+        rig.until_count(&format!("1 paused, 1 asking, {} done", FILES - 1))
+            .await;
+        rig.assert_sent(0..FILES - 1, 1000);
+        assert_eq!(rig.fx.read(&format!("/f{FILES}")), b"theirs");
+        // Every file was looked at once more at most.
+        resume_jobs(rig.app.handle(), Some(&[u64::from(FILES) - 1]));
+        rig.until_count(&format!("1 asking, {FILES} done")).await;
+        rig.assert_sent(0..FILES, 1000);
+    }
+
+    /// The answer for the rest does not take away one that the user gave for a single file,
+    /// and does not cover a link: that one asks for itself, and says where it leads.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_answer_for_the_rest_covers_no_link() {
+        let rig = Rig::new().await;
+        for file in ["/f0", "/f1", "/real"] {
+            rig.fx.write(file, b"theirs");
+        }
+        rig.fx.symlink("real", "/f2");
+        rig.fx.symlink("nowhere", "/f3");
+        rig.connect("s1");
+        rig.upload("s1", 4, 1000);
+        rig.until_count("4 asking").await;
+        assert_eq!(rig.questions()[2].1["linkTo"], "/real");
+        assert_eq!(rig.questions()[2].1["size"], 6, "of the file it leads to");
+        assert_eq!(rig.questions()[3].1["replaceable"], false);
+        rig.answer(0, OnExists::Skip, None, false).unwrap();
+        rig.answer(1, OnExists::Overwrite, None, true).unwrap();
+        rig.until(&["0 done", "1 done", "2 asking", "3 asking"])
+            .await;
+        assert_eq!(rig.fx.read("/f0"), b"theirs");
+        rig.assert_sent([1], 1000);
+        assert!(rig.answer(2, OnExists::Newer, None, false).is_err());
+        assert!(rig.answer(3, OnExists::Overwrite, None, false).is_err());
+        rig.answer(2, OnExists::Overwrite, None, false).unwrap();
+        rig.answer(3, OnExists::Skip, None, false).unwrap();
+        rig.until_count("4 done").await;
+        assert!(rig.fx.path("/f2").is_symlink());
+        assert!(rig.fx.read("/real") == noise(2, 1000));
+        assert!(!rig.fx.exists("/nowhere"));
+    }
+
+    /// A typed name is another file in the same folder. If that one exists too, it is asked
+    /// about like any other. With "rest" the other files get numbers, each a free one.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_typed_name_is_looked_at_and_the_rest_get_numbers() {
+        let rig = Rig::new().await;
+        for file in ["/f0", "/f1", "/f1 (1)", "/f2", "/mine"] {
+            rig.fx.write(file, b"theirs");
+        }
+        rig.connect("s1");
+        rig.upload("s1", 3, 1000);
+        rig.until_count("3 asking").await;
+        for bad in ["", "..", "a/b", "f0"] {
+            let why = rig.answer(0, OnExists::Rename, Some(bad), true);
+            assert!(why.is_err(), "{bad:?}");
+        }
+        assert_eq!(rig.count(), "3 asking");
+        rig.answer(0, OnExists::Rename, Some("mine"), true).unwrap();
+        rig.until(&["0 asking", "1 done", "2 done"]).await;
+        rig.answer(0, OnExists::Rename, Some("ours"), false)
+            .unwrap();
+        rig.until_count("3 done").await;
+        let names = [
+            "f0", "f1", "f1 (1)", "f1 (2)", "f2", "f2 (1)", "mine", "ours",
+        ];
+        assert_eq!(rig.files(), names);
+        for (file, i) in [("/ours", 0), ("/f1 (2)", 1), ("/f2 (1)", 2)] {
+            assert!(rig.fx.read(file) == noise(i, 1000), "{file}");
+        }
+        for file in ["/f0", "/f1", "/f1 (1)", "/f2", "/mine"] {
+            assert_eq!(rig.fx.read(file), b"theirs", "{file}");
+        }
+    }
+
+    /// The same source several times with "Rename" as the setting: they look at the same moment,
+    /// and each takes a number of its own. A number that a file in the list is to get, or has
+    /// got meanwhile, is not free either.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_transfers_never_take_one_number() {
+        for kind in [JobKind::Upload, JobKind::Download, JobKind::ServerCopy] {
+            let rig = Rig::new().await;
+            let folder = match kind {
+                JobKind::Download => rig.dir.clone(),
+                _ => rig.fx.path("/"),
+            };
+            std::fs::write(folder.join("shared"), b"theirs").unwrap();
+            std::fs::write(folder.join("shared (3)"), b"theirs").unwrap();
+            rig.connect("s1");
+            // One that waits will write "shared (2)".
+            let mut later = test_job(77, JobState::Paused);
+            let to = folder.join("shared (2)").display().to_string();
+            match kind {
+                JobKind::Download => (later.kind, later.local_path) = (kind, to),
+                _ => later.remote_path = "/shared (2)".into(),
+            }
+            rig.list(vec![later]);
+            let files = [0, 1, 2].map(|i| noise(i, 100_000 + i as usize));
+            for (i, file) in files.iter().enumerate() {
+                rig.share_as(kind, "s1", &format!("from{i}"), file, OnExists::Rename);
+            }
+            rig.until_count("1 paused, 3 done").await;
+            let read = |n: u32| std::fs::read(folder.join(format!("shared ({n})"))).unwrap();
+            let mut got = [read(1), read(4), read(5)];
+            got.sort_by_key(Vec::len);
+            assert!(got == files, "{kind:?}");
+            assert_eq!(read(3), b"theirs", "{kind:?}");
+            assert_eq!(rig.shared(kind), b"theirs", "{kind:?}");
+        }
+    }
+
+    /// What ends or stops a transfer takes its question away. A lost connection asks again
+    /// when it is back; after Pause and Disconnect the user has to press Resume first.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_question_gives_way_to_pause_cancel_and_the_end_of_its_session() {
+        let rig = Rig::new().await;
+        let app = rig.app.handle();
+        for i in 0..4 {
+            rig.fx.write(&format!("/f{i}"), b"theirs");
+        }
+        rig.connect("s1");
+        rig.upload("s1", 4, 1000);
+        rig.until_count("4 asking").await;
+        cancel_jobs(app, &[0], false);
+        cancel_jobs(app, &[1], true);
+        rig.until(&["0 cancelled", "2 asking", "3 asking"]).await;
+        pause_all(app);
+        rig.until_count("2 paused").await;
+        assert!(rig.questions().is_empty());
+        resume_jobs(app, None);
+        rig.until_count("2 asking").await;
+        rig.drop_line("s1");
+        rig.stays("2 waits").await;
+        rig.fx.knobs.lock().unwrap().silent = false;
+        rig.connect("s2");
+        rig.until_count("2 asking").await;
+        rig.end("s2", false);
+        rig.connect("s3");
+        rig.stays("2 paused").await;
+        // What was cancelled looks again on Retry, too.
+        retry_jobs(app, &[0]);
+        rig.until(&["0 asking", "2 paused", "3 paused"]).await;
+    }
+
+    /// A lock of the vault: a question holds no connection. It is still there after the
+    /// unlock and can be answered without one, and its file goes on as soon as the server is
+    /// connected. The locked page gets a number.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_question_outlives_the_lock_but_holds_no_connection() {
+        let rig = Rig::new().await;
+        rig.fx.write("/f1", b"theirs");
+        rig.connect("s1");
+        rig.stall(true);
+        rig.upload("s1", 2, HALF_WAY);
+        rig.until(&["0 active", "1 asking"]).await;
+        assert_eq!(rig.lock(), "1 connection stays open for 1 file");
+        assert_eq!((rig.numbers(), rig.asking()), ((1, 0), 1));
+        assert!(rig.needed("s1"));
+        rig.stall(false);
+        rig.until(&["0 done", "1 asking"]).await;
+        rig.until_over("s1").await;
+        assert_eq!((rig.numbers(), rig.asking()), ((0, 0), 1));
+        rig.unlock();
+        assert_eq!(rig.questions().len(), 1);
+        rig.answer(1, OnExists::Overwrite, None, false).unwrap();
+        rig.stays("1 waits, 1 done").await;
+        rig.connect("s2");
+        rig.until_count("2 done").await;
+        rig.assert_sent([0, 1], HALF_WAY);
+
+        // With nothing else to send the lock ends the connection at once.
+        let rig = Rig::new().await;
+        rig.fx.write("/f0", b"theirs");
+        rig.connect("s1");
+        rig.upload("s1", 1, 1000);
+        rig.until(&["0 asking"]).await;
+        assert_eq!(rig.lock(), "");
+        assert_eq!(rig.registry().is_lost("s1"), None);
+        assert_eq!((rig.numbers(), rig.asking()), ((0, 0), 1));
+        // The lock that stops the files stops this one like the others.
+        rig.unlock();
+        lock(rig.app.handle());
+        rig.stays("1 paused").await;
+    }
+
+    /// A file that turns up while the transfer runs is asked about at the last step. What
+    /// was sent is not sent again.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_file_that_turns_up_during_the_transfer_is_asked_about() {
+        for choice in [OnExists::Overwrite, OnExists::Skip] {
+            let rig = Rig::new().await;
+            rig.connect("s1");
+            rig.stall(true);
+            rig.upload("s1", 1, HALF_WAY);
+            while !rig.fx.exists("/f0.sshspan-part") {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            rig.fx.write("/f0", b"theirs");
+            rig.stall(false);
+            rig.until(&["0 asking"]).await;
+            assert_eq!(rig.fx.read("/f0"), b"theirs");
+            let written = rig.fx.read("/f0.sshspan-part").len();
+            assert_eq!(written, HALF_WAY);
+            rig.answer(0, choice, None, false).unwrap();
+            rig.until(&["0 done"]).await;
+            if choice == OnExists::Skip {
+                assert_eq!(rig.fx.read("/f0"), b"theirs");
+            } else {
+                rig.assert_sent([0], HALF_WAY);
+            }
+            assert!(!rig.fx.exists("/f0.sshspan-part"), "{choice:?}");
+        }
+    }
+
+    /// A "Send to" that still reads its folder: an answer for the rest is also for the files
+    /// that it finds later.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_answer_for_the_rest_is_also_for_files_that_are_still_to_come() {
+        let rig = Rig::new().await;
+        for file in ["one/a", "two/b", "two/c"] {
+            rig.fx.write(&format!("/shop/{file}"), b"new");
+            rig.fx.write(&format!("/backup/shop/{file}"), b"theirs");
+        }
+        rig.connect("s1");
+        rig.connect_to("s2", "server-2");
+        // The folder itself and the first one in it.
+        rig.fx.knobs.lock().unwrap().listings_left = Some(2);
+        let send = tokio::spawn(crate::commands::sftp::server_copy(
+            rig.app.handle().clone(),
+            "s1".into(),
+            "/shop".into(),
+            "s2".into(),
+            "/backup".into(),
+        ));
+        while rig.questions().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let before = rig.listed().len();
+        let first = rig.questions()[0].0;
+        rig.answer(first, OnExists::Overwrite, None, true).unwrap();
+        rig.fx.knobs.lock().unwrap().listings_left = None;
+        send.await.unwrap().unwrap();
+        assert!(before < rig.listed().len(), "some came after the answer");
+        rig.until_count("3 done").await;
+        for file in ["one/a", "two/b", "two/c"] {
+            assert_eq!(rig.fx.read(&format!("/backup/shop/{file}")), b"new");
+        }
+    }
+
+    /// The same in every direction: both files in the question, a file that changed since, a
+    /// typed name, a name that nobody typed, and an answer that replaces.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn every_direction_asks() {
+        for kind in [JobKind::Upload, JobKind::Download, JobKind::ServerCopy] {
+            let rig = Rig::new().await;
+            rig.connect("s1");
+            let folder = match kind {
+                JobKind::Download => rig.dir.clone(),
+                _ => rig.fx.path("/"),
+            };
+            let there = folder.join("shared");
+            std::fs::write(&there, b"theirs").unwrap();
+            set_local_mtime(&there, 1_600_000_000).unwrap();
+            for _ in 0..3 {
+                rig.share(kind, "s1", "a", b"ours, longer");
+            }
+            rig.until_count("3 asking").await;
+            let question = &rig.questions()[0].1;
+            assert_eq!(question["sourceSize"], 12, "{kind:?}");
+            assert!(question["sourceModifiedMs"].is_i64(), "{kind:?}");
+            assert_eq!(question["size"], 6, "{kind:?}");
+            assert_eq!(question["modifiedMs"], 1_600_000_000_000i64, "{kind:?}");
+            std::fs::write(&there, b"theirs again").unwrap();
+            rig.answer(0, OnExists::Overwrite, None, false).unwrap();
+            rig.until_count("3 asking").await;
+            assert_eq!(rig.questions()[0].1["changed"], true, "{kind:?}");
+            rig.answer(0, OnExists::Overwrite, None, false).unwrap();
+            rig.until(&["0 done", "1 asking", "2 asking"]).await;
+            assert_eq!(rig.shared(kind), b"ours, longer", "{kind:?}");
+            assert!(rig.answer(1, OnExists::Rename, Some("a/b"), false).is_err());
+            rig.answer(1, OnExists::Rename, Some("typed"), false)
+                .unwrap();
+            std::fs::write(folder.join("shared (1)"), b"theirs").unwrap();
+            rig.answer(2, OnExists::Rename, None, false).unwrap();
+            rig.until_count("3 done").await;
+            for (name, want) in [
+                ("typed", b"ours, longer".as_slice()),
+                ("shared (1)", b"theirs"),
+                ("shared (2)", b"ours, longer"),
+            ] {
+                let got = std::fs::read(folder.join(name)).unwrap();
+                assert_eq!(got, want, "{kind:?} {name}");
+            }
+        }
+    }
+
+    /// A typed name is an answer for one file: the answer for the rest is not for it. So a file
+    /// that has the new name already is not replaced unseen. The number of its own that the job
+    /// gets for that is not given out again after a restart.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_answer_for_the_rest_is_not_for_a_typed_name() {
+        for waits in [true, false] {
+            let rig = Rig::new().await;
+            for file in ["/f0", "/f1", "/backup"] {
+                rig.fx.write(file, b"theirs");
+            }
+            rig.connect("s1");
+            rig.upload("s1", 2, 1000);
+            rig.until_count("2 asking").await;
+            if waits {
+                rig.fill("s1").await;
+            }
+            rig.answer(0, OnExists::Rename, Some("backup"), false)
+                .unwrap();
+            rig.answer(1, OnExists::Overwrite, None, true).unwrap();
+            rig.stall(false);
+            rig.settled().await;
+            assert_eq!(rig.listed()[..2], ["0 asking", "1 done"]);
+            assert_eq!(rig.fx.read("/backup"), b"theirs");
+            assert_eq!(rig.fx.read("/f0"), b"theirs");
+            rig.assert_sent([1], 1000);
+
+            let next = rig.started_again();
+            assert_eq!(restore_pending(next.app.handle()), 1);
+            assert_eq!(next.batch(0), rig.batch(0));
+            next.connect("s1");
+            next.upload("s1", 1, 1000);
+            let new = next.app.state::<TransferQueue>().list_event().jobs[1]["id"].clone();
+            assert!(new.as_u64().unwrap() > next.batch(0), "{new}");
+        }
+    }
+
+    /// A name that another file in the list is to get is refused in the dialog: the later one
+    /// would replace the earlier one, with an answer for the rest without a word.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_typed_name_that_another_file_gets_is_refused() {
+        let rig = Rig::new().await;
+        rig.fx.write("/f0", b"theirs");
+        rig.connect("s1");
+        rig.upload("s1", 1, 1000);
+        rig.until_count("1 asking").await;
+        rig.fill("s1").await;
+        rig.send_files("s1", [1], 1000, OnExists::Overwrite);
+        let asked = rig.questions();
+        // Case does not count, as for two running transfers.
+        for name in ["f1", "F1", "f900", "f900.sshspan-part"] {
+            let why = rig.answer(0, OnExists::Rename, Some(name), false);
+            assert!(why.unwrap_err().contains("Another file"), "{name}");
+        }
+        assert_eq!(rig.questions(), asked, "the question stays");
+        rig.stall(false);
+        rig.until_count("1 asking, 5 done").await;
+        // It is there now, and is asked about like any other.
+        rig.answer(0, OnExists::Rename, Some("f1"), false).unwrap();
+        rig.until_count("1 asking, 5 done").await;
+        rig.assert_sent([1], 1000);
+    }
+
+    /// A folder that is still being read: a file that has the new name is found after the
+    /// answer, or the name is typed after it was found.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_new_name_and_a_file_that_is_still_to_come() {
+        for (typed, new) in [(Some("f3"), "/f3"), (None, "/f1 (1)")] {
+            let rig = Rig::new().await;
+            rig.fx.write("/f0", b"theirs");
+            rig.connect("s1");
+            let folder = collecting(rig.app.handle(), vec!["s1".into()]);
+            let add = |to: &str| {
+                let local = rig.dir.join(&to[1..]);
+                std::fs::write(&local, to).unwrap();
+                let mut item = QueuedItem::simple(
+                    JobKind::Upload,
+                    "s1".into(),
+                    "shop".into(),
+                    local.display().to_string(),
+                    to.into(),
+                    1000,
+                );
+                item.on_exists = OnExists::Overwrite;
+                enqueue_more(rig.app.handle(), vec![item], &folder).unwrap();
+            };
+            rig.fx.symlink("nowhere", "/f1");
+            add("/f1"); // its question is about the link
+            add("/f2");
+            rig.until(&["0 asking", "1 done"]).await;
+            let why = rig.answer(0, OnExists::Rename, Some("f2"), false);
+            assert!(why.unwrap_err().contains("Another file"));
+            // With a tick box the others get numbers, but the setting stays for what is to come.
+            rig.answer(0, OnExists::Rename, typed, typed.is_some())
+                .unwrap();
+            rig.until_count("2 done").await;
+            assert_eq!(rig.fx.read(new), b"/f1");
+            add(new);
+            rig.until_count("1 asking, 2 done").await;
+            assert_eq!(rig.fx.read(new), b"/f1");
+        }
+    }
+
+    /// Two files with one name from two folders, in one command. With "Overwrite" or a rule in
+    /// the settings, or with an answer for the rest, the second one replaced the first without a
+    /// word, and both were listed as done.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_second_file_with_the_same_name_asks() {
+        for (on_exists, want) in [
+            (OnExists::Overwrite, "1 asking, 1 done"),
+            (OnExists::NewerOrSize, "1 asking, 1 done"),
+            (OnExists::Ask, "1 asking, 1 done"),
+            (OnExists::Rename, "2 done"),
+            (OnExists::Skip, "2 done"),
+        ] {
+            // Also when the second one is found later.
+            for at_once in [true, false] {
+                let rig = Rig::new().await;
+                rig.connect("s1");
+                let folder = collecting(rig.app.handle(), vec!["s1".into()]);
+                let mut items = Vec::from([0, 1].map(|i| {
+                    let local = rig.dir.join(format!("f{i}"));
+                    std::fs::write(&local, noise(i, 1000 + i as usize)).unwrap();
+                    let mut item = QueuedItem::simple(
+                        JobKind::Upload,
+                        "s1".into(),
+                        "shop".into(),
+                        local.display().to_string(),
+                        "/report".into(),
+                        1000,
+                    );
+                    item.on_exists = on_exists;
+                    item
+                }));
+                let later = items.split_off(if at_once { 2 } else { 1 });
+                for items in [items, later].into_iter().filter(|items| !items.is_empty()) {
+                    enqueue_more(rig.app.handle(), items, &folder).unwrap();
+                }
+                rig.settled().await;
+                assert_eq!(rig.count(), want, "{on_exists:?}");
+                assert!(rig.fx.read("/report") == noise(0, 1000), "{on_exists:?}");
+                if on_exists == OnExists::Rename {
+                    assert_eq!(rig.files(), ["report", "report (1)"]);
+                }
+                assert_ne!(
+                    rig.batch(0),
+                    rig.batch(1),
+                    "no answer for the rest is for it"
+                );
+            }
+        }
+    }
+
+    /// A link and the file that it leads to, in one transfer: the answer for the link replaces
+    /// that file. Both used to be written at the same moment, into one partial file.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_link_and_its_file_are_not_written_together() {
+        for rest in [false, true] {
+            let rig = Rig::new().await;
+            rig.fx.write("/f1", b"theirs");
+            rig.fx.symlink("f1", "/f0");
+            rig.connect("s1");
+            rig.upload("s1", 2, HALF_WAY);
+            rig.until_count("2 asking").await;
+            rig.stall(true);
+            rig.answer(0, OnExists::Overwrite, None, rest).unwrap();
+            if !rest {
+                rig.answer(1, OnExists::Overwrite, None, false).unwrap();
+            }
+            rig.until_there("/f1.sshspan-part").await;
+            rig.stays("1 active, 1 queued").await;
+            rig.stall(false);
+            rig.settled().await;
+            if !rest {
+                // The user has seen the file that was there before.
+                assert_eq!(rig.count(), "1 asking, 1 done");
+                assert!(rig.fx.read("/f1") == noise(0, HALF_WAY));
+                assert_eq!(rig.questions()[0].1["changed"], true);
+                rig.answer(1, OnExists::Overwrite, None, false).unwrap();
+            }
+            rig.until_count("2 done").await;
+            rig.assert_sent([1], HALF_WAY);
+            assert!(rig.fx.path("/f0").is_symlink());
+        }
+        // On this computer and for a "Send to" it is the same.
+        for (kind, to) in [
+            (JobKind::Upload, "/remote/a"),
+            (JobKind::Download, "/local/a"),
+            (JobKind::ServerCopy, "/target/a"),
+        ] {
+            let mut job = test_job(1, JobState::Queued);
+            job.kind = kind;
+            job.target_remote_path = Some("/target/a".into());
+            assert_eq!(job.writes()[0].1, written(None, to)[0].1);
+            job.question = Some(question(1, Some("/real/b")));
+            assert_eq!(job.writes()[0].1, written(None, to)[0].1, "not answered");
+            job.on_exists = OnExists::OverwriteLink;
+            let want = ["real/b", "real/b.sshspan-part"];
+            assert_eq!(job.writes().map(|(_, path)| path), want, "{kind:?}");
+        }
+    }
+
+    /// The question about a file, or about a link to one.
+    #[cfg(unix)]
+    fn question(id: u64, link_to: Option<&str>) -> Question {
+        let there = Existing {
+            link_to: link_to.map(str::to_string),
+            ..regular(size_time(3, 100))
+        };
+        let about = Taken {
+            path: "/remote/a".into(),
+            source: size_time(5, 200),
+            there,
+            changed: false,
+            unfinished: false,
+        };
+        Question { id, about }
+    }
+
+    /// A link that turns up at the last step: the answer replaces the file that it leads to.
+    /// What is beside that one belongs to another transfer, and is not gone on from. When that
+    /// file changes during the transfer, the question still says that it is behind a link.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_file_behind_a_link_is_sent_from_its_start() {
+        let rig = Rig::new().await;
+        rig.connect("s1");
+        rig.stall(true);
+        rig.upload("s1", 1, HALF_WAY);
+        rig.until_there("/f0.sshspan-part").await;
+        rig.fx.write("/real", b"theirs");
+        rig.fx.symlink("real", "/f0");
+        rig.stall(false);
+        rig.until_count("1 asking").await;
+        let mut other = noise(0, HALF_WAY);
+        other[0] ^= 1;
+        rig.fx.write("/real.sshspan-part", &other);
+        rig.stall(true);
+        rig.answer(0, OnExists::Overwrite, None, false).unwrap();
+        rig.until_job(|j| j.resume.is_some()).await;
+        rig.fx.write("/real", b"theirs, saved again");
+        rig.stall(false);
+        rig.until_count("1 asking").await;
+        let question = &rig.questions()[0].1;
+        assert_eq!(question["linkTo"], "/real");
+        assert_eq!(question["size"], 19);
+        assert_eq!(question["changed"], true);
+        rig.answer(0, OnExists::Overwrite, None, false).unwrap();
+        rig.until_count("1 done").await;
+        assert!(rig.fx.path("/f0").is_symlink());
+        assert!(rig.fx.read("/real") == noise(0, HALF_WAY));
+    }
+
+    /// The answer for the rest comes when a file has begun, and its name was free. A file that
+    /// turns up there is one that nobody has seen, as when the answer comes before the turn of
+    /// the file: at the last step, and also during a pause.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_answer_for_the_rest_covers_no_file_that_turns_up() {
+        let (before, sent, sent_then_paused) = ("before its turn", "sent", "sent, then paused");
+        for when in [before, sent, sent_then_paused, "paused"] {
+            for choice in [OnExists::Overwrite, OnExists::Skip] {
+                let case = format!("answered when: {when}, {choice:?}");
+                let rig = Rig::new().await;
+                rig.fx.write("/f0", b"theirs");
+                rig.connect("s1");
+                rig.stall(true);
+                rig.upload("s1", 2, HALF_WAY);
+                pause_jobs(rig.app.handle(), Some(&[1]));
+                rig.until_count("1 paused, 1 asking").await;
+                let answer = || rig.answer(0, choice, None, true).unwrap();
+                if when == before {
+                    answer();
+                }
+                resume_jobs(rig.app.handle(), Some(&[1]));
+                rig.until_there("/f1.sshspan-part").await;
+                if [sent, sent_then_paused].contains(&when) {
+                    answer();
+                }
+                if [sent_then_paused, "paused"].contains(&when) {
+                    pause_jobs(rig.app.handle(), Some(&[1]));
+                    while !rig.listed().contains(&"1 paused".into()) {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                }
+                if when == "paused" {
+                    answer();
+                }
+                rig.fx.write("/f1", b"turned up");
+                rig.stall(false);
+                resume_jobs(rig.app.handle(), None);
+                rig.settled().await;
+                let want = match choice {
+                    OnExists::Skip => ["0 done", "1 done"],
+                    _ => ["0 done", "1 asking"],
+                };
+                assert_eq!(rig.listed(), want, "{case}");
+                assert_eq!(rig.fx.read("/f1"), b"turned up", "{case}");
+            }
+        }
+    }
+
+    /// Nobody has answered the question of a file that was cancelled while it asked. After a
+    /// Retry the answer for the rest is for it, too.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_cancelled_question_is_no_answer() {
+        let rig = Rig::new().await;
+        for file in ["/f0", "/f1"] {
+            rig.fx.write(file, b"theirs");
+        }
+        rig.connect("s1");
+        rig.upload("s1", 2, 1000);
+        rig.until_count("2 asking").await;
+        rig.fill("s1").await;
+        cancel_jobs(rig.app.handle(), &[0], false);
+        retry_jobs(rig.app.handle(), &[0]);
+        assert_eq!(rig.listed()[..2], ["0 queued", "1 asking"]);
+        rig.answer(1, OnExists::Overwrite, None, true).unwrap();
+        rig.stall(false);
+        rig.until_count("6 done").await;
+        rig.assert_sent([0, 1], 1000);
+    }
+
+    /// Which files of a transfer take the answer for the rest, by what they do at that moment,
+    /// and what they do then.
+    #[cfg(unix)]
+    #[test]
+    fn who_an_answer_for_the_rest_is_for() {
+        use JobState::*;
+        use OnExists::{Ask, Newer, Overwrite, Rename, Skip};
+        // The first job asks, and gets the answer.
+        let after = |answer: OnExists, change: &dyn Fn(&mut TransferJob)| {
+            let q = TransferQueue::new();
+            let mut jobs = vec![
+                test_job(0, Asking),
+                test_job(1, Queued),
+                test_job(2, Queued),
+            ];
+            jobs[0].question = Some(question(7, None));
+            jobs[1].batch = 0;
+            change(&mut jobs[1]);
+            change(&mut jobs[2]);
+            let live = [live("s1", "server-1", 1)];
+            let name = (answer == Rename).then_some("typed");
+            // Its row says that it has an answer of its own: the page counts the others.
+            let has_its_own = |j: &TransferJob| j.snapshot(None)["answered"] == true;
+            assert!(!has_its_own(&jobs[0]));
+            let changed = q
+                .settle_question(&mut jobs, &live, 7, answer, name, true)
+                .unwrap();
+            assert!(changed.contains(&0) && !changed.contains(&2));
+            assert_eq!(has_its_own(&jobs[0]), answer != Rename);
+            let one = &jobs[1];
+            assert_eq!(jobs[2].on_exists, Ask, "another transfer");
+            (one.state, one.on_exists)
+        };
+        let asks = |about: Question| {
+            move |j: &mut TransferJob| {
+                (j.state, j.question) = (Asking, Some(about.clone()));
+            }
+        };
+        for answer in [Overwrite, Newer, Skip, Rename] {
+            for state in [Queued, Paused, Active] {
+                let got = after(answer, &|j| j.state = state);
+                assert_eq!(got, (state, answer));
+            }
+            for state in [Done, Failed, Cancelled] {
+                assert_eq!(after(answer, &|j| j.state = state), (state, Ask));
+            }
+            assert_eq!(after(answer, &asks(question(8, None))), (Queued, answer));
+            // It has one of its own.
+            let own = |j: &mut TransferJob| j.question = Some(question(8, None));
+            assert_eq!(after(answer, &own), (Queued, Ask));
+            // A worker has seen that the name is free.
+            for state in [Active, Paused, Queued] {
+                let free = |j: &mut TransferJob| (j.state, j.was_free) = (state, true);
+                assert_eq!(after(answer, &free), (state, answer.once_used()));
+            }
+            // A link, a time that is not known, and what can be a part of the job itself.
+            let keeps = |about: Question, done: bool| {
+                let want = if done {
+                    (Queued, answer)
+                } else {
+                    (Asking, Ask)
+                };
+                assert_eq!(after(answer, &asks(about.clone())), want, "{about:?}");
+            };
+            keeps(question(8, Some("/real")), matches!(answer, Skip | Rename));
+            let mut no_time = question(8, None);
+            no_time.about.there.at.secs = None;
+            keeps(no_time, answer != Newer);
+            let mut unfinished = question(8, None);
+            unfinished.about.unfinished = true;
+            // (This source is newer.)
+            keeps(unfinished.clone(), matches!(answer, Overwrite | Newer));
+            unfinished.about.source.secs = Some(50);
+            keeps(unfinished, answer == Overwrite);
+        }
+    }
+
+    /// An answer sends the page the rows that it changes, and no other: the whole list of
+    /// 1,000 files is half a megabyte.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_answer_sends_only_the_rows_that_it_changes() {
+        let rig = Rig::new().await;
+        for i in 0..3 {
+            rig.fx.write(&format!("/f{i}"), b"theirs");
+        }
+        rig.connect("s1");
+        rig.upload("s1", 3, 1000);
+        rig.until_count("3 asking").await;
+        rig.fill("s1").await;
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let page = heard.clone();
+        tauri::Listener::listen(rig.app.handle(), "sftp-queue", move |event| {
+            let event: serde_json::Value = serde_json::from_str(event.payload()).unwrap();
+            let jobs = event["jobs"].as_array().unwrap();
+            let rows = jobs.iter().map(|j| format!("{} {}", j["id"], j["state"]));
+            page.lock()
+                .unwrap()
+                .push((event["all"] == true, rows.collect::<Vec<_>>()));
+        });
+        rig.answer(1, OnExists::Skip, None, false).unwrap();
+        rig.answer(0, OnExists::Skip, None, true).unwrap();
+        let rows = |rows: &[&str]| rows.iter().map(|r| r.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            *heard.lock().unwrap(),
+            [
+                (false, rows(&["1 \"queued\""])),
+                (false, rows(&["0 \"queued\"", "2 \"queued\""])),
+            ]
+        );
+        rig.stall(false);
+        rig.until_count("7 done").await;
+    }
+
+    /// A file that asks is saved as one that is paused: after a restart it waits for the user,
+    /// and asks when he has resumed it. A row that an earlier build has saved as held back is
+    /// read like that, too. What the user said about one file, or one link, is not kept.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_question_comes_back_after_a_restart() {
+        let rig = Rig::new().await;
+        for file in ["/f0", "/f1"] {
+            rig.fx.write(file, b"theirs");
+        }
+        rig.connect("s1");
+        rig.upload("s1", 2, 1000);
+        rig.until_count("2 asking").await;
+        let rows = |rig: &Rig| {
+            rig.app
+                .state::<crate::AppState>()
+                .db
+                .list_pending_queue_jobs()
+        };
+        rig.until_saved(2).await;
+        let start = std::time::Instant::now();
+        while rows(&rig).unwrap().iter().any(|row| row.state != "paused") {
+            assert!(start.elapsed().as_secs() < 20);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let mut held = rows(&rig).unwrap().remove(1);
+        (held.state, held.error) = ("held".into(), Some("Not replaced: ...".into()));
+        held.on_exists = Some("overwriteLink".into());
+        let db = &rig.app.state::<crate::AppState>().db;
+        db.save_queue_jobs(&[held], &[]).unwrap();
+
+        let next = rig.started_again();
+        assert_eq!(restore_pending(next.app.handle()), 2);
+        assert_eq!(next.count(), "2 paused");
+        assert!(next.note(1).contains("reconnect to"), "{}", next.note(1));
+        assert!(rows(&next).unwrap().iter().all(|row| row.state == "paused"));
+        assert_eq!(next.batch(1), 0, "still one transfer");
+        next.connect("s1");
+        resume_jobs(next.app.handle(), None);
+        next.until_count("2 asking").await;
+        next.answer(1, OnExists::Overwrite, None, true).unwrap();
+        next.until_count("2 done").await;
+        rig.assert_sent([0, 1], 1000);
+    }
+
+    /// An older version writes its own jobs into rows of this one, and leaves the number of the
+    /// transfer in them. An answer for the rest must not reach these.
+    #[test]
+    fn a_row_of_another_transfer_stands_alone() {
+        let job = |id: u64, batch: Option<i64>, kind: JobKind, from: &str, to: Option<&str>| {
+            let mut job = test_job(id, JobState::Paused);
+            (job.kind, job.server_id) = (kind, Some(from.into()));
+            job.target_server_id = to.map(str::to_string);
+            let row = crate::db::QueueJobRow {
+                batch,
+                ..job.to_row()
+            };
+            job_from_row(row).unwrap()
+        };
+        use JobKind::{Download, ServerCopy, Upload};
+        let mut jobs = [
+            job(3, Some(3), Upload, "a", None),
+            job(4, Some(3), Upload, "b", None),
+            job(5, Some(3), Upload, "a", None),
+            job(6, Some(3), Download, "a", None),
+            job(7, Some(3), Download, "a", None),
+            job(8, Some(8), ServerCopy, "a", Some("b")),
+            job(9, Some(8), ServerCopy, "a", Some("c")),
+            job(10, None, Upload, "a", None),
+            job(11, None, Upload, "a", None),
+        ];
+        let mut next = 20;
+        part_transfers(&mut jobs, &mut next);
+        let batches: Vec<_> = jobs.iter().map(|j| j.batch).collect();
+        assert_eq!(batches, [3, 20, 3, 21, 22, 8, 23, 10, 11]);
+        assert_eq!(next, 24);
+        let source = include_str!("queue.rs");
+        let code = source.split("\nmod tests {").next().unwrap();
+        assert!(body(code, "pub fn restore_pending<")
+            .contains("part_transfers(&mut guard, &mut max_id);"));
+    }
+
+    /// The released version gives its jobs the ids above those that it finds, and writes no
+    /// number. A file with a typed name can have that one already.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_row_without_a_number_gets_one_that_no_other_transfer_has() {
+        let rig = Rig::new().await;
+        let row = |id, batch| crate::db::QueueJobRow {
+            batch,
+            ..test_job(id, JobState::Paused).to_row()
+        };
+        let rows = [
+            row(0, Some(3)),
+            row(1, Some(1)),
+            row(2, Some(1)),
+            row(3, None),
+            row(4, None),
+        ];
+        let db = &rig.app.state::<crate::AppState>().db;
+        db.save_queue_jobs(&rows, &[]).unwrap();
+        assert_eq!(restore_pending(rig.app.handle()), 5);
+        let batches = [0, 1, 2, 3, 4].map(|id| rig.batch(id));
+        assert_eq!(batches, [3, 1, 1, 5, 6]);
+        let next = &rig.app.state::<TransferQueue>().next_id;
+        assert_eq!(next.load(Ordering::SeqCst), 7);
+    }
+
+    /// Files that a "Send to" finds after the answer for the rest: their rows have it as well,
+    /// or a crash would forget it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_answer_for_files_that_are_still_to_come_is_saved() {
+        let rig = Rig::new().await;
+        rig.fx.write("/f0", b"theirs");
+        rig.connect("s1");
+        let folder = collecting(rig.app.handle(), vec!["s1".into()]);
+        let add = |i: u32| {
+            let local = rig.dir.join(format!("f{i}")).display().to_string();
+            std::fs::write(&local, noise(i, 1000)).unwrap();
+            let to = format!("/f{i}");
+            let session = "s1".to_string();
+            let item = QueuedItem::simple(JobKind::Upload, session, "shop".into(), local, to, 1000);
+            enqueue_more(rig.app.handle(), vec![item], &folder).unwrap();
+        };
+        add(0);
+        rig.until_count("1 asking").await;
+        rig.fill("s1").await;
+        rig.answer(0, OnExists::Skip, None, true).unwrap();
+        add(1);
+        let db = &rig.app.state::<crate::AppState>().db;
+        let rows = db.list_pending_queue_jobs().unwrap();
+        let new = rows.last().unwrap();
+        assert_eq!(
+            (new.remote_path.as_str(), new.state.as_str()),
+            ("/f1", "queued")
+        );
+        assert_eq!(new.on_exists.as_deref(), Some("skip"));
+        rig.stall(false);
+        rig.until_count("6 done").await;
+    }
+
+    /// An answer in the same moment as something else. Then the server is connected and
+    /// everything is resumed: the file was replaced, or it asks again, or it is not wanted any
+    /// more. No answer is lost halfway, and the other question is still there.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_answer_and_what_comes_in_the_same_moment_do_not_cross() {
+        type App = tauri::AppHandle<tauri::test::MockRuntime>;
+        type Act<'a> = &'a (dyn Fn(&App) + Sync);
+        let second = |app: &App| {
+            let asked = {
+                let q = app.state::<TransferQueue>();
+                let jobs = q.jobs.lock().unwrap();
+                jobs[0].question.as_ref().map(|q| q.id)
+            };
+            answer(app, asked.unwrap(), OnExists::Skip, None, false).unwrap();
+        };
+        let what: [(&str, Act); 8] = [
+            ("pause", &|app| pause_all(app)),
+            ("cancel", &|app| cancel_jobs(app, &[0], false)),
+            ("remove", &|app| cancel_jobs(app, &[0], true)),
+            ("disconnect", &|app| session_ended(app, "s1", false)),
+            ("drop", &|app| session_ended(app, "s1", true)),
+            ("lock", &|app| drop(lock_vault(app, true))),
+            ("lock that stops", &|app| lock(app)),
+            ("second answer", &second),
+        ];
+        for (name, meanwhile) in what {
+            for round in 0..15 {
+                let rig = Rig::new().await;
+                for file in ["/f0", "/f1"] {
+                    rig.fx.write(file, b"theirs");
+                }
+                rig.connect("s1");
+                rig.upload("s1", 2, 1000);
+                rig.until_count("2 asking").await;
+                let id = rig.questions()[0].1["id"].as_u64().unwrap();
+                let app = rig.app.handle();
+                let start = std::sync::Barrier::new(2);
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        start.wait();
+                        meanwhile(app);
+                    });
+                    start.wait();
+                    std::thread::sleep(std::time::Duration::from_micros(round * 5));
+                    answer(app, id, OnExists::Overwrite, None, false).unwrap();
+                });
+                rig.settled().await;
+                if name.starts_with("lock") {
+                    rig.until_over("s1").await; // a question holds no connection
+                }
+                rig.unlock();
+                rig.connect("s2");
+                resume_jobs(app, None);
+                rig.settled().await;
+                let end = rig.listed();
+                let replaced = rig.fx.read("/f0") == noise(0, 1000);
+                assert!(replaced || rig.fx.read("/f0") == b"theirs", "{name}");
+                let first = match end.iter().find(|j| j.starts_with("0 ")) {
+                    Some(j) if j == "0 done" && rig.note(0) == SKIPPED => "skipped",
+                    Some(j) => j.as_str(),
+                    None => "removed",
+                };
+                let fits = match (name, first) {
+                    (_, "0 done") => replaced,
+                    ("cancel", "0 cancelled") | ("remove", "removed") => !replaced,
+                    ("second answer", "skipped") => !replaced,
+                    ("cancel" | "remove" | "second answer", _) => false,
+                    (_, "0 asking") => !replaced,
+                    _ => false,
+                };
+                assert!(fits, "{name}: {end:?}, replaced {replaced}");
+                assert!(end.contains(&"1 asking".into()), "{name}: {end:?}");
+                assert_eq!(rig.fx.read("/f1"), b"theirs");
+            }
+        }
+    }
+
+    /// The app is killed while a file asks, has its answer and waits for its turn, runs with it,
+    /// has a new name, or is paused. After the restart nothing is replaced with an old answer: a
+    /// file asks again, except one that is to be skipped. A typed name stays.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn no_answer_replaces_a_file_after_a_crash() {
+        let rig = Rig::new().await;
+        for i in 0..7 {
+            rig.fx.write(&format!("/f{i}"), b"theirs");
+        }
+        rig.connect("s1");
+        rig.upload("s1", 7, HALF_WAY);
+        rig.until_count("7 asking").await;
+        rig.stall(true);
+        cancel_jobs(rig.app.handle(), &[0], false);
+        pause_jobs(rig.app.handle(), Some(&[1]));
+        rig.answer(2, OnExists::Overwrite, None, false).unwrap();
+        rig.answer(3, OnExists::Rename, Some("typed"), false)
+            .unwrap();
+        rig.until_there("/f2.sshspan-part").await;
+        rig.until_there("/typed.sshspan-part").await;
+        rig.send_files("s1", [900, 901], HALF_WAY, OnExists::Ask);
+        rig.answer(4, OnExists::Overwrite, None, false).unwrap();
+        rig.answer(5, OnExists::Skip, None, false).unwrap();
+        let before = [
+            "0 cancelled",
+            "1 paused",
+            "2 active",
+            "3 active",
+            "4 queued",
+            "5 queued",
+            "6 asking",
+        ];
+        assert_eq!(rig.listed()[..7], before);
+
+        let next = rig.started_again();
+        assert_eq!(restore_pending(next.app.handle()), 8);
+        pause_all(rig.app.handle());
+        rig.settled().await;
+        rig.stall(false);
+        next.connect("s1");
+        resume_jobs(next.app.handle(), None);
+        next.settled().await;
+        let after = [
+            "1 asking", "2 asking", "3 done", "4 asking", "5 done", "6 asking",
+        ];
+        assert_eq!(next.listed()[..6], after);
+        assert_eq!(next.note(5), SKIPPED);
+        for i in 0..7 {
+            assert_eq!(rig.fx.read(&format!("/f{i}")), b"theirs", "f{i}");
+        }
+        assert!(rig.fx.read("/typed") == noise(3, HALF_WAY));
+    }
+
+    /// An answer for the rest comes while a worker looks at its file with the choice from
+    /// before. It does not ask then, but looks again. When the job still has the choice that did
+    /// not cover the file, it asks.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_answer_that_comes_during_the_look_counts() {
+        for (used, now, want) in [
+            (OnExists::Ask, OnExists::Overwrite, "0 done"),
+            (OnExists::Ask, OnExists::Skip, "0 done"),
+            (OnExists::Ask, OnExists::Rename, "0 done"),
+            (OnExists::Newer, OnExists::SizeDiffers, "0 done"),
+            (OnExists::Ask, OnExists::Ask, "0 asking"),
+            (OnExists::Newer, OnExists::Newer, "0 asking"),
+        ] {
+            let rig = Rig::new().await;
+            rig.fx.write("/f0", b"theirs");
+            rig.connect("s1");
+            rig.upload("s1", 1, 1000);
+            rig.until_count("1 asking").await;
+            let about = {
+                let q = rig.app.state::<TransferQueue>();
+                let mut jobs = q.jobs.lock().unwrap();
+                (jobs[0].state, jobs[0].on_exists) = (JobState::Active, now);
+                jobs[0].question.take().unwrap().about
+            };
+            handle_job_failure(rig.app.handle(), 0, used, Stop::Taken(Box::new(about)));
+            rig.settled().await;
+            assert_eq!(rig.listed(), [want], "{used:?}, {now:?}");
+            let replaced = matches!(now, OnExists::Overwrite | OnExists::SizeDiffers);
+            assert_eq!(rig.fx.read("/f0") != b"theirs", replaced, "{now:?}");
+            assert_eq!(rig.fx.exists("/f0 (1)"), now == OnExists::Rename);
+        }
+    }
+
+    /// What a server does not tell cannot be compared: a file of which neither the size nor the
+    /// time is known counts as the one that the user was shown. To ask again each time would
+    /// never end.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_change_that_a_server_does_not_tell_is_not_noticed() {
+        let rig = Rig::new().await;
+        rig.fx.knobs.lock().unwrap().strip_size_mtime = true;
+        rig.fx.write("/f0", b"theirs");
+        rig.connect("s1");
+        rig.upload("s1", 1, 1000);
+        rig.until_count("1 asking").await;
+        let question = &rig.questions()[0].1;
+        assert!(question["size"].is_null() && question["modifiedMs"].is_null());
+        rig.fx.write("/f0", b"theirs, saved again");
+        rig.answer(0, OnExists::Overwrite, None, false).unwrap();
+        rig.until_count("1 done").await;
+        rig.assert_sent([0], 1000);
+    }
+
+    /// A question about a server that the lock has forgotten, because it was not saved,
+    /// ends with the reason.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_question_about_a_forgotten_server_ends_with_the_reason() {
+        let rig = Rig::new().await;
+        rig.fx.write("/f0", b"theirs");
+        rig.connect_to("s1", &rig.unsaved_server());
+        rig.upload("s1", 1, 1000);
+        rig.until(&["0 asking"]).await;
+        rig.lock();
+        rig.unlock();
+        rig.until(&["0 failed"]).await;
+        assert_eq!(rig.note(0), NOT_SAVED);
+    }
+
+    /// The settings say what happens without a question, by direction.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_settings_are_read_by_direction() {
+        let rig = Rig::new().await;
+        let app = rig.app.handle();
+        let db = &rig.app.state::<crate::AppState>().db;
+        db.set_config("setting.sftpConflictUpload", "newer")
+            .unwrap();
+        db.set_config("setting.sftpConflictDownload", "rename")
+            .unwrap();
+        assert_eq!(choice_in_settings(app, JobKind::Upload), OnExists::Newer);
+        assert_eq!(
+            choice_in_settings(app, JobKind::ServerCopy),
+            OnExists::Newer
+        );
+        assert_eq!(choice_in_settings(app, JobKind::Download), OnExists::Rename);
+        // What an older version offered.
+        db.set_config("setting.sftpConflictUpload", "resume")
+            .unwrap();
+        assert_eq!(choice_in_settings(app, JobKind::Upload), OnExists::Ask);
+    }
+
     /// Four files run and two wait. One that runs and one that waits are removed, and
     /// one that runs is cancelled with its X.
     #[cfg(unix)]
@@ -9079,8 +10729,6 @@ mod tests {
             "/shop".into(),
             "s2".into(),
             "/backup".into(),
-            None,
-            None,
         ));
         rig.until(&["0 active", "1 active"]).await;
         cancel_all(rig.app.handle());
@@ -9154,8 +10802,13 @@ mod tests {
         let q = rig.app.state::<TransferQueue>();
         let jobs = (0..3000).map(|id| test_job(id, JobState::Paused)).collect();
         let db = &rig.app.state::<crate::AppState>().db;
-        q.add(jobs, 0, |_| true, |rows| write_rows(db, rows, &[]))
-            .unwrap();
+        q.add(
+            jobs,
+            &Collection::default(),
+            |_| true,
+            |rows| write_rows(db, rows, &[]),
+        )
+        .unwrap();
         assert_eq!(unfinished(db).len(), 3000);
         let app = rig.app.handle().clone();
         let cancel = std::thread::spawn(move || cancel_all(&app));
@@ -9254,8 +10907,9 @@ mod tests {
             let mut job = test_job(id, JobState::Active);
             job.resume = Some(ResumeMode::Overwrite);
             job.bytes_done = 50;
-            q.add(vec![job], 0, |_| true, |_| ()).unwrap();
-            handle_job_failure(rig.app.handle(), id, Stop::Error(error));
+            q.add(vec![job], &Collection::default(), |_| true, |_| ())
+                .unwrap();
+            handle_job_failure(rig.app.handle(), id, OnExists::Ask, error.into());
             let jobs = q.jobs.lock().unwrap();
             let job = jobs.last().unwrap();
             assert_eq!((job.state, job.resume), (state, next));
@@ -9406,7 +11060,7 @@ mod tests {
             rig.until_over("s2").await;
         }
 
-        // Done, failed, and held back because the name is taken.
+        // Done, failed, and asking because the name is taken.
         let rig = Rig::new().await;
         rig.connect("s1");
         rig.stall(true);
@@ -9417,7 +11071,7 @@ mod tests {
         rig.lock();
         rig.stall(false);
         rig.until_over("s1").await;
-        assert_eq!(rig.count(), "4 done, 2 failed");
+        assert_eq!(rig.count(), "1 asking, 4 done, 1 failed");
         assert_eq!(rig.fx.read("/f4"), b"other");
 
         // Not while a file waits for its next try, and a "Send to" needs both.
@@ -9605,8 +11259,6 @@ mod tests {
             "/shop".into(),
             "s2".into(),
             "/backup".into(),
-            None,
-            None,
         ));
         let start = std::time::Instant::now();
         while rig.fx.knobs.lock().unwrap().listings_left != Some(0) {
@@ -9729,9 +11381,14 @@ mod tests {
             let registry = rig.registry();
             let open = |session: &str| registry.is_lost(session) == Some(false);
             let q = app.state::<TransferQueue>();
-            assert_eq!(q.add(vec![job.clone()], 0, open, |_| ()), Ok(()));
+            assert_eq!(
+                q.add(vec![job.clone()], &Collection::default(), open, |_| ()),
+                Ok(())
+            );
             q.jobs.lock().unwrap().clear();
-            let added = q.add(vec![job], 0, open, |_| rig.end(lost, true));
+            let added = q.add(vec![job], &Collection::default(), open, |_| {
+                rig.end(lost, true)
+            });
             assert_eq!(added, Err(HAS_ENDED), "{lost}");
             assert_eq!(rig.count(), "");
             rig.connect("s1");
@@ -9996,7 +11653,8 @@ mod tests {
         late.session_id = "s2".into();
         late.retry_at = Some(std::time::SystemTime::now() + std::time::Duration::from_secs(3600));
         let q = rig.app.state::<TransferQueue>();
-        q.add(vec![late], 0, |_| true, |_| ()).unwrap();
+        q.add(vec![late], &Collection::default(), |_| true, |_| ())
+            .unwrap();
         rig.connect("s3");
         rig.stays("1 queued, 6 done").await;
         rig.end("s2", true);
@@ -10053,7 +11711,7 @@ mod tests {
             rig.upload("s1", 1, 2 * HALF_WAY);
             if heard {
                 rig.until_count("1 failed").await;
-                retry_jobs(rig.app.handle(), &[0], None);
+                retry_jobs(rig.app.handle(), &[0]);
             } else {
                 rig.until_silent().await;
                 let part = std::fs::metadata(rig.fx.path("/f0.sshspan-part")).unwrap();
@@ -10141,7 +11799,10 @@ mod tests {
         };
         let q = TransferQueue::new();
         q.jobs.lock().unwrap().push(test_job(1, JobState::Active));
-        let begin = |version, resume| q.begin(1, version, resume);
+        let begin = |version, resume| {
+            let (resume, there) = q.begin(1, version, resume);
+            (resume, there.is_some())
+        };
         // After a restart nobody knows: the block before the end decides.
         assert_eq!(begin(version(2), Some(Resume)), (Some(Resume), false));
         q.part_opened(1, version(1));
@@ -10188,12 +11849,7 @@ mod tests {
         enqueue(rig.app.handle(), vec![item]).unwrap();
         rig.until(&["0 paused", "1 done"]).await;
         resume_jobs(rig.app.handle(), None);
-        rig.until(&["0 failed", "1 done"]).await;
-        assert!(
-            rig.reasons().contains("already exists"),
-            "{}",
-            rig.reasons()
-        );
+        rig.until(&["0 asking", "1 done"]).await;
         assert!(rig.fx.read("/f0") == other);
     }
 
@@ -10210,6 +11866,17 @@ mod tests {
     impl Rig {
         /// Queue a transfer of `file`, named `name`, to the one destination "shared".
         fn share(&self, kind: JobKind, session: &str, name: &str, file: &[u8]) {
+            self.share_as(kind, session, name, file, OnExists::Ask);
+        }
+
+        fn share_as(
+            &self,
+            kind: JobKind,
+            session: &str,
+            name: &str,
+            file: &[u8],
+            on_exists: OnExists,
+        ) {
             let local = match kind {
                 JobKind::Download => self.dir.join("shared"),
                 _ => self.dir.join(name),
@@ -10235,6 +11902,7 @@ mod tests {
                 server_name: "shop".into(),
                 remote_path: "/shared".into(),
             });
+            item.on_exists = on_exists;
             enqueue(self.app.handle(), vec![item]).unwrap();
         }
 
@@ -10289,7 +11957,7 @@ mod tests {
             rig.share(kind, "s2", "b", &b);
             rig.until(&["0 failed", "1 failed"]).await;
             rig.fail(false);
-            retry_jobs(rig.app.handle(), &[0], None);
+            retry_jobs(rig.app.handle(), &[0]);
             rig.until(&["0 done", "1 failed"]).await;
             if rig.shared(kind) != a {
                 wrong.push(kind);
@@ -10326,13 +11994,8 @@ mod tests {
         rig.until(&["0 waits", "1 waits"]).await;
         rig.fx.knobs.lock().unwrap().silent = false;
         rig.connect("s2");
-        rig.until(&["0 done", "1 failed"]).await;
+        rig.until(&["0 done", "1 asking"]).await;
         assert!(rig.shared(JobKind::Upload) == a, "the two files were mixed");
-        assert!(
-            rig.reasons().contains("already exists"),
-            "{}",
-            rig.reasons()
-        );
     }
 
     /// The same after a restart. Then the app does not know any more from which version of
@@ -10464,7 +12127,7 @@ mod tests {
             assert_eq!(part.exists(), !taken, "{remote}");
             rig.fail(false);
             rig.fx.knobs.lock().unwrap().bytes_read = 0;
-            retry_jobs(rig.app.handle(), &[0], None);
+            retry_jobs(rig.app.handle(), &[0]);
             rig.until(&["0 done"]).await;
             assert!(rig.shared(JobKind::Download) == a);
             let read = rig.fx.knobs.lock().unwrap().bytes_read;
@@ -10585,7 +12248,7 @@ mod tests {
     #[cfg(unix)]
     fn last_step(on_exists: OnExists) -> &'static str {
         match on_exists {
-            OnExists::Ask | OnExists::Skip => "rename",
+            OnExists::Ask | OnExists::Skip | OnExists::Rename => "rename",
             _ => "posix-rename",
         }
     }
@@ -10648,6 +12311,42 @@ mod tests {
         }
     }
 
+    /// The same behind a link that the user has said to follow: the file has arrived where the
+    /// link leads. The user was asked about it as if somebody else had changed it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_file_behind_a_link_that_nobody_heard_of_is_done() {
+        for (kind, verify) in [
+            (JobKind::Upload, false),
+            (JobKind::Upload, true),
+            (JobKind::ServerCopy, false),
+            (JobKind::ServerCopy, true),
+        ] {
+            let case = format!("{kind:?}, verify {verify}");
+            let source = noise(0, 1000);
+            let rig = Rig::new().await;
+            rig.fx.write("/real", b"theirs");
+            rig.fx.symlink("real", "/to");
+            rig.connect("s1");
+            rig.send_one(kind, &source, OnExists::Ask, verify);
+            rig.until_count("1 asking").await;
+            rig.fx.knobs.lock().unwrap().silent_from = Some(("posix-rename", 0));
+            rig.answer(0, OnExists::Overwrite, None, false).unwrap();
+            rig.until_silent().await;
+            rig.drop_line("s1");
+            rig.until_count("1 waits").await;
+            assert!(rig.fx.read("/real") == source, "{case}");
+            rig.fx.knobs.lock().unwrap().silent = false;
+            rig.connect("s2");
+            rig.settled().await;
+            assert_eq!(rig.reasons(), "0 \"done\" null", "{case}");
+            assert!(rig.fx.path("/to").is_symlink(), "{case}");
+            if kind == JobKind::Upload {
+                assert_eq!(rig.fx.ops().last().unwrap(), "setstat /real", "{case}");
+            }
+        }
+    }
+
     /// The same for a "Send to". It said that the file already existed, at every Retry too,
     /// or sent it again. A file that is not the one it sent is not taken for it.
     #[cfg(unix)]
@@ -10705,8 +12404,7 @@ mod tests {
                 rig.until_count("1 done").await;
                 assert_eq!(rig.reasons(), "0 \"done\" null", "{case}");
             } else {
-                rig.until_count("1 failed").await;
-                assert!(rig.reasons().contains("already exists"), "{case}");
+                rig.until_count("1 asking").await;
             }
             // It only looks.
             let looks = rig.fx.ops().split_off(sent);
@@ -10748,31 +12446,101 @@ mod tests {
     }
 
     /// The next attempt ends too, before it has written all: by its time the unfinished file
-    /// at the name is the newer one, and a skip would have said that all is well.
+    /// at the name is the newer one, and a skip would have said that all is well. So the user
+    /// is asked.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_unfinished_file_that_a_late_rename_put_there_is_not_left_alone() {
-        let newer = "changed during the transfer (overwrite if newer).";
-        for (on_exists, why) in [
-            (OnExists::Newer, newer),
-            (OnExists::Skip, "already exists."),
+        for (on_exists, answer) in [
+            (OnExists::Newer, OnExists::Overwrite),
+            (OnExists::Skip, OnExists::Skip),
+            (OnExists::Ask, OnExists::SizeDiffers),
+            (OnExists::Rename, OnExists::Overwrite),
+            (OnExists::Ask, OnExists::Rename),
         ] {
             for kind in [JobKind::Upload, JobKind::ServerCopy] {
+                let case = format!("{kind:?}, {on_exists:?}, {answer:?}");
                 let source = noise(0, 1000);
                 let rig = Rig::new().await;
                 rig.late_rename(kind, &source, on_exists, false).await;
                 rig.drop_line("s2");
                 rig.until_count("1 waits").await;
                 rig.stall(false);
+                // What was on its way has arrived. Of a larger file the rest is missing.
+                rig.until_job(|_| rig.fx.read("/to").len() == 1000).await;
+                rig.fx.write("/to", &source[..400]);
                 rig.connect("s3");
-                rig.until_job(is_over).await;
-                let want = format!("0 \"failed\" \"Not replaced: /to {why}\"");
-                assert_eq!(rig.reasons(), want, "{kind:?}");
-                // The row offers to replace it, and that sends the file again.
-                retry_jobs(rig.app.handle(), &[0], Some(OnExists::Overwrite));
+                rig.until_count("1 asking").await;
+                let question = &rig.questions()[0].1;
+                assert_eq!(question["changed"], true, "{case}");
+                assert_eq!(question["size"], 400, "{case}");
+                assert_eq!(question["sourceSize"], 1000, "{case}");
+                // It asks again after a pause, and does not take it for skipped.
+                pause_all(rig.app.handle());
+                resume_jobs(rig.app.handle(), None);
+                rig.until_count("1 asking").await;
+                // A rule would leave the file there. The user can do that: he has seen it.
+                let why = rig.answer(0, OnExists::Newer, None, false);
+                assert_eq!(why, Err(UNFINISHED.into()), "{case}");
+                rig.answer(0, answer, None, false).unwrap();
                 rig.until_count("1 done").await;
-                assert!(rig.fx.read("/to") == source, "{kind:?} {on_exists:?}");
+                if answer == OnExists::Skip {
+                    assert_eq!(rig.note(0), SKIPPED);
+                }
+                let (left, whole) = match answer {
+                    OnExists::Skip => (Some("/to"), None),
+                    OnExists::Rename => (Some("/to"), Some("/to (1)")),
+                    _ => (None, Some("/to")),
+                };
+                for (file, len) in [(left, 400), (whole, 1000)] {
+                    let is_ours = |file| rig.fx.read(file) == source[..len];
+                    assert!(file.is_none_or(is_ours), "{case} {len}");
+                }
             }
+        }
+    }
+
+    /// It can also have come to the file behind a link that was followed, or to the name after
+    /// the question. A Skip is then not for that file, neither one for the rest nor one for the
+    /// file that was there before.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_skip_does_not_cover_an_unfinished_file_that_came_later() {
+        let ours = &noise(0, 1000)[..400];
+        for (link, has_part) in [(true, false), (true, true), (false, false)] {
+            let rig = Rig::new().await;
+            let file = if link { "/real" } else { "/f0" };
+            for file in [file, "/f1"] {
+                rig.fx.write(file, b"theirs");
+            }
+            if link {
+                rig.fx.symlink("real", "/f0");
+            }
+            rig.connect("s1");
+            rig.upload("s1", 2, 1000);
+            rig.until_count("2 asking").await;
+            // An attempt before had opened its `.part`.
+            rig.app.state::<TransferQueue>().jobs.lock().unwrap()[0].resume =
+                Some(ResumeMode::Resume);
+            rig.fx.write(file, ours);
+            if has_part {
+                rig.fx.write("/real.sshspan-part", ours);
+            }
+            rig.answer(if link { 1 } else { 0 }, OnExists::Skip, None, link)
+                .unwrap();
+            rig.settled().await;
+            if has_part {
+                // Then the file there is not the part.
+                assert_eq!(rig.count(), "2 done");
+                continue;
+            }
+            let question = &rig.questions()[0];
+            assert_eq!((question.0, &question.1["changed"]), (0, &true.into()));
+            assert_eq!(question.1["size"], 400);
+            // This one the user has seen.
+            rig.answer(0, OnExists::Skip, None, true).unwrap();
+            rig.until_count("2 done").await;
+            assert!(rig.fx.read(file) == ours);
         }
     }
 
@@ -10917,8 +12685,8 @@ mod tests {
         assert!(put.is_err());
         // It was refused, late. Another attempt can do no harm.
         let (put, fx) = try_it("remove", true, true).await;
-        let why = put.unwrap_err().to_string();
-        assert_eq!(classify_error(&why), ErrorClass::Retryable);
+        let err = put.unwrap_err().to_string();
+        assert_eq!(classify_error(&err), ErrorClass::Retryable);
         assert_eq!(fx.read("/a"), b"old");
         // Refused late in one step: the other way is tried, and that says why not.
         let (put, fx) = try_it("posix-rename", true, true).await;
@@ -11332,7 +13100,7 @@ mod tests {
                 Some(format!("Reconnect to {missing} to resume."))
             );
             job.state = JobState::Failed;
-            retry_failed(&mut job, &sessions, None);
+            retry_failed(&mut job, &sessions);
             assert_eq!(job.error, Some(format!("Reconnect to {missing} to retry.")));
         }
     }
@@ -11345,7 +13113,7 @@ mod tests {
         job.attempts = 3;
         job.bytes_done = 50;
 
-        retry_failed(&mut job, &[live("fresh", "server-1", 5)], None);
+        retry_failed(&mut job, &[live("fresh", "server-1", 5)]);
 
         assert_eq!(job.state, JobState::Queued);
         assert_eq!(job.session_id, "fresh");
@@ -11361,7 +13129,7 @@ mod tests {
         job.session_id = "dead".into();
         job.error = Some("Session closed.".into());
 
-        retry_failed(&mut job, &[], None);
+        retry_failed(&mut job, &[]);
 
         assert_eq!(job.state, JobState::Failed);
         assert_eq!(job.error.as_deref(), Some("Reconnect to \"srv\" to retry."));
@@ -11374,7 +13142,7 @@ mod tests {
         let mut job = test_job(1, JobState::Failed);
         job.error = Some("Permission denied".into());
 
-        retry_failed(&mut job, &[live("s1", "server-1", 5)], None);
+        retry_failed(&mut job, &[live("s1", "server-1", 5)]);
 
         assert_eq!(job.state, JobState::Queued);
         assert_eq!(job.session_id, "s1");

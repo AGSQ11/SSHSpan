@@ -2332,6 +2332,9 @@ pub async fn start_interactive(
         // what becomes of its transfers.
         if registry2.is_lost(&reg_session_id).is_some() {
             crate::sftp::queue::session_ended(&task_app, &reg_session_id, lost);
+        } else {
+            // After a lock files can still ask about a server that it has forgotten.
+            crate::sftp::queue::dispatch(&task_app);
         }
     });
 
@@ -4425,6 +4428,7 @@ mod ru4_tests {
         let commands = include_str!("../commands/terminal.rs");
         let start = body(here, "pub async fn start_interactive(");
         assert!(start.contains("queue::session_ended(&task_app, &reg_session_id, lost);"));
+        assert!(start.contains("queue::dispatch(&task_app);"));
         assert!(start.contains("taken: false,"));
         assert!(start.contains("queue::still_needed(&task_app, &reg_session_id);"));
         let end = "socket.filter(|_| !lost) {\n            give_up_after(&socket, SILENT_END);";

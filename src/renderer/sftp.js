@@ -102,8 +102,12 @@ function sftpDialogOpen() {
 /// to the active tab's server, and Ctrl+A was taken from every text field in
 /// the app.
 function sftpPanelOnScreen(tab) {
-  if (!sftpPanelVisible(tab) || tab.tabId !== state.activeTabId) return false;
-  if (state.view !== 'connect' || sftpDialogOpen() || serverDrawerOpen()) return false;
+  return sftpPanelInView(tab) && !sftpDialogOpen() && !serverDrawerOpen();
+}
+
+/// The same with a dialog or the server drawer over it.
+function sftpPanelInView(tab) {
+  if (!sftpPanelVisible(tab) || tab.tabId !== state.activeTabId || state.view !== 'connect') return false;
   const panel = document.getElementById('sftpPanel-' + tab.tabId);
   return !!panel && panel.getClientRects().length > 0;
 }
@@ -1298,6 +1302,9 @@ function sftpSpellLocal(path) {
   const p = String(path == null ? '' : path);
   return p.includes('\\') && !p.includes('/') ? p.split('\\').map(sftpSpellName).join('\\') : sftpSpell(p);
 }
+
+/// Where the name begins in a path of this computer (`local`) or of a server.
+const sftpNameAt = (path, local) => path.lastIndexOf(local && !path.includes('/') ? '\\' : '/') + 1;
 
 /// A path on this computer for a sentence in plain text (a toast, a line of
 /// the activity log): spelled out name by name (sftpSpellLocal), then kept to
@@ -2899,10 +2906,9 @@ function openSftpDirMenu(x, y, tabId) {
 /// Upload, from the toolbar or the folder menu (A5-40): the native picker for
 /// several files (system_pick_files - Rust opens it and returns paths, nothing
 /// is read here), then every picked file into the folder on screen, or `dir`
-/// when a menu took it before, with ONE sftp_queue_add, through the same
-/// conflict check as any upload. Uploading used to need the local pane and a
-/// selection in it, which nothing on screen explained. The local pane keeps
-/// its own Upload in its menu.
+/// when a menu took it before, with ONE sftp_queue_add. Uploading used to need
+/// the local pane and a selection in it, which nothing on screen explained. The
+/// local pane keeps its own Upload in its menu.
 async function sftpUploadSelected(tabId, dir) {
   const tab = sftpTab(tabId);
   if (!tab) return;
@@ -3040,7 +3046,7 @@ function openSftpFileMenu(x, y, tabId, entry) {
     t.tabId !== tabId && window.tabSessionLive(t.tabId) && sftpUploadDir(t));
   if (others.length > 0 && !multi) {
     sep();
-    for (const other of others) mk('Send to ' + serverInText(other.serverName), 'send', () => sftpSendTo(tabId, fullPath, other, entry));
+    for (const other of others) mk('Send to ' + serverInText(other.serverName), 'send', () => sftpSendTo(tabId, fullPath, other));
   }
 
   openMenu({ x, y }, items, { label: multi ? about.length + ' items' : 'File ' + sftpSpell(entry.name) });
@@ -3916,14 +3922,9 @@ function sftpNotQueued(tabId, names, e) {
 /// As the backend says it.
 const SFTP_ENDED = 'The connection has ended.';
 
-/// The log when an answer, or the setting for it, left no file to transfer.
-const SFTP_ALL_SKIPPED = 'Nothing to transfer: every file exists already and is skipped';
-
 /// `into`: the local folder to download to (a drag onto the local pane or
-/// one of its folders); without it, the local pane's folder. Either way
-/// through the "already exists" question: the folder-drop path used to send
-/// its batch without it, so a drop onto a folder replaced a local file of
-/// the same name without asking.
+/// one of its folders); without it, the local pane's folder. A name that is taken there
+/// is for the queue: it asks at the turn of the file.
 async function queueDownloads(tabId, remotePaths, into) {
   const tab = sftpTab(tabId);
   if (!tab) return;
@@ -3951,48 +3952,10 @@ async function queueDownloads(tabId, remotePaths, into) {
     return;
   }
   try {
-    // Conflict check: does <dir>/<name> already exist locally? Directory
-    // sources are expanded server-side later, so only plain files are
-    // pre-checked (FileZilla does the same for its existence dialog). A
-    // Windows folder matches names without regard to case, as NTFS does:
-    // otherwise Readme.md replaced README.md without a prompt.
-    const caseless = sftpIsWindowsPath(dir);
-    const fold = (n) => (caseless ? n.toLowerCase() : n);
-    const localEntries = await sftpLocalEntryMap(dir, caseless);
-    const taken = sftpTakenNames([...localEntries.values()].map((e) => e.name).concat(names), caseless);
-    const conflicts = [];
-    for (const p of remotePaths) {
-      const name = p.split('/').filter(Boolean).pop();
-      if (!name) continue;
-      const dest = localEntries.get(fold(name));
-      if (dest) conflicts.push({ remote: p, name, destDir: dir, destEntry: dest, taken });
-    }
-    const decided = await resolveBatchConflicts(tabId, 'download', conflicts);
-    if (!decided) return; // user cancelled the whole batch
-    const survivors = [];
-    for (const p of remotePaths) {
-      const d = decided.find(x => x.remote === p);
-      if (d) {
-        if (sftpDroppedByAnswer(d)) continue;
-        // `localName` is the renamed destination the backend applies in
-        // `expand_download` (validated by the same containment check as the
-        // derived basename); `onExists` is per item, so one batch can mix
-        // decisions.
-        const item = { remote: d.remote, onExists: sftpOnExists(d) };
-        if (d.localName) item.localName = d.localName;
-        survivors.push(item);
-      } else {
-        // Nothing seen in the way: "ask" replaces nothing, so what this check
-        // could not see (a file that turns up meanwhile, a name changed to fit
-        // this computer) is reported instead of overwritten.
-        survivors.push({ remote: p, onExists: 'ask' });
-      }
-    }
-    if (!survivors.length) { sftpLog(tabId, SFTP_ALL_SKIPPED); return; }
     const r = await sftpCall('sftp_queue_add', {
       sessionId: tab.sessionId,
       direction: 'download',
-      items: survivors,
+      items: remotePaths.map((remote) => ({ remote })),
       destDir: dir,
       preserveTs: !!tab.sftpPreserveTs,
     });
@@ -4012,54 +3975,10 @@ async function queueUploads(tabId, pairs, report) {
   const names = pairs.map((p) => p.remote.split('/').pop());
   if (!tab) { sftpNotQueued(tabId, names, SFTP_ENDED); return; } // the picker was open, and the tab closed
   try {
-    // Conflict check: stat each remote destination. sftp_list_dir on the
-    // target directory gives existence + size + mtime in one round-trip
-    // for the whole batch (sftp_get_permissions stats one path at a time
-    // and returns no size/mtime for the comparison display).
-    const byDir = new Map();
-    for (const { local, remote } of pairs) {
-      const dir = remote.slice(0, remote.lastIndexOf('/')) || '/';
-      if (!byDir.has(dir)) byDir.set(dir, []);
-      byDir.get(dir).push({ local, remote });
-    }
-    const remoteEntries = new Map(); // dir -> Map(name -> entry)
-    const conflicts = [];
-    for (const [dir, group] of byDir) {
-      try {
-        const r = await sftpCall('sftp_list_dir', { sessionId: tab.sessionId, path: dir });
-        remoteEntries.set(dir, new Map((r.entries || []).map(e => [e.name, e])));
-      } catch (e) {
-        // The folder could not be listed, so nothing was checked: these go
-        // as "ask", and the backend replaces nothing.
-        continue;
-      }
-      // Every name this folder will hold once the batch lands - its listing
-      // plus each upload's own target - shared by the conflicts aimed at it,
-      // so a Rename picks a name that is still free (see applyConflictAction).
-      const baseName = (p) => p.split('/').filter(Boolean).pop();
-      const taken = sftpTakenNames([...remoteEntries.get(dir).keys(), ...group.map((g) => baseName(g.remote))], false);
-      for (const { local, remote } of group) {
-        const dest = remoteEntries.get(dir).get(baseName(remote));
-        if (dest) conflicts.push({ local, remote, destDir: dir, destEntry: dest, taken });
-      }
-    }
-    const decided = await resolveBatchConflicts(tabId, 'upload', conflicts);
-    if (!decided) return; // user cancelled the whole batch
-    const items = [];
-    for (const pair of pairs) {
-      const d = decided.find(x => x.remote === pair.remote && x.local === pair.local);
-      if (d) {
-        if (sftpDroppedByAnswer(d)) continue;
-        items.push({ local: pair.local, remote: d.action === 'rename' ? d.renameRemote : pair.remote, onExists: sftpOnExists(d) });
-      } else {
-        items.push({ local: pair.local, remote: pair.remote, onExists: 'ask' }); // as in queueDownloads
-      }
-    }
-    if (!items.length) { sftpLog(tabId, SFTP_ALL_SKIPPED); return; }
     const r = await sftpCall('sftp_queue_add', {
       sessionId: tab.sessionId,
       direction: 'upload',
-      items,
+      items: pairs.map(({ local, remote }) => ({ local, remote })),
       preserveTs: !!tab.sftpPreserveTs,
     });
     if (typeof report === 'function') {
@@ -4071,326 +3990,16 @@ async function queueUploads(tabId, pairs, report) {
   } catch (e) { sftpNotQueued(tabId, names, e); } // as in queueDownloads
 }
 
-// ─── overwrite-conflict handling (FileZilla "file already exists") ──────────
-
-/// The answers, in the order they are shown. Overwrite stands with its three
-/// rules, which the backend judges for each file when its turn comes. "resume"
-/// is gone: it replaced the whole file unless a partial file of ours was there.
-/// Pausing and resuming a transfer is not affected.
-const CONFLICT_ACTIONS = ['overwrite', 'newer', 'sizeDiffers', 'newerOrSize', 'skip', 'rename'];
-const CONFLICT_RULES = { newer: 'if newer', sizeDiffers: 'if size differs', newerOrSize: 'if newer or size differs' };
-
-/// The backend's word for an answer. A Rename is a new destination, and what
-/// is found there is replaced no more than anywhere else. "overwriteLink": the
-/// question said that this target is a link, and the answer was given for it.
-const sftpOnExists = (d) => (d.action === 'rename' ? 'ask'
-  : d.action === 'overwrite' && d.asked && d.destEntry && d.destEntry.isLink ? 'overwriteLink' : d.action);
-/// Skip leaves an item out. Only a real folder is merged: its files that exist
-/// already are skipped (by the queue), the others still go. Never through a
-/// link, which can lead to a folder anywhere.
-const sftpDroppedByAnswer = (d) => d.action === 'skip' && !(d.destEntry && d.destEntry.isDir);
-
-/// Read a local directory once and index it by file name - lower-cased when
-/// `caseless` (a Windows folder), so lookups must fold the same way.
-async function sftpLocalEntryMap(dir, caseless) {
-  const r = await sftpCall('sftp_local_list', { path: dir });
-  const map = new Map();
-  for (const e of r.entries || []) map.set(caseless ? e.name.toLowerCase() : e.name, e);
-  return map;
-}
-
 /// A Windows local path: a drive letter, a UNC share, or backslashes only.
 /// Such folders treat names without regard to case.
 function sftpIsWindowsPath(p) {
   return /^[A-Za-z]:([\\/]|$)/.test(p || '') || /^\\\\/.test(p || '') || (/\\/.test(p || '') && !/\//.test(p || ''));
 }
 
-/// The names a destination folder will hold, for picking a free "name (n)":
-/// compared without case where the folder ignores it.
-function sftpTakenNames(names, caseless) {
-  const fold = (n) => (caseless ? n.toLowerCase() : n);
-  const set = new Set(names.map(fold));
-  return { has: (n) => set.has(fold(n)), add: (n) => { set.add(fold(n)); } };
-}
-
-/// The saved default action for a direction, set in Settings only: settings_get
-/// returns both keys (they are on the backend's list of settings); state.settings
-/// holds what was saved, and the mirror below what was set in this session. A
-/// value this version does not offer ("resume") reads as "ask".
-const sftpConflictDefaults = { sftpConflictUpload: 'ask', sftpConflictDownload: 'ask' };
-
-function sftpConflictDefault(direction) {
-  const key = direction === 'upload' ? 'sftpConflictUpload' : 'sftpConflictDownload';
-  const v = (state.settings && state.settings[key]) || sftpConflictDefaults[key] || 'ask';
-  return CONFLICT_ACTIONS.includes(v) && v !== 'ask' ? v : 'ask';
-}
-
-/// Split "name.ext" into ["name", ".ext"] (dotless names get no suffix).
-function splitExt(name) {
-  const i = name.lastIndexOf('.');
-  return i > 0 ? [name.slice(0, i), name.slice(i)] : [name, ''];
-}
-
-/// First name of the form "name (n).ext" (n starting at 1) that is NOT
-/// taken in `taken` - the FileZilla auto-rename scheme. The original name
-/// is already taken (that's why we're renaming).
-function sftpFreeName(name, taken) {
-  const [base, ext] = splitExt(name);
-  for (let n = 1; n < 1000; n++) {
-    const candidate = `${base} (${n})${ext}`;
-    if (!taken.has(candidate)) return candidate;
-  }
-  return `${base}-${Date.now()}${ext}`;
-}
-
-/// By whole seconds, like the rule "if newer": a server's times have no more.
-function sftpConflictMtimeNote(srcMs, dstMs) {
-  if (!srcMs || !dstMs) return '';
-  const later = Math.floor(srcMs / 1000) - Math.floor(dstMs / 1000);
-  return later > 0 ? 'Source is newer' : later < 0 ? 'Source is older' : '';
-}
-
 function fmtSftpTime(ms) {
   if (!ms) return '-';
   const d = new Date(ms);
   return Number.isNaN(d.getTime()) ? '-' : d.toLocaleString();
-}
-
-/// Decide the action for every conflict in a batch. Returns an array of
-/// { ..., action, renameRemote?/localName? } for the conflicted items only,
-/// or null when the whole batch is cancelled - by the user, or because there
-/// is no dialog to ask with. Non-conflicting items are never blocked - they
-/// enqueue as "ask", which replaces nothing. `question` replaces the usual text
-/// above the list.
-async function resolveBatchConflicts(tabId, direction, conflicts, question) {
-  if (!conflicts.length) return [];
-  const tab = sftpTab(tabId);
-  const defaults = sftpConflictDefault(direction);
-  if (defaults !== 'ask') {
-    // Persisted non-ask default: apply silently (FileZilla behavior).
-    const applied = conflicts.map(c => applyConflictAction(c, defaults, direction));
-    const words = CONFLICT_RULES[defaults] ? `overwrite ${CONFLICT_RULES[defaults]}` : defaults;
-    sftpLog(tabId, `${plural(conflicts.length, 'item')} already on the other side: ${words}, as set in Settings`);
-    return applied;
-  }
-  // Fail closed: with no tab or no dialog there is nobody to ask, and the
-  // answer this used to assume - overwrite - is the one that destroys files.
-  if (!tab) throw new Error(SFTP_ENDED);
-
-  return await new Promise(resolve => {
-    const modal = document.getElementById('conflictModal');
-    if (!modal) {
-      toast('Transfer cancelled: some targets already exist and the dialog to choose what happens to them is missing.', 'err');
-      resolve(null);
-      return;
-    }
-    const title = document.getElementById('conflictTitle');
-    const summary = document.getElementById('conflictSummary');
-    const listEl = document.getElementById('conflictList');
-    const always = document.getElementById('conflictAlways');
-    const alwaysLabel = document.getElementById('conflictAlwaysLabel');
-    const applyBtn = document.getElementById('conflictApplyBtn');
-    const cancelBtn = document.getElementById('conflictCancelBtn');
-    const closeBtn = document.getElementById('conflictCloseBtn');
-    const hint = document.getElementById('conflictHint');
-
-    const isUp = direction === 'upload';
-    title.textContent = conflicts.length === 1
-      ? 'Target file already exists'
-      : `${conflicts.length} target files already exist`;
-    summary.textContent = question || (isUp
-      ? 'The remote file already exists. Choose what to do with each upload:'
-      : 'The local file already exists. Choose what to do with each download:');
-    always.checked = false;
-    alwaysLabel.textContent = `Use the first answer for all ${conflicts.length}`;
-    alwaysLabel.parentElement.hidden = conflicts.length < 2;
-    hint.textContent = conflicts.some((c) => c.destEntry && c.destEntry.isDir)
-      ? 'In a folder, Overwrite replaces the files that exist, an "If" answer compares each file, and Skip keeps them; the other files are added.'
-      : 'Skip leaves a file out.';
-    hint.textContent += ' If a time or size it needs is unknown, an "If" answer holds the file back.';
-    // `asked` (see finish) is what lets an answer cover a link.
-    if (conflicts.slice(1).some((c) => c.destEntry && c.destEntry.isLink)) {
-      hint.textContent += ' With the box ticked, Overwrite does not cover links after the first file; they are held back.';
-    }
-
-    // Source side info (for size/mtime comparison). Uploads: stat the local
-    // files via the local pane's dir; downloads: stat remote via list_dir of
-    // the parent (already fetched by the caller when possible - refetch here
-    // to keep this self-contained).
-    listEl.innerHTML = '';
-    const rows = [];
-    let srcEntryPromise;
-    if (isUp && !conflicts.every((c) => c.srcEntry)) {
-      // Local source stats - group by source dir.
-      srcEntryPromise = (async () => {
-        const dirs = new Map();
-        for (const c of conflicts) {
-          const dir = c.local.slice(0, Math.max(c.local.lastIndexOf('/'), c.local.lastIndexOf('\\')));
-          if (!dirs.has(dir)) dirs.set(dir, null);
-        }
-        for (const dir of dirs.keys()) {
-          try { dirs.set(dir, await sftpLocalEntryMap(dir)); } catch { /* leave null */ }
-        }
-        return dirs;
-      })();
-    }
-
-    const mkRow = (c, idx) => {
-      const srcName = isUp ? c.local.split(/[\\/]/).filter(Boolean).pop() : c.remote.split('/').filter(Boolean).pop();
-      const row = document.createElement('div');
-      row.className = 'conflict-item';
-
-      const head = document.createElement('div');
-      head.className = 'conflict-item-head';
-      head.innerHTML = `<span class="conflict-dir">${isUp ? '↑' : '↓'}</span>
-        <span class="conflict-name">${escapeHtml(sftpSpell(srcName || '?'))}</span>`;
-      row.appendChild(head);
-
-      const cmp = document.createElement('div');
-      cmp.className = 'conflict-cmp';
-      const srcCell = document.createElement('span');
-      const dstCell = document.createElement('span');
-      srcCell.textContent = '...'; dstCell.textContent = '...';
-      cmp.appendChild(srcCell); cmp.appendChild(dstCell);
-      row.appendChild(cmp);
-      // Fill in source stats asynchronously.
-      if (c.srcEntry) {
-        renderConflictCmp(srcCell, dstCell, c.srcEntry, c.destEntry, isUp);
-      } else if (isUp) {
-        srcEntryPromise.then(dirs => {
-          const dir = c.local.slice(0, Math.max(c.local.lastIndexOf('/'), c.local.lastIndexOf('\\')));
-          const e = (dirs.get(dir) || new Map()).get(srcName);
-          renderConflictCmp(srcCell, dstCell, e, c.destEntry, isUp);
-        }).catch(() => renderConflictCmp(srcCell, dstCell, null, c.destEntry, isUp));
-      } else {
-        (async () => {
-          try {
-            const parent = c.remote.slice(0, c.remote.lastIndexOf('/')) || '/';
-            const r = await sftpCall('sftp_list_dir', { sessionId: tab.sessionId, path: parent });
-            const e = (r.entries || []).find(x => x.name === srcName);
-            renderConflictCmp(srcCell, dstCell, e, c.destEntry, isUp);
-          } catch { renderConflictCmp(srcCell, dstCell, null, c.destEntry, isUp); }
-        })();
-      }
-
-      const actions = document.createElement('div');
-      actions.className = 'conflict-actions';
-      actions.setAttribute('role', 'radiogroup');
-      actions.setAttribute('aria-label', sftpSpell(srcName || '?'));
-      for (const act of CONFLICT_ACTIONS) {
-        const id = `conflict-${idx}-${act}`;
-        const rb = document.createElement('input');
-        rb.type = 'radio';
-        rb.name = `conflict-action-${idx}`;
-        rb.id = id;
-        rb.value = act;
-        // Every file starts on Skip: an overwrite is as irreversible as a
-        // delete, so it has to be chosen, never fallen into.
-        rb.checked = act === 'skip';
-        if (CONFLICT_RULES[act]) rb.setAttribute('aria-label', `Overwrite ${CONFLICT_RULES[act]}`);
-        const lab = document.createElement('label');
-        lab.className = 'conflict-action';
-        lab.htmlFor = id;
-        const name = CONFLICT_RULES[act] || act;
-        lab.appendChild(rb);
-        lab.appendChild(document.createTextNode(name[0].toUpperCase() + name.slice(1)));
-        actions.appendChild(lab);
-      }
-      row.appendChild(actions);
-      listEl.appendChild(row);
-      return { row, c, actions };
-    };
-
-    for (let i = 0; i < conflicts.length; i++) rows.push(mkRow(conflicts[i], i));
-
-    const close = () => {
-      unregisterModalCloser(modal);
-      modal.hidden = true;
-      applyBtn.onclick = null; cancelBtn.onclick = null; closeBtn.onclick = null; modal.onclick = null;
-    };
-    // Escape and a vault lock mean "cancel the whole batch", the same as the X
-    // and Cancel buttons - and they must resolve(null) too, or the transfer
-    // awaiting this promise would hang forever with the dialog gone. The central
-    // modal handler runs this for the topmost layer only (see registerModalCloser
-    // in app.js).
-    let settled = false;
-    registerModalCloser(modal, () => { settled = true; close(); resolve(null); });
-    const finish = () => {
-      if (settled) return;
-      const choice = (actions) => {
-        const sel = actions.querySelector('input[type="radio"]:checked');
-        return sel ? sel.value : 'skip';
-      };
-      // This batch only: a default for every later transfer is a setting.
-      const all = always.checked ? choice(rows[0].actions) : null;
-      // Decided only now, so a Rename claims its name once (applyConflictAction).
-      // `asked`: answered for this very file, not by the box or a setting.
-      const out = rows.map(({ c, actions }, i) => Object.assign(
-        applyConflictAction(c, all || choice(actions), direction), { asked: !all || i === 0 }));
-      settled = true;
-      close();
-      resolve(out);
-    };
-    const cancel = () => { settled = true; close(); resolve(null); };
-    applyBtn.onclick = finish;
-    cancelBtn.onclick = cancel;
-    closeBtn.onclick = cancel;
-    modal.onclick = (ev) => { if (ev.target === modal) cancel(); };
-
-    modal.hidden = false;
-    // Cancel has the focus, as on the delete prompt: a reflexive Enter must
-    // not be what overwrites. Deferred like confirmModal's, so the modal
-    // manager first records the control focus returns to.
-    setTimeout(() => cancelBtn.focus(), 0);
-  });
-}
-
-function renderConflictCmp(srcCell, dstCell, srcEntry, dstEntry, isUp) {
-  const one = (e, side) => {
-    if (!e) return `${side}: unknown`;
-    if (e.isDir) return `${side}: folder`;
-    const link = e.isLink && side === 'Target'
-      ? ' · a link: Overwrite replaces the file it leads to, an "If" answer holds it back' : '';
-    return `${side}: ${formatSftpSize(e.size || 0)} · ${fmtSftpTime(e.modifiedMs)}${link}`;
-  };
-  srcCell.textContent = one(srcEntry, 'Source');
-  dstCell.textContent = one(dstEntry, 'Target');
-  const note = sftpConflictMtimeNote(srcEntry && srcEntry.modifiedMs, dstEntry && dstEntry.modifiedMs);
-  if (note) {
-    const n = document.createElement('span');
-    n.className = 'conflict-note';
-    n.textContent = note;
-    srcCell.parentElement.appendChild(n);
-  }
-}
-
-/// Attach the chosen action to a conflict record. Rename picks the first free
-/// "name (n)" against `c.taken` - every name the destination folder will hold
-/// once the batch lands (its listing plus the batch's own targets, built by
-/// queueUploads / queueDownloads and shared by the batch's conflicts) - and
-/// claims it there, so the next rename cannot pick it too. Checking only the
-/// conflicting file's own name chose an existing "a (1).txt" and the transfer
-/// then replaced it. Reports the adjusted destination:
-///   upload → renameRemote (new remote path)
-///   download → localName (the backend's expand_download writes it)
-function applyConflictAction(c, action, direction) {
-  const { taken: sharedTaken, ...rest } = c;
-  const out = { ...rest, action };
-  if (action !== 'rename') return out;
-  const name = direction === 'upload'
-    ? c.remote.split('/').filter(Boolean).pop()
-    : (c.destEntry && c.destEntry.name) || c.remote.split('/').filter(Boolean).pop();
-  const taken = sharedTaken || sftpTakenNames([], false);
-  if (c.destEntry && c.destEntry.name) taken.add(c.destEntry.name);
-  const free = sftpFreeName(name, taken);
-  taken.add(free);
-  if (direction === 'upload') {
-    const dir = c.remote.slice(0, c.remote.lastIndexOf('/')) || '/';
-    out.renameRemote = sftpJoin(dir, free);
-  } else {
-    out.localName = free;
-  }
-  return out;
 }
 
 async function sftpDownloadTo(tabId, fullPath, entry) {
@@ -4857,40 +4466,18 @@ async function sftpAnswerEditConflict(action) {
 // name and the server's are spelled out and kept to themselves, as in every
 // sentence here, and a refusal, which quotes the path, is spelled out too
 // (errSpelled, app.js).
-async function sftpSendTo(fromTabId, fullPath, targetTab, entry) {
+async function sftpSendTo(fromTabId, fullPath, targetTab) {
+  const name = sftpInText(fullPath.split('/').filter(Boolean).pop() || 'file');
+  const to = serverInText(targetTab.serverName);
   try {
-    const base = fullPath.split('/').filter(Boolean).pop() || 'file';
-    const name = sftpInText(base);
-    const to = serverInText(targetTab.serverName);
-    // The same question as an upload's. A folder that cannot be listed is not
-    // checked here; the backend then replaces nothing.
-    const targetDir = targetTab.sftpPath || '/';
-    const there = await sftpCall('sftp_list_dir', { sessionId: targetTab.sessionId, path: targetDir })
-      .then((r) => r.entries || [], () => []);
-    const destEntry = there.find((e) => e.name === base);
-    let answer = null;
-    if (destEntry) {
-      const taken = sftpTakenNames(there.map((e) => e.name), false);
-      const decided = await resolveBatchConflicts(fromTabId, 'upload',
-        [{ local: fullPath, remote: sftpJoin(targetDir, base), destEntry, srcEntry: entry || {}, taken }],
-        `${name} already exists in ${sftpInText(targetDir)} on ${to}. Choose what to do:`);
-      if (!decided) return;
-      if (sftpDroppedByAnswer(decided[0])) {
-        toast(`Not sent: ${name} already exists on ${to}.`, 'info');
-        return;
-      }
-      answer = decided[0];
-    }
     await sftpCall('sftp_server_copy', {
       fromSessionId: state.sessions.get(fromTabId)?.sessionId,
       remote: fullPath,
       targetSessionId: targetTab.sessionId,
-      targetDir,
-      targetName: answer && answer.renameRemote ? answer.renameRemote.split('/').pop() : null,
-      onExists: answer ? sftpOnExists(answer) : 'ask',
+      targetDir: targetTab.sftpPath || '/',
     });
     toast(`Queued ${name} for sending to ${to} - see Transfers.`, 'ok');
-  } catch (e) { sftpFailed(fromTabId, `Could not send ${sftpInText(fullPath)} to ${serverInText(targetTab.serverName)}`, e); }
+  } catch (e) { sftpFailed(fromTabId, `Could not send ${sftpInText(fullPath)} to ${to}`, e); }
 }
 
 // ─── transfer queue panel ───────────────────────────────────────────────────
@@ -4984,7 +4571,8 @@ const sftpJobTime = (j) => sftpClock((j.endedAt - j.startedAt) / 1000) + (j.resu
 function sftpLogJob(j, was = {}) {
   const began = j.state === 'active' && j.startedAt && j.startedAt !== was.startedAt;
   const again = j.state === 'queued' && j.retryAt && j.retryAt !== was.retryAt;
-  if (!began && !again && !(j.endedAt && j.endedAt !== was.endedAt)) return;
+  const asks = j.state === 'asking' && j.question.id !== was.question?.id;
+  if (!began && !again && !asks && !(j.endedAt && j.endedAt !== was.endedAt)) return;
   const tab = sftpTabThatHad(j.sessionId) || [...state.sessions.values()].find((t) => t.serverId === j.serverId);
   if (!tab) return;
   const what = j.kind === 'upload' ? 'Upload' : j.kind === 'download' ? 'Download' : `Send to ${serverInText(j.targetServerName)}`;
@@ -4994,6 +4582,7 @@ function sftpLogJob(j, was = {}) {
   const say = (text, kind) => sftpLog(tab.tabId, `${what} ${text}`, kind);
   if (began) say(`${j.attempts ? 'started again' : j.resume === 'resume' ? 'resumed' : 'started'}: ${file}`);
   else if (again) say(`interrupted: ${target} - ${note}`); // not failed: it goes on by itself
+  else if (asks) say(`waits for your answer: ${sftpQueueTargetText(j)} already exists`);
   else if (j.state === 'failed') say(`failed: ${target} - ${note || 'no reason was given'}`, 'error');
   else if (j.state === 'cancelled') {
     if (!j.removed) say(`cancelled: ${file}`); // else one line is for all of them (sftpQueueRemove)
@@ -5043,14 +4632,15 @@ function sftpQueueDrawSoon() {
   sftpQueueFrame = sftpQueueFrame || requestAnimationFrame(() => {
     sftpQueueFrame = 0;
     renderQueuePanel();
+    sftpQuestionTurn();
   });
 }
 
 /// The run of the queue: the jobs that still run or wait, and what became of those
 /// that ended since the last message. A paused job leaves the run without being
 /// counted, or one of them would keep every later message back; it joins again when
-/// it is resumed, or when its lost connection is back. `paused`: the last job that left
-/// was paused.
+/// it is resumed, or when its lost connection is back. So does one that asks, until it is
+/// answered. `paused`: the last job that left was paused.
 const sftpQueueRun = { open: new Set(), ended: new Map(), paused: false };
 
 /// Left out, for its destination exists. A file that was sent can have a note too: its
@@ -5059,29 +4649,330 @@ const sftpQueueSkipped = (j) => j.state === 'done' && /^Skipped - /.test(j.error
 
 function sftpQueueRunSaw(j) {
   const { open, ended } = sftpQueueRun;
-  const paused = j.state === 'paused';
-  if (paused || ['done', 'failed', 'cancelled'].includes(j.state)) {
+  const over = ['done', 'failed', 'cancelled'].includes(j.state);
+  if (over || ['paused', 'asking'].includes(j.state)) {
     if (!open.delete(j.id)) return;
-    sftpQueueRun.paused = paused;
-    if (!paused) ended.set(j.id, sftpQueueSkipped(j) ? 'skipped' : j.state);
+    sftpQueueRun.paused = j.state === 'paused';
+    if (over) ended.set(j.id, sftpQueueSkipped(j) ? 'skipped' : j.state);
   } else {
     open.add(j.id);
     ended.delete(j.id); // a Retry
   }
 }
 
-/// Say once that the run has ended, and how: not when a pause stopped it, and not to
-/// a user who cancelled it all.
+/// Say once that the run has ended, and how: not when a pause stopped it, and not to a user
+/// who cancelled it all. Not either while files ask and the user sees them.
 function sftpQueueRunOver() {
   const { open, ended, paused } = sftpQueueRun;
-  if (open.size || paused || !ended.size) return;
+  // Away from the files another message tells of those that ask (sftpQuestionTell).
+  const asking = sftpPanelInView(sftpTab(state.activeTabId)) && sftpAsking().length;
+  if (open.size || paused || !ended.size || (asking && !document.hidden)) return;
   const count = (how) => [...ended.values()].filter((x) => x === how).length;
   const [done, skipped, failed] = ['done', 'skipped', 'failed'].map(count);
   ended.clear();
   if (!(done + skipped + failed)) return;
-  const text = [plural(done + skipped + failed, 'file'), skipped && `${skipped} skipped`, failed && `${failed} failed`];
+  const text = [plural(done + skipped + failed, 'file'), skipped && `${skipped} skipped`, failed && `${failed} failed`,
+    asking && filesAskText(asking)];
   toast(`Transfers finished: ${text.filter(Boolean).join(', ')}.`, failed ? 'err' : 'ok', { sticky: document.hidden });
 }
+
+// ─── the question of the queue ──────────────────────────────────────────────
+//
+// A file whose name is taken waits in the queue (`asking`), and the others go on. The dialog
+// (#conflictModal) asks about one file at a time, and goes on to the next one. It comes by
+// itself only over the files, and not while the user types, edits a name in its row, holds a
+// mouse button or has a menu open. The terminal has the focus in a text field, too. Until then,
+// and after "Ask later", the line under the transfers has a button for it, and so has the row of
+// each file.
+
+/// So long a new question takes no answer: a key or a click was meant for what was there.
+const SFTP_QUESTION_MS = 750;
+let sftpQuestionTimer = 0;
+/// The job whose question is on screen, or null.
+let sftpQuestion = null;
+/// The transfers, by number, that do not ask by themselves any more, and the file that does so
+/// all the same: the user has answered from its row, and it can have changed meanwhile.
+const sftpQuestionLater = new Set();
+let sftpQuestionOf = null;
+/// The message while the files are not on screen, and the transfers that it told of.
+let sftpQuestionNote = null;
+const sftpQuestionTold = new Set();
+let sftpMouseDown = false;
+
+const sftpAsking = () => [...queueJobs.values()].filter((j) => j.state === 'asking');
+const sftpAskingNow = () => sftpAsking().filter((j) => !sftpQuestionLater.has(j.batch) || j.id === sftpQuestionOf);
+
+/// Ask, go on to the next question, or stop asking, as the queue is now.
+function sftpQuestionTurn() {
+  if (!state.unlocked) return;
+  const asking = sftpAsking();
+  const [next] = sftpAskingNow();
+  const tab = sftpTab(state.activeTabId);
+  const onFiles = sftpPanelInView(tab);
+  if (onFiles || !asking.length) sftpQuestionUntell();
+  const comes = sftpPanelOnScreen(tab) && !document.hidden && !sftpMouseDown && !isTextEntry(document.activeElement)
+    && !tab._localList.editing() && !tab._remoteList.editing()
+    && !terminalMenuOpen() && !document.querySelector('.sftp-drop-hint.dragover');
+  // A screen reader does not hear of the line under the transfers. Said once, without a number.
+  sftpSay(el('conflictWaits'), next && !sftpQuestion && onFiles && !comes ? 'Files wait for your answer.' : '');
+  if (sftpQuestion) {
+    if (asking.some((j) => j.question.id === sftpQuestion.question.id)) sftpQuestionPaint();
+    else if (next) sftpQuestionShow(next);
+    else sftpQuestionClose();
+  } else if (!next) return;
+  else if (!onFiles) sftpQuestionTell(asking);
+  else if (comes) sftpQuestionShow(next);
+}
+
+/// One message for all, which stays. Once closed it comes again only for another transfer.
+function sftpQuestionTell(asking) {
+  const text = `${filesAskText(asking.length)}. Open ${state.sessions.size ? 'Files' : 'the files of any server'} to answer.`;
+  if (sftpQuestionNote && !sftpQuestionNote._done) sftpSay(sftpQuestionNote.querySelector('.toast-text'), text);
+  else if (asking.some((j) => !sftpQuestionTold.has(j.batch))) sftpQuestionNote = toast(text, 'warn', { sticky: true, pinned: true });
+  for (const j of asking) sftpQuestionTold.add(j.batch);
+}
+
+function sftpQuestionUntell() {
+  if (sftpQuestionNote) sftpQuestionNote.dismiss();
+  sftpQuestionNote = null;
+}
+
+/// The vault has locked: after the unlock every file asks anew.
+function sftpQuestionForget() {
+  sftpQuestionLater.clear();
+  sftpQuestionOf = null;
+  sftpQuestionTold.clear();
+  sftpQuestionUntell();
+}
+
+/// No file that waits now asks by itself any more, nor does a later one of its transfer. Only
+/// `job` does.
+function sftpQuestionPutOff(job) {
+  for (const j of sftpAsking()) sftpQuestionLater.add(j.batch);
+  sftpQuestionOf = job ? job.id : null;
+}
+
+/// The user wants to answer: for `job` alone, so the others are put off, or without it for
+/// all that wait.
+function sftpQuestionOpen(job) {
+  const now = job ? queueJobs.get(job.id) : sftpAsking()[0];
+  if (!now || !now.question) return;
+  if (job) sftpQuestionPutOff(job);
+  else sftpQuestionLater.clear();
+  sftpQuestionShow(now);
+}
+
+/// "a.tar.gz" is "a.tar (1).gz", as `numbered` in queue.rs makes it. A number that is there
+/// already can be a year.
+const sftpNumbered = (name) => name.replace(/(.)(\.[^.]*)?$/s, '$1 (1)$2');
+
+/// Put one of the two files into its box: where it is, its size and its date. `server`: its
+/// name, or null for this computer. `than`: the other file, when this one is compared with it.
+function sftpQuestionFile(id, title, server, path, { size, ms, link }, than) {
+  const make = (tag, cls, ...parts) => {
+    const n = document.createElement(tag);
+    n.className = cls;
+    n.append(...parts);
+    return n;
+  };
+  const fact = (word, value, mine, theirs, more, less) => {
+    const differs = mine == null || theirs == null || mine === theirs ? '' : mine > theirs ? more : less;
+    return make('p', 'conflict-fact', make('span', '', word), ' ', value, ' ', make('b', '', differs));
+  };
+  const local = server == null;
+  const spell = local ? sftpSpellLocal : sftpSpell;
+  const at = sftpNameAt(path, local);
+  el(id).replaceChildren(
+    make('h3', '', `${title} on `, local ? 'this computer' : bdiOf(spellOut(server))),
+    make('p', 'conflict-path', bdiOf(spell(path.slice(0, at))), make('b', '', bdiOf(spell(path.slice(at))))),
+    ...(link == null ? [] : [fact('Link', link ? sftpBdi(link) : 'does not say where it leads')]),
+    fact('Size', size == null ? 'not known' : formatSftpSize(size) + (size < 1024 ? '' : ` (${size.toLocaleString()} bytes)`), size, than?.size, 'larger', 'smaller'),
+    fact('Modified', ms == null ? 'not known' : fmtSftpTime(ms), ms, than?.ms, 'newer', 'older'),
+  );
+}
+
+/// What cannot be decided for a file cannot be chosen. Returns why, for the line below.
+function sftpQuestionLimits(choice, q, source, there) {
+  const isLink = there.link != null;
+  const times = source.ms != null && there.ms != null;
+  const sizes = source.size != null && there.size != null;
+  const replaces = (times && source.ms > there.ms) || (sizes && source.size !== there.size);
+  const cannot = {
+    overwrite: !q.replaceable, newer: isLink || !times, sizeDiffers: isLink || !sizes,
+    newerOrSize: isLink || !(replaces || (times && sizes)),
+  };
+  for (const radio of choice) radio.disabled = !!cannot[radio.value];
+  const unknown = (file, { size, ms }, more = '') => {
+    const what = [ms == null && 'date', size == null && 'size'].filter(Boolean);
+    return what.length && `The ${what.join(' and ')} of the ${file} file ${what.length > 1 ? 'are not known, so they' : 'is not known, so it'} cannot be compared${more}.`;
+  };
+  return [
+    q.changed && 'The existing file has changed meanwhile.',
+    !q.replaceable && 'This is a link that SSHSpan does not follow, so it cannot be overwritten.',
+    q.replaceable && isLink && 'This is a link. Overwrite replaces the file it leads to. The "if" choices cannot be used for links.',
+    q.replaceable && unknown('new', source),
+    q.replaceable && unknown('existing', there, ', and SSHSpan may not notice a later change'),
+  ].filter(Boolean).join(' ');
+}
+
+function sftpQuestionShow(job) {
+  const modal = el('conflictModal');
+  const { choice, newName, rest } = modal.firstElementChild.elements;
+  const q = job.question;
+  const [from, to, target] = {
+    upload: [null, job.serverName, job.remotePath],
+    download: [job.serverName, null, job.localPath],
+    serverCopy: [job.serverName, job.targetServerName, job.targetRemotePath],
+  }[job.kind];
+  const source = { size: q.sourceSize, ms: q.sourceModifiedMs };
+  const there = { size: q.size, ms: q.modifiedMs, link: q.linkTo };
+  sftpQuestionFile('conflictSource', 'New file', from, from == null ? job.localPath : job.remotePath, source, there);
+  sftpQuestionFile('conflictTarget', 'Existing file', to, target, there);
+  el('conflictWhy').textContent = sftpQuestionLimits(choice, q, source, there);
+  const name = target.slice(sftpNameAt(target, to == null));
+  choice.value = 'skip';
+  newName.value = newName.defaultValue = sftpNumbered(name);
+  rest.checked = false;
+  sftpQuestion = job;
+  sftpQuestionPaint();
+  sftpQuestionFailed('');
+  const isNext = !modal.hidden;
+  sftpQuestionTakes(isNext ? 'choices' : 'nothing');
+  el('conflictLive').textContent = isNext ? `Next file: ${sftpSpell(name)} already exists. ${el('conflictWhy').textContent}` : '';
+  if (!isNext) {
+    // A lock closes it, and the file still waits after it.
+    registerModalCloser(modal, sftpQuestionAskLater, sftpQuestionClose);
+    modal.hidden = false;
+  }
+  for (const path of modal.querySelectorAll('.conflict-path')) path.scrollTop = path.lastChild.offsetTop; // the name
+  modal.querySelector('.modal-body').scrollTop = 0;
+  const skip = [...choice].at(-1);
+  skip.scrollIntoView({ block: 'nearest' }); // it can have the focus already, from the file before
+  const focus = () => { if (modalStack.at(-1)?.node === modal) skip.focus(); }; // not from a dialog above it
+  if (isNext) focus(); // at once: the next letter can be for the name that was there
+  else setTimeout(focus, 0); // after the modal manager has noted what had the focus
+}
+
+function sftpQuestionFailed(text) {
+  el('conflictError').textContent = text;
+  el('conflictError').hidden = !text;
+  if (text) el('conflictError').scrollIntoView({ block: 'nearest' });
+}
+
+/// What follows from the choice, and how many files wait or get the same answer: not those
+/// that have one of their own. Files of a transfer can still be coming.
+function sftpQuestionPaint() {
+  const { id, batch } = sftpQuestion;
+  const { choice, rest } = el('conflictModal').firstElementChild.elements;
+  const others = [...queueJobs.values()].filter((j) => j.batch === batch && j.id !== id && !j.answered && sftpQueueTabOf(j) === 'queued').length;
+  el('conflictRest').classList.toggle('none', !others);
+  const [files, exist] = others === 1 ? ['other file', 'it already exists'] : [`${others} other files`, 'they already exist'];
+  sftpSay(el('conflictRestText'), `Do the same for the ${files} that you added with this one, if ${exist}`);
+  el('conflictNumbers').hidden = !(rest.checked && choice.value === 'rename');
+  const waits = sftpAskingNow().length;
+  sftpSay(el('conflictLaterText'), `Ask later: ${waits > 1 ? `${waits} files stay` : 'the file stays'} in the queue until you answer.`);
+}
+
+/// "Ask later", Escape and a click beside the dialog.
+function sftpQuestionAskLater() {
+  sftpQuestionPutOff();
+  sftpQuestionClose();
+}
+
+function sftpQuestionClose() {
+  const modal = el('conflictModal');
+  sftpQuestion = null;
+  unregisterModalCloser(modal);
+  modal.hidden = true;
+}
+
+/// The event about the answered file brings the next question, or closes the dialog.
+async function sftpQuestionAnswer() {
+  const job = sftpQuestion;
+  const { choice, newName, rest } = el('conflictModal').firstElementChild.elements;
+  sftpQuestionTakes('busy');
+  sftpQuestionFailed('');
+  if (rest.checked) sftpQuestionLater.delete(job.batch); // a link still asks
+  try {
+    await call('sftp_queue_answer', {
+      questionId: job.question.id, onExists: choice.value,
+      // Null for the name that was offered: it can be taken too, and then the next number is.
+      newName: choice.value === 'rename' && newName.value !== newName.defaultValue ? newName.value : null, rest: rest.checked,
+    });
+  } catch (e) {
+    if (sftpQuestion !== job) return;
+    sftpQuestionTakes('all');
+    sftpQuestionFailed(errSpelled(e));
+  }
+}
+
+/// What the dialog takes from now on: 'nothing' of a new question, 'choices' but no answer yet
+/// when it goes on to the next file, 'all', or nothing while it is 'busy' with an answer.
+function sftpQuestionTakes(what) {
+  clearTimeout(sftpQuestionTimer);
+  el('conflictModal').firstElementChild.dataset.takes = what;
+  if (what === 'nothing' || what === 'choices') sftpQuestionTimer = setTimeout(sftpQuestionTakes, SFTP_QUESTION_MS, 'all');
+}
+
+/// Stop the keys and clicks that the dialog does not take. Each such key of a new dialog starts
+/// the wait again, which ends when the keyboard is quiet. For the next file only a letter does:
+/// it was for a name. A key that is held down only writes a name.
+function sftpQuestionGuard(ev) {
+  const modal = el('conflictModal');
+  const isKey = ev.type === 'keydown';
+  if (!sftpQuestion || (!isKey && !modal.contains(ev.target))) return;
+  const { takes } = modal.firstElementChild.dataset;
+  if (modalStack.at(-1)?.node !== modal) {
+    if (isKey && takes !== 'busy') sftpQuestionTakes('nothing'); // for the dialog above it
+    return;
+  }
+  if (isKey && (ev.ctrlKey || ev.metaKey) && ev.key.length === 1) return; // Ctrl+L, or Ctrl+A in the name
+  const answers = isKey ? ['Enter', 'Escape'].includes(ev.key) : !ev.target.closest('fieldset, #conflictRest');
+  const inName = ev.target.name === 'newName';
+  const held = ev.repeat && (answers || !inName);
+  const writes = isKey && ev.key.length === 1 && ev.key !== ' ' && !inName;
+  if (takes === 'nothing' ? isKey : takes === 'choices' && writes) sftpQuestionTakes(takes);
+  if (!held && (takes === 'all' || (takes === 'choices' && !answers))) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+}
+
+(function sftpWireQuestion() {
+  const modal = el('conflictModal');
+  const form = modal.firstElementChild;
+  const { choice, newName } = form.elements;
+  for (const type of ['mousedown', 'click', 'keydown']) window.addEventListener(type, sftpQuestionGuard, true);
+  for (const type of ['pointerdown', 'pointerup', 'pointercancel']) {
+    window.addEventListener(type, (ev) => { sftpMouseDown = ev.buttons > 0; }, true);
+  }
+  modal.addEventListener('mousedown', (ev) => {
+    if (ev.target !== modal || ev.button) return;
+    ev.preventDefault(); // or it takes the focus from where it goes back to
+    sftpQuestionAskLater();
+  });
+  for (const id of ['conflictCloseBtn', 'conflictLaterBtn']) el(id).addEventListener('click', sftpQuestionAskLater);
+  form.addEventListener('submit', (ev) => { ev.preventDefault(); sftpQuestionAnswer(); });
+  let byMouse = false;
+  form.addEventListener('mousedown', () => { byMouse = true; });
+  form.addEventListener('keydown', (ev) => {
+    byMouse = false;
+    // The arrow keys do not go round: the next one after Skip would be Overwrite.
+    const free = [...choice].filter((radio) => !radio.disabled);
+    const end = { ArrowUp: free[0], ArrowLeft: free[0], ArrowDown: free.at(-1), ArrowRight: free.at(-1) }[ev.key];
+    if (ev.target === end) ev.preventDefault();
+  });
+  form.addEventListener('change', (ev) => {
+    if (!sftpQuestion) return; // the name loses the focus when the dialog closes
+    sftpQuestionPaint();
+    // With the arrow keys the user can be on the way to another choice.
+    if (byMouse && ev.target.value === 'rename') toName();
+  });
+  // To the name, with the part before its ending selected.
+  const toName = () => { newName.focus(); sftpSelectStem(newName); };
+  const rename = () => { choice.value = 'rename'; sftpQuestionPaint(); };
+  newName.addEventListener('input', rename);
+  newName.addEventListener('click', () => { if (choice.value !== 'rename') { rename(); toName(); } });
+})();
 
 /// Countdown ticker for auto-retry backoffs (Task 2). A single shared
 /// interval for the module's whole lifetime - never one per row - so there
@@ -5090,9 +4981,9 @@ function sftpQueueRunOver() {
 /// the rows in place, so re-invoking it here is exactly as safe as the
 /// backend pushing another sftp-queue event.
 setInterval(() => {
-  if (!document.getElementById('sftpQueueList')) return;
   const retrying = [...queueJobs.values()].some(j => j.state === 'queued' && j.retryAt);
   if (retrying) renderQueuePanel();
+  sftpQuestionTurn(); // what was in its way can be gone
 }, 1000);
 
 /// The bytes a job moves in all. A "Send to" moves its file twice, to this
@@ -5245,10 +5136,14 @@ function buildQueuePanel() {
   const retryAll = allBtn('refresh-cw', 'Retry all', 'Retry every failed transfer whose server is connected, but not the cancelled ones', '', sftpQueueRetryAll);
   const clear = allBtn('trash-2', '', '', '', sftpQueueClear);
   retryAll.classList.add('keeps-word'); // its sign is that of Refresh in the toolbar
+  const ask = document.createElement('button');
+  ask.type = 'button';
+  ask.className = 'sftp-queueask';
+  ask.addEventListener('click', () => sftpQuestionOpen());
   const summary = document.createElement('span');
   summary.className = 'sftp-queuesummary';
   summary.id = 'sftpQueueSummary';
-  foot.append(tabs, all, summary);
+  foot.append(tabs, all, ask, summary);
 
   // The rows of the open tab. It holds the focus for all of them, as a file list
   // does, and is where the keyboard goes when a row that had it leaves the list.
@@ -5299,7 +5194,7 @@ function buildQueuePanel() {
 
   panel.append(handle, foot, list);
   panel._q = {
-    tabs: [...tabs.children], pauseAll, resumeAll, cancelAll, retryAll, clear, summary, list, scrolled: false, set: null,
+    tabs: [...tabs.children], pauseAll, resumeAll, cancelAll, retryAll, clear, ask, summary, list, scrolled: false, set: null,
     rows: list.querySelector('tbody'), statusTitle: list.querySelector('th.q-status'), note: list.querySelector('.sftp-queuenote'),
     ids: [], // of the jobs of the rows, in order
     doubt: null, // the job whose row had only just come under the pointer when it was pressed
@@ -5409,6 +5304,8 @@ function openQueueMenu(x, y, picked) {
   const of = (verb, jobs) => (picked.length > 1 ? `${verb} ${plural(jobs.length, 'transfer')}` : verb);
   const send = (go) => (jobs) => go(sftpQueueIds(jobs)).catch((e) => toast(errSpelled(e), 'err'));
   const is = (...states) => picked.filter((j) => states.includes(j.state));
+  const asks = is('asking');
+  if (asks.length === 1) mk('Answer...', 'question', asks, ([j]) => sftpQuestionOpen(j)); // for more there is the line below
   const going = picked.filter((j) => sftpQueueIsGoing(j) && !j.stopping);
   mk(of('Pause', going), 'pause', going, send((jobIds) => call('sftp_queue_pause', { jobIds })));
   const paused = is('paused').filter((j) => !j.waits);
@@ -5417,8 +5314,6 @@ function openQueueMenu(x, y, picked) {
   else mk(of('Resume', paused), 'play', paused, null, { disabled: true, title: 'Reconnect to the server first' });
   const over = is('failed', 'cancelled');
   mk(of('Retry', over), 'refresh-cw', over, sftpQueueRetry);
-  const held = picked.filter((j) => j.exists);
-  mk(picked.length > 1 ? `Replace ${plural(held.length, 'existing file')}` : 'Replace the existing file', 'replace', held, sftpQueueReplace);
   mk(of('Remove', picked), 'trash-2', picked, sftpQueueRemove, { danger: queueTab === 'queued', key: 'Del' });
   if (picked.length) items.push('sep');
   if (queueTab === 'queued') mk('Cancel all', 'trash-2', all, sftpQueueCancelAll, { danger: true });
@@ -5476,22 +5371,16 @@ function sftpQueueClear() {
 }
 
 /// Retry those of `jobs` whose server is connected, and say how many are not: these
-/// keep their reason in the list. With `replace` the files are held back because they
-/// exist, and a question comes first. Its answer does not cover a link; the backend
-/// holds that back again.
-async function sftpQueueRetry(jobs, replace) {
+/// keep their reason in the list.
+async function sftpQueueRetry(jobs) {
   const ready = jobs.filter(sftpQueueJobResumable);
-  const one = ready.length === 1;
-  if (replace && ready.length && !(await confirmModal(one ? 'Replace file' : 'Replace files',
-    one ? `Replace ${sftpQueueTargetText(ready[0])}? Its present content is lost.` : `Replace ${ready.length} files? Their present content is lost.`, 'Replace'))) return;
   try {
-    if (ready.length) await call('sftp_queue_retry', { jobIds: sftpQueueIds(ready), onExists: replace ? 'overwrite' : null });
+    if (ready.length) await call('sftp_queue_retry', { jobIds: sftpQueueIds(ready) });
   } catch (e) { toast(errSpelled(e), 'err'); return; }
   if (jobs.length === 1 && !ready.length) {
     toast(`Reconnect to ${sftpEndNames(sftpQueueAway(jobs[0])).join(' and ')} to retry.`, 'info');
   } else sftpQueueSayApart('failed', 'Retried', ready.length, jobs.length - ready.length);
 }
-const sftpQueueReplace = (jobs) => sftpQueueRetry(jobs, true);
 /// Not the cancelled ones: the user did not want those.
 const sftpQueueRetryAll = () => sftpQueueRetry([...queueJobs.values()].filter((j) => j.state === 'failed'));
 
@@ -5525,7 +5414,11 @@ function sftpQueuePauseOrResume() {
 /// paused is still worked out here, to say so.
 async function sftpQueueResumeAllResumable() {
   const paused = [...queueJobs.values()].filter(j => j.state === 'paused' && !j.waits);
-  if (!paused.length) { toast('Nothing paused to resume.', 'info'); return; }
+  if (!paused.length) {
+    const asking = sftpAsking().length;
+    toast(asking ? `Nothing runs. ${filesAskText(asking)}.` : 'Nothing paused to resume.', 'info');
+    return;
+  }
   const skipped = paused.filter(j => !sftpQueueJobResumable(j)).length;
   try {
     await call('sftp_queue_resume_all');
@@ -5547,7 +5440,7 @@ async function sftpQueueResumeAllResumable() {
 /// jobId -> the row element showing it.
 const sftpQueueRows = new Map();
 
-/// Where a job stands in the Queued tab: 0 running, 1 paused after it had begun,
+/// Where a job stands in the Queued tab: 0 running, 1 asking, or paused after it had begun,
 /// 2 waiting its turn, 3 paused before it began, 4 paused with its server not connected.
 /// Within one the order is the queue's. A file that the user pauses while it runs stays
 /// near its place, and its Resume button in view.
@@ -5558,6 +5451,7 @@ const sftpQueueRows = new Map();
 /// run before: one that stands before the others in the queue can start before them.
 function sftpQueuePlace(j, lost = new Set()) {
   if (j.state === 'active' || j.ran) return 0;
+  if (j.state === 'asking') return 1;
   if (j.state !== 'paused' || j.waits) return 2;
   if (!sftpQueueAway(j).every(([id]) => lost.has(id))) return 4;
   return j.bytesDone > 0 ? 1 : 3;
@@ -5602,7 +5496,7 @@ function sftpQueueServer(name, after) {
 /// tooltip, and with `show` in the cell.
 function sftpQueuePath(cell, path, spell, server, show) {
   const p = String(path || '');
-  const name = p.slice(p.lastIndexOf(spell === sftpSpellLocal && p.includes('\\') && !p.includes('/') ? '\\' : '/') + 1);
+  const name = p.slice(sftpNameAt(p, spell === sftpSpellLocal));
   const part = (cls, bdi) => {
     const s = document.createElement('span');
     s.className = cls;
@@ -5619,6 +5513,9 @@ function sftpQueuePath(cell, path, spell, server, show) {
   cell.append(wrap);
   cell.title = spell(p) + (server ? ` on ${serverInText(server)}` : '');
 }
+
+/// The paths of a job. An answer can give it another name: then it gets a new row.
+const sftpQueuePaths = (j) => [j.localPath, j.remotePath, j.targetRemotePath].join('\n');
 
 /// Build one row with what does not change; sftpQueueFillRow puts in the rest.
 /// Dynamic text goes in through textContent only.
@@ -5657,7 +5554,7 @@ function sftpQueueBuildRow(j) {
   const prog = cell('q-prog');
   prog.innerHTML = '<div class="q-progwrap"><span class="sftp-queuebar"><span class="sftp-queuefill"></span></span><span class="q-pct"></span></div>';
   row._q = {
-    size, status, prog, fill: prog.querySelector('.sftp-queuefill'), pct: prog.querySelector('.q-pct'),
+    paths: sftpQueuePaths(j), size, status, prog, fill: prog.querySelector('.sftp-queuefill'), pct: prog.querySelector('.q-pct'),
     time: cell('q-time'), actions: cell('q-act'), actionsKey: null, job: null, place: null, moved: false,
     // The buttons became others; one of them was used; when the row takes clicks again.
     swapped: false, clicked: false, free: 0,
@@ -5665,7 +5562,7 @@ function sftpQueueBuildRow(j) {
   return row;
 }
 
-/// "Not replaced: /a/long/path already exists.": the row has the path already, and the
+/// "/a/long/path is a folder on the server, so ...": the row has the path already, and the
 /// column has no room for it and the reason. The tooltip keeps it.
 function sftpQueueReason(j, note) {
   for (const p of [j.targetRemotePath, j.kind === 'download' ? j.localPath : '', j.remotePath]) {
@@ -5700,9 +5597,10 @@ function sftpQueueStatus(j, away) {
     const [, now, most] = /\((\d+)\/(\d+)\)\s*$/.exec(note) || [];
     return [`Retry in ${secs} s${most ? ` (${now} of ${most})` : ''}`, 'warn', note];
   }
+  if (j.state === 'asking') return ['Waits for your answer', 'warn', `${sftpQueueTargetText(j)} already exists. The other transfers go on.`];
   if (j.waits) {
     const servers = away.length ? away : sftpEndNames(sftpQueueEnds(j)); // none: the page has yet to see it
-    return ['Waits for connection', 'warn', `The connection was lost. This file goes on by itself when ${servers.join(' and ')} ${servers.length > 1 ? 'are' : 'is'} connected again.`];
+    return ['Waits for connection', 'warn', `This file goes on by itself when ${servers.join(' and ')} ${servers.length > 1 ? 'are' : 'is'} connected again.`];
   }
   if (j.state === 'paused') return [away.length ? 'Paused, not connected' : 'Paused', '', note];
   if (j.state === 'failed') return [sftpQueueReason(j, note) || 'Failed', 'bad', note];
@@ -5742,9 +5640,9 @@ function sftpQueueFillRow(row, j, place) {
   // The buttons are rebuilt only when what they OFFER changes - not on every
   // state change: queued -> active offers the same Pause/Cancel, and
   // replacing them under a pressed pointer ate the click.
-  const actionsKey = j.stopping ? 'none' : sftpQueueIsGoing(j) ? 'pause'
+  const actionsKey = j.stopping ? 'none' : sftpQueueIsGoing(j) ? 'pause' : j.state === 'asking' ? 'answer'
     : j.state === 'paused' ? (away ? `reconnect:${away}` : 'resume')
-      : j.state === 'failed' || j.state === 'cancelled' ? (j.exists ? 'replace' : 'retry') : 'none';
+      : j.state === 'failed' || j.state === 'cancelled' ? 'retry' : 'none';
   if (q.actionsKey !== actionsKey) {
     q.swapped = q.actionsKey !== null;
     q.actionsKey = actionsKey;
@@ -5776,6 +5674,7 @@ function sftpQueueActionButtons(j) {
   if (sftpQueueIsGoing(j)) {
     return [btn('Pause', ico('pause'), () => call('sftp_queue_pause', { jobIds: [j.id] })), cancel()];
   }
+  if (j.state === 'asking') return [btn('Answer...', ico('question'), async () => sftpQuestionOpen(j)), cancel()];
   if (j.state === 'paused') {
     let resume;
     const away = sftpEndNames(sftpQueueAway(j));
@@ -5794,10 +5693,7 @@ function sftpQueueActionButtons(j) {
     return [resume, cancel()];
   }
   if (j.state === 'failed' || j.state === 'cancelled') {
-    const retry = btn('Retry', ico('refresh-cw'), () => call('sftp_queue_retry', { jobIds: [j.id] }));
-    if (!j.exists) return [retry];
-    // Nothing was replaced because nobody chose to: here it can be chosen.
-    return [btn('Replace the existing file', ico('replace'), () => sftpQueueReplace([j])), retry];
+    return [btn('Retry', ico('refresh-cw'), () => call('sftp_queue_retry', { jobIds: [j.id] }))];
   }
   return [];
 }
@@ -5915,7 +5811,7 @@ function sftpQueueShowRows(panel, all, shown, place, view) {
   panel.classList.toggle('many-servers', all.some((j) => serverOf(j) !== serverOf(all[0])));
   sftpSay(q.statusTitle, queueTab === 'failed' ? 'Reason' : 'Status');
   for (const j of shown) {
-    if (!sftpQueueRows.has(j.id)) sftpQueueRows.set(j.id, sftpQueueBuildRow(j));
+    if (sftpQueueRows.get(j.id)?._q.paths !== sftpQueuePaths(j)) sftpQueueRows.set(j.id, sftpQueueBuildRow(j));
     sftpQueueFillRow(sftpQueueRows.get(j.id), j, place(j));
   }
   const left = all.length - shown.length;
@@ -5947,13 +5843,13 @@ function renderQueuePanel() {
   const lost = sftpDroppedServers();
   const place = (j) => sftpQueuePlace(j, lost);
   const places = [[], [], [], [], []];
-  const are = { running: [], waiting: [], lost: [], paused: [], apart: [] };
+  const are = { running: [], waiting: [], asking: [], lost: [], paused: [], apart: [] };
   const lists = { failed: [], done: [] };
   for (const j of queueJobs.values()) {
     const tab = sftpQueueTabOf(j);
     if (tab !== 'queued') { lists[tab].push(j); continue; }
     places[place(j)].push(j);
-    are[j.state === 'active' ? 'running' : j.state !== 'paused' ? 'waiting' : j.waits ? 'lost' : sftpQueueJobResumable(j) ? 'paused' : 'apart'].push(j);
+    are[j.state === 'active' ? 'running' : j.state === 'asking' ? 'asking' : j.state !== 'paused' ? 'waiting' : j.waits ? 'lost' : sftpQueueJobResumable(j) ? 'paused' : 'apart'].push(j);
   }
   lists.queued = places.flat();
   const failures = lists.failed.filter((j) => j.state === 'failed').length;
@@ -5986,6 +5882,9 @@ function renderQueuePanel() {
   q.clear.disabled = !all.length;
   sftpSay(q.clear.lastChild, queueTab === 'failed' ? 'Clear failed' : 'Clear finished');
   q.clear.title = queueTab === 'failed' ? 'Remove the failed and cancelled transfers from the list' : 'Remove the finished transfers from the list';
+  q.ask.hidden = !are.asking.length;
+  sftpSay(q.ask, filesAskText(are.asking.length));
+  q.ask.title = q.ask.textContent;
   const summary = empty ? 'None yet - uploads and downloads show here'
     : sftpQueueSummary(are, failures, lists.failed.length - failures);
   sftpSay(q.summary, summary);
@@ -6067,6 +5966,10 @@ function wireSftpDrop(_panel, _tabId, _hint) {
     // server is open to take it.
     if (!sftpPanelOnScreen(tab) || !sftpUploadDir(tab)) {
       for (const h of document.querySelectorAll('.sftp-drop-hint.dragover')) h.classList.remove('dragover');
+      // The question has come by itself, maybe while the user was choosing the files.
+      if (sftpQuestion && event.payload.type === 'drop' && event.payload.paths?.length) {
+        toast('Nothing was added, because a question is open. Answer it, then drop the files again.', 'warn');
+      }
       return;
     }
     const hint = document.querySelector(`#sftpPanel-${tab.tabId} .sftp-drop-hint`);
@@ -6227,7 +6130,7 @@ function sftpClearDropMarks() {
 /// What a drag released on `target` does - the same actions the menus offer:
 /// remote items onto a remote folder move there (after asking, as a drop
 /// always has), local items onto the remote side upload, remote items onto
-/// the local side download (through the usual "already exists" check).
+/// the local side download.
 /// `drag` as sftpDragFromRow makes it, `target` as sftpDropTargetAt does
 /// ({ side, dir }). Resolves once the move ran or the transfers are queued.
 async function sftpDropDragged(drag, target) {
@@ -6583,7 +6486,7 @@ function sftpSyncLocalNav(tabId, name) {
 function sftpCutOff(tab) {
   const last = ![...state.sessions.values()].some((t) => t !== tab && t.serverId === tab.serverId && window.tabSessionLive(t.tabId));
   const ours = (j) => sftpQueueEnds(j).some(([server, session]) => session === tab.sessionId || (last && server === tab.serverId));
-  const moving = [...queueJobs.values()].filter((j) => sftpQueueIsGoing(j) && ours(j)).length;
+  const moving = [...queueJobs.values()].filter((j) => (sftpQueueIsGoing(j) || j.state === 'asking') && ours(j)).length;
   const open = tab._edits ? tab._edits.size : 0;
   return [moving && `${plural(moving, 'transfer')} will pause until you resume ${moving === 1 ? 'it' : 'them'}`,
     open && `${plural(open, 'file')} open for editing will no longer be saved to the server`].filter(Boolean).join(', and ');
@@ -6604,8 +6507,8 @@ window.sftpFocusList = sftpFocusList;
 window.sftpPaintConnection = sftpPaintConnection;
 window.sftpQueueDownloads = queueDownloads;
 window.renderQueuePanel = renderQueuePanel;
+window.sftpQuestionForget = sftpQuestionForget;
 window.sftpLog = sftpLog;
-window.sftpConflictDefaults = sftpConflictDefaults;
 window.sftpCmpToggle = sftpCmpToggle;
 window.sftpApplyHidden = sftpApplyHidden;
 window.sftpApplyLayout = sftpApplyLayout;

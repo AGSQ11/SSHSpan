@@ -2135,6 +2135,14 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
 .sftp-queueall { flex: none; display: flex; gap: 2px; padding-left: 6px; }
 .sftp-queueall .sftp-tb { height: 24px; }
 .sftp-queueall .sftp-tb svg { width: 14px; height: 14px; }
+/* Files that wait for an answer: the way to the question. */
+.sftp-queueask {
+  flex: 0 1 auto; min-width: 0; height: 22px; padding: 0 8px; margin-left: 8px;
+  border: 1px solid currentColor; border-radius: 6px; background: transparent; color: var(--warn);
+  font: inherit; font-weight: 600; cursor: pointer;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.sftp-queueask:hover { background: var(--hover); }
 .sftp-queuesummary {
   flex: 1; min-width: 0; padding-left: 12px; text-align: right; font-size: 12px; color: var(--text-dim);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums;
@@ -2256,36 +2264,43 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
 .chmod-grid tbody th { text-align: left; font-size: 13px; color: var(--text); }
 .chmod-grid input[type="checkbox"] { accent-color: var(--accent); width: 16px; height: 16px; }
 
-/* overwrite-conflict dialog (FileZilla "file already exists") */
-.conflict-list {
-  display: flex; flex-direction: column; gap: 8px;
-  max-height: 320px; overflow: auto;
-  margin: 8px 0;
+/* The question of the transfer queue. One size whatever the file, so the buttons stay where
+   they were when the next question comes. A long path scrolls in its box. */
+#conflictModal .modal { width: 740px; height: min(500px, calc(100vh - 60px)); }
+#conflictModal .modal-body { display: grid; grid-template-columns: minmax(0, 1fr) 264px; gap: 12px 18px; align-content: start; }
+#conflictModal .modal-body > :nth-child(n + 3) { grid-column: 1 / -1; }
+.conflict-files { display: flex; flex-direction: column; gap: 10px; }
+.conflict-files section { padding: 7px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-2); }
+.conflict-files h3, #conflictModal legend { font-size: 12px; font-weight: 600; color: var(--text-dim); }
+.modal-body .conflict-path {
+  position: relative; max-height: 4.35em; margin: 3px 0 5px; overflow-y: auto;
+  font: 12px/1.45 var(--mono); color: var(--text); overflow-wrap: anywhere;
 }
-.conflict-item {
-  border: 1px solid var(--line); border-radius: 8px;
-  padding: 8px 10px; background: var(--panel-2);
-  display: flex; flex-direction: column; gap: 6px;
+.modal-body .conflict-fact { max-height: 3em; overflow-y: auto; color: var(--text); overflow-wrap: anywhere; }
+.conflict-fact span { display: inline-block; min-width: 58px; color: var(--text-faint); }
+.conflict-fact b { font-weight: 600; color: var(--warn); }
+#conflictModal fieldset { border: 0; min-width: 0; }
+#conflictModal legend { margin-bottom: 4px; }
+#conflictModal fieldset label {
+  display: flex; flex-direction: row; align-items: center; gap: 9px;
+  padding: 5px 8px; border-radius: 6px; font-size: 12.5px; color: var(--text); cursor: pointer;
 }
-.conflict-item-head { display: flex; align-items: center; gap: 8px; }
-.conflict-dir { color: var(--accent); font-weight: 600; font-size: 13px; }
-.conflict-name {
-  font-size: 13px; color: var(--text); font-weight: 600;
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+#conflictModal fieldset label:has(:checked) { background: var(--accent-weak); }
+#conflictModal fieldset label:has(:focus-visible) { box-shadow: var(--ring); }
+#conflictModal fieldset label:has(:disabled) { color: var(--text-faint); cursor: default; }
+#conflictModal input[type="radio"] { accent-color: var(--accent); margin: 0; }
+#conflictModal input[type="radio"]:focus { outline: none; box-shadow: none; }
+#conflictModal fieldset input[type="text"] { width: calc(100% - 38px); margin: 2px 8px 4px 30px; }
+#conflictRest { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+#conflictRest label { white-space: normal; }
+#conflictRest.none { visibility: hidden; }
+#conflictModal .modal-footer .hint { margin-right: auto; }
+#conflictModal :is([data-takes="nothing"], [data-takes="busy"]) :is(fieldset, #conflictRest),
+#conflictModal form:not([data-takes="all"]) .modal-footer button { opacity: 0.5; }
+@media (max-width: 620px) {
+  #conflictModal .modal-body { grid-template-columns: minmax(0, 1fr); }
+  #conflictModal .modal-footer .hint { display: none; }
 }
-.conflict-cmp {
-  display: flex; flex-wrap: wrap; column-gap: 14px; row-gap: 2px;
-  font-size: 11px; color: var(--text-dim);
-  font-family: var(--mono);
-}
-.conflict-note { color: var(--warn); }
-.conflict-actions { display: flex; flex-wrap: wrap; gap: 6px 12px; padding-top: 2px; }
-.conflict-action {
-  display: inline-flex; align-items: center; gap: 5px;
-  font-size: 12px; color: var(--text); cursor: pointer;
-}
-.conflict-action input[type="radio"] { accent-color: var(--accent); }
-.conflict-action.disabled { color: var(--text-faint); cursor: not-allowed; }
 
 /* drop overlay: invisible until a drag hovers the panel (.dragover) */
 .sftp-drop-hint {

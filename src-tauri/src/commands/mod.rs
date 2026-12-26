@@ -452,6 +452,7 @@ pub fn vault_status(app: AppHandle) -> CmdResult<serde_json::Value> {
         "unlocked": unlocked,
         "filesLeft": queue.left(),
         "filesWaiting": queue.waiting(),
+        "filesAsking": queue.asking(),
     }))
 }
 
@@ -2931,7 +2932,7 @@ mod tests {
     // ── A7-11 / A2-14 / A5-32: settings defaults and value validation ──
 
     /// Every value the renderer writes through `settings_set` today, per key:
-    /// the app.js Settings rows and the sftp.js toggles, conflict dialog and
+    /// the app.js Settings rows and the sftp.js toggles and
     /// folders last used. All of them must be accepted.
     const RENDERER_SETTING_VALUES: &[(&str, &[&str])] = &[
         // String(mins), mins = min(1440, parseInt of /^\d+$/)
@@ -2961,7 +2962,7 @@ mod tests {
         ),
         ("sftpVerifyTransfers", &["true", "false"]),
         ("sftpRunWhileLocked", &["true", "false"]),
-        // Settings select ("ask") + the conflict dialog's CONFLICT_ACTIONS
+        // The words of `OnExists`
         (
             "sftpConflictUpload",
             &[
@@ -9065,6 +9066,7 @@ mod rw_tests {
         let status = status.split("\n}\n").next().unwrap();
         assert!(status.contains("\"filesLeft\": queue.left(),"));
         assert!(status.contains("\"filesWaiting\": queue.waiting(),"));
+        assert!(status.contains("\"filesAsking\": queue.asking(),"));
     }
 
     /// Transfers go on behind a lock. So no command that has to do with a

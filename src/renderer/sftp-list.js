@@ -351,6 +351,12 @@ function sftpCompareNames(a, b) {
 /// its own (Macs store some names so).
 const sftpFold = (text) => text.normalize('NFC').toLowerCase();
 
+/// Select in `input` the part of a file name before its last dot.
+function sftpSelectStem(input) {
+  const dot = input.value.lastIndexOf('.');
+  input.setSelectionRange(0, dot > 0 ? dot : input.value.length);
+}
+
 /// Typed characters within this time are one text.
 const SFTP_TYPED_MS = 1000;
 
@@ -849,6 +855,9 @@ function sftpListCreate(o) {
     const end = Math.max(left + SFTP_EDIT_MIN, ends[0] + input.scrollWidth - input.clientWidth);
     box.style.width = (ends.find((x) => x >= end) ?? end) - left + 'px';
   }
+  /// Whether a name is edited, also while its rename waits for the answer, or what is typed on after
+  /// an edit that has ended by itself.
+  const editing = () => !!edit || performance.now() - cutOff < SFTP_TYPED_MS;
   /// Edit the name of `entry` in its row; false when it is not in the list. Enter saves, and so does
   /// going elsewhere in the app; Escape does not, nor does a window or a dialog that comes to the
   /// front.
@@ -939,7 +948,8 @@ function sftpListCreate(o) {
     });
     placeEdit();
     input.focus({ preventScroll: true });
-    input.setSelectionRange(0, entry.isDir ? was.length : splitExt(was)[0].length);
+    if (entry.isDir) input.select();
+    else sftpSelectStem(input);
     return true;
   }
 
@@ -1222,7 +1232,7 @@ function sftpListCreate(o) {
   placeColumns();
   paintHead();
   return {
-    wrap, bar, says, tbody, open, update, picked, select, edit: startEdit, openBar, closeBar, selectAll: sel.all, relayout,
+    wrap, bar, says, tbody, open, update, picked, select, edit: startEdit, editing, openBar, closeBar, selectAll: sel.all, relayout,
     /// The entries that are shown.
     shown: () => entries,
     /// The menu of the columns, not of one of them, from a button.
