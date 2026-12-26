@@ -205,11 +205,17 @@ which lists every accepted risk; the status of every audit finding is in the
 - **Replacing a file by a transfer.** It needs write permission in the file's folder and puts a new
   file in its place, so ACLs and hard links are not kept. A transfer needs room for a name 13
   characters longer than the file's. If the connection breaks just as an upload or a "Send to" is
-  complete, and SSHSpan is restarted before the transfer goes on, the next attempt can say that the
-  file already exists. The old file is removed just before the new one gets its name. A connection
-  that breaks between the two leaves the new content in `<name>.sshspan-part` until the transfer goes
-  on. And if the server's own process hangs in that step and wakes up only after the file was sent
-  over a new connection, it removes the new one. Links to folders on the server are followed, so
+  complete, and SSHSpan is restarted before the transfer goes on, or if you quit just then, the next
+  attempt can say that the file already exists. With OpenSSH (on Windows from version 8.6), and with
+  other servers that can replace a file by posix-rename, the new file takes the place of the old one
+  in one step. On other servers, and when the server refuses that step, the old file is removed just
+  before the new one gets its name. A connection that breaks between the two leaves the new content
+  in `<name>.sshspan-part` until the transfer goes on. And if the server's own process hangs in that
+  step and wakes up only after the file was sent again over a new connection, it can still carry out
+  the old request: the name then holds an unfinished file until the new transfer is complete, or an
+  older save of an edited file, or on servers without posix-rename no file. If that new transfer is
+  cancelled or fails, the unfinished file stays. It counts as newer than its source, so send the
+  file again with Overwrite and not with "If newer". Links to folders on the server are followed, so
   files can be replaced or added where such a link leads.
 - **"If newer" trusts the clocks of both computers**, so a wrong clock can make it keep an old file
   or replace a new one. Without "Keep file times" (in More), and always after "Send to", a copy has

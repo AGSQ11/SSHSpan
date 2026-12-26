@@ -224,8 +224,9 @@ watchdog and every exit:
 7. clear the zeroizing master-password store;
 8. read "Keep transferring files when the vault locks" (on by default), only now, because the database
    can keep a reader waiting. When it is off, or cannot be read, the connections that step 3 has left
-   end within about a second, and every transfer pauses, also those that wait for a lost connection,
-   so none goes on by itself after the unlock;
+   end within about a second (with a file in its last step, when the server has answered), and every
+   transfer pauses, also those that wait for a lost connection, so none goes on by itself after the
+   unlock;
 9. append `vault.lock` best-effort, with the number of connections that stay open and of their files.
 
 A command of the file browser that already runs, such as "Download as..." or the delete of a folder,
@@ -585,21 +586,26 @@ choice nothing is replaced, so a missed check can make a transfer fail but canno
   also after a restart. "Retry" does not replace the file, unless a rule (below) says so by then;
   "Replace the existing file" asks once and does. An upload can lose its connection before it hears
   that its file is in place. The next attempt then takes the file at that name for its own only when
-  the one before got as far as the rename, its partial file is gone, and the size and the last 64
-  KiB (with SHA-256 checking on, all of it) are those of the source; it writes nothing. A transfer
-  that was paused while it still waited in the queue has not looked yet: a folder's "Overwrite"
-  covers what it finds when it starts.
+  the one before had written all of its partial file, that is gone, and the size and the last 64 KiB
+  (with SHA-256 checking on, all of it) are those of the source; it writes nothing. The same is
+  asked once when the last step fails, because a server that hung can have put the partial file in
+  its place meanwhile. Then all of the file must be the source, also with SHA-256 checking off. A
+  transfer that was paused while it still waited in the queue has not looked yet: a folder's
+  "Overwrite" covers what it finds when it starts.
 - **Rules.** "If newer", "If size differs" and "If newer or size differs" replace a regular file
   only when its source is later by at least one whole second (UTC), has another size, or one of the
   two. The queue reads both files for this at the first check, at every attempt, and never uses an
   old listing. If a time or size it needs is unknown, the file is held back, and the reason says
   what is missing. A time from a server counts as unknown when it is 0, before 1970 or after January
   2038. For the third rule one "yes" is enough. A rule covers the file it judged: one with another
-  size or time at the final check stays (a same-size change in the same second is not noticed). A
-  server gives its own times and sizes, so a hostile one can decide which of the chosen files are
-  replaced.
+  size or time at the final check stays (a same-size change in the same second is not noticed). When
+  a later attempt would leave the file alone, but the partial file of the transfer is gone, the file
+  is held back: a server that hung can have put the partial file there unfinished. A server gives
+  its own times and sizes, so a hostile one can decide which of the chosen files are replaced.
 - **Taking a free name.** On the server this is SFTP v3's RENAME, which refuses an existing name;
-  on this computer the name is first claimed with an exclusive create.
+  on this computer the name is first claimed with an exclusive create. posix-rename, which replaces
+  what is there, is sent only when the user chose to replace the file and the second check found no
+  link and no folder in its place. For the save of an edited file the check before the upload decides.
 - **What an answer covers.** An answer for a folder covers the files in it. An unknown action word
   is refused. Transfers saved by an older version have no choice and replace nothing. Two queued
   transfers to one path run one after the other. SSHSpan cannot see that two saved servers are one
@@ -1204,11 +1210,11 @@ Each is a known, deliberate state, with the reason it was left.
 - **A resumed partial file keeps a deterministic name** (resuming across restarts needs it). On a
   shared, writable remote folder a file planted there passes the resume check when it is not longer
   than the source and matches it in the 64 KiB before the place where the upload goes on. What is
-  before those is not compared. A hard link cannot be told from a file over SFTP v3. Replacing
-  an existing remote file needs a remove and a rename (OpenSSH refuses a rename onto an existing
-  file), so a swap in that one round trip is not prevented, and a connection that breaks in it
-  leaves the new content in the partial file only. A retry then creates the file with the server's
-  default permissions.
+  before those is not compared. A hard link cannot be told from a file over SFTP v3. The check for
+  a link or a folder comes one round trip before the step that replaces a file, so a swap in between
+  is not prevented. Where the server offers posix-rename, as OpenSSH does, that is one step. Other
+  servers need a remove and a rename: a connection that breaks between the two leaves the new content
+  in the partial file only, and a retry then creates the file with the server's default permissions.
 - **Recursive remote delete and chmod.** Each folder is re-checked with REALPATH before it is listed
   and before every change in it, so a folder (or ancestor) another user swaps for a link stops the
   walk there. SFTP v3 has no calls relative to an open folder, so one round trip stays open between

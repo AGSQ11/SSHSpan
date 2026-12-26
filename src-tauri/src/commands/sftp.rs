@@ -8860,6 +8860,10 @@ mod tests {
             !ops.iter().any(|op| op.starts_with("open /srv/deploy.sh ")),
             "the live file must never be opened for writing: {ops:?}"
         );
+        assert!(
+            ops.last().unwrap().starts_with("posix-rename "),
+            "it is there all the time: {ops:?}"
+        );
     }
 
     /// The failure the finding describes: the connection drops mid-sync. The

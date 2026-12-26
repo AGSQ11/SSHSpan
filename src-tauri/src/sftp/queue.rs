@@ -551,7 +551,11 @@ async fn remote_part_offset(
 }
 
 /// Rename a COMPLETE remote file `from` onto `to`, replacing whatever is at
-/// `to`. SFTP v3 says RENAME must fail when the target exists and OpenSSH's
+/// `to`. Where the server offers posix-rename that is one request, and `to` is
+/// there all the time ([`super::posix_rename`]; OpenSSH for Windows does it so
+/// from version 8.6). Elsewhere, and when that is refused for any reason (a
+/// server can offer it and only carry out a RENAME):
+/// SFTP v3 says RENAME must fail when the target exists and OpenSSH's
 /// sftp-server follows that, so on a failed rename the target is removed and
 /// the rename retried. The removal only happens while `from` is still there:
 /// if it vanished (or the failure was a dropped connection) deleting the old
@@ -571,7 +575,8 @@ async fn remote_part_offset(
 /// The error is that of the step that failed, rendered for the user. A server
 /// that refuses the rename itself (no permission, not supported) would refuse
 /// the second one too, so `to` is not deleted then. When this returns, no request of it
-/// is still to be carried out, unless the error is [`NO_ANSWER`] (see [`over`]).
+/// is still to be carried out, unless the error is [`NO_ANSWER`] or the connection is lost
+/// (see [`over`]).
 ///
 /// `written`: the bytes just written to `from`, when known - on a server
 /// that leaves the type bits out it is how `from` is recognised as the file
@@ -589,6 +594,17 @@ pub(crate) async fn rename_over(
     regular_file_attrs(sftp, from, written)
         .await
         .map_err(|why| format!("{why}, so {to} was left as it was"))?;
+    let mut offered = true;
+    let replace = async {
+        offered = super::posix_rename::replace(sftp, from, to).await?;
+        Ok(())
+    };
+    match over(sftp, from, Some(to), replace).await {
+        Ok(()) if offered => return Ok(()),
+        // Not offered or refused, so nothing has happened. The other way can work.
+        Ok(()) | Err(Error::Status(_) | Error::Timeout) => {}
+        Err(e) => return Err(sftp_error_detail(e)),
+    }
     match over(sftp, from, Some(to), sftp.rename(from, to)).await {
         Ok(()) => return Ok(()),
         Err(e) if sftp_status(&e, &refused) => return Err(sftp_error_detail(e)),
@@ -609,14 +625,22 @@ pub(crate) async fn rename_over(
 /// again by itself ([`classify_error`]), because of what [`over`] says.
 const NO_ANSWER: &str = "no answer from the server";
 
-/// The outcome of a request that takes the file at `path` away, by REMOVE or by RENAME to
-/// `to`, when it is over. Its answer can be late, and until it comes nobody knows what
-/// happens to the file: a REMOVE that the server carries out late takes the file that
-/// the next attempt has put there. So the server is asked for `path` until it answers. It
-/// handles the requests for a file in their order, so by then the first one is over.
+/// The outcome of a request that takes the file at `path` away, by REMOVE, or by RENAME or
+/// posix-rename to `to`, when it is over. Its answer can be late, and until it comes nobody
+/// knows what happens to the file: a REMOVE that the server carries out late takes the file
+/// that the next attempt has put there. So the server is asked for `path` until it answers.
+/// It handles the requests for a file in their order, so by then the first one is over.
 ///
 /// Without any answer this ends with the channel, or after three minutes. A connection that
 /// is silent is given up before that ([`crate::ssh_client`]).
+///
+/// When the connection is lost, a server process that hangs can still have the request, and
+/// carry it out after the file was sent again over a new connection. That cannot be asked
+/// or prevented. A REMOVE then leaves no file. A posix-rename, or a RENAME to a free name,
+/// gives the name to the `.part` that is being written, so the file is not whole until all of
+/// it is written ([`arrived_late`]), and stays so when that attempt ends before
+/// ([`left_alone_remote`]). An edit has another temporary name for each save: there a
+/// posix-rename puts the older save over the newer.
 async fn over(
     sftp: &russh_sftp::client::SftpSession,
     path: &str,
@@ -1097,16 +1121,26 @@ async fn remove_remote_part(sftp: &russh_sftp::client::SftpSession, rpart: &str)
 /// The note of an upload that was left out. A rule judges at every attempt, so an
 /// earlier one can have left a `.part`: it is of no use any more. If the job never
 /// opened one (`resume` is `None`), a `.part` there is another transfer's and stays.
+///
+/// If it did open one and that is gone, the file at the name can be that `.part`,
+/// unfinished: a late rename put it there ([`over`]). Then the job is held back.
 async fn left_alone_remote(
     sftp: &russh_sftp::client::SftpSession,
     remote: &str,
     on_exists: OnExists,
     resume: Option<ResumeMode>,
-) -> String {
-    if on_exists.rule().is_some() && resume.is_some() {
-        remove_remote_part(sftp, &part_path(remote)).await;
+) -> Result<String, String> {
+    if resume.is_some() {
+        let part = part_path(remote);
+        let there = crate::commands::sftp::remote_entry(sftp, &part).await?;
+        match (there, on_exists.rule()) {
+            (None, Some(rule)) => return Err(target_changed_error(remote, rule)),
+            (None, None) => return Err(target_exists_error(remote)),
+            (Some(_), Some(_)) => remove_remote_part(sftp, &part).await,
+            (Some(_), None) => {}
+        }
     }
-    on_exists.skip_note().into()
+    Ok(on_exists.skip_note().into())
 }
 
 /// [`left_alone_remote`] for a download.
@@ -1119,10 +1153,10 @@ async fn left_alone_local(local: &str, on_exists: OnExists, resume: Option<Resum
 
 /// Whether an upload, or a server copy, is complete although nobody heard so: the
 /// connection was lost between the final rename and its answer. The file there would now
-/// count as one that must not be replaced. Only asked when the attempt before got as far
-/// as that rename ([`TransferJob::placed`]), because another transfer can have sent a
-/// file there. Then it is ours when our `.part` is gone and the file is regular and has
-/// the size and the last 64 KiB of the `source`.
+/// count as one that must not be replaced. Only asked when the attempt before had written
+/// its whole `.part` ([`TransferJob::placed`]), because another transfer can have sent a
+/// file there, and in [`arrived_late`]. Then it is ours when our `.part` is gone and the
+/// file is regular and has the size and the last 64 KiB of the `source`.
 async fn arrived<L>(
     sftp: &russh_sftp::client::SftpSession,
     remote: &str,
@@ -1146,8 +1180,8 @@ where
     }
 }
 
-/// For [`arrived`] when transfers are verified: whether the whole file is the source, which
-/// has this hash.
+/// For [`arrived`] when transfers are verified, and for [`arrived_late`]: whether the whole
+/// file is the source, which has this hash.
 async fn same_content(
     sftp: &russh_sftp::client::SftpSession,
     remote: &str,
@@ -1157,6 +1191,30 @@ async fn same_content(
     let ours = source_hash.await;
     let there = crate::commands::sftp::remote_sha256(sftp, remote, Some(cancel)).await;
     same_checksum(ours, there.map_err(|e| e.0)) == Ok(true)
+}
+
+/// Whether an upload, or a server copy, is complete although its last step has failed: a
+/// late rename of the attempt before ([`over`]) can have put the `.part` in its place while
+/// this one wrote it. The file there must have [`arrived`] and be the whole source, also
+/// when transfers are not verified: it can be the old file, or that of another transfer,
+/// which has taken the `.part` away.
+async fn arrived_late<L>(
+    sftp: &russh_sftp::client::SftpSession,
+    to: &str,
+    source: &mut L,
+    size: u64,
+    source_hash: impl std::future::Future<Output = Result<String, String>>,
+    cancel: &AtomicBool,
+) -> bool
+where
+    L: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin,
+{
+    let ours =
+        arrived(sftp, to, source, size).await && same_content(sftp, to, source_hash, cancel).await;
+    if ours {
+        log::warn!("[sshspan-sftp] {to} is complete although its last step failed");
+    }
+    ours
 }
 
 /// The error for a `.part` that cannot be safely created or continued.
@@ -1414,8 +1472,8 @@ pub struct TransferJob {
     /// stopped in the middle ([`TransferJob::must_stop`]).
     #[serde(skip)]
     finishing: bool,
-    /// An attempt got as far as the last step, and none has opened a `.part` since: the
-    /// file can be in its place although nobody heard so ([`arrived`]). Not saved.
+    /// An attempt has written its whole `.part`, and none has opened one since: the file
+    /// can be in its place although nobody heard so ([`arrived`]). Not saved.
     #[serde(skip)]
     placed: bool,
     /// The source as it was when the job's `.part` was opened. Not saved.
@@ -2014,6 +2072,15 @@ impl TransferQueue {
         let mut jobs = self.jobs.lock().unwrap();
         if let Some(job) = jobs.iter_mut().find(|j| j.id == job_id) {
             job.finishing = true;
+        }
+    }
+
+    /// The `.part` of a job is complete (see [`TransferJob::placed`]). Or its last step has
+    /// failed: while its worker looks whether the file is there it can be stopped again.
+    fn part_complete(&self, job_id: u64) {
+        let mut jobs = self.jobs.lock().unwrap();
+        if let Some(job) = jobs.iter_mut().find(|j| j.id == job_id) {
+            job.finishing = false;
             job.placed = true;
         }
     }
@@ -3156,7 +3223,7 @@ async fn run_server_copy<RT: tauri::Runtime>(
         match remote_target(&sftp, &target.remote_path, on_exists, source).await? {
             Some(dest) => dest,
             None => {
-                let note = left_alone_remote(&sftp, &target.remote_path, on_exists, resume).await;
+                let note = left_alone_remote(&sftp, &target.remote_path, on_exists, resume).await?;
                 return Ok(Some(note));
             }
         }
@@ -3411,17 +3478,19 @@ async fn run_server_copy<RT: tauri::Runtime>(
     }
     // Opt-in verification hashes both remote ends. The source channel was
     // closed after leg 1, so this opens a fresh one purely for the hash.
-    let source_hash = verify.then_some(async {
+    let hash = || async {
         let sftp = open_transfer_channel(app, source_session)
             .await
             .map_err(|e| format!("reopening it for verification: {e}"))?;
         crate::commands::sftp::remote_sha256(&sftp, source_remote, Some(cancel.as_ref()))
             .await
             .map_err(|e| e.0)
-    });
+    };
     let written = (size != u64::MAX).then_some(size);
     let last_step = || app.state::<TransferQueue>().finishing(job_id);
-    finish_remote(
+    let source_hash = verify.then(hash);
+    app.state::<TransferQueue>().part_complete(job_id);
+    let put = finish_remote(
         &target_sftp,
         &tpart,
         &dest,
@@ -3430,8 +3499,14 @@ async fn run_server_copy<RT: tauri::Runtime>(
         &cancel,
         last_step,
     )
-    .await
-    .inspect_err(|d| log::error!("[sshspan-sftp] sendto leg2 {tpart} -> {}: {d}", dest.path))?;
+    .await;
+    if let Err(d) = put {
+        app.state::<TransferQueue>().part_complete(job_id);
+        if !arrived_late(&target_sftp, &dest.path, &mut lf, size, hash(), &cancel).await {
+            log::error!("[sshspan-sftp] sendto leg2 {tpart} -> {}: {d}", dest.path);
+            return Err(d);
+        }
+    }
     // Preserve timestamps (after the rename finalizes the destination): stat
     // the STAGED file (its data equals the remote source) and push its mtime
     // onto the target. Best-effort setstat.
@@ -3595,7 +3670,7 @@ async fn transfer<RT: tauri::Runtime + 'static>(
                         let Some(dest) =
                             remote_target(&sftp, &remote, on_exists, source).await?
                         else {
-                            let note = left_alone_remote(&sftp, &remote, on_exists, resume).await;
+                            let note = left_alone_remote(&sftp, &remote, on_exists, resume).await?;
                             return Ok(Some(note));
                         };
                         if dest.old.is_none() {
@@ -3655,7 +3730,8 @@ async fn transfer<RT: tauri::Runtime + 'static>(
                         }
                         let source_hash = verify.then(hash);
                         let written = Some(lsize);
-                        finish_remote(
+                        app.state::<TransferQueue>().part_complete(job_id);
+                        let put = finish_remote(
                             &sftp,
                             &rpart,
                             &dest,
@@ -3664,7 +3740,14 @@ async fn transfer<RT: tauri::Runtime + 'static>(
                             &cancel,
                             last_step,
                         )
-                        .await?;
+                        .await;
+                        if let Err(d) = put {
+                            app.state::<TransferQueue>().part_complete(job_id);
+                            let to = &dest.path;
+                            if !arrived_late(&sftp, to, &mut lf, lsize, hash(), &cancel).await {
+                                return Err(d);
+                            }
+                        }
                         if let Some(secs) = kept {
                             set_remote_mtime(&sftp, &dest.path, secs).await;
                         }
@@ -5851,21 +5934,75 @@ mod tests {
         assert!(!fx.exists("/d/final.bin.sshspan-part"));
     }
 
+    /// The order of the requests. In one step, where the server can do that: the file is
+    /// there all the time. The old way elsewhere, and after any refusal.
     #[cfg(unix)]
     #[tokio::test]
-    async fn rename_over_into_a_free_name_is_a_single_plain_rename() {
+    async fn rename_over_takes_one_step_where_the_server_can() {
+        use crate::sftp::testkit::{connect, serve};
+        use russh_sftp::protocol::StatusCode;
+        let one = "posix-rename /a.sshspan-part /a";
+        let (rename, remove) = ("rename /a.sshspan-part /a", "remove /a");
+        for (offered, refusal, there, ops) in [
+            (true, None, true, vec![one]),
+            (true, None, false, vec![one]),
+            (false, None, true, vec![rename, remove, rename]),
+            (false, None, false, vec![rename]),
+            (
+                true,
+                Some(StatusCode::PermissionDenied),
+                true,
+                vec![one, rename, remove, rename],
+            ),
+            (
+                true,
+                Some(StatusCode::Failure),
+                true,
+                vec![one, rename, remove, rename],
+            ),
+            (
+                true,
+                Some(StatusCode::OpUnsupported),
+                false,
+                vec![one, rename],
+            ),
+        ] {
+            let (_, fx) = serve().await;
+            {
+                let mut knobs = fx.knobs.lock().unwrap();
+                knobs.posix_rename = offered;
+                knobs.posix_rename_status = refusal;
+            }
+            let sftp = connect(&fx).await;
+            fx.write("/a.sshspan-part", b"new");
+            if there {
+                fx.write("/a", b"old");
+            }
+            let put = rename_over(&sftp, "/a.sshspan-part", "/a", Some(3)).await;
+            assert_eq!(put, Ok(()));
+            assert_eq!(fx.ops(), ops, "{offered} {refusal:?} {there}");
+            assert_eq!(fx.read("/a"), b"new");
+            assert!(!fx.exists("/a.sshspan-part"));
+        }
+    }
+
+    /// Nothing is ever replaced at a name that was free: only RENAME refuses a file that
+    /// has turned up there.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_free_name_is_never_taken_with_posix_rename() {
         let (sftp, fx) = crate::sftp::testkit::serve().await;
-        fx.write("/d/final.bin.sshspan-part", b"data");
-
-        rename_over(&sftp, "/d/final.bin.sshspan-part", "/d/final.bin", None)
-            .await
-            .unwrap();
-
-        assert_eq!(fx.read("/d/final.bin"), b"data");
-        assert_eq!(
-            fx.ops(),
-            vec!["rename /d/final.bin.sshspan-part /d/final.bin"]
-        );
+        fx.write("/a.sshspan-part", b"new");
+        for on_exists in [OnExists::Ask, OnExists::Overwrite] {
+            let dest = remote_target(&sftp, "/a", on_exists, SizeTime::default()).await;
+            fx.knobs.lock().unwrap().appears_before_rename = Some(b"theirs".to_vec());
+            let dest = dest.unwrap().unwrap();
+            let put = put_remote_in_place(&sftp, "/a.sshspan-part", &dest, Some(3)).await;
+            assert_eq!(put, Err(target_exists_error("/a")));
+            assert_eq!(fx.read("/a"), b"theirs");
+            std::fs::remove_file(fx.path("/a")).unwrap();
+        }
+        assert_eq!(fx.ops(), ["rename /a.sshspan-part /a"; 2]);
     }
 
     /// The retry deletes the old target, so it must never run when the file
@@ -5900,6 +6037,7 @@ mod tests {
             let (sftp, fx) = crate::sftp::testkit::serve().await;
             fx.write("/d/a", b"old");
             fx.write("/d/a.sshspan-part", b"new");
+            fx.knobs.lock().unwrap().posix_rename_status = Some(code);
             fx.knobs.lock().unwrap().rename_status = Some(code);
 
             rename_over(&sftp, "/d/a.sshspan-part", "/d/a", Some(3))
@@ -6073,8 +6211,8 @@ mod tests {
     }
 
     /// [`upload`] of the file `local`, which a rule compares with the one that
-    /// is there, by a job that made an attempt before. The note it ends with, if
-    /// any.
+    /// is there, by a job that made the `.part` that is there, if any. The note it ends
+    /// with, if any.
     #[cfg(unix)]
     pub(crate) async fn upload_file(
         sftp: &russh_sftp::client::SftpSession,
@@ -6087,10 +6225,11 @@ mod tests {
         match upload_judged(sftp, remote, &bytes, on_exists, source).await? {
             Some(note) => Ok(note),
             None => {
-                let resume = Some(ResumeMode::Overwrite);
-                Ok(Some(
-                    left_alone_remote(sftp, remote, on_exists, resume).await,
-                ))
+                let part = crate::commands::sftp::remote_entry(sftp, &part_path(remote)).await?;
+                let resume = part.map(|_| ResumeMode::Overwrite);
+                left_alone_remote(sftp, remote, on_exists, resume)
+                    .await
+                    .map(Some)
             }
         }
     }
@@ -7145,7 +7284,8 @@ mod tests {
                 Ok(None),
                 "{rule:?}"
             );
-            left_alone_remote(&sftp, "/d/a", rule, None).await;
+            let note = left_alone_remote(&sftp, "/d/a", rule, None).await;
+            assert_eq!(note, Ok(rule.skip_note().into()));
         }
         assert_eq!(fx.ops(), Vec::<String>::new());
     }
@@ -7171,7 +7311,8 @@ mod tests {
                 retry_failed(&mut job, &[live("s1", "server-1", 1)], None);
                 fx.write("/a.sshspan-part", b"half");
                 std::fs::write(&part, b"half").unwrap();
-                left_alone_remote(&sftp, "/a", rule, job.resume).await;
+                let note = left_alone_remote(&sftp, "/a", rule, job.resume).await;
+                assert_eq!(note, Ok(rule.skip_note().into()));
                 left_alone_local(&local, rule, job.resume).await;
                 assert_eq!(fx.exists("/a.sshspan-part"), stays, "{rule:?}");
                 assert_eq!(part.exists(), stays, "{rule:?}");
@@ -8323,6 +8464,8 @@ mod tests {
             q.finishing(1);
             ended(&q, "s1", false);
             assert!(!must_stop());
+            q.part_complete(1); // the step has failed, and the worker only looks
+            assert!(must_stop());
 
             let q = busy_queue();
             let must_stop = || q.jobs.lock().unwrap()[0].must_stop();
@@ -8510,6 +8653,83 @@ mod tests {
                 item
             });
             enqueue(self.app.handle(), items.collect()).unwrap();
+        }
+
+        /// Upload `source` to "/to", or send it there from "/from".
+        fn send_one(&self, kind: JobKind, source: &[u8], on_exists: OnExists, verify: bool) {
+            let upload = kind == JobKind::Upload;
+            let local = self.dir.join("from");
+            let from = if upload {
+                &local
+            } else {
+                &self.fx.path("/from")
+            };
+            std::fs::write(from, source).unwrap();
+            set_local_mtime(from, 1_600_000_000).unwrap();
+            let verified = if verify { "true" } else { "false" };
+            let db = &self.app.state::<crate::AppState>().db;
+            db.set_config("setting.sftpVerifyTransfers", verified)
+                .unwrap();
+            let mut item = QueuedItem::simple(
+                kind,
+                "s1".into(),
+                "shop".into(),
+                local.display().to_string(),
+                if upload { "/to" } else { "/from" }.into(),
+                source.len() as u64,
+            );
+            item.on_exists = on_exists;
+            item.preserve_ts = Some(true);
+            item.target = (!upload).then(|| ServerCopyTarget {
+                session_id: "s1".into(),
+                server_name: "shop".into(),
+                remote_path: "/to".into(),
+            });
+            enqueue(self.app.handle(), vec![item]).unwrap();
+        }
+
+        /// [`Rig::send_one`] with a server that hangs in the last step, so the connection is
+        /// lost. The next attempt has opened its `.part` and waits (`stall`) when the old
+        /// request gives that the name. It runs in the session "s2".
+        async fn late_rename(
+            &self,
+            kind: JobKind,
+            source: &[u8],
+            on_exists: OnExists,
+            verify: bool,
+        ) {
+            let request = last_step(on_exists);
+            if request == "posix-rename" {
+                self.fx.write("/to", b"old");
+                set_local_mtime(&self.fx.path("/to"), 1_000_000_000).unwrap();
+            }
+            let ever = std::time::Duration::from_secs(60);
+            let knobs = &self.fx.knobs;
+            knobs.lock().unwrap().late = vec![(request, ever)];
+            knobs.lock().unwrap().patience = Some(1);
+            self.connect("s1");
+            self.send_one(kind, source, on_exists, verify);
+            self.until_job(|_| knobs.lock().unwrap().late.is_empty())
+                .await;
+            self.drop_line("s1");
+            self.until_count("1 waits").await;
+            knobs.lock().unwrap().patience = None;
+            self.stall(true);
+            self.connect("s2");
+            self.until_job(|j| !j.placed).await; // it has opened the `.part`
+            knobs.lock().unwrap().hurry = true;
+            self.until_job(|_| !self.fx.exists("/to.sshspan-part"))
+                .await;
+            assert!(self.fx.exists("/to"));
+        }
+
+        /// Until `seen` is true of the only job.
+        async fn until_job(&self, seen: impl Fn(&TransferJob) -> bool) {
+            let start = std::time::Instant::now();
+            while !seen(&self.app.state::<TransferQueue>().jobs.lock().unwrap()[0]) {
+                assert!(start.elapsed().as_secs() < 20, "{}", self.reasons());
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
         }
 
         /// The files `ids` are on the server as [`Rig::upload`] made them.
@@ -9618,14 +9838,15 @@ mod tests {
         next.assert_sent(0..6, HALF_WAY);
     }
 
-    /// OpenSSH does not rename over a file, so the old one goes first. Between the two
-    /// steps nothing may stop the worker while it still has its connection.
+    /// Without posix-rename the old file goes first. Between the two steps nothing may stop
+    /// the worker while it still has its connection.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_end_of_the_session_leaves_no_replaced_file_missing() {
         let rig = Rig::new().await;
         rig.fx.write("/f0", b"old");
         rig.fx.knobs.lock().unwrap().remove_delay = Some(3 * LOOK_AGAIN);
+        rig.fx.knobs.lock().unwrap().posix_rename = false;
         rig.connect("s1");
         rig.send("s1", 1, 1000, OnExists::Overwrite);
         while !rig.fx.ops().contains(&"remove /f0".to_string()) {
@@ -9828,7 +10049,7 @@ mod tests {
         assert_eq!(begin(version(2), Some(Resume)), (Some(Resume), false));
         q.part_opened(1, version(1));
         assert_eq!(begin(version(1), Some(Resume)), (Some(Resume), false));
-        q.finishing(1);
+        q.part_complete(1);
         assert_eq!(begin(version(1), Some(Resume)), (Some(Resume), true));
         // Less than a second later. It stays so until there is another partial file.
         for _ in 0..2 {
@@ -10258,6 +10479,20 @@ mod tests {
         assert_eq!(has, [(1, None, 0), (2, None, 0), (3, resume, 50)]);
     }
 
+    #[cfg(unix)]
+    fn is_over(job: &TransferJob) -> bool {
+        matches!(job.state, JobState::Done | JobState::Failed)
+    }
+
+    /// The request that puts a file in its place: over another one, or at a free name.
+    #[cfg(unix)]
+    fn last_step(on_exists: OnExists) -> &'static str {
+        match on_exists {
+            OnExists::Ask | OnExists::Skip => "rename",
+            _ => "posix-rename",
+        }
+    }
+
     /// The server put the file in its place, and the answer was lost with the connection.
     /// The next attempt finds its own file there. A rule must not judge that one, and it
     /// gets its time all the same.
@@ -10293,7 +10528,8 @@ mod tests {
             let db = &rig.app.state::<crate::AppState>().db;
             db.set_config("setting.sftpVerifyTransfers", verified)
                 .unwrap();
-            rig.fx.knobs.lock().unwrap().silent_from = Some(("rename", 0));
+            let step = last_step(on_exists);
+            rig.fx.knobs.lock().unwrap().silent_from = Some((step, 0));
             enqueue(rig.app.handle(), vec![item]).unwrap();
             rig.until_silent().await;
             let sent = rig.fx.ops().len();
@@ -10357,7 +10593,8 @@ mod tests {
             let db = &rig.app.state::<crate::AppState>().db;
             db.set_config("setting.sftpVerifyTransfers", verified)
                 .unwrap();
-            rig.fx.knobs.lock().unwrap().silent_from = Some(("rename", 0));
+            let step = last_step(on_exists);
+            rig.fx.knobs.lock().unwrap().silent_from = Some((step, 0));
             enqueue(rig.app.handle(), vec![item]).unwrap();
             rig.until_silent().await;
             rig.drop_line("s1");
@@ -10382,6 +10619,155 @@ mod tests {
         }
     }
 
+    /// The server hangs in the last step, and the connection is lost. While the next attempt
+    /// writes the `.part` again, the old request gives it its name. The file is complete in
+    /// the end, but the job was listed as failed: its `.part` was gone.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_file_that_a_late_rename_put_in_its_place_is_done() {
+        for (on_exists, verify, size) in [
+            (OnExists::Ask, false, 1000),
+            (OnExists::Overwrite, false, 1000),
+            (OnExists::Overwrite, true, AT_WORST + 200_000),
+            (OnExists::Newer, true, 1000),
+            (OnExists::Newer, false, AT_WORST + 200_000),
+        ] {
+            for kind in [JobKind::Upload, JobKind::ServerCopy] {
+                let case = format!("{kind:?}, {on_exists:?}, verify {verify}, {size}");
+                let source = noise(0, size);
+                let rig = Rig::new().await;
+                rig.late_rename(kind, &source, on_exists, verify).await;
+                rig.stall(false);
+                rig.until_job(is_over).await;
+                assert_eq!(rig.reasons(), "0 \"done\" null", "{case}");
+                assert!(rig.fx.read("/to") == source, "{case}");
+                let ops = rig.fx.ops();
+                // It gets its time, as after a last step that succeeds.
+                assert_eq!(ops.last().unwrap(), "setstat /to", "{case}");
+                let renames = ops.iter().filter(|op| op.contains("rename"));
+                assert_eq!(renames.count(), 1, "{case}");
+            }
+        }
+    }
+
+    /// The next attempt ends too, before it has written all: by its time the unfinished file
+    /// at the name is the newer one, and a skip would have said that all is well.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_unfinished_file_that_a_late_rename_put_there_is_not_left_alone() {
+        let newer = "changed during the transfer (overwrite if newer).";
+        for (on_exists, why) in [
+            (OnExists::Newer, newer),
+            (OnExists::Skip, "already exists."),
+        ] {
+            for kind in [JobKind::Upload, JobKind::ServerCopy] {
+                let source = noise(0, 1000);
+                let rig = Rig::new().await;
+                rig.late_rename(kind, &source, on_exists, false).await;
+                rig.drop_line("s2");
+                rig.until_count("1 waits").await;
+                rig.stall(false);
+                rig.connect("s3");
+                rig.until_job(is_over).await;
+                let want = format!("0 \"failed\" \"Not replaced: /to {why}\"");
+                assert_eq!(rig.reasons(), want, "{kind:?}");
+                // The row offers to replace it, and that sends the file again.
+                retry_jobs(rig.app.handle(), &[0], Some(OnExists::Overwrite));
+                rig.until_count("1 done").await;
+                assert!(rig.fx.read("/to") == source, "{kind:?} {on_exists:?}");
+            }
+        }
+    }
+
+    /// A pause stops the attempt while the hash is made, and in the look after the last step.
+    /// The next one must look first, or its own file is one that must not be replaced.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_file_that_a_late_rename_put_in_its_place_is_looked_for_again() {
+        for (on_exists, verify) in [
+            (OnExists::Ask, true),
+            (OnExists::Newer, true),
+            (OnExists::Ask, false),
+        ] {
+            for kind in [JobKind::Upload, JobKind::ServerCopy] {
+                let source = noise(0, 1000);
+                let rig = Rig::new().await;
+                rig.late_rename(kind, &source, on_exists, verify).await;
+                // From the first read on, which is one of these two.
+                rig.fx.knobs.lock().unwrap().silent_from = Some(("read", 0));
+                rig.stall(false);
+                rig.until_silent().await;
+                pause_jobs(rig.app.handle(), None);
+                let paused = rig.until_count("1 paused");
+                let soon = std::time::Duration::from_secs(5);
+                let paused = tokio::time::timeout(soon, paused).await;
+                paused.expect("it waits for the server");
+                rig.fx.knobs.lock().unwrap().silent = false;
+                resume_jobs(rig.app.handle(), None);
+                rig.until_job(is_over).await;
+                assert_eq!(rig.reasons(), "0 \"done\" null", "{kind:?} {on_exists:?}");
+                assert!(rig.fx.read("/to") == source, "{kind:?} {on_exists:?}");
+            }
+        }
+    }
+
+    /// Without its `.part` a transfer fails when the file at the name is not the one it
+    /// sent, also when only its start differs.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_transfer_without_its_part_takes_no_other_file_for_its_own() {
+        let ours = noise(0, 100_000);
+        let other = noise(1, 100_000);
+        let mut same_end = ours.clone();
+        same_end[0] ^= 1;
+        let (other, same_end) = (Some(&other), Some(&same_end));
+        // What is there before, and what comes meanwhile.
+        for (case, old, new) in [
+            ("nothing is there", None, None),
+            ("the old file is gone", other, None),
+            ("the old file with a new time", same_end, same_end),
+            ("another file", same_end, other),
+            ("another file with the same end", other, same_end),
+            ("one with the same end at a free name", None, same_end),
+        ] {
+            for (kind, verify) in [
+                (JobKind::Upload, false),
+                (JobKind::Upload, true),
+                (JobKind::ServerCopy, false),
+                (JobKind::ServerCopy, true),
+            ] {
+                let rig = Rig::new().await;
+                let write = |bytes: &Vec<u8>, time| {
+                    rig.fx.write("/to", bytes);
+                    set_local_mtime(&rig.fx.path("/to"), time).unwrap();
+                };
+                if let Some(bytes) = old {
+                    write(bytes, 1_000_000_000);
+                }
+                rig.connect("s1");
+                rig.stall(true);
+                rig.send_one(kind, &ours, OnExists::Overwrite, verify);
+                rig.until_job(|j| j.resume.is_some()).await; // it has opened the `.part`
+                std::fs::remove_file(rig.fx.path("/to.sshspan-part")).unwrap();
+                if case == "the old file is gone" {
+                    std::fs::remove_file(rig.fx.path("/to")).unwrap();
+                }
+                if let Some(bytes) = new {
+                    write(bytes, 1_700_000_000);
+                }
+                let there = std::fs::read(rig.fx.path("/to")).ok();
+                rig.stall(false);
+                rig.until_job(is_over).await;
+                let case = format!("{kind:?}, verify {verify}: {case}");
+                assert_eq!(rig.count(), "1 failed", "{case}");
+                let why = rig.reasons();
+                assert!(why.contains("No such file"), "{case}: {why}");
+                let now = std::fs::read(rig.fx.path("/to")).ok();
+                assert!(now == there, "{case}");
+            }
+        }
+    }
+
     /// The server can take longer for a request than the app waits for an answer. Before
     /// that is over no other attempt begins: a REMOVE that is carried out late would take
     /// its file.
@@ -10401,13 +10787,19 @@ mod tests {
             let dest = dest.unwrap().unwrap();
             {
                 let mut knobs = fx.knobs.lock().unwrap();
+                knobs.posix_rename = late == "posix-rename";
                 knobs.late = vec![(late, ms(1500))];
                 knobs.remove_refused = refused.then(|| "/a".into()).into_iter().collect();
             }
             let put = put_remote_in_place(&sftp, "/a.sshspan-part", &dest, Some(3)).await;
             (put, fx)
         };
-        for (late, old) in [("rename", false), ("rename", true), ("remove", true)] {
+        for (late, old) in [
+            ("rename", false),
+            ("rename", true),
+            ("remove", true),
+            ("posix-rename", true),
+        ] {
             let (put, fx) = try_it(late, old, false).await;
             assert_eq!(put, Ok(()), "{late} {old}");
             assert_eq!(fx.read("/a"), b"new", "{late} {old}");
@@ -10430,6 +10822,10 @@ mod tests {
         let (put, fx) = try_it("remove", true, true).await;
         assert_eq!(classify_error(&put.unwrap_err()), ErrorClass::Retryable);
         assert_eq!(fx.read("/a"), b"old");
+        // Refused late in one step: the other way is tried, and that says why not.
+        let (put, fx) = try_it("posix-rename", true, true).await;
+        assert!(put.unwrap_err().contains("ermission denied"));
+        assert_eq!(fx.read("/a"), b"old");
     }
 
     /// Without any answer the request can still be carried out later, so no attempt begins
@@ -10443,8 +10839,11 @@ mod tests {
             ("remove", true),
             ("rename", false),
             ("rename", true),
+            ("posix-rename", false),
+            ("posix-rename", true),
         ] {
             let (sftp, fx) = crate::sftp::testkit::serve().await;
+            fx.knobs.lock().unwrap().posix_rename = late == "posix-rename";
             fx.write("/timeout", b"old");
             fx.write("/timeout.sshspan-part", b"new");
             let on_exists = OnExists::Overwrite;
@@ -10475,6 +10874,11 @@ mod tests {
             // What was asked is carried out all the same, and it was the last.
             sftp.set_timeout(5);
             tokio::time::sleep(long).await;
+            if late == "posix-rename" {
+                assert_eq!(fx.read("/timeout"), b"new");
+                assert_eq!(fx.ops().len(), 1, "{:?}", fx.ops());
+                continue;
+            }
             assert_eq!(fx.exists("/timeout"), late == "rename", "{late}");
             assert_eq!(fx.read("/timeout.sshspan-part"), b"new");
             let removes = fx.ops().into_iter().filter(|op| op.starts_with("remove"));
@@ -10492,6 +10896,7 @@ mod tests {
         {
             let mut knobs = rig.fx.knobs.lock().unwrap();
             knobs.patience = Some(1);
+            knobs.posix_rename = false;
             knobs.late = vec![("remove", std::time::Duration::from_millis(4500))];
         }
         rig.connect("s1");

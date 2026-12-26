@@ -347,7 +347,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A busy shell no longer blocks the whole connection.** When it printed much while a transfer
   started, or while a long text was pasted, everything else on the connection could stop.
 - **An upload or a "Send to" whose last answer was lost is not listed as failed.** The file was
-  complete, but the next attempt said that it already existed.
+  complete, but the next attempt said that it already existed. Or it did not find its partial file,
+  because the server had put that in its place late.
 - **What a command of the file browser says behind a lock is shown after the unlock.** A delete, a
   move, a "Download as..." or a folder that was still being read for a transfer when the vault locked
   showed its result over the locked window, with the path.
@@ -366,6 +367,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   server to remove the old file, and then listed the transfer as failed. A retry put the new file in
   place, and the server could still remove it after that. SSHSpan now waits until the server has
   answered. This holds for files that you save from your editor too.
+- **A file is there all the time while it is replaced.** An upload, a "Send to" and the save of an
+  edited file removed the old file just before the new one got its name. A visitor of a website could
+  get "not found" in between, and a connection that broke just then left the name empty. On servers
+  that offer posix-rename, as OpenSSH does (on Windows from version 8.6), the new file now takes the
+  place of the old one in one step. Other servers work as before.
 - **No key reloads the window.** F5 and Ctrl+R, also with Shift or Ctrl, are the webview's reload
   keys, and a reload drops every open tab. They are stopped in every view. So are the webview's keys
   for find, print, downloads and caret browsing. In a focused terminal they go to the shell as

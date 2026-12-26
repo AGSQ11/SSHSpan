@@ -139,7 +139,7 @@ liabilities; see [Large files and deferred splits](#large-files-and-deferred-spl
 | PMXSpan links | `handoff/mod.rs`, `handoff/state.rs`, `commands/handoff.rs` | `sshspan://connect` / `sshspan://import` parsing and validation, bundle reading, `pmxspan://` URL building; the waiting link and the proposals handed to dialogs; `receive`, `handoff_take_pending`, the import listing and `apply_proposal` |
 | PMXSpan discovery | `pmxspan/mod.rs`, `pmxspan/registry.rs` | the discovery list of INTEGRATION-SPEC section 1 (Uninstall registry entries on Windows), path validation, the `pmxspan://` handler check, the launch question and the detached start; the commands are in `commands/handoff.rs` |
 | PuTTY import | `putty_sessions/mod.rs`, `putty_sessions/registry.rs` | PuTTY's saved sessions as servers to save: the registry reader (Windows only) and the listing rules (every platform); the command, `putty_list_sessions`, is in `commands/server.rs`. Not the PPK parser, which is `crypto/putty.rs` |
-| SFTP | `commands/sftp.rs`, `sftp/mod.rs`, `sftp/queue.rs`, `sftp/testkit.rs` | SFTP IPC, edit sessions, local-path policy, bounded walks, persistent queue; the in-process test server |
+| SFTP | `commands/sftp.rs`, `sftp/mod.rs`, `sftp/queue.rs`, `sftp/posix_rename.rs`, `sftp/testkit.rs` | SFTP IPC, edit sessions, local-path policy, bounded walks, persistent queue; the request that replaces a file in one step; the in-process test server |
 | Crypto | `crypto/*.rs` | Argon2id/AES-GCM vault, SSH formats, PPK, PKCS#8, Bitwarden primitives |
 | Persistence | `db/mod.rs` | schema, migrations, queries, transactions and the backup restore transaction |
 | Deployment/config | `ssh/mod.rs`, `config/mod.rs` | secret files, deploy planning/apply/undeploy, managed SSH config, read-only parser of the user's config |
@@ -756,11 +756,25 @@ one, because rows of older versions do not say it. "Download as..." is no job, a
 of one just before it replaces it (`local_part_taken`). `written` says which files are one: the same
 saved server and the same path, without regard to case, "//" and "/./". Links are not resolved.
 
-SFTP cannot replace a file, so the old one is removed first (`rename_over`). When the answer to this
-REMOVE, or to a rename, is late, the server can still carry it out, and would take the file of the
-next attempt. So `over` asks the same channel until the server answers: it handles the requests for a
-file in their order. Without an answer for three minutes the transfer fails and is not tried again by
-itself.
+`rename_over` replaces a file in one step where the server offers posix-rename@openssh.com, so the
+file is there all the time (OpenSSH for Windows does it in one step from version 8.6). SFTP itself
+has no such request, so elsewhere, and after a refusal, the old file is removed first. `SftpSession`
+of russh-sftp 2.4 does not know posix-rename, but its request for a hard link has the same form, and
+`sftp/posix_rename.rs` sends that one under the other name. So every session is opened there, and
+nothing may ask for a hard link. A free name is always taken with RENAME, which replaces nothing.
+
+When the answer to one of these requests is late, the server can still carry it out, and would take
+or replace the file of the next attempt. So `over` asks the same channel until the server answers: it
+handles the requests for a file in their order. Without an answer for three minutes the transfer
+fails and is not tried again by itself. When the connection is lost, a server process that hangs can
+still have the request and carry it out after the file was sent again over a new connection. Nothing
+can prevent that. A REMOVE then leaves no file. A posix-rename, or a RENAME to a free name, gives the
+name to the `.part` that is being written: the file there is unfinished until that transfer is
+complete, and stays so if it is cancelled or fails. By its time such a file is newer than its source.
+So a job that would skip the file, but has opened a `.part` that is gone now, is held back
+(`left_alone_remote`). A new job does not know that, and "If newer" leaves the file alone. An edited
+file has a new temporary name for each save, so there a posix-rename puts the older save over the
+newer one.
 
 A job whose session ends does not fail. `session_ended` pauses the running and waiting jobs of the
 session. When the connection was lost it also marks them (`waits`), and `dispatch` queues a marked
@@ -771,10 +785,17 @@ away. It is not saved: a restart brings all jobs back as paused. The task of a s
 through `session_ended`; only the lock empties the registry itself (`end_sessions`). A worker that
 fails while its connection is gone waits until its session is over, and then rests like the others
 (`connection_gone`). `run_job` stops a worker within 100 ms wherever it waits (`must_stop`), but not
-in its last step: between the removal of an old file and the rename neither file would be there. When
-an attempt of an upload or a "Send to" got that far and its answer was lost (`placed`), the next one
-looks whether the file has arrived (`arrived`), before a rule judges what is there. The queue may
-look at the session registry while the job list is locked, never the other way round.
+in its last step: on a server without posix-rename neither file would be there between the removal of
+the old one and the rename. When an attempt of an upload or a "Send to" has written its whole `.part`
+and did not hear that it is in its place (`placed`), the next one looks whether the file has arrived
+(`arrived`), before a rule judges what is there. Every attempt also looks when its own last step
+fails (`arrived_late`), because the late request of an earlier one can have put its `.part` in place
+meanwhile. Then the whole file is compared with its source, also with SHA-256 checking off: the
+`.part` can also be gone because another program sent another version of the file. One case is left:
+the late request is carried out after an attempt has looked at the name and before it opens its
+`.part`. The complete file then counts as another one, and with a rule or at a free name the job is
+held back. The queue may look at the session registry while the job list is locked, never the other
+way round.
 
 A lock of the vault ends all sessions (`end_sessions`), but lets the files go on: `SessionRegistry::lock`
 moves the connection of each session that a file needs to a second map, `files_only`, and drops the

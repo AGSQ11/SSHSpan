@@ -2402,7 +2402,7 @@ async fn run_session(
                 ch.request_subsystem(true, "sftp")
                     .await
                     .map_err(|e| anyhow::anyhow!("sftp subsystem failed: {e}"))?;
-                russh_sftp::client::SftpSession::new(ch.into_stream())
+                crate::sftp::posix_rename::open(ch.into_stream())
                     .await
                     .map_err(|e| anyhow::anyhow!("sftp init failed: {e}"))
             })()

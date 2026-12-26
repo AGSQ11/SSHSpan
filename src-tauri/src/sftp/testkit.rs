@@ -10,8 +10,9 @@
 //! The server behaves like OpenSSH's sftp-server where it matters to this
 //! app: READDIR/LSTAT report the entry itself (a symlink is a symlink),
 //! STAT follows links, `mkdir` is single-level and fails on an existing
-//! directory, and RENAME refuses to replace an existing file (the SFTP v3
-//! rule that forces the "remove, then rename" retry in the queue).
+//! directory, RENAME refuses to replace an existing file (the SFTP v3
+//! rule that forces the "remove, then rename" retry in the queue), and
+//! posix-rename replaces it.
 
 use std::collections::HashMap;
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
@@ -19,8 +20,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use russh_sftp::client::SftpSession;
+use russh_sftp::extensions::HardlinkExtension;
 use russh_sftp::protocol::{
-    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode,
+    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Packet, Status, StatusCode, Version,
 };
 
 /// Fault injection and accounting, shared between a test and its server.
@@ -30,6 +32,11 @@ pub struct Knobs {
     pub rename_refuses_existing: bool,
     /// Answer every RENAME with this status (a server that allows no renames).
     pub rename_status: Option<StatusCode>,
+    /// Offer posix-rename, as OpenSSH does. Taken back later, a client asks for it all the
+    /// same, and hears that it is not supported.
+    pub posix_rename: bool,
+    /// Answer every posix-rename with this status.
+    pub posix_rename_status: Option<StatusCode>,
     /// Pretend regular files end at this offset: a read at or past it gets
     /// EOF (a file truncated or rotated while it was being downloaded).
     pub read_eof_at: Option<u64>,
@@ -56,11 +63,13 @@ pub struct Knobs {
     /// Nothing of the server reaches its clients while this is set.
     pub silent: bool,
     /// Once: set `silent` when a request of this name comes, at or past this offset ("read"
-    /// or "write"), or when it was carried out ("rename").
+    /// or "write"), or when it was carried out ("rename" or "posix-rename").
     pub silent_from: Option<(&'static str, u64)>,
-    /// Once for each: carry out the next request of this name ("lstat", "remove" or
-    /// "rename") only after this time.
+    /// Once for each: carry out the next request of this name ("lstat", "remove", "rename"
+    /// or "posix-rename") only after this time.
     pub late: Vec<(&'static str, std::time::Duration)>,
+    /// What is `late` is carried out now: a process that hung wakes up.
+    pub hurry: bool,
     /// How long the next clients wait for an answer, in seconds.
     pub patience: Option<u64>,
     /// Answer every REMOVE only after this time.
@@ -79,7 +88,7 @@ pub struct Knobs {
     /// already-downloaded prefix again.
     pub bytes_read: u64,
     /// Every mutating request in arrival order (`open <path> <flags>`,
-    /// `rename <from> <to>`, `remove <path>`, `mkdir <path>`,
+    /// `rename <from> <to>`, `posix-rename <from> <to>`, `remove <path>`, `mkdir <path>`,
     /// `setstat <path>`, `fsetstat <path>`), so a test can assert HOW a file was replaced.
     pub ops: Vec<String>,
     /// Report permission bits WITHOUT the file-type bits in every attribute
@@ -199,6 +208,7 @@ pub async fn serve() -> (SftpSession, Fixture) {
     let root = std::fs::canonicalize(&root).unwrap();
     let knobs = Arc::new(Mutex::new(Knobs {
         rename_refuses_existing: true,
+        posix_rename: true,
         ..Knobs::default()
     }));
     let line = Arc::default();
@@ -235,7 +245,7 @@ pub async fn connect(fx: &Fixture) -> SftpSession {
         }
     });
     answer(fx, server_io).await;
-    let sftp = SftpSession::new(client_io)
+    let sftp = super::posix_rename::open(client_io)
         .await
         .expect("sftp handshake with the test server");
     if let Some(secs) = fx.knobs.lock().unwrap().patience {
@@ -313,7 +323,10 @@ impl FsHandler {
             at.map(|at| knobs.late.remove(at).1)
         };
         if let Some(late) = late {
-            tokio::time::sleep(late).await;
+            let start = std::time::Instant::now();
+            while start.elapsed() < late && !self.knobs.lock().unwrap().hurry {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
         }
     }
 
@@ -346,6 +359,21 @@ impl russh_sftp::server::Handler for FsHandler {
 
     fn unimplemented(&self) -> Self::Error {
         StatusCode::OpUnsupported
+    }
+
+    /// Offers hard links too, as OpenSSH does, which the app must not make.
+    async fn init(
+        &mut self,
+        _version: u32,
+        _extensions: HashMap<String, String>,
+    ) -> Result<Version, Self::Error> {
+        let mut offers = Version::new();
+        let mut offer = |name: &str| offers.extensions.insert(name.into(), "1".into());
+        offer("hardlink@openssh.com");
+        if self.knobs.lock().unwrap().posix_rename {
+            offer("posix-rename@openssh.com");
+        }
+        Ok(offers)
     }
 
     async fn open(
@@ -792,6 +820,39 @@ impl russh_sftp::server::Handler for FsHandler {
         std::fs::rename(self.real(&oldpath), to).map_err(|e| io_status(&e))?;
         self.fall_silent("rename", 0);
         Ok(status(id))
+    }
+
+    /// posix-rename, as OpenSSH does it: rename(2).
+    async fn extended(
+        &mut self,
+        id: u32,
+        request: String,
+        data: Vec<u8>,
+    ) -> Result<Packet, Self::Error> {
+        if request != "posix-rename@openssh.com" {
+            self.log(request);
+            return Err(StatusCode::OpUnsupported);
+        }
+        if !self.knobs.lock().unwrap().posix_rename {
+            return Err(StatusCode::OpUnsupported);
+        }
+        self.wait_if_late("posix-rename").await;
+        let paths: HardlinkExtension = russh_sftp::de::from_bytes(&mut data.into()).unwrap();
+        self.log(format!("posix-rename {} {}", paths.oldpath, paths.newpath));
+        {
+            let knobs = self.knobs.lock().unwrap();
+            if let Some(code) = knobs.posix_rename_status {
+                return Err(code);
+            }
+            // Who may not remove a file may not put another one in its place.
+            if knobs.remove_refused.contains(&paths.newpath) {
+                return Err(StatusCode::PermissionDenied);
+            }
+        }
+        std::fs::rename(self.real(&paths.oldpath), self.real(&paths.newpath))
+            .map_err(|e| io_status(&e))?;
+        self.fall_silent("posix-rename", 0);
+        Ok(status(id).into())
     }
 }
 

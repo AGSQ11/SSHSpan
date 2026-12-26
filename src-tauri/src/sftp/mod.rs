@@ -2,6 +2,7 @@
 //! keyed by the tab's SSH session id, alongside a registry of "open with
 //! system editor" watches that re-upload files when the local copy changes.
 
+pub(crate) mod posix_rename;
 pub mod queue;
 
 /// In-process SFTP server (a real `SftpSession` over an in-memory stream) for
