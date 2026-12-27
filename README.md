@@ -632,9 +632,9 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   transfers, where Retry starts it again; removed files leave the list.
 - **Add to queue** - in the menu of a file or a folder, in the lists and in the trees, this puts it in
   the queue without starting it. Resume all starts all paused files, and so does Ctrl+P when no file
-  runs or waits for its turn; else it pauses all. Resume on the selected rows starts only these. What
-  you send in any other way takes its turn without Resume, and does not start the files that you have
-  added.
+  runs or waits for its turn; else it pauses all, also the files of a folder that is still being read.
+  Resume on the selected rows starts only these. What you send in any other way takes its turn without
+  Resume, and does not start the files that you have added.
 - **Straight to the files** - "Open files" in the menu of a server shows its files at once, and you
   can work with the local ones while it connects. If the server is open already, you go to that tab.
   The files of a saved server open in the local and the remote folder you last used there. If a

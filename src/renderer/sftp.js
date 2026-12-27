@@ -887,7 +887,7 @@ function sftpPaintToolbar(tabId) {
   sftpTitle(b('compare'), compared === 'size' ? 'Comparing by size - click to compare by time'
     : compared === 'mtime' ? 'Comparing by time - click to stop' : 'Compare the two lists by size, then by time', 'Ctrl+O');
   // Pause while a transfer runs or waits, else Resume, as Ctrl+P does.
-  const resume = !sftpQueueGoing() && jobs.some(sftpQueueIsPaused);
+  const resume = !sftpQueueGoing() && sftpQueueRests();
   const pause = b('pause');
   const idle = !resume && !sftpQueueGoing();
   if (idle && document.activeElement === pause) sftpFocusQueue(); // the last transfer has ended
@@ -3974,6 +3974,37 @@ const sftpAddedText = ({ added, paused }) => `${plural(added, 'file')} added to 
 /// `into`: where they go on this computer, for a download.
 const sftpQueuedText = (added, into) => `${plural(added, 'file')} queued for ${into ? `download to ${sftpLocalInText(into)}` : 'upload'}.`;
 
+/// The commands that still look for their files, which are not in the list yet: `held`, whether
+/// they will wait there for Resume, and `shown`, whether the line under the list says so.
+const sftpLooking = new Set();
+
+/// Wait for the `answer` of such a command. Most have their files at once: nothing is shown then.
+async function sftpLook(answer, held) {
+  const look = { held: !!held, shown: false };
+  sftpLooking.add(look);
+  const timer = setTimeout(() => { look.shown = true; renderQueuePanel(); }, SFTP_BUSY_AFTER_MS);
+  try {
+    return await answer;
+  } finally {
+    clearTimeout(timer);
+    sftpLooking.delete(look);
+    renderQueuePanel();
+  }
+}
+
+/// Pause all and Resume all are for these files too.
+function sftpHoldLooking(held) {
+  for (const look of sftpLooking) look.held = held;
+  renderQueuePanel();
+}
+
+/// What the line under the list says of them.
+function sftpLookingText() {
+  const looks = [...sftpLooking].filter((look) => look.shown);
+  if (!looks.length) return '';
+  return looks.every((look) => look.held) ? 'looking for files, which stay paused' : 'looking for files';
+}
+
 /// `into`: the local folder to download to (a drag onto the local pane or
 /// one of its folders); without it, the local pane's folder. A name that is taken there
 /// is for the queue: it asks at the turn of the file. `later`: only add the files, for
@@ -4005,14 +4036,14 @@ async function queueDownloads(tabId, remotePaths, into, later) {
     return;
   }
   try {
-    const r = await sftpCall('sftp_queue_add', {
+    const r = await sftpLook(sftpCall('sftp_queue_add', {
       sessionId: tab.sessionId,
       direction: 'download',
       items: remotePaths.map((remote) => ({ remote })),
       destDir: dir,
       preserveTs: !!tab.sftpPreserveTs,
       paused: !!later,
-    });
+    }), later);
     sftpReportQueueWarnings(tabId, r);
     if (r.added > 0) toast(later || r.paused ? sftpAddedText(r) : sftpQueuedText(r.added, dir), 'ok');
   } catch (e) {
@@ -4029,13 +4060,13 @@ async function queueUploads(tabId, pairs, report, later) {
   const names = pairs.map((p) => p.remote.split('/').pop());
   if (!tab) { sftpNotQueued(tabId, names, SFTP_ENDED); return; } // the picker was open, and the tab closed
   try {
-    const r = await sftpCall('sftp_queue_add', {
+    const r = await sftpLook(sftpCall('sftp_queue_add', {
       sessionId: tab.sessionId,
       direction: 'upload',
       items: pairs.map(({ local, remote }) => ({ local, remote })),
       preserveTs: !!tab.sftpPreserveTs,
       paused: !!later,
-    });
+    }), later);
     if (typeof report === 'function') {
       report(r);
       return;
@@ -4530,12 +4561,12 @@ async function sftpSendTo(fromTabId, fullPath, targetTab) {
   const name = sftpInText(fullPath.split('/').filter(Boolean).pop() || 'file');
   const to = serverInText(targetTab.serverName);
   try {
-    await sftpCall('sftp_server_copy', {
+    await sftpLook(sftpCall('sftp_server_copy', {
       fromSessionId: state.sessions.get(fromTabId)?.sessionId,
       remote: fullPath,
       targetSessionId: targetTab.sessionId,
       targetDir: targetTab.sftpPath || '/',
-    });
+    }));
     toast(`Queued ${name} for sending to ${to} - see Transfers.`, 'ok');
   } catch (e) { sftpFailed(fromTabId, `Could not send ${sftpInText(fullPath)} to ${to}`, e); }
 }
@@ -5413,12 +5444,22 @@ async function sftpQueueRemove(jobs, all) {
     sftpQueueSelected.clear(); // a running one stays for a moment
     const ids = new Set(sftpQueueIds(jobs));
     const gone = sftpQueueJobs().filter((j) => (all || ids.has(j.id)) && !j.removed).length; // still there after the question
-    if (all) await call('sftp_queue_cancel_all'); // also those that have come since
-    else await call('sftp_queue_cancel', { jobIds: sftpQueueIds(jobs), remove: true });
+    if (all) {
+      sftpLooking.clear();
+      await call('sftp_queue_cancel_all'); // also those that have come since
+    } else await call('sftp_queue_cancel', { jobIds: sftpQueueIds(jobs), remove: true });
     if (gone) sftpLog(tabId, `Removed ${plural(gone, 'transfer')} from the queue`);
   } catch (e) { toast(errSpelled(e), 'err'); }
 }
-const sftpQueueCancelAll = () => sftpQueueRemove(sftpQueueJobs(), true);
+/// Also for files that are still being looked for. When there are no others, nothing is lost
+/// by it, and no question comes.
+async function sftpQueueCancelAll() {
+  const jobs = sftpQueueJobs();
+  if (jobs.length) { await sftpQueueRemove(jobs, true); return; }
+  sftpLooking.clear(); // their commands end with an error
+  renderQueuePanel();
+  try { await call('sftp_queue_cancel_all'); } catch (e) { toast(errSpelled(e), 'err'); }
+}
 
 /// Empty the open tab, Failed or Successful. The answer is an sftp-queue event with
 /// the list that is left.
@@ -5448,15 +5489,17 @@ function sftpQueueSayApart(state, done, went, apart) {
 }
 
 async function sftpQueuePauseAll() {
-  try { await call('sftp_queue_pause_all'); } catch (e) { toast(errSpelled(e), 'err'); }
+  sftpHoldLooking(true);
+  try { await call('sftp_queue_pause_all'); } catch (e) { sftpHoldLooking(false); toast(errSpelled(e), 'err'); }
 }
 
 /// Whether a job runs, or goes on by itself: at its turn, or when its lost connection is
-/// back. Pause is for these.
+/// back. Pause is for these, and for files that will do so when they are found.
 const sftpQueueIsGoing = (j) => (j.state === 'active' && !j.pausing) || j.state === 'queued' || !!j.waits;
-const sftpQueueGoing = () => [...queueJobs.values()].some(sftpQueueIsGoing);
+const sftpQueueGoing = () => [...queueJobs.values()].some(sftpQueueIsGoing) || [...sftpLooking].some((look) => !look.held);
 /// Resume is for the other paused ones, also while the worker of one has yet to stop.
 const sftpQueueIsPaused = (j) => (j.state === 'paused' && !j.waits) || !!j.pausing;
+const sftpQueueRests = () => [...queueJobs.values()].some(sftpQueueIsPaused) || [...sftpLooking].some((look) => look.held);
 
 /// Pause in the toolbar, and Ctrl+P: "Pause all" while a transfer runs or waits,
 /// else "Resume all".
@@ -5472,15 +5515,16 @@ function sftpQueuePauseOrResume() {
 /// paused is still worked out here, to say so.
 async function sftpQueueResumeAllResumable() {
   const paused = [...queueJobs.values()].filter(sftpQueueIsPaused);
-  if (!paused.length) {
+  if (!sftpQueueRests()) {
     const asking = sftpAsking().length;
     toast(asking ? `Nothing runs. ${filesAskText(asking)}.` : 'Nothing paused to resume.', 'info');
     return;
   }
   const skipped = paused.filter(j => !sftpQueueJobResumable(j)).length;
+  sftpHoldLooking(false);
   try {
     await call('sftp_queue_resume_all');
-  } catch (e) { toast(errSpelled(e), 'err'); return; }
+  } catch (e) { sftpHoldLooking(true); toast(errSpelled(e), 'err'); return; }
   sftpQueueSayApart('paused', 'Resumed', paused.length - skipped, skipped);
 }
 
@@ -5917,6 +5961,9 @@ function renderQueuePanel() {
   const empty = !queueJobs.size;
   if (empty) queueTab = 'queued';
   panel.classList.toggle('empty', empty);
+  // Files are on their way to the list: the line has its buttons already.
+  const looking = sftpLookingText();
+  panel.classList.toggle('looking', !!looking);
   panel.classList.toggle('closed', sftpQueueIsClosed());
   // Read before a text is written: after that it would lay out the page once more.
   const view = sftpQueueView(q);
@@ -5952,10 +5999,10 @@ function renderQueuePanel() {
     b.classList.toggle('bad', b.dataset.tab === 'failed' && failures > 0);
   }
   const all = lists[queueTab];
-  q.pauseAll.disabled = !(are.running.length + are.waiting.length + are.lost.length);
-  q.resumeAll.disabled = !(are.paused.length + are.apart.length);
+  q.pauseAll.disabled = !sftpQueueGoing();
+  q.resumeAll.disabled = !sftpQueueRests();
   q.cancelAll.hidden = queueTab !== 'queued';
-  q.cancelAll.disabled = !all.length;
+  q.cancelAll.disabled = !all.length && !sftpLooking.size;
   q.retryAll.hidden = queueTab !== 'failed';
   q.retryAll.disabled = !failures;
   q.clear.hidden = queueTab === 'queued';
@@ -5965,8 +6012,8 @@ function renderQueuePanel() {
   q.ask.hidden = !are.asking.length;
   sftpSay(q.ask, filesAskText(are.asking.length));
   q.ask.title = q.ask.textContent;
-  const summary = empty ? 'None yet - uploads and downloads show here'
-    : sftpQueueSummary(are, failures, lists.failed.length - failures);
+  const parts = [empty ? '' : sftpQueueSummary(are, failures, lists.failed.length - failures), looking].filter(Boolean).join(' · ');
+  const summary = empty && !looking ? 'None yet - uploads and downloads show here' : parts.charAt(0).toUpperCase() + parts.slice(1);
   sftpSay(q.summary, summary);
   q.summary.title = summary; // one line, cut short in a narrow panel
 
@@ -5982,7 +6029,7 @@ function renderQueuePanel() {
   // more, lose the focus. It stays at its place in that row, which a keyboard user must
   // see, and goes from "Pause all" to "Resume all" and back. Else it goes to the list,
   // never to a button that does something else.
-  if (!focused || (!empty && focused === document.activeElement && !focused.disabled && !focused.hidden)) return;
+  if (!focused || ((!empty || looking) && focused === document.activeElement && !focused.disabled && !focused.hidden)) return;
   const id = focusedRow && focusedRow._q.job.id;
   const at = q.ids.indexOf(id);
   if (byKey && at >= 0) q.view.reveal(at);

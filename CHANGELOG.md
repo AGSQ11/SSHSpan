@@ -458,8 +458,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its pause back. A file in its last step still says "Finishing" or "Checking the copy", and ends by
   itself.
 - **"Pause all" also holds the files of a folder that is still being read** for an upload, a download
-  or "Send to". The files that were found after it ran. It can be pressed as soon as one file runs or
-  waits for its turn. "Resume all" lets them run again.
+  or "Send to". The files that were found after it ran. The line under the list says "Looking for
+  files" meanwhile, and Pause all, Ctrl+P and Cancel all can be pressed before the first file is in
+  the list. "Resume all" lets them run again.
 - **Paused files of a Quick connect that was not saved say that they must be sent again.** They told
   you to reconnect, but nothing could resume them once their tab was closed or the vault was locked.
   They are now listed under Failed transfers.

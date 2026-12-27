@@ -14008,6 +14008,96 @@ async function scenarioTransferAdd(browser, server, P) {
   });
 }
 
+/// A command reads folders before its files are in the list. The line under the list says so, and
+/// Pause, Resume and Cancel all are for these files too.
+async function scenarioTransferLooking(browser, server) {
+  const NONE = 'None yet - uploads and downloads show here';
+  const [LOOKS, STAY] = ['Looking for files', 'Looking for files, which stay paused'];
+  await withSessions(browser, server, 'while a command looks for its files', async (app) => {
+    const { page } = app;
+    await connect(page);
+    await serveTransfers(page);
+    const now = async () => [await summaryOf(page), await pauseInToolbar(page), await transferButtonsOn(page)];
+    const sent = async () => (await sentOfFiles(app)).map(([what]) => what).filter((what) => what !== 'add');
+    const start = async (later) => {
+      await hold(page, 'sftp_queue_add');
+      await clearToasts(page);
+      await page.evaluate((l) => { queueUploads(state.activeTabId, [{ local: '/home/me/site', remote: '/home/u/site' }], null, l); }, later);
+    };
+    const answers = async (r) => {
+      await page.evaluate((x) => { window.__replies.sftp_queue_add = x; }, r);
+      await letGo(page, 'sftp_queue_add');
+    };
+    const GOES = [LOOKS, 'Pause', ['Pause all', 'Cancel all']];
+    const HELD = [STAY, 'Resume', ['Resume all', 'Cancel all']];
+    const REST = [NONE, 'Pause (off)', []];
+    check('(set-up) nothing runs', await now(), REST);
+    const height = () => page.evaluate(() => document.getElementById('sftpQueuePanel').offsetHeight);
+    const line = await height();
+    await start();
+    await soon('nothing is listed yet: the line says what goes on, and both can be used', now, GOES);
+    check('no list opens for that', await height(), line);
+    await page.focus('#sftpQueuePanel .sftp-queueall button:has-text("Pause all")');
+    await press(page, 'Enter');
+    await soon('Pause all: they will wait', async () => [await sent(), await now(), await page.evaluate(() => document.activeElement.textContent)], [['pause_all'], HELD, 'Resume all']);
+    await page.click(tool('pause'));
+    await soon('Resume in the toolbar takes that back', async () => [await sent(), await now()], [['pause_all', 'resume_all'], GOES]);
+    await page.focus('.sftp-local .sftp-tablewrap');
+    await keys(page, 'Control+p');
+    check('Ctrl+P: the same', [(await sent()).slice(2), await now()], [['pause_all'], HELD]);
+    await keys(page, 'Control+p');
+    check('and back', [(await sent()).slice(3), await now()], [['resume_all'], GOES]);
+    await keys(page, 'Control+p');
+    await answers({ ok: true, added: 3, paused: true, warnings: [] });
+    await soon('the answer: the message says that they wait, and the line has ended', async () => [await toasts(page), await now()], [['3 files added to the queue. Resume all starts them.'], REST]);
+
+    await start(true);
+    await soon('"Add to queue" of a folder: its files wait from the start', now, HELD);
+    await answers({ ok: true, added: 1, paused: true, warnings: [] });
+    await soon('(set-up) it is over', now, REST);
+
+    const n = (await sent()).length;
+    await start();
+    await soon('(set-up) once more', now, GOES);
+    await transferButtonAll(page, 'Cancel all');
+    check('Cancel all: no question, for nothing has begun, and the line is as before', [await asks(page), (await sent()).slice(n), await now()], [null, ['cancel_all'], REST]);
+    const WHY = 'Cancel all removed these files too, while they were looked up.';
+    await answers({ $reject: WHY });
+    await soon('then the command says it', () => toasts(page), [WHY]);
+
+    // The files of a "Send to" come while its folder is still read.
+    await hold(page, 'sftp_server_copy');
+    await page.evaluate(() => { sftpSendTo(state.activeTabId, '/home/u/site', { serverName: 'db-1', sessionId: 'conn-9', sftpPath: '/srv' }); });
+    await serveTransfers(page, FILE(1, 'active'), FILE(2, 'paused'));
+    await soon('"Send to", beside files that are listed', () => summaryOf(page), '1 active \u00B7 976.6 KB left \u00B7 1 paused \u00B7 looking for files');
+    await transferButtonAll(page, 'Pause all');
+    await transferIs(page, 1, { state: 'paused' });
+    check('Pause all is for both', [await summaryOf(page), await pauseInToolbar(page)], ['2 paused \u00B7 looking for files, which stay paused', 'Resume']);
+    await transferButtonAll(page, 'Cancel all');
+    await answer(page);
+    check('so is Cancel all, after its question', [(await sent()).at(-1), await now()], ['cancel_all', REST]);
+    await letGo(page, 'sftp_server_copy');
+
+    await page.click(modeBtn('split'));
+    check('(set-up) in Split there is no line while nothing is listed', await page.isVisible('#sftpQueuePanel'), false);
+    await start();
+    await soon('while files are looked for there is', now, GOES);
+    await answers({ ok: true, added: 0, folders: [], warnings: [] });
+    await soon('and then it goes', () => page.isVisible('#sftpQueuePanel'), false);
+    await page.click(modeBtn('sftp'));
+
+    // Most commands have their files at once.
+    await page.evaluate(() => {
+      const told = window.__told = [];
+      new MutationObserver(() => told.push(document.getElementById('sftpQueueSummary').textContent)).observe(document.getElementById('sftpQueueSummary'), { childList: true, characterData: true, subtree: true });
+    });
+    await page.evaluate(() => { window.__replies.sftp_queue_add = { ok: true, added: 1, paused: false, warnings: [] }; });
+    await page.evaluate(() => queueUploads(state.activeTabId, [{ local: '/home/me/a', remote: '/home/u/a' }]));
+    await settle(page, 400);
+    check('a command that answers at once: the line does not change', [await page.evaluate(() => window.__told), await now()], [[], REST]);
+  });
+}
+
 /// Folders without a file are not in the queue: the command makes them on the server, and says
 /// which ones are new. The message counts them when there was no file at all.
 async function scenarioTransferFolders(browser, server) {
@@ -21616,6 +21706,7 @@ const SCENARIOS = [
   ['transfers: a paused file that has begun', scenarioTransferBegun],
   ['transfers: the switch while a file still stops', scenarioTransferSwitch],
   ['transfers: Add to queue', onBoth(scenarioTransferAdd)],
+  ['transfers: while files are looked for', scenarioTransferLooking],
   ['transfers: folders without files', scenarioTransferFolders],
   ['transfers: what is added waits', scenarioTransferAdded],
   ['transfers: Download as...', scenarioTransferSaveAs],

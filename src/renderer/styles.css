@@ -2097,9 +2097,9 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
 }
 .sftp-queuepanel:is(.empty, .closed) { height: auto; }
 .sftp-queuepanel:is(.empty, .closed) > :not(.sftp-queuefoot),
-.sftp-queuepanel.empty .sftp-queueall { display: none; }
+.sftp-queuepanel.empty:not(.looking) .sftp-queueall { display: none; }
 /* Nothing listed: Split gives the line to the terminal. */
-.split .sftp-queuepanel.empty { display: none; }
+.split .sftp-queuepanel.empty:not(.looking) { display: none; }
 /* The resize handle lies over the panel's top edge, taking no room. */
 :is(.sftp-queuehandle, .sftp-treehandle) {
   position: absolute; left: 0; right: 0; top: -4px; height: 9px; z-index: 2;

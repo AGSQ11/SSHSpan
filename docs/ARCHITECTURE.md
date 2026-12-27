@@ -889,9 +889,11 @@ a `Collection`, and its files are added as paused while that is on `hold`. "Add 
 it (`sftp_queue_add` with `paused: true`), `pause_all` sets it on all that is being read, and
 `resume_all` takes it away. Both do that before they change the list, and `add` reads it with the
 list locked, so no file slips through in between. The answer of `sftp_queue_add` has `paused` for the
-message. A job that was only added is an ordinary paused one: it needs no connection, does not count
-at the exit, and only the user resumes it. The page tells it from the others by its lack of a start
-time and of bytes ("Paused, not started"). Retry and Resume look for live sessions while the job
+message. The page knows such a command by its answer that is still to come (`sftpLook` in `sftp.js`):
+until then Pause, Resume and Cancel all can be used, and after 150 ms the line under the list says
+that files are looked for. A job that was only added is an ordinary paused one: it needs no
+connection, does not count at the exit, and only the user resumes it. The page tells it from the
+others by its lack of a start time and of bytes ("Paused, not started"). Retry and Resume look for live sessions while the job
 list is locked (`run_again`). A lock of the vault needs the list too, so it finds the jobs that they
 have queued, or they find no session.
 
