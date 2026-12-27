@@ -3464,7 +3464,7 @@ const SFTP_SEARCH_MAX_ENTRIES = 200000;
 /// only `capped`): the result cap, the entry cap, or else the time cap. It
 /// always said "capped at 500", even after 2 minutes with 3 matches.
 function sftpSearchCapText(p) {
-  if (Number(p.matched) >= SFTP_SEARCH_MAX_MATCHES) return `stopped at ${SFTP_SEARCH_MAX_MATCHES} matches`;
+  if (Number(p.matched) >= SFTP_SEARCH_MAX_MATCHES) return `stopped at ${SFTP_SEARCH_MAX_MATCHES} results`;
   if (Number(p.scanned) >= SFTP_SEARCH_MAX_ENTRIES) return `stopped after scanning ${SFTP_SEARCH_MAX_ENTRIES.toLocaleString('en-US')} entries`;
   return 'stopped after 2 minutes';
 }
@@ -3478,7 +3478,7 @@ function sftpOnSearchEvent(ev) {
     sftpDrawFound(search);
     search.status.textContent = p.cancelled
       ? 'Search stopped.'
-      : `${p.matched} match(es)${p.capped ? ' (' + sftpSearchCapText(p) + ')' : ''} · ${p.scanned} scanned`;
+      : `${plural(p.matched, 'result')}${p.capped ? ' (' + sftpSearchCapText(p) + ')' : ''} · ${plural(p.scanned, 'name')} searched`;
     return;
   }
   const at = p.path.lastIndexOf('/');

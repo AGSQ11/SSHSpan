@@ -1871,7 +1871,7 @@ async function scenarioSearch(browser, server) {
     await ev({ searchId: s2.searchId, done: true, cancelled: false, matched: 1, scanned: 9, capped: false });
     await settle(page, 60);
     check('the current walk\'s results show once', await resultCount(), 1);
-    yes('with its summary', /^1 match/.test(await page.textContent('#sftpSearchStatus-t1')), await page.textContent('#sftpSearchStatus-t1'));
+    yes('with its summary', /^1 result/.test(await page.textContent('#sftpSearchStatus-t1')), await page.textContent('#sftpSearchStatus-t1'));
     // A3-34: a double Enter (key repeat: both before either search got going)
     // must not leave two listeners behind.
     await page.fill('#sftpSearchInput-t1', 'host');
@@ -4124,12 +4124,13 @@ async function scenarioSearchCapsSendTo(browser, server) {
       return page.textContent('#sftpSearchStatus-t1');
     };
     check('the result cap is named', await run('a', { matched: 500, scanned: 812, capped: true }),
-      '500 match(es) (stopped at 500 matches) · 812 scanned');
+      '500 results (stopped at 500 results) · 812 names searched');
     check('so is the entry cap', await run('b', { matched: 3, scanned: 200000, capped: true }),
-      '3 match(es) (stopped after scanning 200,000 entries) · 200000 scanned');
+      '3 results (stopped after scanning 200,000 entries) · 200000 names searched');
     check('and the time cap', await run('c', { matched: 3, scanned: 4567, capped: true }),
-      '3 match(es) (stopped after 2 minutes) · 4567 scanned');
-    check('an uncapped search says no cap', await run('d', { matched: 3, scanned: 4567, capped: false }), '3 match(es) · 4567 scanned');
+      '3 results (stopped after 2 minutes) · 4567 names searched');
+    check('an uncapped search says no cap', await run('d', { matched: 3, scanned: 4567, capped: false }), '3 results · 4567 names searched');
+    check('one of each', await run('e', { matched: 1, scanned: 1, capped: false }), '1 result · 1 name searched');
     check('no page errors', app.errors, []);
   });
   await withFiles(browser, server, spec, 'send to queues', async (app) => {
@@ -21912,7 +21913,7 @@ async function scenarioFoundList(browser, server) {
     await soon('folders first, then by name with the numbers in order; two of one name by their folder', async () => (await foundRows(page)).map((r) => r.slice(0, 3)), [
       ['conf.d', '/home/u', ''], ['image2.conf', '/home/u', '7 B'], ['image10.conf', '/home/u', '5 B'], ['site.conf', '/home/u/a', '2.9 KB'], ['site.conf', '/home/u/b', '100 B']]);
     check('the time as in the file lists', (await foundRows(page))[4][3], await page.evaluate(() => sftpTimeText(new Date(1700000000000))));
-    check('the count stays in view', [await page.textContent('#sftpSearchStatus-t1'), await page.isVisible('#sftpSearchStatus-t1')], ['5 match(es) · 1000 scanned', true]);
+    check('the count stays in view', [await page.textContent('#sftpSearchStatus-t1'), await page.isVisible('#sftpSearchStatus-t1')], ['5 results · 1000 names searched', true]);
     const sortBy = async (key) => { await page.click(`#sftpSearchResults-t1 th[data-sort="${key}"]`); return (await foundRows(page)).map((r) => `${r[0]} ${r[1]}`); };
     check('sorted by size', (await sortBy('size')).slice(1), ['image10.conf /home/u', 'image2.conf /home/u', 'site.conf /home/u/b', 'site.conf /home/u/a']);
     check('by folder', (await sortBy('folder')).slice(1), ['image2.conf /home/u', 'image10.conf /home/u', 'site.conf /home/u/a', 'site.conf /home/u/b']);
@@ -21986,7 +21987,7 @@ async function scenarioFoundList(browser, server) {
     check('(set-up) two are selected', was, ['site-261.conf', true, ['site-260.conf', 'site-261.conf']]);
     await emitFound(page, many.slice(0, 200), { matched: 500, capped: true });
     await soon('200 more, above them: the row, the selection and the view stay', async () => [await place(), await page.evaluate(() => sftpTab('t1')._foundList.shown().length)], [was, 500]);
-    check('the limit is named', [await page.textContent('#sftpSearchStatus-t1'), await page.isVisible('#sftpSearchStatus-t1')], ['500 match(es) (stopped at 500 matches) · 1000 scanned', true]);
+    check('the limit is named', [await page.textContent('#sftpSearchStatus-t1'), await page.isVisible('#sftpSearchStatus-t1')], ['500 results (stopped at 500 results) · 1000 names searched', true]);
     yes('only the rows in view are drawn', (await foundRows(page)).length < 100, String((await foundRows(page)).length));
     await press(page, 'End');
     check('the last one can be reached', await place(), ['site-499.conf', true, ['site-499.conf']]);
