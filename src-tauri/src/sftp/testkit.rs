@@ -66,7 +66,7 @@ pub struct Knobs {
     /// or "write"), or when it was carried out ("rename" or "posix-rename").
     pub silent_from: Option<(&'static str, u64)>,
     /// Once for each: carry out the next request of this name ("lstat", "remove", "rename"
-    /// or "posix-rename") only after this time.
+    /// or "posix-rename") only after this time. "answer to lstat <path>": only the answer.
     pub late: Vec<(&'static str, std::time::Duration)>,
     /// What is `late` is carried out now: a process that hung wakes up.
     pub hurry: bool,
@@ -544,7 +544,9 @@ impl russh_sftp::server::Handler for FsHandler {
         if self.knobs.lock().unwrap().lstat_refused.contains(&path) {
             return Err(StatusCode::PermissionDenied);
         }
-        let md = std::fs::symlink_metadata(self.real(&path)).map_err(|e| io_status(&e))?;
+        let md = std::fs::symlink_metadata(self.real(&path)).map_err(|e| io_status(&e));
+        self.wait_if_late(&format!("answer to lstat {path}")).await;
+        let md = md?;
         Ok(Attrs {
             id,
             attrs: self.attrs(&md),

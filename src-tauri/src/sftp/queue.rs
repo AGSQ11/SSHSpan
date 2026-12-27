@@ -2292,13 +2292,22 @@ impl TransferQueue {
         changed
     }
 
-    /// Give a job another destination, if no other one is to write there. The event about it.
-    fn move_job(&self, job_id: u64, path: &str) -> Option<QueueEvent> {
+    /// Give a job another destination, if no other one is to write there or has done so since
+    /// the name was `looked` at. The event about it.
+    fn move_job(
+        &self,
+        job_id: u64,
+        path: &str,
+        looked: std::time::SystemTime,
+    ) -> Option<QueueEvent> {
         let mut jobs = self.jobs.lock().unwrap();
         let at = jobs.iter().position(|j| j.id == job_id)?;
         let mut moved = jobs[at].clone();
         moved.move_to(path.to_string());
-        if is_spoken_for(&jobs, &moved) {
+        let done_since = |j: &TransferJob| {
+            j.ended_at.is_some_and(|at| at >= looked) && j.writes()[0] == moved.writes()[0]
+        };
+        if is_spoken_for(&jobs, &moved) || jobs.iter().any(done_since) {
             return None;
         }
         // A file that another command still finds can have this name of its own, and must not
@@ -2498,10 +2507,11 @@ where
     }
     for n in 1..1000 {
         let to = numbered(kind, path, n);
+        let looked = std::time::SystemTime::now();
         if !is_free(to.clone()).await? {
             continue;
         }
-        let moved = app.state::<TransferQueue>().move_job(job_id, &to);
+        let moved = app.state::<TransferQueue>().move_job(job_id, &to, looked);
         if let Some(event) = moved {
             tell(app, event);
             persist_jobs(app, &[job_id]);
@@ -9992,8 +10002,9 @@ mod tests {
             let there = folder.join("shared");
             std::fs::write(&there, b"theirs").unwrap();
             set_local_mtime(&there, 1_600_000_000).unwrap();
-            for _ in 0..3 {
-                rig.share(kind, "s1", "a", b"ours, longer");
+            // A source for each: one that is written again changes under a job that runs.
+            for name in ["a", "b", "c"] {
+                rig.share(kind, "s1", name, b"ours, longer");
             }
             rig.until_count("3 asking").await;
             let question = &rig.questions()[0].1;
@@ -10023,6 +10034,31 @@ mod tests {
                 assert_eq!(got, want, "{kind:?} {name}");
             }
         }
+    }
+
+    /// While one transfer looks for a free name, another one writes that file and is done: the
+    /// look did not see the file yet, and nobody is to write it any more. "f0 (1) (1)" was the
+    /// name then.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_name_that_was_taken_during_the_look_is_not_free() {
+        let rig = Rig::new().await;
+        rig.fx.write("/f0", b"old");
+        let knobs = &rig.fx.knobs;
+        let late = std::time::Duration::from_millis(500);
+        knobs.lock().unwrap().late = vec![("answer to lstat /f0 (1)", late)];
+        rig.connect("s1");
+        rig.send("s1", 1, 1000, OnExists::Rename);
+        rig.until_job(|_| knobs.lock().unwrap().late.is_empty())
+            .await;
+        let mut other = rig.files_to_send("s1", [1], 1000, OnExists::Rename);
+        other[0].remote_path = "/f0 (1)".into();
+        enqueue(rig.app.handle(), other).unwrap();
+        rig.until_count("2 done").await;
+        let there = ["/f0", "/f0 (1)", "/f0 (2)"].map(|name| rig.fx.exists(name));
+        assert_eq!(there, [true; 3], "{:?}", rig.fx.ops());
+        assert_eq!(rig.fx.read("/f0 (1)"), noise(1, 1000));
+        assert_eq!(rig.fx.read("/f0 (2)"), noise(0, 1000));
     }
 
     /// A typed name is an answer for one file: the answer for the rest is not for it. So a file

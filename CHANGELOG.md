@@ -366,6 +366,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   had started was paused. "Send to" never asked. The queue now checks the destination before the
   first byte and again at the end. Such a file stays, and SSHSpan asks about it. Skip no longer
   leaves out a whole folder: its files that exist stay, and the others are added.
+- **"Rename" gives the next free number, also when files run at the same time.** When another
+  transfer had just taken "name (1)", the file could end as "name (1) (1)".
 - **A rename, a move and a new file are refused when the name is taken.** On a server whose rename
   replaces, unlike that of OpenSSH, a file with the new name was lost without a question. "New file"
   could empty a file when the server did not say what is there, and it wrote through a link that
