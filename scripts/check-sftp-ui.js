@@ -19850,7 +19850,7 @@ async function scenarioQuestionLater(browser, server) {
     await upload(page, 'f.txt');
     await asksOf(page, 'f.txt');
     await page.click(GO_ON);
-    await soon('files that are added later ask by themselves, and only these', async () => [await askedOf(page), await waitLine(page)], [null, '5 files wait for your answer']);
+    await soon('files that are added later ask by themselves, and only these', async () => [await askedOf(page), await waitLine(page), (await behind(page)).at(-1)], [null, '5 files wait for your answer', 'f.txt done Skipped - it already exists.']);
 
     await settle(page, 600); // a button of a row that has moved takes no click
     await transferButton(page, 'c.txt', 'Answer...').click();
@@ -19867,7 +19867,7 @@ async function scenarioQuestionLater(browser, server) {
     for (const next of ['b.txt', 'd.txt', 'e.txt']) { await page.click(GO_ON); await asksOf(page, next); }
     await page.click(GO_ON);
     await soon('from the line it is for all, one after another', async () => [await askedOf(page), await waitLine(page)], [null, null]);
-    check('(set-up) each was skipped', await behind(page), names.map((n) => n + ' done Skipped - it already exists.'));
+    await soon('(set-up) each was skipped', () => behind(page), names.map((n) => n + ' done Skipped - it already exists.'));
   });
 
   await withQueue(browser, server, 'a press in the name that ends beside the dialog', names, async (app) => {
