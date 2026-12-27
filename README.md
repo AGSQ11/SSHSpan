@@ -618,13 +618,13 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   browsing stays responsive while files are transferred. Large files are read several blocks ahead,
   and small files share their channels, so a distant server slows them down much less. Directories
   expand recursively in both directions; four transfers run in parallel by default (1-4 configurable).
-- **One list of transfers** - one row per file, with its local and its remote path, size, speed,
-  time left and percent. Running files are on top, then those you paused after they had begun, the
-  waiting ones in the order in which they will run, and the other paused ones. Each row has buttons
-  to pause, resume, cancel or retry. The line below has three tabs with their counts: queued files,
-  failed transfers with the reason, and successful transfers. It also says how much is left and for
-  how long, and how many files wait for your answer. One message tells you when all transfers are
-  over, and how many files are still paused.
+- **One list of transfers** - one row per file, also when there are thousands, with its local and its
+  remote path, size, speed, time left and percent. Running files are on top, then those you paused
+  after they had begun, the waiting ones in the order in which they will run, and the other paused
+  ones. Each row has buttons to pause, resume, cancel or retry. The line below has three tabs with
+  their counts: queued files, failed transfers with the reason, and successful transfers. It also
+  says how much is left and for how long, and how many files wait for your answer. One message tells
+  you when all transfers are over, and how many files are still paused.
 - **Several transfers at once** - select rows as in a file list, and pause, resume, retry or remove
   them from the menu. Cancel all empties the queue and asks first. Retry all tries the failed
   ones again, but not those you cancelled. A file cancelled with the X on its row stays under Failed

@@ -97,17 +97,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   folders are cut first, so you can read the name of the file. With more than one server there is a
   column for it. In a narrow window you see only the remote path, and the tooltip of the arrow has
   the other one. The default window shows five whole transfers, and three in Split.
+- **Every transfer is in the list**, also when there are thousands. It ended after 100 rows, and a line
+  said how many more there were. Only the rows in view are drawn, as in the file lists, so the window
+  stays quick with 10,000 of them.
 - **What failed, and why.** The line under the transfers has three tabs with their counts: Queued
   files, Failed transfers and Successful transfers. Failed is red when a file failed, and its rows
   show the reason and the time. The successful ones show the time and how long the transfer took, or
   in amber what the server did not keep of a replaced file.
 - **Work with several transfers at once.** Select them as in the file lists: click, Ctrl+click,
-  Shift+click, the arrow keys, Ctrl+A. This works in all three tabs, and Ctrl+A also takes the files
-  that have no row. The menu (right click, the Menu key or Shift+F10) then pauses, resumes, retries
-  or removes all of them and says how many. Delete removes them too. In the queue a question comes
-  first when there is more than one file, or when the file has begun. A file whose row is out of
-  view, or had only just come under the pointer, is named in a question too. Removed files leave the
-  list. The X on a row keeps its file under Failed, where Retry starts it again.
+  Shift+click, the arrow keys, Ctrl+A. This works in all three tabs. The menu (right click, the Menu
+  key or Shift+F10) then pauses, resumes, retries or removes all of them and says how many. Delete
+  removes them too. In the queue a question comes first when there is more than one file, or when the
+  file has begun. A file whose row is out of view, or had only just come under the pointer, is named
+  in a question too. Removed files leave the list. The X on a row keeps its file under Failed, where
+  Retry starts it again.
 - **Cancel all and Retry all.** Cancel all stops every transfer and takes it off the list, after a
   question. If a folder is still being read for an upload, a download or "Send to", its other files do
   not come any more, and a message says so.
@@ -388,6 +391,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   could empty a file when the server did not say what is there, and it wrote through a link that
   leads nowhere. A rename on this computer replaced such a link. All of them now say "<name> already
   exists", or that the name could not be checked, and change nothing.
+- **A long file list that is scrolled down and becomes much shorter shows its files.** It was empty
+  until you scrolled.
 - **A link that leads nowhere can be renamed on this computer.** It said "Not found".
 - **A path as the new name of a file on this computer is refused.** It moved the file without a word.
 - **"New folder" on the server says when the name is taken.** It said "Failure (code 4)".

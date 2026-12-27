@@ -5,8 +5,8 @@
  * the entries it is given, keeps the selection and the current row, and turns
  * keys and clicks into calls of the pane that owns it. It calls no backend and
  * knows no tab: what opening, renaming or deleting an entry means is the pane's
- * (sftp.js). Above it, the windowed drawing of long lists, sftpPlacer, and
- * sftpSelecting, which the list of transfers uses too; below it, two lists that
+ * (sftp.js). Above it, the windowed drawing of long lists and sftpSelecting,
+ * which the list of transfers uses too, and sftpPlacer; below it, two lists that
  * are compared (sftpListsBeside) and the folder tree (sftpTreeCreate).
  *
  * Loaded dynamically by app.js just before sftp.js.
@@ -52,9 +52,9 @@ const sftpDefaultColumns = () => ({ order: [], shown: {}, width: {}, rest: 0 });
 /// replaced. Inside a size container (.sftp-pane and those around it, for the
 /// container queries in styles.css) WebKitGTK lays the box out empty first,
 /// which scrolls it to its top left: a refresh lost the place, and a long
-/// folder, drawn again on every scroll, could not be scrolled at all.
-function sftpHoldScroll(wrap) {
-  const top = wrap.scrollTop;
+/// folder, drawn again on every scroll, could not be scrolled at all. With `top`
+/// the way goes there.
+function sftpHoldScroll(wrap, top = wrap.scrollTop) {
   const left = wrap.scrollLeft;
   return () => {
     if (wrap.scrollTop !== top) wrap.scrollTop = top;
@@ -67,22 +67,25 @@ const sftpScrollBox = (tbody) => tbody.parentElement.parentElement;
 
 /// Render `entries` into `tbody`. `buildRowFn(entry, index)` builds one <tr>;
 /// `onDrawn`, when given, runs each time rows were drawn - on a scroll too.
-function sftpRenderRows(tbody, entries, buildRowFn, onDrawn) {
+///
+///   o.most        up to how many rows are all drawn
+///   o.put(rows)   makes them the rows of `tbody`: for a list that must keep the elements
+///                 which are there already
+///   o.top         where the list is to be scrolled to, if it is to be elsewhere
+function sftpRenderRows(tbody, entries, buildRowFn, onDrawn, o = {}) {
+  const { most = SFTP_VIRTUALIZE_THRESHOLD, put = (rows) => tbody.replaceChildren(...rows), top } = o;
   const wrap = sftpScrollBox(tbody);
-  if (entries.length <= SFTP_VIRTUALIZE_THRESHOLD) {
+  if (entries.length <= most) {
     sftpTeardownWindow(tbody);
-    const restoreScroll = sftpHoldScroll(wrap);
-    tbody.innerHTML = '';
-    const frag = document.createDocumentFragment();
-    entries.forEach((e, i) => frag.appendChild(buildRowFn(e, i)));
-    tbody.appendChild(frag);
+    const restoreScroll = sftpHoldScroll(wrap, top);
+    put(entries.map((e, i) => buildRowFn(e, i)));
     restoreScroll();
     if (onDrawn) onDrawn();
     return;
   }
   let win = tbody._sftpWin;
   if (!win) {
-    win = tbody._sftpWin = { rowH: SFTP_DEFAULT_ROW_H };
+    win = tbody._sftpWin = { rowH: SFTP_DEFAULT_ROW_H, above: sftpMakeSpacerRow(), below: sftpMakeSpacerRow() };
     win.onScroll = () => sftpReflowWindow(tbody);
     wrap.addEventListener('scroll', win.onScroll);
     if (typeof ResizeObserver !== 'undefined') {
@@ -90,9 +93,7 @@ function sftpRenderRows(tbody, entries, buildRowFn, onDrawn) {
       win.ro.observe(wrap);
     }
   }
-  win.entries = entries;
-  win.buildRowFn = buildRowFn;
-  win.onDrawn = onDrawn;
+  Object.assign(win, { entries, buildRowFn, onDrawn, put, top });
   win.lastRange = null; // force a full rebuild of the visible slice
   sftpReflowWindow(tbody);
 }
@@ -108,10 +109,9 @@ function sftpTeardownWindow(tbody) {
 
 /// One cell and no colspan: the table's layout is fixed, and a cell that spans
 /// columns that are not shown brings them back, empty.
-function sftpMakeSpacerRow(heightPx) {
+function sftpMakeSpacerRow() {
   const tr = document.createElement('tr');
   tr.className = 'sftp-winspacer';
-  tr.style.height = heightPx + 'px';
   tr.appendChild(document.createElement('td'));
   return tr;
 }
@@ -124,26 +124,28 @@ function sftpReflowWindow(tbody, measured) {
   const entries = win.entries;
   const total = entries.length;
   const viewportH = wrap.clientHeight || 400;
-  let start = Math.floor(wrap.scrollTop / win.rowH) - SFTP_ROW_BUFFER;
-  let end = Math.ceil((wrap.scrollTop + viewportH) / win.rowH) + SFTP_ROW_BUFFER;
+  // Not beyond the end of a list that has become shorter.
+  const top = Math.min(win.top ?? wrap.scrollTop, Math.max(0, total * win.rowH - viewportH));
+  let start = Math.floor(top / win.rowH) - SFTP_ROW_BUFFER;
+  let end = Math.ceil((top + viewportH) / win.rowH) + SFTP_ROW_BUFFER;
   start = Math.max(0, start);
   end = Math.min(total, Math.max(start, end));
   if (win.lastRange && win.lastRange.start === start && win.lastRange.end === end) return;
   win.lastRange = { start, end };
 
-  const restoreScroll = sftpHoldScroll(wrap);
-  tbody.innerHTML = '';
-  const topH = start * win.rowH;
-  const bottomH = (total - end) * win.rowH;
-  if (topH > 0) tbody.appendChild(sftpMakeSpacerRow(topH));
-  const frag = document.createDocumentFragment();
-  for (let i = start; i < end; i++) frag.appendChild(win.buildRowFn(entries[i], i));
-  tbody.appendChild(frag);
+  const restoreScroll = sftpHoldScroll(wrap, win.top);
+  const spacer = (tr, count) => {
+    const height = count * win.rowH + 'px';
+    if (tr.style.height !== height) tr.style.height = height;
+    return count ? [tr] : [];
+  };
+  const rows = entries.slice(start, end).map((e, k) => win.buildRowFn(e, start + k));
+  win.put([...spacer(win.above, start), ...rows, ...spacer(win.below, total - end)]);
   // Re-measure on EVERY reflow, not just the first: a UI-scale change alters
   // row heights while the cached win.rowH kept the old pixel math (jumpy
   // scrollbar, blank stretches) until the panel was rebuilt. Only a real
   // deviation re-runs the windowing with the corrected height, once.
-  const first = measured ? null : tbody.querySelector('tr.sftp-entry, tr.sftp-node, tr.sftp-blank');
+  const first = measured ? null : tbody.querySelector('tr.sftp-entry, tr.sftp-node, tr.sftp-blank, tr.sftp-queueitem');
   if (first) {
     const h = first.getBoundingClientRect().height;
     if (h > 4 && Math.abs(h - win.rowH) > SFTP_ROW_H_SLACK) {
@@ -154,8 +156,8 @@ function sftpReflowWindow(tbody, measured) {
       return;
     }
   }
-  if (bottomH > 0) tbody.appendChild(sftpMakeSpacerRow(bottomH));
   restoreScroll();
+  win.top = undefined;
   if (win.onDrawn) win.onDrawn();
 }
 

@@ -757,6 +757,21 @@ const emitJobs = async (page, jobs) => {
 };
 const queueRowNames = (page) => page.evaluate(() =>
   [...document.querySelectorAll('#sftpQueueList .sftp-queueitem .q-to .q-file')].map((n) => n.textContent.trim()));
+/// All files of the open tab in their order, also those whose rows are not drawn: the list is
+/// scrolled through, and back.
+const allTransfers = (page) => page.evaluate(() => {
+  const list = document.getElementById('sftpQueueList');
+  const [was, names] = [list.scrollTop, []];
+  const go = (y) => { list.scrollTop = y; list.dispatchEvent(new Event('scroll')); return list.scrollTop >= y; };
+  for (let y = 0; go(y); y += 200) {
+    for (const row of list.querySelectorAll('.sftp-queueitem')) {
+      const nth = row.getAttribute('aria-rowindex');
+      names[nth ? nth - 2 : row.sectionRowIndex] = row.querySelector('.q-to .q-file').textContent;
+    }
+  }
+  go(was);
+  return names;
+});
 const showQueueTab = async (page, t) => { await page.click(`.sftp-queuetab[data-tab="${t}"]`); await settle(page, 80); };
 
 /// A3-02 / A3-03 / A3-12 / A3-33 / A3-21 / A3-34: the transfer queue panel.
@@ -925,7 +940,7 @@ async function scenarioQueue(browser, server) {
     yes('A3-12 the running jobs are listed however long the queue is', names.includes('ACTIVE-ONE.bin') && names.includes('ACTIVE-TWO.bin'));
     yes('A3-12 so are the next ones to run', names.includes('queued-000.bin'));
     yes('A3-12 the list stays bounded', names.length <= 100, `${names.length} rows`);
-    check('A3-12 and says how many it left out', await page.textContent('#sftpQueueList .sftp-queuenote'), '+ 52 more paused or queued transfers not shown.');
+    check('A3-12 and all of them can be scrolled to', (await allTransfers(page)).filter(Boolean).length, 152);
     check('no page errors', app.errors, []);
   });
 
@@ -938,13 +953,12 @@ async function scenarioQueue(browser, server) {
     await settle(page, 300);
     const names = await queueRowNames(page);
     yes('A3-12 the running job is listed beside hundreds of paused ones', names.includes('ACTIVE-ONE.bin'));
-    yes('A3-12 paused jobs count against the row cap too (Pause all, a restart)', names.length <= 100, `${names.length} rows`);
-    check('A3-12 and the ones left out are counted', await page.textContent('#sftpQueueList .sftp-queuenote'), '+ 201 more paused or queued transfers not shown.');
+    yes('A3-12 a few rows are drawn of paused jobs too (Pause all, a restart)', names.length <= 100, `${names.length} rows`);
+    check('A3-12 and all of them can be scrolled to', (await allTransfers(page)).filter(Boolean).length, 301);
     check('no page errors', app.errors, []);
   });
 
-  // Paused jobs only run after Resume: they are the tail. The next job to run
-  // must stay visible (and cancellable) however many are paused.
+  // The next job to run must stay in reach (and cancellable) however many are paused.
   await withFiles(browser, server, spec, 'A3-12 queued jobs behind many paused ones', async (app) => {
     const { page } = app;
     await openFilesTab(page);
@@ -953,11 +967,7 @@ async function scenarioQueue(browser, server) {
     for (let i = 0; i < 3; i++) jobs.push(JOB(600 + i, `queued-${String(i).padStart(3, '0')}.bin`, 'queued'));
     await emitJobs(page, jobs);
     await settle(page, 300);
-    const names = await queueRowNames(page);
-    yes('A3-12 the next job to run is listed even behind 150 paused ones', names.includes('queued-000.bin'));
-    yes('A3-12 so are the other queued jobs', ['queued-001.bin', 'queued-002.bin'].every((n) => names.includes(n)));
-    yes('A3-12 the paused ones are the tail that is cut', /\+ 54 more\b/.test(await page.textContent('#sftpQueueList')) && names.length <= 100,
-      `${names.length} rows`);
+    check('A3-12 the next jobs to run are listed behind 150 paused ones that have begun', (await allTransfers(page)).slice(150), ['paused-149.bin', 'queued-000.bin', 'queued-001.bin', 'queued-002.bin']);
     check('no page errors', app.errors, []);
   });
 
@@ -8638,6 +8648,14 @@ async function scenarioListLongFolder(browser, server, P) {
     await page.setViewportSize({ width: 1400, height: 600 });
     await settle(page, 200);
     yes('a lower window still draws what it shows', (await listAt(page, P)).seen && (await drawn()) < 100);
+    await page.evaluate((s) => { document.querySelector(s).scrollTop = 1e9; }, P.list);
+    await page.evaluate((side) => { const all = window.__fs[side]; all['/home/me/big'] = all['/home/me/big'].slice(0, 1000); }, P.side);
+    await P.refresh(page);
+    await settle(page, 200);
+    check('scrolled to its end, most of its files go: the last one of the others is there', await page.evaluate((s) => {
+      const wrap = document.querySelector(s);
+      return [wrap.querySelector('tbody tr:last-child').dataset.name, Math.abs(wrap.scrollHeight - wrap.clientHeight - wrap.scrollTop) <= 1];
+    }, P.list), [name(0), true]);
     check('no page errors', app.errors, []);
   });
 }
@@ -8646,15 +8664,13 @@ async function scenarioListLongFolder(browser, server, P) {
 /// box back to its top left. Chromium keeps the place, so a check without this
 /// passes for a list that cannot be scrolled on Linux.
 const emulateScrollReset = (page) => page.evaluate(() => {
-  const inner = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');
-  Object.defineProperty(HTMLTableSectionElement.prototype, 'innerHTML', {
-    get: inner.get,
-    set(v) {
-      inner.set.call(this, v);
-      const wrap = this.closest('.sftp-tablewrap');
-      if (wrap) wrap.scrollTo(0, 0);
-    },
-  });
+  const replace = Element.prototype.replaceChildren;
+  HTMLTableSectionElement.prototype.replaceChildren = function (...rows) {
+    replace.call(this);
+    const wrap = this.closest('.sftp-tablewrap');
+    if (wrap) wrap.scrollTo(0, 0);
+    replace.call(this, ...rows);
+  };
 });
 
 /// A list keeps its place while its rows are drawn again, both sides.
@@ -11588,8 +11604,8 @@ async function scenarioTransferOrder(browser, server) {
     const running = [61, 121, 151, 204];
     await tellAll(page, FILE(1, 'paused', ON_OLD), FILE(2, 'paused'), ...FILES(3, 204, 'queued').map((j) => (running.includes(j.id) ? FILE(j.id, 'active') : j)));
     const top = ['f61', 'f121', 'f151', 'f204', 'f3', 'f4'];
-    const names = await queueRowNames(page);
-    check('the four that run are on top of 200 others, then those that wait, in the order of the queue', [names.length, names.slice(0, 6)], [100, top]);
+    const names = await allTransfers(page);
+    check('the four that run are on top of 200 others, then those that wait, in the order of the queue', [names.length, names.slice(0, 6), names.slice(-3)], [204, top, ['f203', 'f2', 'f1']]);
     for (const [w, h, files, split] of [[704, 448, 4, 1], [880, 560, 5, 2], [1100, 720, 5, 3], [1600, 1000, 5, 5]]) {
       await resize(page, w, h);
       for (const [mode, least] of [['sftp', files], ['split', split]]) {
@@ -11608,22 +11624,20 @@ async function scenarioTransferOrder(browser, server) {
     await tell(page, FILE(5, 'active'));
     check('so with 195 that wait it is still in view, with its Resume button', [(await transfersInView(page)).slice(0, 5), await transferButton(page, 'f2', 'Resume').count()], [['f1', 'f3', 'f4', 'f5', 'f2'], 1]);
 
-    const rows = async () => { const list = await queueRowNames(page); return [list.length, list[0], list.slice(-3), await page.textContent('#sftpQueueList .sftp-queuenote')]; };
-    await tellAll(page, FILE(1, 'active'), FILE(2, 'paused'), FILE(3, 'paused'), ...FILES(4, 200, 'queued'));
-    check('in a queue with more files than rows, a paused file has one: it can go on by itself', await rows(), [100, 'f1', ['f100', 'f2', 'f3'], '+ 100 more paused or queued transfers not shown.']);
+    const rows = async () => { const list = await allTransfers(page); return [list.length, ...[1, 90, 200].map((n) => list.indexOf('f' + n))]; };
     await tellAll(page, FILE(1, 'active'), ...FILES(2, 90, 'paused'), ...FILES(91, 200, 'queued'));
-    check('with many of them half of the rows are for the others', await rows(), [100, 'f1', ['f49', 'f50', 'f51'], '+ 100 more paused or queued transfers not shown.']);
+    check('of 200 the 89 paused files are the last ones', await rows(), [200, 0, 199, 110]);
     await tellAll(page, FILE(1, 'active'), ...FILES(2, 90, 'paused', HALF), ...FILES(91, 200, 'queued'));
-    check('also when they have all begun', await rows(), [100, 'f1', ['f137', 'f138', 'f139'], '+ 100 more paused or queued transfers not shown.']);
+    check('unless they have all begun', await rows(), [200, 0, 89, 199]);
 
     const ended = (n) => ({ startedAt: 1, endedAt: 1000 + n });
     await tellAll(page, ...FILES(1, 3, 'done', ended), ...FILES(4, 5, 'failed', ended), ...FILES(6, 135, 'cancelled', ended));
     await showQueueTab(page, 'done');
     check('Successful: the last one first', await queueRowNames(page), ['f3', 'f2', 'f1']);
     await showQueueTab(page, 'failed');
-    const failed = await queueRowNames(page);
+    const failed = await allTransfers(page);
     check('Failed: so too, and what the user cancelled is after what failed', failed.slice(0, 4), ['f5', 'f4', 'f135', 'f134']);
-    check('the rows left out are the oldest', [failed.length, failed[99], await page.textContent('#sftpQueueList .sftp-queuenote')], [100, 'f38', '+ 32 earlier transfers not shown.']);
+    check('to the oldest', [failed.length, failed.at(-1)], [132, 'f6']);
   });
 }
 
@@ -11702,7 +11716,7 @@ async function scenarioTransferEvents(browser, server) {
       yes(`with 8 files ${what} progress takes a few writes`, few.writes > 3 && few.writes < 50, JSON.stringify(few));
       check('with 5,000 it takes no more', await cost(FILES(2, 5000, state, extra)), few);
     }
-    check('of which 100 are drawn', (await queueRowNames(page)).length, 100);
+    yes('of which a few are drawn', (await queueRowNames(page)).length < 30);
   });
 }
 
@@ -12629,6 +12643,143 @@ async function scenarioTransferScroll(browser, server) {
   });
 }
 
+/// Every transfer is listed, and only the rows in view are drawn. What works on a row works for
+/// those that are not drawn too.
+async function scenarioTransferMany(browser, server) {
+  const ROW = 23;
+  const ended = (n) => ({ startedAt: 1, endedAt: 1e6 - n });
+  const names = (from, count) => Array.from({ length: count }, (_, i) => 'f' + (from + i));
+  const selection = (page) => page.evaluate(() => { const ids = [...sftpQueueSelected].sort((a, b) => a - b); return [ids.length, ids[0], ids.at(-1)]; });
+  const position = (page) => page.evaluate(() => document.getElementById('sftpQueueList').scrollTop);
+
+  await withSessions(browser, server, 'a list of 10,000 transfers', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page);
+    await serveTransfers(page, ...FILES(1, 4, 'active'), ...FILES(5, 10000, 'queued'), ...FILES(10001, 15000, 'failed', (n) => ({ error: 'Permission denied', ...ended(n) })), ...FILES(15001, 20000, 'done', ended));
+    for (const mode of ['split', 'sftp']) {
+      await page.evaluate((m) => setSessionMode(m), mode);
+      await drawn(page);
+      for (const [tab, from, count] of [['done', 15001, 5000], ['failed', 10001, 5000], ['queued', 1, 10000]]) {
+        await showQueueTab(page, tab);
+        const seen = await transfersInView(page);
+        const [rows, high, last] = await page.evaluate(() => {
+          const list = document.getElementById('sftpQueueList');
+          return [list.querySelectorAll('.sftp-queueitem').length, list.scrollHeight - list.querySelector('thead').offsetHeight, list.querySelector('.sftp-queuenote').textContent];
+        });
+        yes(`${mode}, ${tab}: only some rows are drawn`, rows >= seen.length && rows < 40, `${rows} rows`);
+        check('and the list is as high as all of them', [high, last], [count * ROW, '']);
+        const first = Math.floor(count / 2);
+        await scrollTransfers(page, first * ROW);
+        check('from the first to the last one they are in their order', [seen, await transfersInView(page)], [names(from, seen.length), names(from + first, seen.length)]);
+        await scrollTransfers(page, 1e9);
+        check('and the last one is there', (await transfersInView(page)).pop(), 'f' + (from + count - 1));
+      }
+    }
+
+    await scrollTransfers(page, 3000 * ROW);
+    await transferClick(page, 'f3002');
+    await scrollTransfers(page, 7000 * ROW);
+    check('(set-up) the selected row is not drawn', [(await queueRowNames(page)).includes('f3002'), await selectedTransfers(page), await toldTransfer(page)], [false, [], null]);
+    await transferClick(page, 'f7002', { modifiers: ['Shift'] });
+    check('a click, and Shift+click far below it: the range', [await selection(page), await toldTransfer(page)], [[4001, 3002, 7002], 'f7002']);
+    await transferClick(page, 'f7003', { modifiers: ['Control'] });
+    check('Ctrl+click adds one', await selection(page), [4002, 3002, 7003]);
+    await transferClick(page, 'f7001', { button: 'right' });
+    check('the menu is for all of them', await transferMenu(page), ['Pause 4002 transfers', 'Remove 4002 transfers', '-', 'Cancel all']);
+    const at = async () => { const f = await framedTransfer(page); return [f, (await transfersInView(page)).includes(f)]; };
+    const seen = [];
+    for (const key of ['Home', 'End', 'PageUp', 'ArrowUp', 'Home', 'PageDown', 'ArrowDown']) { await keys(page, key); seen.push(await at()); }
+    const page1 = (await transfersInView(page)).length - 1;
+    check('Home, End, the pages and the arrows go to rows that were not drawn, and these are in view', seen,
+      ['f1', 'f10000', 'f' + (10000 - page1), 'f' + (9999 - page1), 'f1', 'f' + (1 + page1), 'f' + (2 + page1)].map((f) => [f, true]));
+    check('screen readers are told how many there are, and which one it is', await page.evaluate(() => {
+      const list = document.getElementById('sftpQueueList');
+      return [list.getAttribute('aria-rowcount'), document.getElementById(list.getAttribute('aria-activedescendant')).getAttribute('aria-rowindex')];
+    }), ['10001', String(3 + page1)]);
+    await keys(page, 'Shift+End');
+    check('Shift+End: to the last one', await selection(page), [9999 - page1, 2 + page1, 10000]);
+    await keys(page, 'Control+a');
+    check('Ctrl+A', await selection(page), [10000, 1, 10000]);
+
+    await keys(page, 'Home');
+    await scrollTransfers(page, 5000 * ROW);
+    await keys(page, 'Delete');
+    check('Delete of a file that is not drawn asks, and names it', (await asks(page))?.[1], 'Remove the transfer to /home/me/f1 on this computer? It has begun, and its progress is lost.');
+    await keys(page, 'Escape');
+    check('no page errors', app.errors, []);
+  });
+
+  await withSessions(browser, server, '10,000 transfers in motion', async (app) => {
+    const { page } = app;
+    await resize(page, 1100, 720);
+    await connect(page);
+    await serveTransfers(page, ...FILES(1, 4, 'active'), ...FILES(5, 10000, 'queued'));
+    await scrollTransfers(page, 5000 * ROW);
+    const before = await transfersInView(page);
+    await page.evaluate(() => { window.__rows = [...document.querySelectorAll('#sftpQueueList .sftp-queueitem')].slice(8, 12); });
+    await aimAt(page, before[1], 'Cancel');
+    await page.mouse.down();
+    for (const id of [1, 2, 3, 4]) await transferIs(page, id, DONE);
+    await transferIs(page, 9000, { state: 'active' });
+    check('files end and begin far above: the rows in view stay where they are, and are the same ones', [await transfersInView(page), await position(page), await page.evaluate(() => window.__rows.every((r) => r.isConnected))],
+      [before, (5000 - 4 + 1) * ROW, true]);
+    await page.mouse.up();
+    check('and a click held meanwhile counts', await jobsOf(app, 'sftp_queue_cancel'), [Number(before[1].slice(1))]);
+
+    await settle(page, 600);
+    const there = await aimAt(page, before[3], 'Cancel');
+    await transferIs(page, Number(before[3].slice(1)), DONE);
+    check('(set-up) a file in view ends, and the next one is at its place', await there(), 'f' + (Number(before[3].slice(1)) + 1));
+    await pressMouse(page);
+    check('it takes no click', (await jobsOf(app, 'sftp_queue_cancel')).length, 1);
+    await settle(page, 600);
+    await pressMouse(page);
+    check('half a second later it does', (await jobsOf(app, 'sftp_queue_cancel')).length, 2);
+
+    const focused = () => page.evaluate(() => {
+      const a = document.activeElement;
+      const row = a.closest('.sftp-queueitem');
+      return row ? `${row.querySelector('.q-to .q-file').textContent} ${a.title}` : a.id;
+    });
+    const file = before[0];
+    await transferButton(page, file, 'Pause').focus();
+    await press(page, 'Enter');
+    await drawn(page);
+    check('Pause from the keyboard: the focus goes with the file to the end of the list, and it is in view', [await focused(), (await transfersInView(page)).pop()], [file + ' Resume', file]);
+    await press(page, 'Enter');
+    await drawn(page);
+    check('Resume: and back', [await focused(), (await transfersInView(page)).includes(file)], [file + ' Pause', true]);
+    await page.mouse.move(400, 600);
+    await page.mouse.wheel(0, 9000);
+    await soon('its row is scrolled away: the focus is on the list', async () => [await focused(), (await queueRowNames(page)).includes(file)], ['sftpQueueList', false]);
+
+    let next = 5;
+    for (const [what, hide, show] of [
+      ['the list is closed', () => page.click(tool('queue')), () => page.click(tool('queue'))],
+      ['Shell is shown', () => page.evaluate(() => setSessionMode('ssh')), () => page.evaluate(() => setSessionMode('sftp'))],
+    ]) {
+      await scrollTransfers(page, 6000 * ROW);
+      const [first] = await transfersInView(page);
+      await hide();
+      await drawn(page);
+      for (let n = 0; n < 3; n++) await transferIs(page, next++, DONE);
+      await show();
+      await drawn(page);
+      check(`files end while ${what}: when the list is back the same row is at its top`, [(await transfersInView(page))[0], await position(page)], [first, 5997 * ROW]);
+    }
+
+    await scrollTransfers(page, 1e9);
+    await page.evaluate(() => { const t = window.__transfers; t.jobs = t.jobs.filter((j) => j.id >= 9000); t.tell(true, t.jobs); });
+    await drawn(page);
+    check('9,000 files go: the end of what is left is in view', (await transfersInView(page)).pop(), 'f10000');
+    await page.evaluate(() => { const t = window.__transfers; t.jobs = t.jobs.filter((j) => j.id >= 9940); t.tell(true, t.jobs); });
+    await drawn(page);
+    check('a list that is short again draws all its rows', [(await queueRowNames(page)).length, (await transfersInView(page)).pop(), await page.evaluate(() => document.querySelectorAll('#sftpQueueList tr').length)], [61, 'f10000', 62]);
+    check('no page errors', app.errors, []);
+  });
+}
+
 /// Small files end one after another. Not timed: how often the page is laid out is counted.
 async function scenarioTransferBurst(browser, server) {
   await withSessions(browser, server, 'many files that end at once', async (app) => {
@@ -13092,17 +13243,14 @@ async function scenarioTransferSelect(browser, server) {
     await keys(page, 'PageDown', 'PageUp');
     check('and Page Up back', await view(), ['f' + whole, true]);
     await keys(page, 'End');
-    check('End: the last row that is drawn, and how many have none', [await view(), await page.evaluate(() => {
-      const [note, list] = ['.sftp-queuenote', '#sftpQueueList'].map((s) => document.querySelector(s).getBoundingClientRect());
-      return note.height > 0 && note.bottom <= list.bottom + 0.5;
-    })], [['f100', true], true]);
+    check('End: the last one', await view(), ['f250', true]);
     const position = () => page.evaluate(() => document.getElementById('sftpQueueList').scrollTop);
     const end = await position();
     await scrollTransfers(page, end - 28);
-    await transferClick(page, 'f100');
-    check('a click on that row does not scroll it away from the pointer', [await view(), await position()], [['f100', true], end - 28]);
+    await transferClick(page, 'f247');
+    check('a click on a row does not scroll it away from the pointer', [await view(), await position()], [['f247', true], end - 28]);
     await keys(page, 'PageUp', 'PageUp');
-    check('up again: the row is not under the titles', await view(), ['f' + (100 - 2 * (whole - 1)), true]);
+    check('up again: the row is not under the titles', await view(), ['f' + (247 - 2 * (whole - 1)), true]);
     await keys(page, 'Control+a');
     check('Ctrl+A selects all of them, also those without a row', await page.evaluate(() => sftpQueueSelected.size), 250);
   });
@@ -13233,17 +13381,18 @@ async function scenarioTransferDelete(browser, server) {
     check('a key that is held sends one call', await argsOf(app, 'sftp_queue_remove'), [{ jobIds: [11] }]);
   });
 
-  await withSessions(browser, server, 'Delete with more transfers than rows', async (app) => {
+  await withSessions(browser, server, 'Delete of transfers whose rows are not drawn', async (app) => {
     const { page } = app;
     await resize(page, 1100, 720);
     await connect(page);
     await serveTransfers(page, ...FILES(1, 250, 'queued'));
     await page.focus('#sftpQueueList');
     await keys(page, 'End');
+    await scrollTransfers(page, 0);
     await transferIs(page, 200, { state: 'active' });
-    check('(set-up) the selected file has lost its row, and is still selected', [(await queueRowNames(page)).includes('f100'), await selectedTransfers(page), await page.evaluate(() => [...sftpQueueSelected])], [false, [], [100]]);
+    check('(set-up) the row of the selected file is not drawn, and it is still selected', [(await queueRowNames(page)).includes('f250'), await selectedTransfers(page), await page.evaluate(() => [...sftpQueueSelected])], [false, [], [250]]);
     await keys(page, 'Delete');
-    check('Delete asks, for it cannot be seen', await asks(page), ['Remove transfer', 'Remove the transfer to /home/me/f100 on this computer?', '[Cancel]', 'Remove']);
+    check('Delete asks, for it cannot be seen', await asks(page), ['Remove transfer', 'Remove the transfer to /home/me/f250 on this computer?', '[Cancel]', 'Remove']);
     await keys(page, 'Escape', 'Control+a', 'Delete');
     check('Ctrl+A and Delete are about all', (await asks(page))[1], 'Remove 250 transfers from the queue? 1 has begun, and its progress is lost.');
     await answer(page);
@@ -13666,9 +13815,8 @@ async function scenarioTransferFollow(browser, server) {
 async function scenarioTransferBegun(browser, server) {
   const HALF = { bytesDone: 5e5 };
   const PAUSED = { state: 'paused' };
-  /// The rows: how many, the first `n` and the last two; and the line under them.
-  const rows = async (page, n) => { const list = await queueRowNames(page); return [list.length, list.slice(0, n), list.slice(-2), await page.textContent('#sftpQueueList .sftp-queuenote')]; };
-  const MORE_LEFT = (n) => `+ ${n} more paused or queued transfers not shown.`;
+  /// The files: how many, the first `n` and the last two.
+  const rows = async (page, n) => { const list = await allTransfers(page); return [list.length, list.slice(0, n), list.slice(-2)]; };
 
   await withSessions(browser, server, 'a file that runs is paused, and goes on', async (app) => {
     const { page } = app;
@@ -13708,22 +13856,20 @@ async function scenarioTransferBegun(browser, server) {
     check('Resume all: the order of the queue again', await queueRowNames(page), Array.from({ length: 14 }, (_, i) => 'f' + (i + 1)));
   });
 
-  await withSessions(browser, server, 'the same with more transfers than rows', async (app) => {
+  await withSessions(browser, server, 'the same in a long list', async (app) => {
     const { page } = app;
     await resize(page, 1100, 720);
     await connect(page);
     await serveTransfers(page, ...FILES(1, 4, 'active', HALF), ...FILES(5, 200, 'queued'));
     await transferIs(page, 150, { state: 'paused', ...HALF });
     await transferIs(page, 190, PAUSED);
-    check('one from far down that had begun is on top, one that had not has the last row', await rows(page, 6), [100, ['f1', 'f2', 'f3', 'f4', 'f150', 'f5'], ['f98', 'f190'], MORE_LEFT(100)]);
+    check('one from far down that had begun is on top, one that had not has the last row', await rows(page, 6), [200, ['f1', 'f2', 'f3', 'f4', 'f150', 'f5'], ['f200', 'f190']]);
     await transferButtonAll(page, 'Pause all');
     for (const id of [2, 4, 1, 3]) await transferIs(page, id, PAUSED);
-    check('Pause all: what had begun is still on top, though 195 others are paused', await rows(page, 6), [100, ['f1', 'f2', 'f3', 'f4', 'f150', 'f5'], ['f98', 'f99'], MORE_LEFT(100)]);
+    check('Pause all: what had begun is still on top, though 195 others are paused', await rows(page, 6), [200, ['f1', 'f2', 'f3', 'f4', 'f150', 'f5'], ['f199', 'f200']]);
     check('the five are in view, each with its Resume button', [await transfersInView(page), await Promise.all(['f1', 'f2', 'f3', 'f4', 'f150'].map((n) => transferButton(page, n, 'Resume').count()))], [['f1', 'f2', 'f3', 'f4', 'f150'], [1, 1, 1, 1, 1]]);
     await transferButtonAll(page, 'Resume all');
-    check('Resume all: the order of the queue again', await rows(page, 6), [100, ['f1', 'f2', 'f3', 'f4', 'f5', 'f6'], ['f99', 'f100'], MORE_LEFT(100)]);
-    await serveTransfers(page, FILE(1, 'active'), ...FILES(2, 151, 'paused', HALF), ...FILES(152, 154, 'queued'));
-    check('150 that had begun and three that wait: the three have a row, and no row is left empty', await rows(page, 2), [100, ['f1', 'f2'], ['f153', 'f154'], MORE_LEFT(54)]);
+    check('Resume all: the order of the queue again', await rows(page, 6), [200, ['f1', 'f2', 'f3', 'f4', 'f5', 'f6'], ['f199', 'f200']]);
   });
 
   await withSessions(browser, server, 'the same for files that are selected', async (app) => {
@@ -13737,8 +13883,8 @@ async function scenarioTransferBegun(browser, server) {
     await chooseTransferItem(page, 'f2', 'Pause 2 transfers');
     await transferIs(page, 2, PAUSED);
     await transferIs(page, 6, { state: 'active' });
-    check('one of two had begun: it is under those that run, the other one has the last row', await rows(page, 6), [100, ['f1', 'f3', 'f4', 'f6', 'f2', 'f7'], ['f100', 'f5'], MORE_LEFT(150)]);
-    check('both are still selected, the frame is with its file, and the list has not scrolled', [await now(), (await transfersInView(page)).includes('f2')], [[['f2', 'f5'], 'f2', 0], true]);
+    check('one of two had begun: it is under those that run, the other one has the last row', await rows(page, 6), [250, ['f1', 'f3', 'f4', 'f6', 'f2', 'f7'], ['f250', 'f5']]);
+    check('both are still selected, the frame is with its file, and the list has not scrolled', [await now(), await page.evaluate(() => [...sftpQueueSelected]), (await transfersInView(page)).includes('f2')], [[['f2'], 'f2', 0], [5, 2], true]);
     await keys(page, 'Shift+F10');
     check('the menu is for both', await transferMenu(page), ['Resume 2 transfers', 'Remove 2 transfers', '-', 'Cancel all']);
     await transferClick(page, 'f4');
@@ -13752,9 +13898,9 @@ async function scenarioTransferBegun(browser, server) {
     check('Delete says that it has begun', (await asks(page))?.[1], 'Remove the transfer to /home/me/f2 on this computer? It has begun, and its progress is lost.');
     await keys(page, 'Escape');
     await transferIs(page, 2, ON_OLD);
-    check('its server is not connected any more: it has no row, but is still selected', [(await queueRowNames(page)).includes('f2'), await page.evaluate(() => [...sftpQueueSelected]), (await now())[1]], [false, [2], 'f3']);
+    check('its server is not connected any more: it is the last one, and still selected', [(await rows(page, 1))[2], (await queueRowNames(page)).includes('f2'), await page.evaluate(() => [...sftpQueueSelected])], [['f250', 'f2'], false, [2]]);
     await transferIs(page, 2, ON_WEB);
-    check('it is connected again: the row is back, and looks selected', [(await rows(page, 3))[1], (await now())[0]], [['f1', 'f2', 'f3'], ['f2']]);
+    check('it is connected again: the row is back, with the frame, and looks selected', [(await rows(page, 3))[1], (await now()).slice(0, 2)], [['f1', 'f2', 'f3'], [['f2'], 'f2']]);
   });
 }
 
@@ -17096,13 +17242,13 @@ async function scenarioDropMore(browser, server) {
   await withDrops(browser, server, '5,000 files', [...FILES(1, 4, 'active', { ...BEGUN, bytesDone: 5e5 }), ...FILES(5, 4998, 'queued'), FILE(4999, 'paused', { bytesDone: 5e5 }), FILE(5000, 'paused')], async (app) => {
     const { page } = app;
     const names = await queueRowNames(page);
-    check('(set-up) 100 rows', [names.length, names.slice(0, 6), names.slice(-1)], [100, ['f1', 'f2', 'f3', 'f4', 'f4999', 'f5'], ['f5000']]);
+    check('(set-up) those that have begun are on top', names.slice(0, 6), ['f1', 'f2', 'f3', 'f4', 'f4999', 'f5']);
     const took = await watchTransfers(page);
-    const seen = async () => [await queueRowNames(page), (await took()).moved, await page.textContent('#sftpQueueList .sftp-queuenote')];
-    const SAME = [names, [], '+ 4900 more paused or queued transfers not shown.'];
+    const seen = async () => [await queueRowNames(page), (await took()).moved];
+    const SAME = [names, []];
     await lose(page);
-    check('the drop: the same 100 rows, and none has moved', await seen(), SAME);
-    check('all of them wait, but for those of the user', [await summaryOf(page), (await waitRows(page)).filter((r) => r.includes(WAITS)).length], ['4998 wait for connection \u00B7 2 paused, not connected', 98]);
+    check('the drop: the same rows, and none has moved', await seen(), SAME);
+    check('all of them wait, but for those of the user', [await summaryOf(page), (await waitRows(page)).filter((r) => !r.includes(WAITS)).length], ['4998 wait for connection \u00B7 2 paused, not connected', 1]);
     await comeBack(page);
     check('the reconnect: the same', await seen(), SAME);
     check('and all go on', [(await summaryOf(page)).split(' \u00B7 ')[0], (await waitRows(page)).filter((r) => r.includes(WAITS)).length], ['4 active', 0]);
@@ -21424,6 +21570,7 @@ const SCENARIOS = [
   ['transfers: what a row says', scenarioTransferTexts],
   ['transfers: a server that is connected again', scenarioTransferReconnect],
   ['transfers: a scrolled list', scenarioTransferScroll],
+  ['transfers: thousands', scenarioTransferMany],
   ['transfers: many that end at once', scenarioTransferBurst],
   ['transfers: selecting', scenarioTransferSelect],
   ['transfers: Delete', scenarioTransferDelete],

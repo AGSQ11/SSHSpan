@@ -68,7 +68,7 @@ can use normal development tooling.
 | --- | --- | --- |
 | `src/renderer/app.js` | boot, routing, vault gate and auto-lock, keys, categories, deploy sheet, servers and connect, Quick connect, the PMXSpan link dialogs and actions, settings (Integrations included), Bitwarden, backups, audit view, dialogs, menus, palette, updater | every renderer module; Tauri core/event APIs |
 | `src/renderer/sftp.js` | remote/local browser with its toolbar, path boxes, folder trees, status lines, splitters and pointer drag and drop, the layout that is remembered, what it shows without a connection, the folders last used on each server, names as shown, the activity log, queue UI, the question about a file that exists, the edit-conflict prompt, chmod, search, bookmarks | `app.js` (menus, dialogs, `beginPointerDrag`), SFTP commands/events |
-| `src/renderer/sftp-list.js` | the rows and the columns of a file list: their widths, order and menu, sorting, the filter bar, the selection, the current row, typing to a name, keys and clicks, selecting by dragging, scrolling at the edges under a drag, the ".." row, the input for a new name in a row, and the windowed drawing of long lists; `sftpListsBeside`, which lines up two lists that are compared and scrolls them as one; and `sftpTreeCreate`, the folder tree above a list. It calls no backend and knows no tab. Both panes use it, and the list of transfers uses `sftpSelecting` of it, which is what clicks and keys do to a selection; what opening, renaming or deleting an entry means, what a column shows and the Hidden switch are in `sftp.js` | loaded just before `sftp.js`, whose name cell and icons it uses |
+| `src/renderer/sftp-list.js` | the rows and the columns of a file list: their widths, order and menu, sorting, the filter bar, the selection, the current row, typing to a name, keys and clicks, selecting by dragging, scrolling at the edges under a drag, the ".." row, the input for a new name in a row, and the windowed drawing of long lists; `sftpListsBeside`, which lines up two lists that are compared and scrolls them as one; and `sftpTreeCreate`, the folder tree above a list. It calls no backend and knows no tab. Both panes use it, and the list of transfers uses two parts of it, the windowed drawing (`sftpRenderRows`) and what clicks and keys do to a selection (`sftpSelecting`); what opening, renaming or deleting an entry means, what a column shows and the Hidden switch are in `sftp.js` | loaded just before `sftp.js`, whose name cell and icons it uses |
 | `src/renderer/terminal.js` | xterm lifecycle, terminal input/output, links, paste, fit and tab records | vendored xterm/addons, terminal commands |
 | `src/renderer/assistant.js` | per-tab conversation, provider loop, built-in tools, approval cards | terminal state, assistant commands, `mcp.js` |
 | `src/renderer/mcp.js` | MCP server/settings/tool registry UI | MCP commands, assistant tool merge |
@@ -86,9 +86,11 @@ servers open as a drawer.
 
 A batch of small files changes the page many times a second, so two things keep the layout cheap.
 The activity log (`sftpPaintLog()` in `sftp.js`) and the queue are drawn once per picture, however
-many events came. And neither `.sftp-body` nor `.sftp-panes` may be a size container: each text that
-changes in it, or each arrow key in a list, would then lay out all of it again. So `sftp.js` hides
-the folder trees where they have no room (`.low`), and no container query does.
+many events came. Of more than 100 transfers (`SFTP_QUEUE_DRAWN`) only the rows in view are drawn; a
+row that stays in view keeps its element, or a click on it would be lost. And neither `.sftp-body` nor
+`.sftp-panes` may be a size container: each text that changes in it, or each arrow key in a list,
+would then lay out all of it again. So `sftp.js` hides the folder trees where they have no room
+(`.low`), and no container query does.
 
 The folder trees read nothing by themselves. `show()` gives a tree each listing that its list shows,
 and only a folder that the user expands is asked for, on the server through the cache of listings
