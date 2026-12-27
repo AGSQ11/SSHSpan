@@ -3974,6 +3974,19 @@ const sftpAddedText = ({ added, paused }) => `${plural(added, 'file')} added to 
 /// `into`: where they go on this computer, for a download.
 const sftpQueuedText = (added, into) => `${plural(added, 'file')} queued for ${into ? `download to ${sftpLocalInText(into)}` : 'upload'}.`;
 
+/// What became of what was sent, in the log and in one message: `queued`, when files are in the
+/// queue. A folder without a file is not in it. The command itself has made it, if it was not
+/// there `on` the other side. `verb`: what cannot be done without files. The folders that are new.
+function sftpSaySent(tabId, r, queued, verb, on, nameOf = sftpInText) {
+  sftpReportQueueWarnings(tabId, r);
+  const folders = arrayOrEmpty(r.folders);
+  for (const f of folders) sftpLog(tabId, `Created folder ${nameOf(f)}`, 'ok');
+  if (r.added > 0) toast(queued, 'ok');
+  else if (folders.length) toast(`${plural(folders.length, 'folder')} created on ${on}. There are no files to ${verb}.`, 'ok');
+  else if (!arrayOrEmpty(r.warnings).length) toast(`There are no files to ${verb}, and the folders are on ${on} already.`, 'info');
+  return folders;
+}
+
 /// The commands that still look for their files, which are not in the list yet: `held`, whether
 /// they will wait there for Resume, and `shown`, whether the line under the list says so.
 const sftpLooking = new Set();
@@ -4044,8 +4057,11 @@ async function queueDownloads(tabId, remotePaths, into, later) {
       preserveTs: !!tab.sftpPreserveTs,
       paused: !!later,
     }), later);
-    sftpReportQueueWarnings(tabId, r);
-    if (r.added > 0) toast(later || r.paused ? sftpAddedText(r) : sftpQueuedText(r.added, dir), 'ok');
+    const folders = sftpSaySent(tabId, r, later || r.paused ? sftpAddedText(r) : sftpQueuedText(r.added, dir), 'download', 'this computer', sftpLocalInText);
+    if (folders.length && sftpTab(tabId) === tab) {
+      for (const parent of new Set(folders.map(sftpLocalParent))) tab._localTree.changed(parent);
+      await refreshLocalPane(tabId);
+    }
   } catch (e) {
     // A batch whose every item failed is refused with a sentence per item,
     // each quoting its path: spelled out like the notes (errSpelled, app.js).
@@ -4071,13 +4087,7 @@ async function queueUploads(tabId, pairs, report, later) {
       report(r);
       return;
     }
-    sftpReportQueueWarnings(tabId, r);
-    // Without a file in it a folder is not in the queue: the command has made it.
-    const folders = arrayOrEmpty(r.folders);
-    for (const f of folders) sftpLog(tabId, `Created folder ${sftpInText(f)}`, 'ok');
-    if (r.added > 0) toast(later || r.paused ? sftpAddedText(r) : sftpQueuedText(r.added), 'ok');
-    else if (folders.length) toast(`${plural(folders.length, 'folder')} created on the server. There are no files to upload.`, 'ok');
-    else if (!arrayOrEmpty(r.warnings).length) toast('There are no files to upload, and the folders are on the server already.', 'info');
+    const folders = sftpSaySent(tabId, r, later || r.paused ? sftpAddedText(r) : sftpQueuedText(r.added), 'upload', 'the server');
     if (folders.length) await sftpAfterRemoteChange(tabId, tab, { dirs: [...new Set(folders.map(sftpParent))] });
   } catch (e) { sftpNotQueued(tabId, names, e); } // as in queueDownloads
 }
@@ -4561,13 +4571,14 @@ async function sftpSendTo(fromTabId, fullPath, targetTab) {
   const name = sftpInText(fullPath.split('/').filter(Boolean).pop() || 'file');
   const to = serverInText(targetTab.serverName);
   try {
-    await sftpLook(sftpCall('sftp_server_copy', {
+    const r = await sftpLook(sftpCall('sftp_server_copy', {
       fromSessionId: state.sessions.get(fromTabId)?.sessionId,
       remote: fullPath,
       targetSessionId: targetTab.sessionId,
       targetDir: targetTab.sftpPath || '/',
     }));
-    toast(`Queued ${name} for sending to ${to} - see Transfers.`, 'ok');
+    const folders = sftpSaySent(fromTabId, r, `Queued ${name} for sending to ${to} - see Transfers.`, 'send', to, (f) => `${sftpInText(f)} on ${to}`);
+    if (folders.length) await sftpAfterRemoteChange(targetTab.tabId, targetTab, { dirs: [...new Set(folders.map(sftpParent))] });
   } catch (e) { sftpFailed(fromTabId, `Could not send ${sftpInText(fullPath)} to ${to}`, e); }
 }
 

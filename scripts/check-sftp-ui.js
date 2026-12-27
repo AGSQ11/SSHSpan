@@ -14131,6 +14131,53 @@ async function scenarioTransferFolders(browser, server) {
     check('Add to queue: the reason', (await upload('Add to queue', [], { paused: true, warnings: [waits] }))[0], [waits]);
     check('no page errors', app.errors, []);
   });
+
+  await withFiles(browser, server, { remote: { '/home/u': ['site/', 'a.txt'], '/srv': [] }, local: { '/home/me': ['b.txt'] } }, 'a download and a "Send to" of folders without files', async (app) => {
+    const { page } = app;
+    await openFilesTab(page, { tabId: 't2', tab: { sftpPath: '/srv' } });
+    await openList(page, LOCAL);
+    /// `answer`: what the command says. What it makes shows in the listings from then on.
+    const send = async (cmd, answer, act) => {
+      await page.evaluate(([c, r]) => {
+        window.__replies[c] = () => {
+          for (const f of r.folders || []) {
+            const [side, dir] = f.startsWith('/home/me/') ? ['local', '/home/me'] : ['remote', '/srv'];
+            const name = f.slice(dir.length + 1);
+            if (!name.includes('/')) window.__fs[side][dir].push(window.__fs.entry(name + '/'));
+          }
+          return { ok: true, added: 0, folders: [], paused: false, warnings: [], ...r };
+        };
+      }, [cmd, answer]);
+      await clearToasts(page);
+      const from = (await logOf(page)).length;
+      await act();
+      await settle(page, 200);
+      return [await toasts(page), (await logOf(page)).slice(from).filter((l) => !/^Opened/.test(l))];
+    };
+    const download = (answer) => send('sftp_queue_add', answer, async () => {
+      await page.click(REMOTE.row('site'), { button: 'right' });
+      yes('(set-up) the menu', await clickMenuItem(page, 'Download'));
+    });
+    const created = (...paths) => paths.map((p) => `Created folder ${inText(p)}`);
+    check('a download that made two', await download({ folders: ['/home/me/site', '/home/me/site/below'] }),
+      [['2 folders created on this computer. There are no files to download.'], created('/home/me/site', '/home/me/site/below')]);
+    check('the local list has the new one', await localRowNames(page), ['site', 'b.txt']);
+    check('they exist already', await download({}), [['There are no files to download, and the folders are on this computer already.'], []]);
+    check('beside files they are in the log only', await download({ added: 2, folders: ['/home/me/more'] }),
+      [[`2 files queued for download to ${inText('/home/me')}.`], created('/home/me/more')]);
+
+    const DB = inText('host-t2');
+    const sendTo = (answer) => send('sftp_server_copy', answer, () => page.evaluate(() => sftpSendTo('t1', '/home/u/site', state.sessions.get('t2'))));
+    check('a "Send to" that made one', await sendTo({ folders: ['/srv/site'] }),
+      [[`1 folder created on ${DB}. There are no files to send.`], [`Created folder ${inText('/srv/site')} on ${DB}`]]);
+    check('the list of the other server has it', await rowNames(page, 't2'), ['site']);
+    check('they exist already', await sendTo({}), [[`There are no files to send, and the folders are on ${DB} already.`], []]);
+    check('beside files: the message is about the files', await sendTo({ added: 3, folders: ['/srv/more'] }),
+      [[`Queued ${inText('site')} for sending to ${DB} - see Transfers.`], [`Created folder ${inText('/srv/more')} on ${DB}`]]);
+    const why = 'skipped /home/u/site: a file on the server has this name';
+    check('a file is in its way: only the reason', await sendTo({ warnings: [why] }), [[why], [`Note: ${why}`]]);
+    check('no page errors', app.errors, []);
+  });
 }
 
 /// Files that were only added wait for Resume, whatever else runs, is lost or comes back.
@@ -18927,7 +18974,7 @@ async function scenarioLockLateAnswers(browser, server) {
     ['an upload whose connection is lost', 'sftp_queue_add', { $reject: ENDED }, up, [`Could not queue "${inText('new')}": ${ENDED}`]],
     ['the files of the picker', 'sftp_queue_add', PICKED, pick, ['1 file queued for upload - /home/u/secret/x: could not be read. (and 1 more)']],
     ['the picker is still open', 'system_pick_files', { canceled: false, paths: ['/home/me/a.txt', '/home/me/b.txt'] }, pick, [`Could not queue "${A}", "${inText('b.txt')}": ${ENDED}`]],
-    ['a "Send to"', 'sftp_server_copy', { ok: true }, send, [`Queued ${SECRET} for sending to ${inText('host-t2')} - see Transfers.`]],
+    ['a "Send to"', 'sftp_server_copy', { ok: true, added: 1 }, send, [`Queued ${SECRET} for sending to ${inText('host-t2')} - see Transfers.`]],
     ['a "Send to" of which a part is missing', 'sftp_server_copy', { $reject: `The rest of /home/u/secret is not sent. ${ENDED}` }, send, [`Could not send ${inText('/home/u/secret')} to ${inText('host-t2')}: The rest of /home/u/secret is not sent. ${ENDED}`]],
     ['Download as', 'sftp_download', { ok: true, added: 1, paused: false }, as, [`1 file queued for download to ${inText('/home/me/secret')}.`]],
     ['Download as that fails', 'sftp_download', { $reject: DENIED }, as, [`Could not queue "${SECRET}": ${DENIED}`]],

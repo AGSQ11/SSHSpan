@@ -738,10 +738,12 @@ restart. A transfer that ends short of its expected size is an error. Folder dow
 64 and at most 10,000 entries per picked item (a recursive chmod to depth 64 and 200,000 entries),
 skip symlinks, and collect per-item warnings; `sftp_queue_add` returns one result per picked item. The
 queue has only files. A download creates its folders on this computer before it queues its files. An
-upload queues its files first; their jobs create the folders above them, and `create_folders` those
-without a file, which the answer names (`folders`). It creates none while the files are on hold,
+upload and "Send to" queue their files first; the jobs create the folders above them, and
+`create_folders` those without a file. It creates none while the files are on hold,
 because nothing happens on the server before Resume, and it looks at that and at Cancel all for each
-folder. A server that reports no file type bits is
+folder. The answer of all three names the folders that are new and get no file (`folders`), and
+`sftpSaySent()` in `sftp.js` says it in the same words. "Send to" skips the same entries as a download,
+with the same warnings, and ends its walk at 10,000 files and such folders with one more. A server that reports no file type bits is
 handled without assuming entries are files (deletes try remove first and empty a folder only when it
 really is one). Transfers write `<name>.sshspan-part`
 (`PART_SUFFIX`) and rename it when it is complete; downloads sync it to disk first. A job that has

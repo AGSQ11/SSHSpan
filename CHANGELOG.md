@@ -391,13 +391,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   could empty a file when the server did not say what is there, and it wrote through a link that
   leads nowhere. A rename on this computer replaced such a link. All of them now say "<name> already
   exists", or that the name could not be checked, and change nothing.
-- **Empty folders arrive with an upload**, as they do with a download. An upload sent only files, so a
-  folder without any was missing on the server, and nothing said so. It is created now, also when all
-  its files were left out, and the activity log names it. If the upload has no files at all, a message
-  says how many folders were created. A folder that is there already stays as it is. If a file or a
-  link has the name, it stays too, and a message says why the folder is missing. "Add to queue"
-  changes nothing on the server before Resume, so it says that such a folder needs Upload. A folder
-  whose name is not valid text, which Linux allows, is left out, and a message says so.
+- **Empty folders arrive with an upload and with "Send to"**, as they do with a download. Only files
+  were sent, so a folder without any was missing on the server, and nothing said so. It is created
+  now, also when all its files were left out, and the activity log names it. If there are no files at
+  all, a message says how many folders were created, for a download too, which said nothing. "Send to"
+  said "Nothing to send". It now also names the links and special files that it skips, and says when a
+  folder has more than the 10,000 files that it sends. A folder that is there already stays as it is.
+  If a file or a link has the name, it stays too, and a message says why the folder is missing. "Add to
+  queue" changes nothing on the server before Resume, so it says that such a folder needs Upload. A
+  folder whose name is not valid text, which Linux allows, is left out of an upload, and a message says
+  so.
 - **A long file list that is scrolled down and becomes much shorter shows its files.** It was empty
   until you scrolled.
 - **A link that leads nowhere can be renamed on this computer.** It said "Not found".

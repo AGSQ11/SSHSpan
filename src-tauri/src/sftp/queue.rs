@@ -11377,6 +11377,93 @@ mod tests {
         }
     }
 
+    /// "Send to" makes the folders that no file brings along, as an upload does: also when there
+    /// is no file at all, and not after Cancel all or Pause all.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_send_to_makes_its_empty_folders() {
+        for case in ["files", "none", "cancelled", "paused"] {
+            let rig = Rig::new().await;
+            let app = rig.app.handle();
+            rig.fx.mkdir("/shop/deep/er");
+            rig.fx.mkdir("/shop/empty");
+            rig.fx.mkdir("/shop/there");
+            rig.fx.mkdir("/backup");
+            if case == "files" {
+                rig.fx.write("/shop/one/more/a", b"a");
+            }
+            rig.connect("s1");
+            rig.connect("s2");
+            let later = matches!(case, "cancelled" | "paused");
+            if !later {
+                rig.fx.mkdir("/backup/shop/there");
+                rig.fx.symlink("release-7", "/shop/there/current");
+            }
+            // Only the folder itself.
+            rig.fx.knobs.lock().unwrap().listings_left = later.then_some(1);
+            let send = tokio::spawn(crate::commands::sftp::server_copy(
+                app.clone(),
+                "s1".into(),
+                "/shop".into(),
+                "s2".into(),
+                "/backup".into(),
+            ));
+            if later {
+                while rig.fx.knobs.lock().unwrap().listings_left != Some(0) {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                match case {
+                    "paused" => pause_all(app),
+                    _ => cancel_all(app),
+                }
+                rig.fx.knobs.lock().unwrap().listings_left = None;
+            }
+            let said = send.await.unwrap();
+            let exists = |dir: &str| rig.fx.exists(&format!("/backup/shop/{dir}"));
+            if later {
+                assert!(!rig.fx.exists("/backup/shop"), "{case}");
+            }
+            if case == "cancelled" {
+                let why = "The rest of /shop is not sent. Cancel all removed these files too, \
+                           while they were looked up.";
+                assert_eq!(said.unwrap_err().0, why);
+                continue;
+            }
+            let said = said.unwrap();
+            let warnings = said["warnings"].as_array().unwrap();
+            if case == "paused" {
+                assert_eq!(said["paused"], true);
+                assert_eq!(said["folders"], serde_json::json!([]));
+                assert_eq!(
+                    warnings[0],
+                    "skipped /shop: it has no files to send, and only files can wait in the \
+                     queue. Send to creates the folder."
+                );
+                assert_eq!(warnings.len(), 1, "none for a folder in one of them");
+                continue;
+            }
+            let mut made: Vec<&str> = said["folders"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f.as_str().unwrap())
+                .collect();
+            let place = |of: &str| made.iter().position(|f| f.ends_with(of)).expect(of);
+            assert!(place("/deep") < place("/deep/er"));
+            made.sort();
+            let want = ["deep", "deep/er", "empty"].map(|f| format!("/backup/shop/{f}"));
+            assert_eq!(made, want, "{case}");
+            assert!(exists("deep/er") && exists("empty"));
+            let why = "skipped /shop/there/current: symbolic links are not followed";
+            assert_eq!(said["warnings"], serde_json::json!([why]), "{case}");
+            let files = usize::from(case == "files");
+            assert_eq!(said["added"], files);
+            rig.until_count(if files == 1 { "1 done" } else { "" })
+                .await;
+            assert_eq!(exists("one/more/a"), files == 1);
+        }
+    }
+
     /// Resume beside a lock of the vault. When the lock comes first, the session has ended
     /// and nothing is queued. When it comes last, the session stays for the files, or they
     /// are paused again. None fails.
