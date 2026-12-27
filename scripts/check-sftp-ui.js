@@ -229,7 +229,7 @@ const clickMenuItem = (page, label) => page.evaluate((l) => {
 /// The items of More, as they read at first.
 const MORE = ['Upload files...', 'New folder on the server...', 'New file on the server...', 'Keep file times when files are transferred',
   'Columns... of the remote list', 'Hide identical files while comparing',
-  'Select what differs in the remote list, but not what is older', 'Speed limit... in Settings', 'Search keys, servers and actions...'];
+  'Select what differs in the remote list, but not what is older', 'Bandwidth limit... in Settings', 'Search keys, servers and actions...'];
 const moreItems = async (page) => { await page.click('#sftpPanel-t1 .sftp-tb-more'); return menuItems(page); };
 /// Choose an item of More; false when there is no such item.
 const chooseMore = async (page, label) => { await moreItems(page); return clickMenuItem(page, label); };
@@ -2356,9 +2356,9 @@ async function scenarioLayout(browser, server) {
     yes('Search keys, servers and actions... opens the command palette', await waitVisible(page, '#paletteModal'));
     await page.keyboard.press('Escape');
     await settle(page);
-    await chooseMore(page, 'Speed limit... in Settings');
+    await chooseMore(page, 'Bandwidth limit... in Settings');
     await settle(page, 200);
-    check('Speed limit... goes to its row in Settings', [await page.evaluate(() => state.view), await app.focused(), await page.isVisible('#settingsBpsUnlimited')], ['settings', 'settingsBpsUnlimited', true]);
+    check('Bandwidth limit... goes to its row in Settings', [await page.evaluate(() => state.view), await app.focused(), await page.isVisible('#settingsBpsUnlimited')], ['settings', 'settingsBpsUnlimited', true]);
     check('no page errors', app.errors, []);
   });
 }
@@ -10009,6 +10009,31 @@ async function scenarioWithoutShell(browser, server) {
     check('Ctrl+Tab to the one in Split: its files have the keyboard, for its terminal takes nothing', [await mode(page), await focusOf(page)], [['split', true], 'remote list']);
   });
 
+  await withSessions(browser, server, 'Split is chosen, and its terminal is dead', async (app) => {
+    const { page } = app;
+    const button = (mode) => () => page.click(`#termModeSeg [data-mode="${mode}"]`);
+    const key = (digit) => () => press(page, `Control+Shift+Digit${digit}`);
+    const choose = async (what, ways, want) => {
+      for (const [how, act] of ways) {
+        await act();
+        await delay(200); // a terminal takes the keyboard a moment later
+        if (how) check(`${what}, Split ${how}`, [(await mode(page))[0], await focusOf(page)], ['split', want]);
+      }
+    };
+    const WAYS = [['', button('sftp')], ['by its button from Files', button('split')], ['', button('ssh')], ['by its button from Shell', button('split')],
+      ['', key(2)], ['', () => page.focus('.sftp-remote .sftp-tablewrap:visible')], ['by its key from a list', key(3)],
+      ['', key(1)], ['', () => page.evaluate(() => window.tabRecord(state.activeTabId).term.focus())], ['by its key from the terminal', key(3)]];
+    await shells(page, true);
+    await connect(page, WEB, 'sftp');
+    await choose('with a shell', WAYS, 'xterm-helper-textarea');
+    await shells(page, false);
+    await delay(1400);
+    await choose('without a shell the files get the keyboard', WAYS, 'remote list');
+    await page.evaluate(() => window.onSessionClosed(state.activeTabId));
+    await page.evaluate(() => window.setTabSession(state.activeTabId, null));
+    await choose('after the end of the session too', WAYS.filter(([how]) => !how.includes('list')), 'sftp-offline');
+  });
+
   await withSessions(browser, server, 'the user leaves the shell, and types on', async (app) => {
     const { page } = app;
     const inTerminal = () => page.evaluate(() => !!document.activeElement.closest('.xterm'));
@@ -12928,10 +12953,14 @@ async function scenarioTransferReconnect(browser, server) {
     const rows = () => page.evaluate(() => [...document.querySelectorAll('#sftpQueueList .sftp-queueitem')].map((r) => [r.querySelector('.q-to .q-file').textContent, r.querySelector('.q-status').textContent, !r.querySelector('button').disabled]));
     const [off, on] = [(name) => [name, 'Paused, not connected', false], (name) => [name, 'Paused, not started', true]];
     const web = await connect(page);
-    await tellAll(page, FILE(1, 'paused', ON_DB), FILE(2, 'paused'));
+    const note = 'Session closed before restart - reconnect to "db-1" and resume.';
+    const tooltip = () => page.evaluate(() => [...document.querySelectorAll('#sftpQueueList .sftp-queueitem')].find((r) => r.textContent.includes('f1')).querySelector('.q-status').title);
+    await tellAll(page, FILE(1, 'paused', { ...ON_DB, error: note }), FILE(2, 'paused'));
     check('one server is connected', await rows(), [on('f2'), off('f1')]);
+    check('the tooltip of the other file asks for its server', await tooltip(), note);
     const db = await connect(page, DB);
     check('the other one too, in a tab of its own', await rows(), [on('f1'), on('f2')]);
+    check('and the tooltip does not ask for it any more', await tooltip(), 'Paused, not started');
     await page.click(chip(web) + ' .term-tab-name');
     await page.evaluate((t) => window.onSessionClosed(t), db);
     check('that connection closes in the background', [await page.evaluate(() => state.activeTabId), await rows(), await page.textContent('#sftpQueueSummary')], [web, [on('f2'), off('f1')], '1 paused, not connected \u00B7 1 paused']);

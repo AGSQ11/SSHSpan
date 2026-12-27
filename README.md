@@ -678,7 +678,7 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   transfers that pause and the open edits that end with it, also when you close the tab or restart
   its session. What is needed less often is under More:
   upload, new folder and file, the file times, the columns, what to hide or select while comparing,
-  the speed limit and the command palette.
+  the bandwidth limit and the command palette.
 - **Path boxes** - each side shows its folder in a box: type a path, or open the drop-down with the
   folders above and up to 20 recent folders of this tab. Of a long path the end is in view.
 - **A folder tree above each list** - click a folder to open it: tree, path box and list always show

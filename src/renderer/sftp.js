@@ -593,6 +593,7 @@ async function setSessionMode(mode, tab = sftpTab(state.activeTabId)) {
     focusFilesIfLost();
   } else if (state.activeTabId === tab.tabId) {
     if (typeof window.activateSessionSurface === 'function') window.activateSessionSurface(tab.tabId);
+    if (mode === 'split') focusFilesIfLost(true);
   }
   if (mode === 'sftp' || mode === 'split') await refreshSftpPanel(tab.tabId);
   updateTerminalHead();
@@ -666,7 +667,7 @@ async function toggleSshSftpMode() {
 /// visible; xterm has to be re-fit afterwards or it keeps the old size.
 function showSplitForTab(tabId) {
   showSftpForTab(tabId, true);
-  if (typeof window.showTabTerminal === 'function') window.showTabTerminal(tabId);
+  if (typeof window.showTabTerminal === 'function') window.showTabTerminal(tabId, tabHasShell(tabId));
   requestAnimationFrame(() => {
     if (typeof window.fitActiveTerminal === 'function') window.fitActiveTerminal();
   });
@@ -1299,14 +1300,14 @@ function openSftpMoreMenu(tabId, anchor) {
       onSelect: () => sftpToggleSame(tabId) },
     { label: 'Select what differs', sub: `in the ${side} list, but not what is older`, icon: 'check-circle', disabled: !list.kinds(),
       onSelect: () => { list.selectMarked(); list.wrap.focus(); } },
-    { label: 'Speed limit...', sub: 'in Settings', icon: 'settings', onSelect: sftpOpenSpeedLimit },
+    { label: 'Bandwidth limit...', sub: 'in Settings', icon: 'settings', onSelect: sftpOpenBandwidthLimit },
     'sep',
     { label: 'Search keys, servers and actions...', icon: 'search', key: 'Ctrl+K', onSelect: () => openPalette() },
   ], { alignRight: true, label: 'More file browser actions' });
 }
 
 /// The bandwidth limit is a row of Settings: go there, to its first control.
-async function sftpOpenSpeedLimit() {
+async function sftpOpenBandwidthLimit() {
   await switchView('settings');
   showSettingsSection('general');
   document.getElementById('settingsBpsUnlimited').focus();
@@ -6126,7 +6127,8 @@ function sftpQueueReason(j, note) {
 /// What a row says of its job: the text, its kind ('' | 'warn' | 'bad'), the tooltip,
 /// and the last word, which goes in a narrow panel. The backend's note is spelled out
 /// in both: it can quote the saved server's name ('Reconnect to "..." to resume.') or
-/// a remote path. `away`: the names of its servers that are not connected.
+/// a remote path. `away`: the names of its servers that are not connected. When there are none,
+/// a note that asks for a reconnect is an old one.
 function sftpQueueStatus(j, away) {
   const note = spellOut(j.error);
   if (j.state === 'active') {
@@ -6151,7 +6153,10 @@ function sftpQueueStatus(j, away) {
     const servers = away.length ? away : sftpEndNames(sftpQueueEnds(j)); // none: the page has yet to see it
     return ['Waits for connection', 'warn', `This file goes on by itself when ${servers.join(' and ')} ${servers.length > 1 ? 'are' : 'is'} connected again.`];
   }
-  if (j.state === 'paused') return [away.length ? 'Paused, not connected' : j.startedAt || j.bytesDone ? 'Paused' : 'Paused, not started', '', note];
+  if (j.state === 'paused') {
+    return [away.length ? 'Paused, not connected' : j.startedAt || j.bytesDone ? 'Paused' : 'Paused, not started', '',
+      away.length || !/\breconnect to /i.test(note) ? note : ''];
+  }
   if (j.state === 'failed') return [sftpQueueReason(j, note) || 'Failed', 'bad', note];
   if (j.state === 'cancelled') return [note || 'Cancelled', '', note];
   if (note) return [note, sftpQueueSkipped(j) ? '' : 'warn', note]; // or what an overwrite could not keep

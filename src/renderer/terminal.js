@@ -612,7 +612,8 @@ function createTabTerminal(tabId) {
 }
 
 /// Activate a tab: show its host, hide the others, refit, focus.
-function showTabTerminal(tabId) {
+/// Without `keyboard` it does not take the focus.
+function showTabTerminal(tabId, keyboard = true) {
   activeTabId = tabId;
   for (const [id, rec] of sshTabs) {
     rec.hostEl.style.display = (id === tabId) ? 'block' : 'none';
@@ -622,7 +623,7 @@ function showTabTerminal(tabId) {
     const origin = terminalFocusOrigin();
     setTimeout(() => {
       fitTerminal(rec);
-      if (activeTabId === tabId) terminalFocus(rec, origin);
+      if (keyboard && activeTabId === tabId) terminalFocus(rec, origin);
     }, 60);
   }
 }

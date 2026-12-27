@@ -9200,15 +9200,19 @@ function activateSessionSurface(tabId) {
   focusFilesIfLost();
 }
 
+/// Whether the terminal of a tab takes what is typed.
+const tabHasShell = (tabId) => window.tabSessionLive(tabId) && !!window.tabRecord(tabId)?.hasShell;
+
 /// Files shows no terminal to take the keyboard, and that of Split is dead without
 /// a session or its shell: when what had it cannot have it any more, the files get it.
+/// With `chosen` they get it anyway: the user has just chosen Split.
 /// Not from under a dialog or the drawer with the servers, which would close.
-function focusFilesIfLost() {
+function focusFilesIfLost(chosen) {
   const tab = state.sessions.get(state.activeTabId);
   if (!tab || modalStack.length || serverDrawerOpen()) return;
-  if (tab.mode === 'ssh' || (tab.mode === 'split' && window.tabSessionLive(tab.tabId) && window.tabRecord(tab.tabId)?.hasShell)) return;
+  if (tab.mode === 'ssh' || (tab.mode === 'split' && tabHasShell(tab.tabId))) return;
   const had = document.activeElement;
-  if (!had || had === document.body || had.disabled || had.closest('[inert]') || !had.getClientRects().length) window.sftpFocusList(tab.tabId);
+  if (chosen || !had || had === document.body || had.disabled || had.closest('[inert]') || !had.getClientRects().length) window.sftpFocusList(tab.tabId);
 }
 
 /// Close a tab: disconnect if live, dispose terminal, forget the session.

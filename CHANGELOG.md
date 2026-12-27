@@ -132,7 +132,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   you added it.
 - **"Download as..." is a transfer like the others.** It is in the list with its progress, can be
   paused, resumed and cancelled, waits for a lost connection and goes on after it, keeps the time of
-  the file with "Keep file times", and obeys the speed limit. A file that the save dialog has asked
+  the file with "Keep file times", and obeys the bandwidth limit. A file that the save dialog has asked
   about is replaced without another question, but only if it is still the same file. If it has
   changed, or another one or a link is there, SSHSpan asks. It now waits its turn behind the files
   that are queued already, and "Transfers finished" is its message too. "Download as..." now opens a
@@ -456,6 +456,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The reason of a failed transfer is no longer cut before "Permission denied".** Words about the
   protocol filled the column.
 - **"Resume all" and "Retry all" name the server to connect** when no file can go on without it.
+- **Split gives the keyboard to the files when the tab has no shell**, or its session has ended. The
+  terminal had it and took nothing.
+- **The tooltip of a paused file no longer asks for a reconnect** when its server is connected again.
 - **The end of an answer of the assistant no longer takes the keyboard** from where you type.
 - **Enter applies the permissions dialog.** It did nothing. Half a number, such as 64, is not applied
   any more: Apply took the boxes of before.
