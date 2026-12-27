@@ -2374,7 +2374,7 @@ async fn run_session(
     let SessionRequests {
         mut input_rx,
         mut resize_rx,
-        mut sftp_rx,
+        sftp_rx,
     } = requests;
     // What waits for the server runs beside the reading of the output: the typing, while a
     // program does not read, the window's size, and a new file channel. If nobody took the
@@ -2398,23 +2398,20 @@ async fn run_session(
         }
     };
     // SFTP channels run over the authenticated connection of the shell.
+    let open = || async {
+        let ch = session
+            .channel_open_session()
+            .await
+            .map_err(|e| anyhow::anyhow!("channel open failed: {e}"))?;
+        ch.request_subsystem(true, "sftp")
+            .await
+            .map_err(|e| anyhow::anyhow!("sftp subsystem failed: {e}"))?;
+        SftpSession::new(ch.into_stream())
+            .await
+            .map_err(|e| anyhow::anyhow!("sftp init failed: {e}"))
+    };
     let opening = async {
-        while let Some(reply) = sftp_rx.recv().await {
-            let result = (|| async {
-                let ch = session
-                    .channel_open_session()
-                    .await
-                    .map_err(|e| anyhow::anyhow!("channel open failed: {e}"))?;
-                ch.request_subsystem(true, "sftp")
-                    .await
-                    .map_err(|e| anyhow::anyhow!("sftp subsystem failed: {e}"))?;
-                SftpSession::new(ch.into_stream())
-                    .await
-                    .map_err(|e| anyhow::anyhow!("sftp init failed: {e}"))
-            })()
-            .await;
-            let _ = reply.send(result);
-        }
+        crate::sftp::session::hand_out(sftp_rx, open).await;
         std::future::pending::<()>().await // the typing ends the session
     };
     tokio::pin!(opening);

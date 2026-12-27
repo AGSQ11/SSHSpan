@@ -285,7 +285,8 @@ at every lock.
 The connection leaves the registry that commands look at, and its shell ends. No terminal, listing,
 search, edit or assistant command can reach it, and nobody can start a new transfer. Only the queue
 opens file channels on it. It ends within about a second after its last file: done, failed, paused,
-cancelled or waiting for an answer.
+cancelled or waiting for an answer. File channels that wait for the next file are closed with the
+connection and do not keep it open.
 
 A server can refuse the hangup: OpenSSH does so for a login with a forced command. Its shell then gets
 what was pasted before the lock, and can run it until the connection ends.

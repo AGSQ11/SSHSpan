@@ -268,6 +268,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sends more at once too. On a slow line there are fewer, so that the terminal and the file lists stay
   usable. With 50 ms to the server and back, a file of 32 MB came in about 2 seconds instead of 13,
   and went there in less than 2 instead of 3.
+- **Many small files are much faster with a distant server too.** Each file opened a channel of its
+  own, and an upload asked the server about every folder above it. Now a file takes over the channel
+  of one that is done, and folders are made when they turn out to be missing. With 50 ms to the server
+  and back, 200 files of 4 KB came in 6 seconds instead of 71, and went there in 18 seconds instead
+  of 83. Channels that nobody needs are closed after 5 seconds, and at once with the connection.
 - **Thousands of transfers are saved in one step.** Each file was saved on its own, so adding,
   pausing or resuming 5,000 of them, or locking the vault meanwhile, took seconds.
 - **File transfers go on when the vault locks.** A lock used to pause them, so a long upload stopped

@@ -1,7 +1,7 @@
 //! Background transfer queue for SFTP uploads/downloads.
 //!
 //! FileZilla's model: one session browses, others transfer. Each queued job
-//! asks the SSH session actor for a fresh SFTP channel (via the existing
+//! asks the SSH session actor for an SFTP channel of its own (via the existing
 //! `sftp_tx` oneshot), so browsing stays responsive during transfers.
 //! Progress is streamed to the renderer as `sftp-queue` Tauri events.
 
@@ -495,8 +495,16 @@ fn remote_parent_chain(remote_path: &str) -> Vec<String> {
 /// expansion enqueues one job per FILE (A7-09 - without this every file of an
 /// uploaded folder failed with "No such file").
 async fn ensure_remote_dir(sftp: &crate::sftp::session::SftpSession, remote_path: &str) {
+    let folders = remote_parent_chain(remote_path);
+    // Most often only the last one is missing, or another job has just made it.
+    if let Some(last) = folders.last() {
+        let is_dir = |md: russh_sftp::protocol::FileAttributes| md.is_dir();
+        if sftp.create_dir(last).await.is_ok() || sftp.metadata(last).await.is_ok_and(is_dir) {
+            return;
+        }
+    }
     // Walk down from the outermost level, creating each missing component.
-    for cur in remote_parent_chain(remote_path) {
+    for cur in folders {
         match sftp.metadata(&cur).await {
             Ok(md) if md.is_dir() => continue,
             // No file-type bits: this server does not say what the entry is,
@@ -1105,22 +1113,14 @@ pub(crate) fn put_local_in_place(
     })
 }
 
-/// Everything an upload needs settled before its first byte, returning the
-/// `.part` path to write and the offset to continue from (0 = start fresh):
-/// the destination directory must exist, and the resume offset is decided
-/// against whatever `.part` an earlier attempt left - only a regular file is
-/// continued (see [`remote_part_offset`]). Starting from 0 removes a stale
-/// `.part` when it is a regular file, a symbolic link (REMOVE never follows a
-/// link, so a planted link goes and its target is never touched) or of a type
-/// the server does not tell (REMOVE cannot remove a folder either: such a
-/// `.part` used to block every later upload); a folder or a special file is
-/// left, and the exclusive create in [`open_upload_part`] then says that
-/// something is in the way.
-///
-/// The expansion of a folder upload enqueues one job per FILE and never
-/// touches the server, and an SFTP server does not create missing parents on
-/// open - so without making the directory here every file of an uploaded
-/// folder failed with "No such file" (A7-09).
+/// What an upload needs to know before its first byte: the `.part` path to write and the
+/// offset to continue from (0 = start fresh), decided against whatever `.part` an earlier
+/// attempt left - only a regular file is continued (see [`remote_part_offset`]). Starting
+/// from 0 removes a stale `.part` when it is a regular file, a symbolic link (REMOVE never
+/// follows a link, so a planted link goes and its target is never touched) or of a type
+/// the server does not tell (REMOVE cannot remove a folder either: such a `.part` used to
+/// block every later upload); a folder or a special file is left, and the exclusive create
+/// in [`open_upload_part`] then says that something is in the way.
 async fn prepare_upload(
     sftp: &crate::sftp::session::SftpSession,
     remote: &str,
@@ -1128,7 +1128,6 @@ async fn prepare_upload(
     resume: Option<ResumeMode>,
 ) -> Result<(String, u64), String> {
     let rpart = part_path(remote);
-    ensure_remote_dir(sftp, remote).await;
     let offset = match resume {
         Some(ResumeMode::Resume) => remote_part_offset(sftp, &rpart, local_size).await?,
         _ => 0,
@@ -1301,8 +1300,13 @@ const RESUME_CHECK_BYTES: u64 = 64 * 1024;
 /// name - a link or file someone planted after the pre-clean, or anything the
 /// pre-clean would not remove - fails the open instead of being truncated or
 /// written through. The pre-clean is done once more then: the attempt before this
-/// one can have asked for its `.part` just before its connection was lost. A
-/// continued one is opened READ|WRITE, and before anything is written its FSTAT
+/// one can have asked for its `.part` just before its connection was lost.
+///
+/// When nothing has the name and the open fails, the folders above are made once: a server
+/// does not do that by itself, and the files of a folder that is uploaded are jobs of their
+/// own (without this each of them failed with "No such file", A7-09).
+///
+/// A continued one is opened READ|WRITE, and before anything is written its FSTAT
 /// size (of the file actually opened) must be `offset` or at most [`UNCONFIRMED`]
 /// bytes more AND the last `min(offset, 64 KiB)` bytes before `offset`, read back
 /// through that very handle, must be the source's bytes at the same offsets. The size
@@ -1375,7 +1379,7 @@ where
         ..Default::default()
     };
     let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
-    let mut cleaned = false;
+    let (mut cleaned, mut made) = (false, false);
     loop {
         let opened = sftp.open_with_flags_and_attributes(rpart, flags, attrs.clone());
         match opened.await {
@@ -1391,6 +1395,10 @@ where
                 }
                 remove_remote_part(sftp, rpart).await;
                 cleaned = true;
+            }
+            Err(Error::Status(_)) if !made => {
+                ensure_remote_dir(sftp, rpart).await;
+                made = true;
             }
             Err(e) => return Err(sftp_error_detail(e)),
         }
@@ -3063,8 +3071,8 @@ async fn connection_gone<R: tauri::Runtime>(
     true
 }
 
-/// Ask the SSH session actor for a fresh SFTP channel (browse session stays
-/// untouched - each transfer gets its own channel over the same connection).
+/// Ask the SSH session actor for an SFTP channel: a new one, or one that a transfer has
+/// given back (`hand_out`). The browse session stays untouched.
 pub(crate) async fn open_transfer_channel<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     session_id: &str,
@@ -3538,9 +3546,19 @@ async fn run_server_copy<RT: tauri::Runtime>(
         }
         let (to, resume) = (&target.remote_path, &mut resume);
         let kind = JobKind::ServerCopy;
-        match look_at_remote(app, job_id, kind, &sftp, to, on_exists, source, resume).await? {
-            Ok(dest) => dest,
-            Err(note) => return Ok(Some(note)),
+        let look = look_at_remote(app, job_id, kind, &sftp, to, on_exists, source, resume).await;
+        if is_whole(&look) {
+            sftp.keep();
+        }
+        match look {
+            Ok(Ok(dest)) => dest,
+            // It ends here, and has not used the channel of its source for anything else.
+            over => {
+                if let Some((from, _)) = judged.filter(|_| is_whole(&over)) {
+                    from.keep();
+                }
+                return over.map(Result::err);
+            }
         }
     };
     let file_name = source_remote.rsplit('/').next().unwrap_or("file");
@@ -3700,7 +3718,7 @@ async fn run_server_copy<RT: tauri::Runtime>(
         if let Err(e) = rf.close().await {
             log::warn!("[sshspan-sftp] close after copy of {source_remote}: {e}");
         }
-        drop(sftp);
+        sftp.keep();
     }
 
     // ── leg 2: upload to the TARGET via a second fresh channel ───────────
@@ -3792,7 +3810,7 @@ async fn run_server_copy<RT: tauri::Runtime>(
         }
     }
     // Opt-in verification hashes both remote ends. The source channel was
-    // closed after leg 1, so this opens a fresh one purely for the hash.
+    // given back after leg 1, so this asks for one again, for the hash.
     let hash = || async {
         let sftp = open_transfer_channel(app, source_session)
             .await
@@ -3828,7 +3846,14 @@ async fn run_server_copy<RT: tauri::Runtime>(
     if preserve_ts {
         apply_preserved_mtime(&target_sftp, &stage, &dest.path).await;
     }
+    target_sftp.keep();
     Ok(note)
+}
+
+/// Whether another transfer can have the channel that this was done over: everything went well,
+/// or there is only a question for the user.
+fn is_whole<T>(done: &Result<T, Stop>) -> bool {
+    matches!(done, Ok(_) | Err(Stop::Taken(_)))
 }
 
 /// The look at what is there, for an upload or a server copy, before it begins: where it
@@ -3909,7 +3934,7 @@ async fn run_job<RT: tauri::Runtime + 'static>(
     let mut sessions = vec![session_id.clone()];
     sessions.extend(target.as_ref().map(|t| t.session_id.clone()));
 
-    let mut part = None;
+    let (mut channel, mut part) = (None, None);
     let work = transfer(
         app.clone(),
         job_id,
@@ -3924,6 +3949,7 @@ async fn run_job<RT: tauri::Runtime + 'static>(
         verify,
         cancel,
         pause.clone(),
+        &mut channel,
         &mut part,
     );
     let result = tokio::select! {
@@ -3937,6 +3963,10 @@ async fn run_job<RT: tauri::Runtime + 'static>(
     // end of the file, so it must not begin before that.
     if let Some(mut file) = part {
         let _ = file.flush().await;
+    }
+    // Before the next job is started, which can have it.
+    if let Some(channel) = channel.filter(|_| is_whole(&result)) {
+        channel.keep();
     }
 
     match result {
@@ -3960,8 +3990,8 @@ async fn run_job<RT: tauri::Runtime + 'static>(
 
 /// The work of a job, from the first look at both files to the last step. Dropped where
 /// it waits when the job has to stop. `Ok(Some(note))`: finished, with something to say
-/// about it. `part`: the file on this computer that a download writes to, until it is
-/// complete.
+/// about it. `channel`: the one that it runs over, but for a server copy, which has several.
+/// `part`: the file on this computer that a download writes to, until it is complete.
 #[allow(clippy::too_many_arguments)]
 async fn transfer<RT: tauri::Runtime + 'static>(
     app: tauri::AppHandle<RT>,
@@ -3977,6 +4007,7 @@ async fn transfer<RT: tauri::Runtime + 'static>(
     verify: bool,
     cancel: Arc<AtomicBool>,
     pause: Arc<AtomicBool>,
+    channel: &mut Option<crate::sftp::session::SftpSession>,
     part: &mut Option<tokio::fs::File>,
 ) -> Result<Option<String>, Stop> {
     let last_step = || app.state::<TransferQueue>().finishing(job_id);
@@ -4002,7 +4033,7 @@ async fn transfer<RT: tauri::Runtime + 'static>(
         }
         (kind, _) => {
             async {
-                let sftp = open_transfer_channel(&app, &session_id).await?;
+                let sftp = channel.insert(open_transfer_channel(&app, &session_id).await?);
                 let note = match kind {
                     JobKind::Upload => {
                         let mut lf = tokio::fs::File::open(&local)
@@ -4026,18 +4057,18 @@ async fn transfer<RT: tauri::Runtime + 'static>(
                         let hash = || local_sha256(std::path::Path::new(&local), cancel.clone());
                         // Before the look at what is there: a rule would judge our own file.
                         if let Some(there) = there {
-                            if arrived(&sftp, &there, &mut lf, lsize).await
-                                && (!verify || same_content(&sftp, &there, hash(), &cancel).await)
+                            if arrived(sftp, &there, &mut lf, lsize).await
+                                && (!verify || same_content(sftp, &there, hash(), &cancel).await)
                             {
                                 if let Some(secs) = kept {
-                                    set_remote_mtime(&sftp, &there, secs).await;
+                                    set_remote_mtime(sftp, &there, secs).await;
                                 }
                                 return Ok(None);
                             }
                         }
                         let mut resume = resume;
                         let look = look_at_remote(
-                            &app, job_id, kind, &sftp, &remote, on_exists, source, &mut resume,
+                            &app, job_id, kind, sftp, &remote, on_exists, source, &mut resume,
                         );
                         let dest = match look.await? {
                             Ok(dest) => dest,
@@ -4048,12 +4079,12 @@ async fn transfer<RT: tauri::Runtime + 'static>(
                         // interrupted upload leaves a resumable partial (never
                         // a truncated file that looks complete).
                         let (rpart, offset) =
-                            prepare_upload(&sftp, &dest.path, lsize, resume).await?;
+                            prepare_upload(sftp, &dest.path, lsize, resume).await?;
                         // Leaves `lf` at the offset the upload goes on from
                         // (0 when the `.part` was not this upload's).
                         let old = dest.old.as_ref();
                         let (mut rf, offset) =
-                            open_upload_part(&sftp, &rpart, offset, &mut lf, old)
+                            open_upload_part(sftp, &rpart, offset, &mut lf, old)
                                 .await
                                 .map_err(|d| format!("remote open failed: {d}"))?;
                         part_opened(&app, job_id, version);
@@ -4101,7 +4132,7 @@ async fn transfer<RT: tauri::Runtime + 'static>(
                         let written = Some(lsize);
                         app.state::<TransferQueue>().part_complete(job_id);
                         let put = finish_remote(
-                            &sftp,
+                            sftp,
                             &rpart,
                             &dest,
                             written,
@@ -4113,12 +4144,12 @@ async fn transfer<RT: tauri::Runtime + 'static>(
                         if let Err(d) = put {
                             app.state::<TransferQueue>().part_complete(job_id);
                             let to = &dest.path;
-                            if !arrived_late(&sftp, to, &mut lf, lsize, hash(), &cancel).await {
+                            if !arrived_late(sftp, to, &mut lf, lsize, hash(), &cancel).await {
                                 return Err(d);
                             }
                         }
                         if let Some(secs) = kept {
-                            set_remote_mtime(&sftp, &dest.path, secs).await;
+                            set_remote_mtime(sftp, &dest.path, secs).await;
                         }
                         note
                     }
@@ -4132,10 +4163,17 @@ async fn transfer<RT: tauri::Runtime + 'static>(
                             })
                         };
                         // A question and a rule need to know the source for the
-                        // look at what is there.
+                        // look at what is there. The file is opened with the same round
+                        // trip: that changes nothing on the server.
+                        let open = || sftp.open(&remote);
+                        let mut opened = None;
                         let judged = match on_exists {
                             OnExists::Skip => None,
-                            _ => Some(stat().await?),
+                            _ => {
+                                let (md, file) = tokio::join!(stat(), open());
+                                opened = Some(file);
+                                Some(md?)
+                            }
                         };
                         let source = judged.as_ref().map(SizeTime::of_remote);
                         let source = source.unwrap_or_default();
@@ -4193,7 +4231,11 @@ async fn transfer<RT: tauri::Runtime + 'static>(
                         // reads until a real short read (the EOF signal on
                         // well-behaved servers). An unknown size also makes
                         // resume alignment unverifiable → start over.
-                        let mut rf = sftp.open(&remote).await.map_err(|e| {
+                        let opened = match opened {
+                            Some(opened) => opened,
+                            None => open().await,
+                        };
+                        let mut rf = opened.map_err(|e| {
                             format!(
                                 "remote open failed: {}",
                                 crate::commands::sftp::sftp_error_detail(e)
@@ -4234,7 +4276,7 @@ async fn transfer<RT: tauri::Runtime + 'static>(
                         let mtime = preservable_mtime(remote_mtime).filter(|_| preserve_ts);
                         let whole = (lpart, offset + copied);
                         finish_download(
-                            &sftp, &remote, part, whole, dest, mtime, verify, &cancel, last_step,
+                            sftp, &remote, part, whole, dest, mtime, verify, &cancel, last_step,
                         )
                         .await?;
                         None
@@ -5339,6 +5381,7 @@ pub(crate) use tests::{download_file, upload_file};
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     /// How a [`Taken`] name reads.
     const NOT_REPLACED: &str = "Not replaced: ";
@@ -6704,28 +6747,29 @@ mod tests {
     /// an uploaded folder with "No such file".
     #[cfg(unix)]
     #[tokio::test]
-    async fn upload_preparation_creates_the_missing_remote_directories() {
+    async fn an_upload_creates_the_missing_remote_directories() {
         let (sftp, fx) = crate::sftp::testkit::serve().await;
-
-        let (rpart, offset) = prepare_upload(&sftp, "/up/a/b/f.bin", 10, Some(ResumeMode::Resume))
+        let resume = ResumeMode::Resume;
+        upload_via_part(&sftp, "/up/a/b/f.bin", b"one", resume)
             .await
             .unwrap();
-
-        assert_eq!((rpart.as_str(), offset), ("/up/a/b/f.bin.sshspan-part", 0));
-        assert!(fx.path("/up/a/b").is_dir());
-        // ...and the part file can now actually be opened for writing.
-        sftp.open_with_flags(
-            &rpart,
-            OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
-        )
-        .await
-        .expect("destination directory exists");
-        // Existing directories are left alone: the second job of the same
-        // folder must not fail on a mkdir of something that is already there.
-        prepare_upload(&sftp, "/up/a/b/g.bin", 10, None)
+        // Existing directories are left alone, and not even asked for: the second job of the
+        // same folder must not fail on a mkdir of something that is already there.
+        let made = |fx: &crate::sftp::testkit::Fixture| {
+            let ops = fx.ops().into_iter();
+            ops.filter(|op| op.starts_with("mkdir")).count()
+        };
+        let before = made(&fx);
+        upload_via_part(&sftp, "/up/a/b/g.bin", b"two", resume)
             .await
             .unwrap();
-        assert!(fx.path("/up/a/b").is_dir());
+        assert_eq!(made(&fx), before);
+        // Somebody removes the folder meanwhile.
+        std::fs::remove_dir_all(fx.path("/up/a")).unwrap();
+        upload_via_part(&sftp, "/up/a/b/h.bin", b"three", resume)
+            .await
+            .unwrap();
+        assert_eq!(fx.read("/up/a/b/h.bin"), b"three");
     }
 
     /// The resume decision made against an earlier attempt's `.part`: it is continued
@@ -6769,10 +6813,11 @@ mod tests {
 
         assert!(fx.path("/srv/up/a/b").is_dir());
         // Only the missing levels were created, in order.
-        assert_eq!(fx.ops(), vec!["mkdir /srv/up/a", "mkdir /srv/up/a/b"]);
+        let made = ["mkdir /srv/up/a/b", "mkdir /srv/up/a", "mkdir /srv/up/a/b"];
+        assert_eq!(fx.ops(), made, "the last one is tried first");
         // Idempotent.
         ensure_remote_dir(&sftp, "/srv/up/a/b/other.txt").await;
-        assert_eq!(fx.ops().len(), 2);
+        assert_eq!(fx.ops().len(), 4);
         // A file in the way stops the walk without panicking.
         fx.write("/srv/blocker", b"x");
         ensure_remote_dir(&sftp, "/srv/blocker/deeper/f.txt").await;
@@ -7554,8 +7599,7 @@ mod tests {
         let code = source.split("\nmod tests {").next().unwrap();
         let count = |call: &str| code.matches(call).count();
         // An upload and a server copy have one look in common.
-        assert_eq!(count("= look_at_remote("), 1);
-        assert_eq!(count("match look_at_remote("), 1);
+        assert_eq!(count("= look_at_remote("), 2);
         let looks = 3;
         let sources = count("SizeTime::of_local(&lmd)") + count("= judged.as_ref().map(");
         assert_eq!(sources, looks);
@@ -7575,7 +7619,7 @@ mod tests {
             }
         }
         // Each compares the end of its partial file with the source before it goes on.
-        let opens = count("open_upload_part(&sftp,")
+        let opens = count("open_upload_part(sftp,")
             + count("open_upload_part(&target_sftp,")
             + count("open_download_part(&mut rf,");
         assert_eq!(opens, looks);
@@ -7593,8 +7637,8 @@ mod tests {
         let source = include_str!("queue.rs");
         let code = source.split("\nmod tests {").next().unwrap();
         let count = |call: &str| code.matches(call).count();
-        assert_eq!(count("apply_preserved_mtime(&sftp,"), 0);
-        assert_eq!(count("set_remote_mtime(&sftp, &dest.path, secs)"), 1);
+        assert_eq!(count("apply_preserved_mtime(sftp,"), 0);
+        assert_eq!(count("set_remote_mtime(sftp, &dest.path, secs)"), 1);
     }
 
     /// With SHA-256 checking on, a bad copy deletes only the partial file. It
@@ -9035,6 +9079,8 @@ mod tests {
         lost: Arc<Mutex<HashSet<String>>>,
         /// A session that gives no channels: its shell has just ended.
         deaf: AtomicBool,
+        /// How many channels the server allows for files.
+        channels: AtomicUsize,
     }
 
     #[cfg(unix)]
@@ -9048,6 +9094,7 @@ mod tests {
                 dir,
                 lost: Arc::default(),
                 deaf: AtomicBool::default(),
+                channels: usize::MAX.into(),
             }
         }
 
@@ -9074,6 +9121,7 @@ mod tests {
                 dir: scratch(),
                 lost: Arc::default(),
                 deaf: AtomicBool::default(),
+                channels: usize::MAX.into(),
             }
         }
 
@@ -9087,14 +9135,18 @@ mod tests {
             let (resize_tx, _) = tokio::sync::mpsc::unbounded_channel();
             let (sftp_tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
             let (fx, deaf) = (self.fx.clone(), self.deaf.load(Ordering::SeqCst));
+            let most = self.channels.load(Ordering::SeqCst);
             tokio::spawn(async move {
-                while let Some(reply) = requests.recv().await {
-                    let reply: tokio::sync::oneshot::Sender<_> = reply;
-                    if deaf {
-                        continue;
-                    }
-                    let _ = reply.send(Ok(crate::sftp::testkit::connect(&fx).await));
+                if deaf {
+                    while requests.recv().await.is_some() {}
                 }
+                let open = || async {
+                    if fx.clients.lock().unwrap().1 >= most {
+                        anyhow::bail!("channel open failed: AdministrativelyProhibited");
+                    }
+                    Ok(crate::sftp::testkit::connect(&fx).await)
+                };
+                crate::sftp::session::hand_out(requests, open).await;
             });
             let (lost, id) = (self.lost.clone(), session.to_string());
             self.registry().insert(crate::ssh_client::SessionHandle {
@@ -9284,8 +9336,12 @@ mod tests {
 
         /// Until `seen` is true of the only job.
         async fn until_job(&self, seen: impl Fn(&TransferJob) -> bool) {
+            self.until_job_at(0, seen).await;
+        }
+
+        async fn until_job_at(&self, at: usize, seen: impl Fn(&TransferJob) -> bool) {
             let start = std::time::Instant::now();
-            while !seen(&self.app.state::<TransferQueue>().jobs.lock().unwrap()[0]) {
+            while !seen(&self.app.state::<TransferQueue>().jobs.lock().unwrap()[at]) {
                 assert!(start.elapsed().as_secs() < 20, "{}", self.reasons());
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
@@ -9495,6 +9551,253 @@ mod tests {
             });
             enqueue(self.app.handle(), vec![item]).unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    impl Rig {
+        /// Until the server has `n` clients.
+        async fn until_clients(&self, n: usize) {
+            let start = std::time::Instant::now();
+            while self.fx.clients.lock().unwrap().1 != n {
+                assert!(start.elapsed().as_secs() < 20);
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+
+        /// How many clients it has had.
+        fn opened(&self) -> usize {
+            self.fx.clients.lock().unwrap().0
+        }
+
+        /// Whether a job was ever tried again.
+        fn tried_again(&self) -> bool {
+            let q = self.app.state::<TransferQueue>();
+            let jobs = q.jobs.lock().unwrap();
+            jobs.iter().any(|j| j.attempts > 0)
+        }
+    }
+
+    /// Each transfer takes over the channel of one that is done, on both servers of a "Send
+    /// to" too. When nobody needs them they are closed.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn small_files_open_no_more_channels_than_run_at_once() {
+        let rig = Rig::new().await;
+        rig.connect("s1");
+        rig.until_clients(0).await;
+        let before = rig.opened();
+        rig.upload("s1", 100, 1000);
+        rig.until_count("100 done").await;
+        rig.assert_sent(0..100, 1000);
+        assert!(rig.opened() - before <= 4, "{}", rig.opened() - before);
+
+        rig.until_clients(0).await;
+        rig.connect_to("s2", "server-2");
+        let before = rig.opened();
+        for i in 0..40 {
+            rig.send_to(&format!("/f{i}"));
+        }
+        rig.until_count("140 done").await;
+        // Two for each: its source, and its target.
+        assert!(rig.opened() - before <= 8, "{}", rig.opened() - before);
+        assert!((0..40).all(|i| rig.fx.read(&format!("/f{i}.copy")) == noise(i, 1000)));
+        assert!(!rig.tried_again());
+    }
+
+    /// A file that exists is only a question: its channel is as good as before.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn files_that_exist_need_no_more_channels_either() {
+        let rig = Rig::new().await;
+        for i in 0..50 {
+            rig.fx.write(&format!("/f{i}"), b"old");
+        }
+        rig.connect("s1");
+        let before = rig.opened();
+        rig.upload("s1", 50, 1000);
+        rig.until_count("50 asking").await;
+        assert!(rig.opened() - before <= 4, "{}", rig.opened() - before);
+
+        rig.connect_to("s2", "server-2");
+        let before = rig.opened();
+        for i in 0..50 {
+            rig.fx.write(&format!("/f{i}.copy"), b"old");
+            rig.send_to(&format!("/f{i}"));
+        }
+        rig.until_count("100 asking").await;
+        assert!(rig.opened() - before <= 8, "{}", rig.opened() - before);
+    }
+
+    /// The channels that wait for the next transfer go at once with their session. They are
+    /// nothing that still runs.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_kept_channel_goes_with_its_session() {
+        for how in ["disconnect", "lock", "a lock that lets files go on"] {
+            let rig = Rig::new().await;
+            rig.connect("s1");
+            rig.upload("s1", 4, 1000);
+            rig.until_count("4 done").await;
+            assert!(rig.fx.clients.lock().unwrap().1 > 0, "{how}");
+            assert_eq!(rig.numbers(), (0, 0));
+            let since = std::time::Instant::now();
+            match how {
+                "disconnect" => rig.end("s1", false),
+                "lock" => lock(rig.app.handle()),
+                _ => drop(rig.lock()),
+            }
+            rig.until_clients(0).await;
+            assert!(since.elapsed() < std::time::Duration::from_secs(1), "{how}");
+        }
+    }
+
+    /// Whoever kills it (a server that closes idle channels, for one), a dead channel costs
+    /// nothing: the next transfer gets a new one.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_kept_channel_that_has_died_is_not_used() {
+        let rig = Rig::new().await;
+        rig.connect("s1");
+        rig.upload("s1", 4, 1000);
+        rig.until_count("4 done").await;
+        rig.fx.cut();
+        rig.until_clients(0).await;
+        rig.send_files("s1", 4..8, 1000, OnExists::Ask);
+        rig.until_count("8 done").await;
+        rig.assert_sent(0..8, 1000);
+        assert!(!rig.tried_again());
+    }
+
+    /// The exit closes them too, and those of a session that a lock has kept for its last
+    /// file, and does not wait for them.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_exit_closes_the_kept_channels() {
+        for locked in [false, true] {
+            let rig = Rig::new().await;
+            rig.until_clients(0).await;
+            rig.connect("s1");
+            rig.stall(true);
+            rig.upload("s1", 4, 1000);
+            rig.until_clients(4).await;
+            rig.stall(false);
+            rig.until_count("4 done").await;
+            rig.stall(true);
+            rig.send_files("s1", 4..5, 1000, OnExists::Ask);
+            rig.until_job_at(4, |j| j.resume.is_some()).await;
+            assert_eq!(rig.fx.clients.lock().unwrap().1, 4, "three are not in use");
+            if locked {
+                rig.lock();
+            }
+            // As `exit_teardown` does.
+            let since = std::time::Instant::now();
+            lock(rig.app.handle());
+            let q = rig.app.state::<TransferQueue>();
+            let most = std::time::Duration::from_secs(10);
+            tokio::task::block_in_place(|| q.finish_workers(most));
+            rig.stall(false);
+            rig.until_clients(0).await;
+            assert!(since.elapsed() < std::time::Duration::from_secs(1));
+            assert_eq!(rig.count(), "1 paused, 4 done");
+        }
+    }
+
+    /// When an answer did not come in time nobody knows what else comes over the channel. It is
+    /// closed, also when the transfer is done or ends with a question.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_channel_with_a_late_answer_is_not_kept() {
+        for (there, ended) in [(None, "1 done"), (Some(b"theirs".to_vec()), "1 asking")] {
+            let rig = Rig::new().await;
+            rig.until_clients(0).await;
+            {
+                let mut knobs = rig.fx.knobs.lock().unwrap();
+                knobs.patience = Some(1);
+                knobs.late = vec![("rename", std::time::Duration::from_millis(1500))];
+                knobs.appears_before_rename = there;
+            }
+            rig.connect("s1");
+            rig.upload("s1", 1, 1000);
+            rig.until_count(ended).await;
+            let since = std::time::Instant::now();
+            rig.until_clients(0).await;
+            assert!(since.elapsed() < std::time::Duration::from_secs(1));
+            let before = rig.opened();
+            rig.send_files("s1", 1..2, 1000, OnExists::Ask);
+            rig.until_job_at(1, |j| j.state == JobState::Done).await;
+            assert_eq!(rig.opened() - before, 1);
+            assert!(!rig.tried_again());
+        }
+    }
+
+    /// A server that ends each channel after a number of requests, at any step of a file. That
+    /// file is tried again, and every one gets there.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_server_that_ends_its_channels_gets_every_file() {
+        // How many requests a small file needs.
+        for (kind, file) in [(JobKind::Upload, 8), (JobKind::Download, 4)] {
+            let rig = Rig::new().await;
+            let db = &rig.app.state::<crate::AppState>().db;
+            db.set_config("setting.sftpParallel", "1").unwrap();
+            // INIT, one file, and none to all of the requests for a second one.
+            rig.fx.knobs.lock().unwrap().answers = (1 + file..=1 + 2 * file).collect();
+            let mut files = rig.files_to_send("s1", 0..20, 1000, OnExists::Ask);
+            if kind == JobKind::Download {
+                for (i, file) in (0..).zip(&mut files) {
+                    rig.fx.write(&file.remote_path, &noise(i, 1000));
+                    std::fs::remove_file(&file.local_path).unwrap();
+                    file.kind = kind;
+                }
+            }
+            rig.connect("s1");
+            enqueue(rig.app.handle(), files).unwrap();
+            rig.until_count("20 done").await;
+            rig.assert_sent(0..20, 1000);
+            let here = |i: u32| std::fs::read(rig.dir.join(format!("f{i}"))).unwrap();
+            assert!((0..20).all(|i| here(i) == noise(i, 1000)));
+            let q = rig.app.state::<TransferQueue>();
+            let again: u32 = q.jobs.lock().unwrap().iter().map(|j| j.attempts).sum();
+            // One for each such channel, but nobody needs the answer to the CLOSE of a download.
+            let ends = file as u32 + 1;
+            let needed = ends - u32::from(kind == JobKind::Download);
+            assert!((needed..=ends).contains(&again), "{kind:?}: {again}");
+        }
+    }
+
+    /// The answers that a cancelled transfer has not waited for can still come. Nobody else
+    /// gets its channel.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_channel_of_a_cancelled_transfer_is_closed() {
+        let rig = Rig::new().await;
+        rig.connect("s1");
+        rig.until_clients(0).await;
+        rig.stall(true);
+        rig.upload("s1", 1, 1000);
+        rig.until_job(|j| j.resume.is_some()).await;
+        cancel_jobs(rig.app.handle(), &[0], false);
+        rig.until_job(|j| j.state == JobState::Cancelled).await;
+        rig.stall(false);
+        let before = rig.opened();
+        rig.send_files("s1", 1..2, 1000, OnExists::Ask);
+        rig.until_count("1 done").await;
+        assert_eq!(rig.opened() - before, 1);
+    }
+
+    /// A server that allows one channel for files is enough for one transfer after the other.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_channel_is_enough_for_one_file_at_a_time() {
+        let rig = Rig::new().await;
+        rig.until_clients(0).await;
+        let db = &rig.app.state::<crate::AppState>().db;
+        db.set_config("setting.sftpParallel", "1").unwrap();
+        rig.channels.store(1, Ordering::SeqCst);
+        rig.connect("s1");
+        rig.upload("s1", 30, 1000);
+        rig.until_count("30 done").await;
+        assert!(!rig.tried_again());
     }
 
     /// The server ends the channel of an upload and nothing else: its process has died. The

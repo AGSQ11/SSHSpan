@@ -2,13 +2,14 @@
 //!
 //! The protocol itself (packets, numbers of the requests, who gets which answer) is the work of
 //! russh-sftp, by its [`RawSftpSession`]. Its own `SftpSession` is not used: that waits for each
-//! block of a file before it asks for the next one, and cannot send posix-rename.
+//! block of a file before it asks for the next one, cannot send posix-rename, and cannot tell
+//! whether its channel is still good for another transfer.
 
 use std::collections::VecDeque;
 use std::future::Future;
 use std::io::{self, SeekFrom};
 use std::pin::{pin, Pin};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{ready, Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -19,7 +20,7 @@ use russh_sftp::client::{Config, RawSftpSession};
 use russh_sftp::extensions::{HardlinkExtension, Statvfs};
 use russh_sftp::protocol::{Data, FileAttributes, FileType, OpenFlags, Packet, Status, StatusCode};
 use tokio::io::{AsyncRead, AsyncSeek, AsyncWrite, ReadBuf};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, oneshot, watch};
 
 type Result<T> = std::result::Result<T, Error>;
 type Answer<T> = Pin<Box<dyn Future<Output = Result<T>> + Send + Sync>>;
@@ -40,15 +41,52 @@ const SMALL_BLOCK: u64 = 32 * 1024;
 const ALMOST: Duration = Duration::from_millis(150);
 /// How long a request may take.
 const PATIENCE: u64 = 10;
+/// How long a channel that was given back waits for the next transfer.
+const KEPT: Duration = Duration::from_secs(5);
 
 pub struct SftpSession {
     channel: Arc<Channel>,
+    /// Where [`SftpSession::keep`] puts it. What waits there does not have it: the queue would keep
+    /// itself alive.
+    back: Option<mpsc::UnboundedSender<SftpSession>>,
+}
+
+/// Give a channel to everyone who asks for one: one that a transfer has given back
+/// ([`SftpSession::keep`]), or a new one from `open`. Those that are kept are closed when nobody
+/// asks for a while ([`KEPT`]), and all with the session, which is when this is dropped.
+pub async fn hand_out<F>(
+    mut asked: mpsc::UnboundedReceiver<oneshot::Sender<anyhow::Result<SftpSession>>>,
+    open: impl Fn() -> F,
+) where
+    F: Future<Output = anyhow::Result<SftpSession>>,
+{
+    let (back, mut kept) = mpsc::unbounded_channel::<SftpSession>();
+    loop {
+        let reply = match tokio::time::timeout(KEPT, asked.recv()).await {
+            Ok(Some(reply)) => reply,
+            Ok(None) => return,
+            Err(_) => {
+                while kept.try_recv().is_ok() {}
+                continue;
+            }
+        };
+        let is_open = |sftp: &SftpSession| !sftp.channel.has_ended();
+        let good = std::iter::from_fn(|| kept.try_recv().ok()).find(is_open);
+        let sftp = match good {
+            Some(sftp) => Ok(sftp),
+            None => open().await,
+        };
+        let back = Some(back.clone());
+        let _ = reply.send(sftp.map(|sftp| SftpSession { back, ..sftp }));
+    }
 }
 
 struct Channel {
     raw: RawSftpSession,
     /// In seconds, see [`PATIENCE`].
     patience: AtomicU64,
+    /// A request had no answer in time, or one that makes no sense.
+    doubtful: AtomicBool,
     /// Its other end goes when the server ends the channel ([`Watched`]). Nothing is sent.
     ended: watch::Receiver<()>,
     most_read: u64,
@@ -76,7 +114,10 @@ impl Channel {
             Err(_) if self.has_ended() => {
                 Err(Error::UnexpectedBehavior("connection closed".into()))
             }
-            Err(_) => answer,
+            Err(_) => {
+                self.doubtful.store(true, Ordering::Relaxed);
+                answer
+            }
         }
     }
 
@@ -127,6 +168,7 @@ impl SftpSession {
         let mut channel = Channel {
             raw: RawSftpSession::new_with_config(stream, config),
             patience: PATIENCE.into(),
+            doubtful: false.into(),
             ended,
             most_read: BLOCK,
             most_written: BLOCK,
@@ -149,7 +191,19 @@ impl SftpSession {
         channel.offers_statvfs = offers("statvfs@openssh.com", "2");
         Ok(Self {
             channel: Arc::new(channel),
+            back: None,
         })
+    }
+
+    /// The transfer is done, and another one can have the channel. Without this it is closed. So
+    /// it is when anything is left open on it, or when an answer did not come in time: that one
+    /// could still come.
+    pub fn keep(mut self) {
+        let is_free = Arc::strong_count(&self.channel) == 1;
+        let doubtful = self.channel.doubtful.load(Ordering::Relaxed);
+        if let Some(back) = self.back.take().filter(|_| is_free && !doubtful) {
+            let _ = back.send(self);
+        }
     }
 
     #[cfg(test)]
@@ -541,6 +595,7 @@ fn in_time<T>(
             let patience = Duration::from_secs(channel.patience.load(Ordering::Relaxed));
             let late = late.get_or_insert_with(|| Box::pin(tokio::time::sleep(patience)));
             ready!(late.as_mut().poll(cx));
+            channel.doubtful.store(true, Ordering::Relaxed);
             Err(Error::Timeout)
         }
     };
@@ -699,7 +754,6 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
     use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-    use tokio::sync::mpsc;
 
     /// A server with one file that answers READs in a way that the protocol allows and the usual
     /// ones do not. It is not `testkit`, which answers one request after the other.
@@ -1015,6 +1069,19 @@ mod tests {
             assert!(all <= AHEAD, "{limits:?}: {all}");
             assert_eq!(sent.iter().max(), Some(&longest), "{limits:?}");
         }
+    }
+
+    /// A channel that waits for the next transfer does not keep the queue alive in which it waits. It
+    /// can get there in the moment when the session ends, and nobody would close it then.
+    #[tokio::test]
+    async fn a_kept_channel_does_not_hold_its_queue() {
+        let (mut sftp, file) = Odd::default().open().await;
+        drop(file);
+        let (back, mut kept) = mpsc::unbounded_channel();
+        sftp.back = Some(back);
+        sftp.keep();
+        let _kept = kept.try_recv().expect("it is kept");
+        assert_eq!(kept.sender_strong_count(), 0);
     }
 
     /// Whoever has done a lot has to let other tasks go on, and is told that nothing is ready. A

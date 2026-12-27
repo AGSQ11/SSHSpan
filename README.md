@@ -616,8 +616,8 @@ never registered.
 Runs over the same live SSH connection as the terminal - no second login, no extra port:
 - **Background transfer queue** - uploads and downloads run on dedicated SFTP channels, so
   browsing stays responsive while files are transferred. Large files are read several blocks ahead,
-  so a distant server slows them down much less. Directories expand recursively in both directions;
-  four transfers run in parallel by default (1-4 configurable).
+  and small files share their channels, so a distant server slows them down much less. Directories
+  expand recursively in both directions; four transfers run in parallel by default (1-4 configurable).
 - **One list of transfers** - one row per file, with its local and its remote path, size, speed,
   time left and percent. Running files are on top, then those you paused after they had begun, the
   waiting ones in the order in which they will run, and the other paused ones. Each row has buttons

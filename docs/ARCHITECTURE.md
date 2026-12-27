@@ -766,6 +766,16 @@ A READ has 10 seconds from the moment when its block is the next one, and a WRIT
 the server ends the channel, everyone who waits hears of it (`Watched`), for an answer or for room in
 the window; russh-sftp and russh would go on waiting.
 
+A transfer that is done gives its channel back (`SftpSession::keep`), and so does one that ends with a
+question or leaves its file alone. The next one that asks for a channel gets it (`hand_out`). So there
+are never more channels than transfers have run at once: a server allows only so many. They live in
+the task of the session and end with it, and also when nobody has asked for one for 5 seconds. A
+channel is closed and not kept after an error, a pause or a cancel, while a file is open on it, and
+when an answer did not come in time (`doubtful`), because that one could still come. One that the
+server has closed is not handed out. An upload does not look at the folders above it: when the OPEN of
+its `.part` fails and nothing has that name, they are made (`ensure_remote_dir`) and the OPEN is sent
+once more. A download sends the STAT and the OPEN of its source together.
+
 Two jobs with one destination have one name for their `.part`. They never run at the same time
 (`next_jobs`), and when one has opened its `.part`, every other job in the list that had one there
 loses it and starts over (`part_opened`). The rows of those jobs are saved before the first byte is

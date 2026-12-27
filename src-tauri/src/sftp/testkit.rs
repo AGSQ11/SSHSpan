@@ -72,6 +72,9 @@ pub struct Knobs {
     pub hurry: bool,
     /// How long the next clients wait for an answer, in seconds.
     pub patience: Option<u64>,
+    /// For the clients that come next: how many requests are answered. With one more the server
+    /// ends.
+    pub answers: std::collections::VecDeque<usize>,
     /// Answer every REMOVE only after this time.
     pub remove_delay: Option<std::time::Duration>,
     /// Once: refuse to OPEN this server path ("permission denied").
@@ -145,6 +148,8 @@ pub struct Fixture {
     pub root: PathBuf,
     pub knobs: Arc<Mutex<Knobs>>,
     line: Arc<tokio::sync::Notify>,
+    /// How many clients it has had, and how many it has now.
+    pub clients: Arc<Mutex<(usize, usize)>>,
 }
 
 impl Fixture {
@@ -211,8 +216,12 @@ pub async fn serve() -> (SftpSession, Fixture) {
         posix_rename: true,
         ..Knobs::default()
     }));
-    let line = Arc::default();
-    let fx = Fixture { root, knobs, line };
+    let fx = Fixture {
+        root,
+        knobs,
+        line: Arc::default(),
+        clients: Arc::default(),
+    };
     (connect(&fx).await, fx)
 }
 
@@ -222,11 +231,27 @@ pub async fn connect(fx: &Fixture) -> SftpSession {
     let (client_io, near) = tokio::io::duplex(1 << 20);
     let (far, server_io) = tokio::io::duplex(1 << 20);
     let (line, knobs) = (fx.line.clone(), fx.knobs.clone());
+    let clients = fx.clients.clone();
+    let answers = fx.knobs.lock().unwrap().answers.pop_front();
+    {
+        let mut clients = clients.lock().unwrap();
+        *clients = (clients.0 + 1, clients.1 + 1);
+    }
     tokio::spawn(async move {
         let (mut from_client, mut to_client) = tokio::io::split(near);
         let (mut from_server, mut to_server) = tokio::io::split(far);
         let up = async {
-            let _ = tokio::io::copy(&mut from_client, &mut to_server).await;
+            if let Some(answers) = answers {
+                for _ in 0..answers {
+                    let len = from_client.read_u32().await.unwrap_or(0);
+                    let _ = to_server.write_u32(len).await;
+                    let mut request = (&mut from_client).take(len.into());
+                    let _ = tokio::io::copy(&mut request, &mut to_server).await;
+                }
+                let _ = from_client.read_u32().await;
+            } else {
+                let _ = tokio::io::copy(&mut from_client, &mut to_server).await;
+            }
             let _ = to_server.shutdown().await;
         };
         let down = async {
@@ -243,6 +268,7 @@ pub async fn connect(fx: &Fixture) -> SftpSession {
             _ = async { tokio::join!(up, down) } => {}
             () = line.notified() => {}
         }
+        clients.lock().unwrap().1 -= 1;
     });
     answer(fx, server_io).await;
     let sftp = SftpSession::new(client_io)
