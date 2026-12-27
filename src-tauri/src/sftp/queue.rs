@@ -494,7 +494,7 @@ fn remote_parent_chain(remote_path: &str) -> Vec<String> {
 /// an SFTP server does not create missing parents on open, and the upload
 /// expansion enqueues one job per FILE (A7-09 - without this every file of an
 /// uploaded folder failed with "No such file").
-async fn ensure_remote_dir(sftp: &crate::sftp::session::SftpSession, remote_path: &str) {
+pub(crate) async fn ensure_remote_dir(sftp: &crate::sftp::session::SftpSession, remote_path: &str) {
     let folders = remote_parent_chain(remote_path);
     // Most often only the last one is missing, or another job has just made it.
     if let Some(last) = folders.last() {
@@ -2137,6 +2137,14 @@ impl TransferQueue {
         }
     }
 
+    /// An error if all jobs were cancelled since the `collection` began.
+    pub fn still_wanted(&self, collection: &Collection) -> Result<(), &'static str> {
+        match self.cancels.load(Ordering::SeqCst) == collection.cancels {
+            true => Ok(()),
+            false => Err("Cancel all removed these files too, while they were looked up."),
+        }
+    }
+
     /// Put new jobs in the list, after `save` has stored the first row of each. A
     /// row stored later could replace the last one of a job that has ended by then.
     /// The jobs of a `collection` that is on hold are added paused. Their rows still say
@@ -2154,9 +2162,7 @@ impl TransferQueue {
         let rows: Vec<_> = new.iter().map(TransferJob::to_row).collect();
         save(&rows);
         let mut jobs = self.jobs.lock().unwrap();
-        if self.cancels.load(Ordering::SeqCst) != collection.cancels {
-            return Err("Cancel all removed these files too, while they were looked up.");
-        }
+        self.still_wanted(collection)?;
         // [`pause_all`] and [`resume_all`] set it before they lock and change the list: no
         // file slips through in between.
         if collection.holds() {

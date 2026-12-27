@@ -3821,22 +3821,29 @@ fn expand_upload(
     remote: &str,
     ctx: &ItemCtx,
     sensitive: &SensitiveLocations,
-) -> Result<(Vec<QueuedItem>, Notes), String> {
+) -> Result<(Vec<QueuedItem>, Vec<LoneFolder>, Notes), String> {
     let mut walk = UploadWalk {
         ctx,
         sensitive,
         jobs: Vec::new(),
+        folders: Vec::new(),
         notes: Notes::default(),
     };
     walk.pick(local, remote)?;
-    Ok((walk.jobs, walk.notes))
+    Ok((walk.jobs, walk.folders, walk.notes))
 }
+
+/// A folder of an upload with no file to send in it or below it: its path here, and the one on
+/// the server. The queue has only files, and these make the folders above them.
+type LoneFolder = (String, String);
 
 /// One upload pick being expanded (see [`expand_upload`]).
 struct UploadWalk<'a> {
     ctx: &'a ItemCtx,
     sensitive: &'a SensitiveLocations,
     jobs: Vec<QueuedItem>,
+    /// Those above others come first.
+    folders: Vec<LoneFolder>,
     notes: Notes,
 }
 
@@ -3864,8 +3871,10 @@ impl UploadWalk<'_> {
     /// has no recursion depth to overflow.
     fn folder(&mut self, root: &std::path::Path, remote: &str) {
         let resolved = canonical(root).unwrap_or_else(|_| root.to_path_buf());
-        let mut stack = vec![(root.to_path_buf(), resolved, remote.to_string())];
-        while let Some((dir, dir_resolved, dir_remote)) = stack.pop() {
+        // Each folder that was read, the place of the one above it, and whether a file goes there.
+        let mut read: Vec<(LoneFolder, Option<usize>, bool)> = Vec::new();
+        let mut stack = vec![(root.to_path_buf(), resolved, remote.to_string(), None)];
+        while let Some((dir, dir_resolved, dir_remote, above)) = stack.pop() {
             if let Some(why) = self.sensitive.folder_read_refusal(&dir, &dir_resolved) {
                 self.notes.push(format!(
                     "skipped {} and everything in it: {why}",
@@ -3880,6 +3889,7 @@ impl UploadWalk<'_> {
                     continue;
                 }
             };
+            let (at, files) = (read.len(), self.jobs.len());
             for entry in entries {
                 let entry = match entry {
                     Ok(entry) => entry,
@@ -3897,8 +3907,16 @@ impl UploadWalk<'_> {
                             self.skip(&path, &why);
                         }
                     }
+                    // Two such names can be the same as text. The files in it cannot be sent
+                    // either: their jobs have the path as text, which leads nowhere.
+                    Ok(kind) if kind.is_dir() && name.to_str().is_none() => {
+                        self.notes.push(format!(
+                            "skipped {} and everything in it: its name cannot be sent",
+                            path.display()
+                        ));
+                    }
                     Ok(kind) if kind.is_dir() => {
-                        stack.push((path, dir_resolved.join(&name), child_remote));
+                        stack.push((path, dir_resolved.join(&name), child_remote, Some(at)));
                     }
                     Ok(kind) if kind.is_file() => {
                         self.file(&entry, &dir_resolved.join(&name), &child_remote);
@@ -3907,7 +3925,16 @@ impl UploadWalk<'_> {
                     Err(e) => self.skip(&path, &format!("it could not be read ({e})")),
                 }
             }
+            let folder = (dir.display().to_string(), dir_remote);
+            read.push((folder, above, self.jobs.len() > files));
         }
+        for at in (0..read.len()).rev() {
+            if let (_, Some(above), true) = read[at] {
+                read[above].2 = true;
+            }
+        }
+        let lone = read.into_iter().filter(|(_, _, has_file)| !has_file);
+        self.folders.extend(lone.map(|(folder, _, _)| folder));
     }
 
     /// A regular file met by the walk; `resolved` is its folder's resolved
@@ -5193,7 +5220,7 @@ pub async fn sftp_queue_add(
         on_exists: tfq::choice_in_settings(&app, kind),
         preserve_ts,
     };
-    let expansion = match kind {
+    let mut expansion = match kind {
         JobKind::Upload => {
             // A local walk of possibly thousands of files: a blocking task.
             let sensitive = Arc::clone(&sensitive);
@@ -5202,7 +5229,7 @@ pub async fn sftp_queue_add(
                 .map_err(|e| CmdError(format!("Could not prepare the upload: {e}")))?
         }
         JobKind::Download => {
-            let sftp = browse?;
+            let sftp = browse.as_ref().map_err(|e| CmdError(e.0.clone()))?;
             let dest = dest_dir
                 .map(PathBuf::from)
                 .unwrap_or_else(crate::sftp::edit_temp_dir);
@@ -5211,7 +5238,7 @@ pub async fn sftp_queue_add(
             // BEFORE any directory is created - dest_dir must not be able to
             // aim the batch at the vault directory or at `~/.ssh`.
             validate_sftp_local_path_with(&dest.to_string_lossy(), LocalAccess::Write, &sensitive)?;
-            expand_download_batch(&sftp, &items, &dest, ctx, Arc::clone(&sensitive))
+            expand_download_batch(sftp, &items, &dest, ctx, Arc::clone(&sensitive))
                 .await
                 .map_err(CmdError)?
         }
@@ -5219,26 +5246,115 @@ pub async fn sftp_queue_add(
         JobKind::ServerCopy => unreachable!("guarded above"),
     };
 
+    // Every item failed: the call fails, with each item's reason.
+    if let Some(failure) = batch_failure(&expansion.outcomes) {
+        return Err(CmdError(failure));
+    }
+    let jobs = std::mem::take(&mut expansion.jobs);
+    let count = jobs.len();
+    if count > 0 || !expansion.folders.is_empty() {
+        tfq::enqueue_more(&app, jobs, &collecting).map_err(CmdError)?;
+    }
+    let (folders, notes) = (&expansion.folders, &mut expansion.notes);
+    let mut made = Vec::new();
+    match browse {
+        Ok(sftp) => {
+            let q = app.state::<tfq::TransferQueue>();
+            made = create_folders(&q, &collecting, &sftp, folders, notes)
+                .await
+                .map_err(|why| CmdError(why.into()))?;
+        }
+        Err(CmdError(why)) => {
+            for (local, _) in folders {
+                notes.push(format!("skipped {local}: {why}"));
+            }
+        }
+    }
     // Things the expansion skipped (symbolic links, unreadable folders, names
     // that cannot be used locally, renamed collisions). Always present; an
     // empty array means a clean expansion.
     let warnings = expansion.warnings();
-    let BatchExpansion { jobs, outcomes, .. } = expansion;
-    // Every item failed: the call fails, with each item's reason.
-    if let Some(failure) = batch_failure(&outcomes) {
-        return Err(CmdError(failure));
-    }
-    let count = jobs.len();
-    if count == 0 {
-        return Ok(serde_json::json!({
-            "ok": true, "added": 0, "warnings": warnings, "items": outcomes,
-        }));
-    }
-    tfq::enqueue_more(&app, jobs, &collecting).map_err(CmdError)?;
     Ok(serde_json::json!({
-        "ok": true, "added": count, "paused": collecting.holds(),
-        "warnings": warnings, "items": outcomes,
+        "ok": true, "added": count, "folders": made, "paused": collecting.holds(),
+        "warnings": warnings, "items": expansion.outcomes,
     }))
+}
+
+/// Create the folders of an upload that no file brings along ([`LoneFolder`]), but not while the
+/// files of its `collection` are on hold: nothing happens on the server before Resume, and the
+/// queue cannot hold a folder. Those that are new now; `notes` says of the others why they are
+/// missing. An error after Cancel all, as in [`tfq::enqueue_more`].
+async fn create_folders(
+    q: &tfq::TransferQueue,
+    collection: &tfq::Collection,
+    sftp: &crate::sftp::session::SftpSession,
+    folders: &[LoneFolder],
+    notes: &mut Notes,
+) -> Result<Vec<String>, &'static str> {
+    use russh_sftp::client::error::Error;
+    let mut made = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
+    for (at, (local, remote)) in folders.iter().enumerate() {
+        if missing.iter().any(|above| remote.starts_with(above)) {
+            continue;
+        }
+        let why = if collection.holds() {
+            "it has no files to send, and only files can wait in the queue. Upload creates the \
+             folder."
+                .to_string()
+        } else {
+            let mut silent = false;
+            let is_new = match sftp.create_dir(remote).await {
+                Ok(()) => Ok(true),
+                Err(Error::Status(_)) => create_refused_folder(sftp, remote).await,
+                Err(e) => {
+                    silent = true;
+                    let why = sftp_error_detail(e);
+                    Err(format!("no answer from the server ({why})"))
+                }
+            };
+            // That took a while, and the user can have cancelled all.
+            q.still_wanted(collection)?;
+            match is_new {
+                Ok(true) => {
+                    made.push(remote.clone());
+                    continue;
+                }
+                Ok(false) => continue,
+                // Each of the others would wait for an answer as long.
+                Err(why) if silent => {
+                    let others = match folders.len() - at - 1 {
+                        0 => String::new(),
+                        n => format!(" and {n} more"),
+                    };
+                    notes.push(format!("skipped {local}{others}: {why}"));
+                    break;
+                }
+                Err(why) => why,
+            }
+        };
+        notes.push(format!("skipped {local}: {why}"));
+        missing.push(format!("{remote}/"));
+    }
+    Ok(made)
+}
+
+/// The server has refused to create the folder `path`. False when it is there already: it stays
+/// as it is, and so does anything else with this name. Else those above it are created first.
+async fn create_refused_folder(
+    sftp: &crate::sftp::session::SftpSession,
+    path: &str,
+) -> Result<bool, String> {
+    match remote_entry(sftp, path).await? {
+        Some((EntryKind::Dir, _)) => return Ok(false),
+        Some((EntryKind::Symlink, _)) => {
+            return Err("a link on the server has this name".to_string())
+        }
+        Some(_) => return Err("a file on the server has this name".to_string()),
+        None => tfq::ensure_remote_dir(sftp, path).await,
+    }
+    let made = sftp.create_dir(path).await;
+    made.map(|()| true).map_err(sftp_error_detail)
 }
 
 /// Whether one picked item was queued.
@@ -5325,6 +5441,8 @@ impl BatchExpansion {
 #[derive(Default)]
 struct BatchExpansion {
     jobs: Vec<QueuedItem>,
+    /// Of an upload: they are not in the queue ([`create_folders`]).
+    folders: Vec<LoneFolder>,
     /// Why each failed item failed, one sentence per item.
     errors: Vec<String>,
     /// What the walks left out.
@@ -5386,7 +5504,10 @@ fn expand_upload_batch(
             continue;
         }
         match expand_upload(std::path::Path::new(local), remote, ctx, sensitive) {
-            Ok((jobs, notes)) => out.queued(local, jobs, notes),
+            Ok((jobs, folders, notes)) => {
+                out.queued(local, jobs, notes);
+                out.folders.extend(folders);
+            }
             Err(why) => out.fail(local, format!("{local}: {why}")),
         }
     }
@@ -12482,6 +12603,210 @@ mod tests {
             all.contains("link to a folder") && all.contains("id_ed25519"),
             "{all}"
         );
+    }
+
+    /// Files bring the folders above them along. A folder without a file in it or below it does
+    /// not come by itself, be it empty or were all its files left out, so the walk names it. A
+    /// folder that may not be read is left out with all that is in it.
+    #[cfg(unix)]
+    #[test]
+    fn an_upload_names_the_folders_that_no_file_brings_along() {
+        let local = LocalDir::new();
+        let base = canonical(&local);
+        for dir in ["empty", "docs", "deep/er/still", "left", "config"] {
+            std::fs::create_dir_all(base.join("home/site").join(dir)).unwrap();
+        }
+        std::fs::write(base.join("home/site/docs/b.txt"), b"b").unwrap();
+        std::os::unix::fs::symlink("nowhere", base.join("home/site/left/link")).unwrap();
+        std::fs::create_dir_all(base.join("home/none")).unwrap();
+        let s = sensitive_fixture(&base);
+        let pick = |name: &str| {
+            let path = base.join("home").join(name).display().to_string();
+            serde_json::json!({ "local": path, "remote": format!("/up/{name}") })
+        };
+
+        let out = expand_upload_batch(&[pick("site"), pick("none")], &batch(), &s);
+
+        let mut folders: Vec<_> = out.folders.iter().map(|(_, to)| to.as_str()).collect();
+        let place = |of: &str| folders.iter().position(|f| *f == of).expect(of);
+        assert!(place("/up/site/deep") < place("/up/site/deep/er"));
+        assert!(place("/up/site/deep/er") < place("/up/site/deep/er/still"));
+        folders.sort();
+        let want = [
+            "/up/none",
+            "/up/site/config",
+            "/up/site/deep",
+            "/up/site/deep/er",
+            "/up/site/deep/er/still",
+            "/up/site/empty",
+            "/up/site/left",
+        ];
+        assert_eq!(folders, want);
+        assert_eq!(out.jobs.len(), 1);
+        assert!(out.outcomes.iter().all(|o| o.status == ItemStatus::Queued));
+
+        // The folder of the app's own data, which may not be read.
+        let out = expand_upload_batch(&[pick("site")], &batch(), &{
+            let mut places = fixture_locations(&base);
+            places.app_data_dir = Some(base.join("home/site/config"));
+            places.resolve()
+        });
+        assert!(out.folders.iter().all(|(_, to)| to != "/up/site/config"));
+        let left_out = |w: &String| w.contains("config and everything in it");
+        assert!(out.warnings().iter().any(left_out));
+    }
+
+    /// Such folders are made on the server. One that exists stays as it is, a file or a link with
+    /// its name is not touched, and the note says why the folder is missing. While the files wait
+    /// for Resume nothing happens there.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_upload_makes_its_empty_folders_on_the_server() {
+        let (sftp, fx) = crate::sftp::testkit::serve().await;
+        fx.write("/up/there/old.txt", b"old");
+        fx.write("/up/file", b"theirs");
+        fx.mkdir("/elsewhere");
+        fx.symlink("/elsewhere", "/up/link");
+        let folders = |names: &[&str]| -> Vec<(String, String)> {
+            let both = |n: &&str| (format!("/home/me/{n}"), format!("/up/{n}"));
+            names.iter().map(both).collect()
+        };
+        let all = folders(&[
+            "new",
+            "new/below",
+            "there",
+            "not/there/yet",
+            "file",
+            "file/below",
+            "link",
+        ]);
+
+        let app = app_with_queue();
+        let q = app.state::<tfq::TransferQueue>();
+        let collection = |hold| tfq::collecting(app.handle(), Vec::new(), hold);
+
+        let mut notes = Notes::default();
+        let before = fx.ops().len();
+        let made = create_folders(&q, &collection(true), &sftp, &all, &mut notes).await;
+        assert_eq!(made, Ok(Vec::new()));
+        assert_eq!(fx.ops().len(), before, "nothing was asked of the server");
+        let waits = "it has no files to send, and only files can wait in the queue. Upload \
+                     creates the folder.";
+        assert_eq!(notes.to_vec()[0], format!("skipped /home/me/new: {waits}"));
+        assert_eq!(notes.to_vec().len(), 5, "none for a folder in one of them");
+
+        let mut notes = Notes::default();
+        let made = create_folders(&q, &collection(false), &sftp, &all, &mut notes).await;
+        let made = made.unwrap();
+        assert_eq!(made, ["/up/new", "/up/new/below", "/up/not/there/yet"]);
+        assert!(made.iter().all(|folder| fx.path(folder).is_dir()));
+        assert_eq!(
+            notes.into_vec(),
+            [
+                "skipped /home/me/file: a file on the server has this name",
+                "skipped /home/me/link: a link on the server has this name",
+            ]
+        );
+        assert_eq!(fx.read("/up/file"), b"theirs");
+        assert!(fx.path("/up/link").is_symlink());
+        assert_eq!(fx.read("/up/there/old.txt"), b"old");
+
+        // Files first: when all was cancelled meanwhile, or the connection is gone, that ends the
+        // command, and no folder is made either.
+        let code = include_str!("sftp.rs");
+        let add = code.split("pub async fn sftp_queue_add(").nth(1).unwrap();
+        let add = add.split("\n}\n").next().unwrap();
+        let at = |text| add.find(text).expect(text);
+        assert!(at("tfq::enqueue_more(&app, jobs, &collecting)") < at("create_folders("));
+    }
+
+    fn app_with_queue() -> tauri::App<tauri::test::MockRuntime> {
+        let app = tauri::test::mock_app();
+        app.manage(tfq::TransferQueue::new());
+        app
+    }
+
+    /// They are made one after the other, which takes a while with a distant server. Cancel all
+    /// and Pause all count from the next one on.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_all_and_pause_all_stop_the_empty_folders_too() {
+        let ever = std::time::Duration::from_secs(60);
+        for cancel in [true, false] {
+            let (sftp, fx) = crate::sftp::testkit::serve().await;
+            fx.mkdir("/up");
+            let app = app_with_queue();
+            let q = app.state::<tfq::TransferQueue>();
+            let collection = tfq::collecting(app.handle(), Vec::new(), false);
+            let folder = |n| (format!("/home/me/{n}"), format!("/up/{n}"));
+            let folders: Vec<_> = (0..4).map(folder).collect();
+            let mut notes = Notes::default();
+            fx.knobs.lock().unwrap().late = vec![("mkdir", ever)];
+
+            let meanwhile = async {
+                while !fx.knobs.lock().unwrap().late.is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                match cancel {
+                    true => tfq::cancel_all(app.handle()),
+                    false => tfq::pause_all(app.handle()),
+                }
+                fx.knobs.lock().unwrap().hurry = true;
+            };
+            let create = create_folders(&q, &collection, &sftp, &folders, &mut notes);
+            let (made, ()) = tokio::join!(create, meanwhile);
+
+            assert_eq!(fx.ops(), ["mkdir /up/0"], "cancel: {cancel}");
+            if cancel {
+                let why = "Cancel all removed these files too, while they were looked up.";
+                assert_eq!(made, Err(why));
+            } else {
+                assert_eq!(made, Ok(vec!["/up/0".to_string()]));
+                assert_eq!(notes.to_vec().len(), 3, "{notes:?}");
+            }
+        }
+    }
+
+    /// Each folder would wait for a silent server as long as the first one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_silent_server_is_asked_for_one_empty_folder_only() {
+        let (sftp, fx) = crate::sftp::testkit::serve().await;
+        sftp.set_timeout(1);
+        fx.knobs.lock().unwrap().silent_from = Some(("mkdir", 0));
+        let app = app_with_queue();
+        let q = app.state::<tfq::TransferQueue>();
+        let collection = tfq::collecting(app.handle(), Vec::new(), false);
+        let folder = |n| (format!("/home/me/{n}"), format!("/{n}"));
+        let folders: Vec<_> = (0..4).map(folder).collect();
+        for (folders, who) in [(&folders[..], "0 and 3 more"), (&folders[3..], "3")] {
+            let mut notes = Notes::default();
+            let made = create_folders(&q, &collection, &sftp, folders, &mut notes).await;
+            assert_eq!(made, Ok(Vec::new()));
+            let why = "no answer from the server (Timeout)";
+            assert_eq!(notes.into_vec(), [format!("skipped /home/me/{who}: {why}")]);
+        }
+    }
+
+    /// The name goes to the server as text. Two that are no text could become one there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_whose_name_is_no_text_is_not_uploaded() {
+        use std::os::unix::ffi::OsStrExt;
+        let local = LocalDir::new();
+        let base = canonical(&local);
+        for name in [&b"bad\xff"[..], b"bad\xfe/below", b"good"] {
+            let name = std::ffi::OsStr::from_bytes(name);
+            std::fs::create_dir_all(base.join("home/site").join(name)).unwrap();
+        }
+        let path = base.join("home/site").display().to_string();
+        let pick = serde_json::json!({ "local": path, "remote": "/up/site" });
+        let out = expand_upload_batch(&[pick], &batch(), &sensitive_fixture(&base));
+        let folders: Vec<_> = out.folders.iter().map(|(_, to)| to.as_str()).collect();
+        assert_eq!(folders, ["/up/site", "/up/site/good"]);
+        let note =
+            format!("skipped {path}/bad\u{fffd} and everything in it: its name cannot be sent");
+        assert_eq!(out.warnings(), [note.clone(), note]);
     }
 
     /// More places where a written file runs at login or when a

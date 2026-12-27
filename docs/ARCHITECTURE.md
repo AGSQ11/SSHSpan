@@ -736,9 +736,14 @@ SFTP channels are derived from live SSH sessions. Queue jobs persist in SQLite, 
 so a restored or paused job rebinds to a new session of the same server, and restore as paused after
 restart. A transfer that ends short of its expected size is an error. Folder downloads walk to depth
 64 and at most 10,000 entries per picked item (a recursive chmod to depth 64 and 200,000 entries),
-skip symlinks, and collect per-item warnings; `sftp_queue_add` returns one result per picked item. A
-server that reports no file type bits is handled without assuming entries are files (deletes try
-remove first and empty a folder only when it really is one). Transfers write `<name>.sshspan-part`
+skip symlinks, and collect per-item warnings; `sftp_queue_add` returns one result per picked item. The
+queue has only files. A download creates its folders on this computer before it queues its files. An
+upload queues its files first; their jobs create the folders above them, and `create_folders` those
+without a file, which the answer names (`folders`). It creates none while the files are on hold,
+because nothing happens on the server before Resume, and it looks at that and at Cancel all for each
+folder. A server that reports no file type bits is
+handled without assuming entries are files (deletes try remove first and empty a folder only when it
+really is one). Transfers write `<name>.sshspan-part`
 (`PART_SUFFIX`) and rename it when it is complete; downloads sync it to disk first. A job that has
 opened one goes on from it after a pause, a lost connection, an automatic retry and Retry
 (`continue_part`), but only when it is not longer than the source, the 64 KiB (`RESUME_CHECK_BYTES`)

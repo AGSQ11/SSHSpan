@@ -63,10 +63,11 @@ pub struct Knobs {
     /// Nothing of the server reaches its clients while this is set.
     pub silent: bool,
     /// Once: set `silent` when a request of this name comes, at or past this offset ("read"
-    /// or "write"), or when it was carried out ("rename" or "posix-rename").
+    /// or "write"), or when it was carried out ("mkdir", "rename" or "posix-rename").
     pub silent_from: Option<(&'static str, u64)>,
-    /// Once for each: carry out the next request of this name ("lstat", "remove", "rename"
-    /// or "posix-rename") only after this time. "answer to lstat <path>": only the answer.
+    /// Once for each: carry out the next request of this name ("lstat", "mkdir", "remove",
+    /// "rename" or "posix-rename") only after this time. "answer to lstat <path>": only the
+    /// answer.
     pub late: Vec<(&'static str, std::time::Duration)>,
     /// What is `late` is carried out now: a process that hung wakes up.
     pub hurry: bool,
@@ -775,8 +776,10 @@ impl russh_sftp::server::Handler for FsHandler {
         path: String,
         _attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
+        self.wait_if_late("mkdir").await;
         self.log(format!("mkdir {path}"));
         std::fs::create_dir(self.real(&path)).map_err(|e| io_status(&e))?;
+        self.fall_silent("mkdir", 0);
         Ok(status(id))
     }
 

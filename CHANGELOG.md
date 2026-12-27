@@ -304,7 +304,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Retry goes on from the partial file**, and so do the automatic retries. They started at zero. They
   still do when the check with SHA-256 failed.
 - **The activity log has no "queued" lines any more.** Each file has a line when it starts. The
-  message after you queue files still says how many there are.
+  message after you queue files still says how many there are, such as "3 files queued for upload."
 - **Files does less work while transfers run.** Each number that changed laid out the whole screen
   again. A batch of many small files is quicker, also with the log open.
 - **Dates in the file lists are short**, such as 2026-12-20 09:14. The tooltip has the seconds.
@@ -391,6 +391,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   could empty a file when the server did not say what is there, and it wrote through a link that
   leads nowhere. A rename on this computer replaced such a link. All of them now say "<name> already
   exists", or that the name could not be checked, and change nothing.
+- **Empty folders arrive with an upload**, as they do with a download. An upload sent only files, so a
+  folder without any was missing on the server, and nothing said so. It is created now, also when all
+  its files were left out, and the activity log names it. If the upload has no files at all, a message
+  says how many folders were created. A folder that is there already stays as it is. If a file or a
+  link has the name, it stays too, and a message says why the folder is missing. "Add to queue"
+  changes nothing on the server before Resume, so it says that such a folder needs Upload. A folder
+  whose name is not valid text, which Linux allows, is left out, and a message says so.
 - **A long file list that is scrolled down and becomes much shorter shows its files.** It was empty
   until you scrolled.
 - **A link that leads nowhere can be renamed on this computer.** It said "Not found".

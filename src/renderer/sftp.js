@@ -2985,7 +2985,7 @@ function sftpReportPickedUploads(tabId, r) {
   const items = arrayOrEmpty(r && r.items).filter(Boolean);
   if (!items.length) {
     sftpReportQueueWarnings(tabId, r);
-    if (r && r.added > 0) toast(`${r.added} upload(s) queued.`, 'ok');
+    if (r && r.added > 0) toast(sftpQueuedText(r.added), 'ok');
     return;
   }
   const queued = (i) => i.status === 'queued' && i.added > 0;
@@ -3015,7 +3015,7 @@ function sftpReportPickedUploads(tabId, r) {
   } else if (notes.length) {
     toast(`${plural(items.length, 'file')} queued for upload - ${spellOut(notes[0])}${more(notes.length)}`, 'warn');
   } else {
-    toast(r.paused ? sftpAddedText(r) : `${plural(items.length, 'file')} queued for upload.`, 'ok');
+    toast(r.paused ? sftpAddedText(r) : sftpQueuedText(items.length), 'ok');
   }
 }
 
@@ -3971,6 +3971,8 @@ const sftpAddLabel = (n) => (n > 1 ? `Add ${n} items to queue` : 'Add to queue')
 /// `paused`: what the backend says of the files, because Pause all and Resume all can come
 /// while it still reads a folder.
 const sftpAddedText = ({ added, paused }) => `${plural(added, 'file')} added to the queue.${paused ? ` Resume all starts ${added === 1 ? 'it' : 'them'}.` : ''}`;
+/// `into`: where they go on this computer, for a download.
+const sftpQueuedText = (added, into) => `${plural(added, 'file')} queued for ${into ? `download to ${sftpLocalInText(into)}` : 'upload'}.`;
 
 /// `into`: the local folder to download to (a drag onto the local pane or
 /// one of its folders); without it, the local pane's folder. A name that is taken there
@@ -4012,7 +4014,7 @@ async function queueDownloads(tabId, remotePaths, into, later) {
       paused: !!later,
     });
     sftpReportQueueWarnings(tabId, r);
-    if (r.added > 0) toast(later || r.paused ? sftpAddedText(r) : `${r.added} download(s) → ${sftpLocalInText(dir)}`, 'ok');
+    if (r.added > 0) toast(later || r.paused ? sftpAddedText(r) : sftpQueuedText(r.added, dir), 'ok');
   } catch (e) {
     // A batch whose every item failed is refused with a sentence per item,
     // each quoting its path: spelled out like the notes (errSpelled, app.js).
@@ -4039,7 +4041,13 @@ async function queueUploads(tabId, pairs, report, later) {
       return;
     }
     sftpReportQueueWarnings(tabId, r);
-    if (r.added > 0) toast(later || r.paused ? sftpAddedText(r) : `${r.added} upload(s) queued.`, 'ok');
+    // Without a file in it a folder is not in the queue: the command has made it.
+    const folders = arrayOrEmpty(r.folders);
+    for (const f of folders) sftpLog(tabId, `Created folder ${sftpInText(f)}`, 'ok');
+    if (r.added > 0) toast(later || r.paused ? sftpAddedText(r) : sftpQueuedText(r.added), 'ok');
+    else if (folders.length) toast(`${plural(folders.length, 'folder')} created on the server. There are no files to upload.`, 'ok');
+    else if (!arrayOrEmpty(r.warnings).length) toast('There are no files to upload, and the folders are on the server already.', 'info');
+    if (folders.length) await sftpAfterRemoteChange(tabId, tab, { dirs: [...new Set(folders.map(sftpParent))] });
   } catch (e) { sftpNotQueued(tabId, names, e); } // as in queueDownloads
 }
 
@@ -4070,7 +4078,7 @@ async function sftpDownloadTo(tabId, fullPath, entry) {
       local: pick.path,
       preserveTs: !!tab.sftpPreserveTs,
     });
-    toast(r.paused ? sftpAddedText(r) : `${r.added} download(s) → ${sftpLocalInText(pick.path)}`, 'ok');
+    toast(r.paused ? sftpAddedText(r) : sftpQueuedText(r.added, pick.path), 'ok');
   } catch (e) { sftpNotQueued(tabId, [entry.name], e); }
 }
 

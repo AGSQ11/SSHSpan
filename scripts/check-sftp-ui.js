@@ -1674,14 +1674,14 @@ async function scenarioShownNames(browser, server) {
     await page.evaluate(() => queueDownloads('t1', ['/home/u/x.txt']));
     await settle(page);
     check('a download that was queued has no line in the log until it starts', (await logOf(page)).filter((l) => !l.startsWith('Opened ')), []);
-    yes('the folder it goes to, spelled out and kept to itself in its toast', await toasted(page, `1 download(s) \u2192 ${inText(DL_SHOWN)}`), JSON.stringify(await toasts(page)));
+    yes('the folder it goes to, spelled out and kept to itself in its toast', await toasted(page, `1 file queued for download to ${inText(DL_SHOWN)}.`), JSON.stringify(await toasts(page)));
     await page.evaluate((p) => {
       window.__replies.system_pick_save_path = { canceled: false, path: p };
       window.__replies.sftp_download = { ok: true, added: 1, paused: false };
     }, DL + '\\y.txt');
     await page.evaluate(() => sftpDownloadTo('t1', '/home/u/x.txt', { name: 'x.txt', size: 1 }));
     await settle(page);
-    yes('Download as...: where the file goes', await toasted(page, `1 download(s) \u2192 ${inText(DL_SHOWN + '\\y.txt')}`), JSON.stringify(await toasts(page)));
+    yes('Download as...: where the file goes', await toasted(page, `1 file queued for download to ${inText(DL_SHOWN + '\\y.txt')}.`), JSON.stringify(await toasts(page)));
     await emitJobs(page, [JOB(1, 'x.txt', 'done', { localPath: DL + '\\y.txt', size: 1, startedAt: 1, endedAt: 2 })]);
     check('and in the log, where it is said with its end', (await logOf(page)).slice(1),
       [`Download finished: ${inText('/home/u/x.txt')}, 1 B in 0:01, saved as ${inText(DL_SHOWN + '\\y.txt')}`]);
@@ -13985,7 +13985,7 @@ async function scenarioTransferAdd(browser, server, P) {
     const ADD = 'Add to queue';
     for (const [item, added, paused, text] of [
       [ADD, 1, true, '1 file added to the queue. Resume all starts it.'], [ADD, 5, true, '5 files added to the queue. Resume all starts them.'], [ADD, 5, false, '5 files added to the queue.'],
-      [send, 5, true, '5 files added to the queue. Resume all starts them.'], [send, 5, false, P === LOCAL ? '5 upload(s) queued.' : `5 download(s) \u2192 ${inText('/home/me')}`],
+      [send, 5, true, '5 files added to the queue. Resume all starts them.'], [send, 5, false, P === LOCAL ? '5 files queued for upload.' : `5 files queued for download to ${inText('/home/me')}.`],
     ]) {
       await page.evaluate((r) => { window.__replies.sftp_queue_add = r; }, { ok: true, added, paused, warnings: [] });
       await clearToasts(page);
@@ -14005,6 +14005,41 @@ async function scenarioTransferAdd(browser, server, P) {
     await page.evaluate(() => sftpUploadSelected('t1'));
     await settle(page, 100);
     check('the files of the picker', await toasts(page), ['2 files added to the queue. Resume all starts them.']);
+  });
+}
+
+/// Folders without a file are not in the queue: the command makes them on the server, and says
+/// which ones are new. The message counts them when there was no file at all.
+async function scenarioTransferFolders(browser, server) {
+  await withFiles(browser, server, { remote: { '/home/u': ['a.txt'] }, local: { '/home/me': ['site/', 'b.txt'] } }, 'an upload of folders without files', async (app) => {
+    const { page } = app;
+    await openList(page, LOCAL);
+    const upload = async (item, made, more) => {
+      await page.evaluate(([folders, o]) => {
+        window.__replies.sftp_queue_add = () => {
+          for (const f of folders) if (f.startsWith('/home/u/') && !f.slice(8).includes('/')) window.__fs.remote['/home/u'].push(window.__fs.entry(f.slice(8) + '/'));
+          return { ok: true, added: 0, folders, paused: false, warnings: [], ...o };
+        };
+      }, [made, more]);
+      await clearToasts(page);
+      const from = (await logOf(page)).length;
+      await page.click(LOCAL.row('site'), { button: 'right' });
+      yes('(set-up) the menu', await clickMenuItem(page, item));
+      await settle(page, 200);
+      return [await toasts(page), (await logOf(page)).slice(from).filter((l) => !/^Opened/.test(l)), await rowNames(page)];
+    };
+    const created = (...paths) => paths.map((p) => `Created folder ${inText(p)}`);
+    check('one that is new: the message, the log, and the list', await upload('Upload folder', ['/home/u/site']),
+      [['1 folder created on the server. There are no files to upload.'], created('/home/u/site'), ['site', 'a.txt']]);
+    check('one below another', await upload('Upload folder', ['/home/u/new', '/home/u/new/below']),
+      [['2 folders created on the server. There are no files to upload.'], created('/home/u/new', '/home/u/new/below'), ['new', 'site', 'a.txt']]);
+    check('it exists already', (await upload('Upload folder', []))[0], ['There are no files to upload, and the folders are on the server already.']);
+    const why = 'skipped /home/me/site: a file on the server has this name';
+    check('a file is in its way: only the reason', (await upload('Upload folder', [], { warnings: [why] }))[0], [why]);
+    check('beside files they are in the log only', (await upload('Upload folder', ['/home/u/more'], { added: 3 })).slice(0, 2), [['3 files queued for upload.'], created('/home/u/more')]);
+    const waits = 'skipped /home/me/site: it has no files to send, and only files can wait in the queue. Upload creates the folder.';
+    check('Add to queue: the reason', (await upload('Add to queue', [], { paused: true, warnings: [waits] }))[0], [waits]);
+    check('no page errors', app.errors, []);
   });
 }
 
@@ -14089,7 +14124,7 @@ async function scenarioTransferSaveAs(browser, server) {
     const A = { sessionId: 'conn-1', remote: '/home/u/a.txt', local: '/home/me/new.txt', preserveTs: false };
     await logs(page, 'the log says it when it starts', saveAs('a.txt', A.local), [['Download started: /home/u/a.txt', '']]);
     check('it is one of the transfers, and the message is that of Download', [await sent(), await waitRows(page), await toasts(page)],
-      [A, ['a.txt | Starting | 0% | Pause, Cancel'], [`1 download(s) \u2192 ${inText(A.local)}`]]);
+      [A, ['a.txt | Starting | 0% | Pause, Cancel'], [`1 file queued for download to ${inText(A.local)}.`]]);
     await clearToasts(page);
     await logs(page, 'its end, with the name that it has here', () => page.evaluate(() => window.__release('new.txt')), [['Download finished: /home/u/a.txt, 10 B in 0:01, saved as /home/me/new.txt', 'ok']]);
     check('and there is one message for that', await toasts(page), ['Transfers finished: 1 file.']);
@@ -16636,8 +16671,8 @@ const waitRows = (page) => page.evaluate(() => {
       [...row.querySelectorAll('button')].map((b) => b.title.split(' ')[0] + (b.disabled ? ' (off)' : '')).join(', ')].join(' | ');
   });
 });
-/// The messages on screen, of the queue only.
-const saidOfFiles = async (page) => (await toasts(page)).filter((t) => /[Tt]ransfer|[Ff]ile/.test(t));
+/// The messages on screen, of the queue only, and not the one right after a click.
+const saidOfFiles = async (page) => (await toasts(page)).filter((t) => /[Tt]ransfer|[Ff]ile/.test(t) && !/ queued for /.test(t));
 /// What the page has sent about the transfers.
 const sentOfFiles = async (app) => (await app.calls()).filter((c) => /^sftp_queue_/.test(c.cmd) && c.cmd !== 'sftp_queue_list').map((c) => [c.cmd.replace('sftp_queue_', ''), c.args?.jobIds || null]);
 const summaryOf = (page) => page.textContent('#sftpQueueSummary');
@@ -18796,15 +18831,15 @@ async function scenarioLockLateAnswers(browser, server) {
   const localMove = () => sftpMove({ tabId: 't1', side: 'local', items: ['b.txt', 'c.txt', 'd.txt'].map((name) => ({ name, path: '/home/me/' + name })) }, '/home/me/docs');
   const marks = () => openBookmarkMenu({ currentTarget: document.querySelector('#sftpPanel-t1 button[title="Bookmarks"]') }, 't1');
   for (const [what, cmd, reply, start, said] of [
-    ['a download with notes', 'sftp_queue_add', NOTES, down, ['/home/u/secret/x: could not be read. (and 13 more)', `2 download(s) \u2192 ${inText('/home/me')}`]],
+    ['a download with notes', 'sftp_queue_add', NOTES, down, ['/home/u/secret/x: could not be read. (and 13 more)', `2 files queued for download to ${inText('/home/me')}.`]],
     ['a download whose connection is lost', 'sftp_queue_add', { $reject: ENDED }, down, [`Could not queue "${SECRET}": ${ENDED}`]],
-    ['an upload', 'sftp_queue_add', { ok: true, added: 2 }, up, ['2 upload(s) queued.']],
+    ['an upload', 'sftp_queue_add', { ok: true, added: 2 }, up, ['2 files queued for upload.']],
     ['an upload whose connection is lost', 'sftp_queue_add', { $reject: ENDED }, up, [`Could not queue "${inText('new')}": ${ENDED}`]],
     ['the files of the picker', 'sftp_queue_add', PICKED, pick, ['1 file queued for upload - /home/u/secret/x: could not be read. (and 1 more)']],
     ['the picker is still open', 'system_pick_files', { canceled: false, paths: ['/home/me/a.txt', '/home/me/b.txt'] }, pick, [`Could not queue "${A}", "${inText('b.txt')}": ${ENDED}`]],
     ['a "Send to"', 'sftp_server_copy', { ok: true }, send, [`Queued ${SECRET} for sending to ${inText('host-t2')} - see Transfers.`]],
     ['a "Send to" of which a part is missing', 'sftp_server_copy', { $reject: `The rest of /home/u/secret is not sent. ${ENDED}` }, send, [`Could not send ${inText('/home/u/secret')} to ${inText('host-t2')}: The rest of /home/u/secret is not sent. ${ENDED}`]],
-    ['Download as', 'sftp_download', { ok: true, added: 1, paused: false }, as, [`1 download(s) \u2192 ${inText('/home/me/secret')}`]],
+    ['Download as', 'sftp_download', { ok: true, added: 1, paused: false }, as, [`1 file queued for download to ${inText('/home/me/secret')}.`]],
     ['Download as that fails', 'sftp_download', { $reject: DENIED }, as, [`Could not queue "${SECRET}": ${DENIED}`]],
     ['a delete', 'sftp_remove', { ok: true }, del, [`Deleted "${A}".`]],
     ['a delete that fails', 'sftp_remove', { $reject: DENIED }, del, [`0 deleted, 1 failed. ${DENIED}`]],
@@ -21581,6 +21616,7 @@ const SCENARIOS = [
   ['transfers: a paused file that has begun', scenarioTransferBegun],
   ['transfers: the switch while a file still stops', scenarioTransferSwitch],
   ['transfers: Add to queue', onBoth(scenarioTransferAdd)],
+  ['transfers: folders without files', scenarioTransferFolders],
   ['transfers: what is added waits', scenarioTransferAdded],
   ['transfers: Download as...', scenarioTransferSaveAs],
   ['connection: Reconnect goes back to the same place', scenarioReconnect],
