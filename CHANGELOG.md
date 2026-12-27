@@ -507,6 +507,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Wi-Fi. It stayed active, took one of the places for running transfers and could not be paused or
   cancelled. Pause, Cancel and Disconnect now stop a transfer at once, and a connection without a sign
   of life counts as lost after two minutes. For an upload on Windows and macOS the system decides when.
+- **A server that refuses SFTP is not waited for.** Files gave up after 10 seconds, and the connection
+  could stay open after Disconnect.
 - **An upload no longer hangs when the SFTP process of the server ends.** It waited until you stopped
   it. Now it is tried again, like after other faults of the connection.
 - **A busy shell no longer blocks the whole connection.** When it printed much while a transfer

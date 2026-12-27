@@ -2399,13 +2399,25 @@ async fn run_session(
     };
     // SFTP channels run over the authenticated connection of the shell.
     let open = || async {
-        let ch = session
+        let mut ch = session
             .channel_open_session()
             .await
             .map_err(|e| anyhow::anyhow!("channel open failed: {e}"))?;
         ch.request_subsystem(true, "sftp")
             .await
             .map_err(|e| anyhow::anyhow!("sftp subsystem failed: {e}"))?;
+        // Nothing is sent before the answer: a server that refuses takes nothing, and what waits
+        // for that would hold the connection.
+        loop {
+            match ch.wait().await {
+                Some(ChannelMsg::Success) | None => break,
+                Some(ChannelMsg::Failure) => {
+                    let _ = ch.close().await;
+                    anyhow::bail!("sftp subsystem failed: the server refused it");
+                }
+                _ => {}
+            }
+        }
         SftpSession::new(ch.into_stream())
             .await
             .map_err(|e| anyhow::anyhow!("sftp init failed: {e}"))
