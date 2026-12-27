@@ -774,7 +774,9 @@ channel is closed and not kept after an error, a pause or a cancel, while a file
 when an answer did not come in time (`doubtful`), because that one could still come. One that the
 server has closed is not handed out. An upload does not look at the folders above it: when the OPEN of
 its `.part` fails and nothing has that name, they are made (`ensure_remote_dir`) and the OPEN is sent
-once more. A download sends the STAT and the OPEN of its source together.
+once more. A download sends the STAT and the OPEN of its source together. A folder is read with two
+READDIRs at once (`read_dir`), because the last answer only says that there are no more names, and
+nobody waits for the answer to its CLOSE.
 
 Two jobs with one destination have one name for their `.part`. They never run at the same time
 (`next_jobs`), and when one has opened its `.part`, every other job in the list that had one there

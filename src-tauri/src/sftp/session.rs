@@ -324,23 +324,34 @@ impl SftpSession {
         self.channel.ask(statvfs).await.map(Some)
     }
 
+    /// What is in a folder. The server is asked for more names twice at once, because the last
+    /// answer only says that there are no more. Nobody waits for the CLOSE.
     pub async fn read_dir(&self, path: impl Into<String>) -> Result<std::vec::IntoIter<DirEntry>> {
         let opened = self.channel.raw.opendir(path);
         let handle = self.channel.ask(opened).await?.handle;
-        let mut entries = Vec::new();
-        loop {
-            let more = self.channel.raw.readdir(handle.as_str());
-            match self.channel.ask(more).await {
-                Ok(more) => entries.extend(more.files.into_iter().map(|file| DirEntry {
-                    name: file.filename,
-                    attributes: file.attrs,
-                })),
-                Err(Error::Status(status)) if status.status_code == StatusCode::Eof => break,
-                Err(e) => return Err(e),
+        let ask_for_more = || {
+            let handle = handle.clone();
+            self.channel
+                .send(|channel| async move { channel.raw.readdir(handle).await })
+        };
+        let (mut entries, mut is_all) = (Vec::new(), false);
+        while !is_all {
+            for answer in [ask_for_more(), ask_for_more()] {
+                match self.channel.ask(answer).await {
+                    Ok(more) => entries.extend(more.files.into_iter().map(|file| DirEntry {
+                        name: file.filename,
+                        attributes: file.attrs,
+                    })),
+                    Err(_) if is_all => {}
+                    Err(Error::Status(status)) if status.status_code == StatusCode::Eof => {
+                        is_all = true
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
-        let close = self.channel.raw.close(handle);
-        self.channel.ask(close).await?;
+        let close = |channel: Arc<Channel>| async move { channel.raw.close(handle).await };
+        drop(self.channel.send(close));
         entries.retain(|entry| entry.name != "." && entry.name != "..");
         Ok(entries.into_iter())
     }
@@ -1069,6 +1080,44 @@ mod tests {
             assert!(all <= AHEAD, "{limits:?}: {all}");
             assert_eq!(sent.iter().max(), Some(&longest), "{limits:?}");
         }
+    }
+
+    /// The names of a folder can come in several answers. The server is asked twice at once, and
+    /// nobody waits for the answer to the CLOSE.
+    #[tokio::test]
+    async fn a_folder_is_read_with_two_requests_at_once() {
+        let (near, far) = tokio::io::duplex(1 << 16);
+        let server = tokio::spawn(async move {
+            let (from_client, mut to_client) = tokio::io::split(far);
+            let mut requests = Odd::requests(from_client);
+            let name = |name| [&[0, 0, 0, 1, 0, 0, 0, 1, name], &[0; 8][..]].concat();
+            let end = [&[0, 0, 0, 1], &[0; 8][..]].concat();
+            // INIT, OPENDIR and READDIR. What stands in one line is answered when all of it is
+            // there.
+            for answers in [
+                vec![(2, vec![])],
+                vec![(102, vec![0, 0, 0, 1, b'h'])],
+                vec![(104, name(b'a')), (104, name(b'.'))],
+                vec![(104, name(b'b')), (101, end)],
+            ] {
+                let mut asked = Vec::new();
+                for _ in &answers {
+                    asked.push(requests.recv().await.unwrap());
+                }
+                for (request, (kind, rest)) in asked.iter().zip(answers) {
+                    let answer = [&[kind], &request[1..5], &rest].concat();
+                    to_client.write_u32(answer.len() as u32).await.unwrap();
+                    to_client.write_all(&answer).await.unwrap();
+                }
+            }
+            requests.recv().await.unwrap()[0]
+        });
+        let sftp = SftpSession::new(near).await.unwrap();
+        let listed = tokio::time::timeout(Duration::from_secs(5), sftp.read_dir("/")).await;
+        let listed = listed.expect("it waits for one answer").unwrap();
+        let names: Vec<_> = listed.map(|entry| entry.file_name()).collect();
+        assert_eq!(names, ["a", "b"]);
+        assert_eq!(server.await.unwrap(), 4, "the CLOSE");
     }
 
     /// A channel that waits for the next transfer does not keep the queue alive in which it waits. It
