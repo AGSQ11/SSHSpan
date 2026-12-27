@@ -79,7 +79,8 @@
  * choice of what differs, and the question of synchronized browsing about a missing folder;
  * and the results of a search ("search results: ..."): their list with its keys and its menu,
  * results that come while it is used, and the file selected in its folder, also a hidden one;
- * and the bookmarks ("bookmarks: ..."): their menu, and the dialog that edits them.
+ * and the bookmarks ("bookmarks: ..."): their menu, and the dialog that edits them;
+ * and the tabs ("tabs: ..."): their keys from the files, and the local folder of a new one.
  *
  * Run with `npm run test:sftp`. Needs playwright (see check-renderer-ui.js);
  * without it this skips with exit 0. `--only <text>` runs the scenarios whose
@@ -15572,7 +15573,8 @@ async function scenarioOutOfSight(browser, server) {
     await letGo(page, 'terminal_connect');
     await soon('(set-up) it is connected behind the other one', () => page.evaluate((t) => [!!state.sessions.get(t).sftpReady, state.activeTabId], web), [true, db]);
     await afterScheduledTimers(page, 200);
-    check('the tab in front keeps the focus and its files', [await page.evaluate(() => window.__took), await placeOf(page)], [0, ['sftp', null, HOME_L, HOME_R]]);
+    // Its local side began in the folder of the first tab.
+    check('the tab in front keeps the focus and its files', [await page.evaluate(() => window.__took), await placeOf(page)], [0, ['sftp', null, DOCS_L, HOME_R]]);
     await page.click(chip(web) + ' .term-tab-name');
     await showsPlace(page, 'brought to the front, it has its files', ['sftp', null, DOCS_L, DOCS_R]);
     await soon('and its log has what happened behind the other tab, at the newest line', async () => [await logOnScreen(page), (await logView(page))[0], (await logLines(page)).slice(-3).map(([t]) => t)],
@@ -22237,6 +22239,109 @@ async function scenarioBookmarkDialog(browser, server) {
   });
 }
 
+// ─── the tabs, seen from the files ──────────────────────────────────────────
+
+/// The names of the tabs in their order, the one in front in [].
+const tabNames = (page) => page.evaluate(() => [...state.sessions.values()].map((t) => (t.tabId === state.activeTabId ? `[${t.serverName}]` : t.serverName)).join(' '));
+
+/// Ctrl+Tab and Ctrl+Shift+PageUp and PageDown from the lists; the keyboard goes along.
+async function scenarioTabsFromFiles(browser, server) {
+  await withSessions(browser, server, 'the keys of the tabs in Files', async (app) => {
+    const { page } = app;
+    const [A, B] = [WEB.name, DB.name];
+    const web = await connect(page);
+    const db = await connect(page, DB);
+    const list = (id, side) => `#sftpPanel-${id} .sftp-${side} .sftp-tablewrap`;
+    const focused = (sel) => page.evaluate((s) => document.activeElement === document.querySelector(s), sel);
+    await page.focus(list(db, 'remote'));
+    await press(page, 'Control+Tab');
+    await soon('from a file list: the list of the other tab has the keyboard', async () => [await tabNames(page), await focused(list(web, 'remote'))], [`[${A}] ${B}`, true]);
+    await page.focus(list(web, 'local'));
+    await press(page, 'ArrowDown');
+    const picked = () => tabField(page, 'localSelected', web);
+    const was = await picked();
+    await press(page, 'Control+Shift+PageDown');
+    check('Ctrl+Shift+PageDown moves the tab, and selects nothing in the list', [await tabNames(page), await picked(), was.length, await focused(list(web, 'local'))], [`${B} [${A}]`, was, 1, true]);
+    for (const [what, sel] of [['a folder tree', `#sftpPanel-${web} .sftp-remote .sftp-tree`], ['the path box', '#sftpPath-' + web]]) {
+      await page.focus(sel);
+      await press(page, 'Control+Shift+Tab');
+      await soon(`${what}: Ctrl+Shift+Tab`, async () => [await tabNames(page), await focused(list(db, 'remote'))], [`[${B}] ${A}`, true]);
+      await press(page, 'Control+Tab');
+      await soon('and back, to the list used last', async () => [await tabNames(page), await page.evaluate((id) => !!document.activeElement.closest(`#sftpPanel-${id} .sftp-pane`), web)], [`${B} [${A}]`, true]);
+    }
+
+    // A name that is edited in its row, and the filter bar.
+    const row = list(web, 'remote') + ' tr.sftp-entry:not(.sftp-dir)';
+    await page.click(row);
+    const from = await page.getAttribute(row, 'data-name');
+    await press(page, 'F2');
+    await page.fill(`#sftpPanel-${web} .sftp-edit input`, 'renamed.txt');
+    await press(page, 'Control+Tab');
+    await soon('a name that is edited in its row is saved, as by a click elsewhere', async () => [await tabNames(page), (await argsOf(app, 'sftp_rename')).map((a) => [a.sessionId, a.from.split('/').pop(), a.to.split('/').pop()])], [`[${B}] ${A}`, [['conn-1', from, 'renamed.txt']]]);
+    await soon('and the input is gone', () => page.locator('.sftp-edit').count(), 0);
+    await page.click(list(db, 'remote') + ' tr.sftp-entry:not(.sftp-dir)');
+    await press(page, 'F2');
+    await page.fill(`#sftpPanel-${db} .sftp-edit input`, 'second.txt');
+    await page.evaluate(() => { document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Unidentified', code: 'Tab', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true })); });
+    await soon('also with Ctrl+Shift+Tab as WebKitGTK names it', async () => [await tabNames(page), (await argsOf(app, 'sftp_rename')).length], [`${B} [${A}]`, 2]);
+    await press(page, 'Control+Tab');
+    await soon('(set-up) back', () => tabNames(page), `[${B}] ${A}`);
+    await press(page, 'Control+f');
+    await page.keyboard.type('a');
+    await press(page, 'Control+Tab');
+    await soon('from the box of a filter bar', () => tabNames(page), `${B} [${A}]`);
+
+    // While a file is dragged the tab stays, whose file it is.
+    await press(page, 'Home');
+    const at = await centreOf(page, row + ' .sftp-name');
+    await page.mouse.move(at.x, at.y);
+    await page.mouse.down();
+    await page.mouse.move(at.x - 60, at.y + 40, { steps: 5 });
+    yes('(set-up) a file is dragged', await page.isVisible('.drag-ghost'));
+    await press(page, 'Control+Tab');
+    check('not while a file is dragged', await tabNames(page), `${B} [${A}]`);
+    await press(page, 'Escape');
+    await page.mouse.up();
+
+    // Along the narrow bar of Files.
+    await mouseDrag(page, chip(web) + ' .term-tab-name', chip(db), { toX: 4 });
+    check('a tab is dragged in the bar of Files too', await tabNames(page), `[${A}] ${B}`);
+    await soon('its files are as they were', async () => [await page.isVisible(list(web, 'remote')), await app.count('sftp_open')], [true, 2]);
+  });
+}
+
+/// A new tab begins in the local folder of the one in front.
+async function scenarioTabLocalFolder(browser, server) {
+  const folder = (page) => page.evaluate(() => state.sessions.get(state.activeTabId).localPath);
+  const keys = async (app) => (await argsOf(app, 'settings_set')).filter((a) => /^sftpLocalDir/.test(a.key)).map((a) => [a.key, a.value]);
+  await withSessions(browser, server, 'the local folder of a new tab', async (app) => {
+    const { page } = app;
+    await connect(page);
+    await soon('(set-up) the first tab is in the home folder', () => folder(page), '/home/me');
+    await page.evaluate(() => sftpLocalNavigate(state.activeTabId, '/home/me/Documents'));
+    await connect(page, DB);
+    await soon('another server: the folder of the tab in front', () => folder(page), '/home/me/Documents');
+    await page.waitForTimeout(1200);
+    check('which is not remembered for it: the user did not choose it there', await keys(app), [[`sftpLocalDir:${WEB.id}`, '/home/me/Documents']]);
+  });
+  await withSessions(browser, server, 'a server that remembers a local folder', async (app) => {
+    const { page } = app;
+    await connect(page);
+    await page.evaluate(() => sftpLocalNavigate(state.activeTabId, '/home/me/Documents'));
+    await connect(page, DB);
+    await soon('it opens in its own', () => folder(page), '/home');
+  }, { settings: { ['sftpLocalDir:' + DB.id]: '/home' } });
+  await withSessions(browser, server, 'through a tab whose files were never opened', async (app) => {
+    const { page } = app;
+    await connect(page);
+    await page.evaluate(() => sftpLocalNavigate(state.activeTabId, '/home/me/Documents'));
+    await connect(page, DB, 'ssh');
+    await page.evaluate(() => { delete state.settings['sftpLocalDir:' + state.servers[0].id]; });
+    await connect(page, WEB);
+    await soon('it is passed on', () => folder(page), '/home/me/Documents');
+  });
+}
+
 const SCENARIOS = [
   ['navigation: transactional, sequenced, path box, dot segments (A3-04 A3-09 A3-15 A3-16)', scenarioNavigation],
   ['selection: only what is on screen in this folder (A3-05)', scenarioSelection],
@@ -22282,6 +22387,8 @@ const SCENARIOS = [
   ['search results: the file is shown in its folder', scenarioFoundShown],
   ['bookmarks: the menu', scenarioBookmarkMenu],
   ['bookmarks: the dialog', scenarioBookmarkDialog],
+  ['tabs: their keys from the files', scenarioTabsFromFiles],
+  ['tabs: the local folder of a new one', scenarioTabLocalFolder],
   ['lists: moving and selecting with the keyboard', onBoth(scenarioListKeys)],
   ['lists: open, rename, delete and menu keys', onBoth(scenarioListActKeys)],
   ['lists: the ".." row', onBoth(scenarioListUpRow)],

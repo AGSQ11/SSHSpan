@@ -208,6 +208,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in the menu removed one without a question, which nothing on the screen said. That is gone. A name
   that is taken is refused. For a Quick connect that is not saved the menu says why there are no
   bookmarks.
+- **Keys and the mouse for the tabs.** Ctrl+Tab and Ctrl+Shift+Tab go to the next and the previous
+  tab, from the terminal and from the files; the shell does not get them. A middle click closes a
+  tab, with the question of its close button. Drag a tab to another place, or move it with
+  Ctrl+Shift+Page Up and Page Down. In the terminal these two scrolled and in a file list they added
+  a page to the selection: Shift+Page Up and Page Down still scroll and select.
+- **A new tab starts with the local folder of the tab that was in front**, unless its server remembers
+  one.
 - **More keys.** Ctrl+O compares the two lists (by size, by time, off), F3 opens the search bar, and
   Ctrl+P pauses all transfers, or resumes all when none runs or waits. They work in Files, and in
   Split when the focus is not in the terminal, but not in a text field. The menus and the tooltips

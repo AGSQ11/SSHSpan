@@ -330,9 +330,10 @@ function sftpSelecting(o) {
       s.current = i;
       o.moved();
     },
-    /// Do what a key means here; false for one that selects nothing and goes nowhere.
+    /// Do what a key means here; false for one that selects nothing and goes nowhere, or is for
+    /// the tabs of the app.
     key(ev) {
-      if (ev.altKey) return false;
+      if (ev.altKey || tabKey(ev)) return false;
       const mod = ev.ctrlKey || ev.metaKey;
       const to = {
         ArrowUp: () => s.current - 1, ArrowDown: () => s.current + 1, Home: () => 0, End: () => o.count() - 1,
@@ -1026,9 +1027,11 @@ function sftpListCreate(o) {
       // The Enter that ends a composition is no Enter. WebKit tells it by its code alone.
       if (ev.isComposing || ev.keyCode === 229) return;
       if (ev.key === 'Tab' && mine.saving) return; // the user need not wait in it
-      if (ev.key === 'Enter' || ev.key === 'Tab') { if (!ev.repeat) save(true); }
+      const tabs = tabKey(ev)?.go; // Ctrl+Tab: the name is saved, and another tab comes
+      if (ev.key === 'Enter' || ev.key === 'Tab' || tabs) { if (!ev.repeat) save(true); }
       else if (ev.key !== 'Escape') return;
       else if (!mine.saving) mine.end();
+      if (tabs) return;
       ev.preventDefault();
       ev.stopPropagation();
     });

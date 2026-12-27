@@ -469,6 +469,18 @@ those two shots no longer match a view you can navigate to.
   you would switch to. In Files and Split the files get the window: the sidebar is a thin rail of
   icons, and the servers open as a drawer over the files (Servers in the rail, Ctrl+2, or + beside
   the tabs).
+- **Tabs** - one for each session, whatever it shows. A middle click closes a tab, with the same
+  question as its close button. Drag a tab to another place in the bar; the order is not kept after
+  a restart. A new tab starts with the local folder of the tab that was in front, unless its server
+  remembers one. The tooltip of a tab names the keys, which work wherever the bar is on the screen,
+  in the terminal too (the shell does not get them):
+
+  | Key | For the tabs |
+  | --- | --- |
+  | Ctrl+Tab, Ctrl+Shift+Tab | next, previous tab |
+  | Ctrl+Shift+Page Up/Down | move the tab one place |
+
+  On a Mac it is Ctrl too. Shift+Page Up/Down still scrolls the terminal and selects in a list.
 - **Right-click any key -> "Use this key to connect..."** - pick a saved server (its username
   + your clicked key) or create a new server pre-filled with that key.
 - **Vault-gated**: locking the vault closes every live session; only files in the queue go on, and a

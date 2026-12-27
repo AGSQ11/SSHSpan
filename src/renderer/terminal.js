@@ -189,13 +189,14 @@ function wireTerminalWheelPolicy(rec, host, term) {
 // ─── keys ───────────────────────────────────────────────────────────────────
 
 /// Chords the app handles itself, in app.js's document keydown handler: the
-/// session surfaces (Ctrl+Shift+1/2/3), maximize/restore (Ctrl+Shift+M) and
-/// the assistant (Ctrl+Shift+A). xterm has to leave them alone so they reach
+/// session surfaces (Ctrl+Shift+1/2/3), maximize/restore (Ctrl+Shift+M),
+/// the assistant (Ctrl+Shift+A) and the tabs (tabKey). xterm has to leave them alone so they reach
 /// it - Ctrl+Shift+2 is Ctrl+@ on a US layout, which xterm turned into a NUL
 /// for the shell and swallowed (A2-53). Matched on the physical key.
 const TERMINAL_APP_CHORDS = new Set(['Digit1', 'Digit2', 'Digit3', 'KeyM', 'KeyA']);
 
 function isAppChord(event) {
+  if (tabKey(event)) return true;
   return (event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey && TERMINAL_APP_CHORDS.has(event.code);
 }
 

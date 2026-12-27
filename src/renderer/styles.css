@@ -1688,6 +1688,9 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
 .term-tab.ended { opacity: 0.55; }
 .term-tab.bell { border-color: rgba(var(--warn-rgb), 0.7); box-shadow: 0 0 0 1px rgba(var(--warn-rgb), 0.18) inset; }
 .term-tab.bell .term-tab-dot { background: var(--warn); box-shadow: 0 0 0 3px rgba(var(--warn-rgb), 0.15); }
+/* Where a tab that is dragged goes. */
+.term-tab.drop-before { box-shadow: -3px 0 0 var(--accent); }
+.term-tab.drop-after { box-shadow: 3px 0 0 var(--accent); }
 .term-tab-dot {
   width: 8px; height: 8px;
   border-radius: 50%;

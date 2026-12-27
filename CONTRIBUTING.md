@@ -185,7 +185,7 @@ and say so; `test:assistant` refuses to run.
   change, "Stop editing" and the backend's guard (an Edit of a file whose stop is deciding is
   refused), the backend's texts in the edit flow shown spelled out, the SFTP menus from the
   keyboard, the results of a search (their list, the file shown in its folder, caps), the bookmarks
-  and their dialog, and "Send to";
+  and their dialog, the keys of the tabs from the files, and "Send to";
 - `npm run test:polish` (`check-ui-polish.js`): keyboard behavior, ARIA roles and names, menus, the
   palette, the audit log and settings, plus static checks for dead CSS and JavaScript, for
   `errText` and the shared path join, and that no IPC call site is left unchecked
@@ -202,6 +202,7 @@ and say so; `test:assistant` refuses to run.
 - `npm run test:servers` (`check-servers-ui.js`): saved passwords (including the password a changed
   server needs again), a new server in a filtered list, the key-file warning after a save, the
   connect lifecycle and status line, key compatibility, paste, chords and focus in a real xterm,
+  the tabs (a middle click, Ctrl+Tab, their order),
   Quit, the lock questions and gates, the updater dialog, Bitwarden results (the last result, the
   approval token, a changed list, a list too long to review), the Bitwarden destination question
   ("Not confirmed", "Allow syncing...", where the focus goes) and the backend's Bitwarden texts

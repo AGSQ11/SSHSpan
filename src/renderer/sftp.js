@@ -80,6 +80,12 @@ function sftpKeepFolder(tab, side, path) {
   }, SFTP_KEEP_FOLDER_MS));
 }
 
+/// The local folder of a tab, or that in which it will begin: the one last used on its server, else
+/// that of the tab which was in front when it was opened (`localFrom`, app.js).
+function sftpLocalStart(tab) {
+  return tab ? tab.localPath ?? sftpSettingGet(sftpStartKey('local', tab.serverId), tab.localFrom || '') : '';
+}
+
 /// Is the SFTP panel visible for this tab? Split shows the full file browser
 /// beside the shell, so it counts. A dozen handlers used to gate on
 /// `mode !== 'sftp'`, which silently disabled Ctrl+A, drag&drop, uploads,
@@ -279,8 +285,9 @@ function sftpTabState(tab) {
   if (!tab.localSort) tab.localSort = order('local');
   if (tab.dualPane === undefined) tab.dualPane = state.sftpDualPane === true;
   // Both sides begin in the folder last used on this server. '' is the start folder
-  // of the side: home on this computer, on the server the one that sftp_open says.
-  if (tab.localPath === undefined) tab.localPath = sftpSettingGet(sftpStartKey('local', tab.serverId), '');
+  // of the side: home on this computer (sftpLocalStart), on the server the one that
+  // sftp_open says.
+  if (tab.localPath === undefined) tab.localPath = sftpLocalStart(tab);
   if (tab.sftpPath === undefined) tab.sftpPath = sftpSettingGet(sftpStartKey('remote', tab.serverId), '');
   if (tab.sftpPreserveTs === undefined) tab.sftpPreserveTs = state.settings?.sftpPreserveTs === '1';
   // Local-pane selection, mirroring sftpSelected on the remote side.
@@ -6996,6 +7003,7 @@ window.showSplitForTab = showSplitForTab;
 window.setSessionMode = setSessionMode;
 window.clearSplit = clearSplit;
 window.sftpCutOff = sftpCutOff;
+window.sftpLocalStart = sftpLocalStart;
 window.sftpSayDropped = sftpSayDropped;
 window.sftpFocusList = sftpFocusList;
 window.sftpPaintConnection = sftpPaintConnection;

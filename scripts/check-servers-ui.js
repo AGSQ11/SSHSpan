@@ -23,7 +23,7 @@
  *      every paste path brackets, app chords work while xterm has focus,
  *      developer traces only behind a setting, OSC 8 links, layout, the menu,
  *      resize chatter, one "[connection closed]", focus that never takes the
- *      user's control;
+ *      user's control; the tabs: a middle click, Ctrl+Tab, their order;
  *   4. Quit, the tray notice and the real version;
  *   5. the lock: a manual lock with live work asks, an idle lock warns, both say
  *      whether the transfers go on, and the locked page says how many are left;
@@ -45,7 +45,7 @@ const fs = require('fs');
 const path = require('path');
 const {
   failures, check, yes, loadChromium, rendererDir, serve, part,
-  KEY, SERVER, CATEGORY: CATEGORY_KEY, withApp, settled, waitVisible, focusIs, answerConfirm, openLiveTab, sends, toasts, hold, letGo, axOf,
+  KEY, SERVER, CATEGORY: CATEGORY_KEY, withApp, settled, waitVisible, focusIs, answerConfirm, openLiveTab, sends, toasts, hold, letGo, mouseDrag, axOf,
 } = require('./lib/renderer-harness');
 
 const ROOT = path.resolve(__dirname, '..');
@@ -903,7 +903,7 @@ async function scenarioSpelledNames(browser, server) {
     check('the tab names its server spelled out; the tooltip keeps the name and the host each to itself', await page.evaluate((t) => {
       const chip = document.querySelector(`#termTabs .term-tab[data-tab-id="${t}"]`);
       const name = chip.querySelector('.term-tab-name');
-      return { name: name.textContent, title: name.title, close: chip.querySelector('.term-tab-close').getAttribute('aria-label') };
+      return { name: name.textContent, title: name.title.split('\n')[0], close: chip.querySelector('.term-tab-close').getAttribute('aria-label') };
     }, tab), { name: RLO_NAME_SHOWN, title: `${kept(RLO_NAME_SHOWN)} (${kept(RLO_HOST_SHOWN)}:22)`, close: 'Close the session to ' + RLO_NAME_SHOWN });
     check('the status line says where the tab is connected, the host kept to itself', await strip(page), `Connected to ${kept(RLO_HOST_SHOWN)}:22`);
     check('the header follows the tab', await page.evaluate(() => [el('termTitle').textContent, el('termBadge').textContent]),
@@ -1737,6 +1737,172 @@ async function scenarioFocus(browser, server) {
     await page.click(`#termTabs .term-tab[data-tab-id="${first}"] .term-tab-name`);
     await page.waitForTimeout(300);
     check('clicking a tab puts the focus in its terminal', await page.evaluate((t) => document.activeElement === window.tabRecord(t).term.textarea, first), true);
+    check('no page errors', app.errors, []);
+  });
+}
+
+// ─── the tabs: middle click, keys, order ─────────────────────────────────────
+
+const tabChip = (id) => `#termTabs .term-tab[data-tab-id="${id}"]`;
+/// Three sessions, the last one in front; `names()` is the bar, with the active tab in [].
+async function threeTabs(app) {
+  const { page } = app;
+  await uniqueSessions(page);
+  const ids = [];
+  for (const n of ['one', 'two', 'three']) ids.push(await openTab(app, SERVER('s-' + n, n)));
+  await page.waitForTimeout(200);
+  const names = () => page.evaluate(() => [...document.querySelectorAll('#termTabs .term-tab')].map((c) => {
+    const n = c.querySelector('.term-tab-name').textContent;
+    return c.classList.contains('active') ? `[${n}]` : n;
+  }).join(' '));
+  return { ids, names, inShell: (id) => page.evaluate((t) => document.activeElement === window.tabRecord(t).term.textarea, id) };
+}
+
+async function scenarioTabClose(browser, server) {
+  await withApp(browser, server, {}, 'a middle click on a tab', async (app) => {
+    const { page } = app;
+    const { ids: [one, two, three], names } = await threeTabs(app);
+    await page.click(tabChip(one), { button: 'middle' });
+    check('it asks, as the close button does', [await app.open('confirmModal'), await page.textContent('#confirmTitle'), await names()], [true, 'Close session', 'one two [three]']);
+    check('about that tab', (await page.textContent('#confirmMessage')).includes('one'), true);
+    await answerConfirm(page, 'cancel');
+    await page.waitForTimeout(100);
+    check('no: the tab stays, and is not gone to', await names(), 'one two [three]');
+    await page.click(tabChip(one), { button: 'middle' });
+    await answerConfirm(page, 'ok');
+    await page.waitForTimeout(100);
+    check('yes: it is closed, and its session ends', [await names(), (await app.calls('terminal_disconnect')).map((c) => c.args.sessionId)], ['two [three]', ['conn-1']]);
+    await endSession(app, two);
+    await page.click(tabChip(two), { button: 'middle' });
+    await page.waitForTimeout(100);
+    check('a tab without a session is closed at once', [await names(), await app.open('confirmModal')], ['[three]', false]);
+    await openTab(app, SERVER('s-four', 'four'));
+    const [a, b] = await page.evaluate(() => [...document.querySelectorAll('#termTabs .term-tab-name')].map((n) => { const r = n.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }));
+    await page.mouse.move(...a);
+    await page.mouse.down({ button: 'middle' });
+    await page.mouse.move(...b);
+    await page.mouse.up({ button: 'middle' });
+    check('pressed on one tab and let go on another one it closes none', [await names(), await app.open('confirmModal')], ['three [four]', false]);
+    await page.click(tabChip(three) + ' .term-tab-close', { button: 'middle' });
+    await page.waitForTimeout(100);
+    check('on the close button too', await names(), '[four]');
+    check('no page errors', app.errors, []);
+  });
+}
+
+async function scenarioTabKeys(browser, server) {
+  await withApp(browser, server, {}, 'Ctrl+Tab', async (app) => {
+    const { page } = app;
+    const { ids: [one, two, three], names, inShell } = await threeTabs(app);
+    const go = async (key) => { await page.keyboard.press(key); await page.waitForTimeout(150); return names(); };
+    await focusTerm(page, three);
+    const n = (await sends(app)).length;
+    check('from the terminal, round at the end', [await go('Control+Tab'), await inShell(one)], ['[one] two three', true]);
+    check('to the next one', [await go('Control+Tab'), await inShell(two)], ['one [two] three', true]);
+    check('Ctrl+Shift+Tab goes back, and round', [await go('Control+Shift+Tab'), await go('Control+Shift+Tab'), await inShell(three)], ['[one] two three', 'one two [three]', true]);
+    check('the terminals got nothing', (await sends(app)).slice(n), []);
+    await page.keyboard.type('x');
+    check('what is typed then goes to the shell in front', (await app.calls('terminal_send')).slice(-1).map((c) => c.args.sessionId), ['conn-3']);
+    await page.focus(tabChip(three));
+    check('from the tab itself the keyboard goes to the shell', [await go('Control+Tab'), await inShell(one)], ['[one] two three', true]);
+    await page.focus('#serverSearch');
+    check('a text field keeps it', [await go('Control+Tab'), await page.evaluate(() => document.activeElement.id)], ['one [two] three', 'serverSearch']);
+    await page.evaluate(() => { const o = { key: 'Tab', code: 'Tab', ctrlKey: true, repeat: true, bubbles: true, cancelable: true }; for (let i = 0; i < 4; i++) document.body.dispatchEvent(new KeyboardEvent('keydown', o)); });
+    check('held, it counts once', await names(), 'one [two] three');
+    // As WebKitGTK sends Ctrl+Shift+Tab.
+    const back = () => page.evaluate(() => { document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Unidentified', code: 'Tab', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true })); });
+    await focusTerm(page, two);
+    const m = (await sends(app)).length;
+    await back();
+    await page.waitForTimeout(150);
+    check('Ctrl+Shift+Tab as WebKitGTK names it', [await names(), (await sends(app)).slice(m)], ['[one] two three', []]);
+    await go('Control+Tab');
+
+    await page.evaluate(() => { confirmModal('A question', 'Yes?', 'Yes'); });
+    await focusIs(page, 'confirmCancelBtn');
+    check('not behind a dialog', [await go('Control+Tab'), await go('Control+Shift+PageUp'), await app.open('confirmModal')], ['one [two] three', 'one [two] three', true]);
+    await page.keyboard.press('Escape');
+    for (const view of ['keys', 'settings']) {
+      await page.evaluate((v) => switchView(v), view);
+      check(`there are no tabs on the screen in ${view}: nothing happens`, [await go('Control+Tab'), await page.evaluate(() => state.view)], ['one [two] three', view]);
+    }
+    await page.evaluate(() => switchView('connect'));
+    await page.waitForTimeout(150);
+    await page.evaluate((t) => openTerminalContextMenu(300, 300, t), two);
+    await page.waitForTimeout(60);
+    check('an open menu closes', [await go('Control+Tab'), await page.evaluate(() => !!document.querySelector('.ctx-menu'))], ['one two [three]', false]);
+    for (const key of ['Tab', 'Alt+Control+Tab', 'Meta+Tab']) { await focusTerm(page, three); await go(key); }
+    check('other keys with Tab are not taken', await names(), 'one two [three]');
+    check('no page errors', app.errors, []);
+  });
+}
+
+async function scenarioTabOrder(browser, server) {
+  await withApp(browser, server, {}, 'moving a tab', async (app) => {
+    const { page } = app;
+    const { ids: [one, two, three], names, inShell } = await threeTabs(app);
+    await focusTerm(page, three);
+    const n = (await sends(app)).length;
+    const move = async (key) => { await page.keyboard.press(key); await page.waitForTimeout(60); return names(); };
+    check('Ctrl+Shift+PageUp moves the active tab, up to the start', [await move('Control+Shift+PageUp'), await move('Control+Shift+PageUp'), await move('Control+Shift+PageUp')], ['one [three] two', '[three] one two', '[three] one two']);
+    check('Ctrl+Shift+PageDown the other way', await move('Control+Shift+PageDown'), 'one [three] two');
+    check('the terminal got nothing, and keeps the keyboard', [(await sends(app)).slice(n), await inShell(three)], [[], true]);
+    check('Ctrl+Tab goes by the new order', await move('Control+Tab'), 'one three [two]');
+
+    const lines = () => page.evaluate(() => [...document.querySelectorAll('#termTabs .drop-before, #termTabs .drop-after')].map((c) => [c.classList.contains('drop-before') ? 'before' : 'after', c.querySelector('.term-tab-name').textContent]));
+    const drag = (id, to, o = {}) => mouseDrag(page, tabChip(id) + ' .term-tab-name', tabChip(to), { during: async () => [await lines(), await page.evaluate(() => document.querySelector('.drag-ghost').firstChild.textContent)], ...o });
+    check('dragged to the left half of a tab it goes before that one, and a line shows where', [await drag(two, one, { toX: 4 }), await names()], [[[['before', 'one']], 'two'], '[two] one three']);
+    check('beyond the last one it goes to the end', [await drag(one, three, { toX: 60 }), await names()], [[[['after', 'three']], 'one'], '[two] three one']);
+    check('a tab that is dragged does not come to the front, and no line is left', [await lines(), await names()], [[], '[two] three one']);
+    check('Escape leaves it where it was', [(await drag(one, two, { toX: 4, escape: true }))[0], await names()], [[['before', 'two']], '[two] three one']);
+    const bar = await page.locator('#termTabs').boundingBox();
+    await mouseDrag(page, tabChip(one) + ' .term-tab-name', { x: bar.x + 10, y: bar.y + bar.height * 3 });
+    check('so does a drop away from the bar', await names(), '[two] three one');
+    await page.mouse.move(0, 0);
+    await page.click(tabChip(three) + ' .term-tab-name');
+    check('a click still goes to a tab', await names(), 'two [three] one');
+    /// A click in which the hand moves by 7 px.
+    const roughClick = async (id) => {
+      const r = await page.locator(tabChip(id) + ' .term-tab-name').boundingBox();
+      await page.mouse.move(r.x + 5, r.y + 5);
+      await page.mouse.down();
+      await page.mouse.move(r.x + 12, r.y + 5, { steps: 3 });
+      await page.mouse.up();
+      await page.waitForTimeout(150);
+      return [await names(), await inShell(id)];
+    };
+    check('also one with a hand that moved', await roughClick(one), ['two three [one]', true]);
+    await page.focus('#serverSearch');
+    check('from a text field too', await roughClick(two), ['[two] three one', true]);
+    const typed = async () => { await page.keyboard.type('x'); return [await inShell(two), (await app.calls('terminal_send')).at(-1)?.args.sessionId]; };
+    const m = (await sends(app)).length;
+    await drag(two, one, { toX: 60 });
+    check('after a drag the keyboard is in the shell, as before it', [await names(), ...await typed()], ['three one [two]', true, 'conn-2']);
+    await drag(three, two, { toX: 60, escape: true });
+    check('and after one that Escape ended', [await names(), ...await typed()], ['three one [two]', true, 'conn-2']);
+    check('the shell got nothing else', (await sends(app)).slice(m), ['x', 'x']);
+    check('no session was touched, and nothing is saved', [await app.count('terminal_disconnect'), await app.count('terminal_connect'), (await app.calls('settings_set')).length], [0, 3, 0]);
+    check('no page errors', app.errors, []);
+  });
+
+  await withApp(browser, server, {}, 'a bar that is too long', async (app) => {
+    const { page } = app;
+    await uniqueSessions(page);
+    const ids = [];
+    for (let i = 0; i < 12; i++) ids.push(await openTab(app, SERVER('s-' + i, 'a-server-with-a-name-' + i)));
+    const at = () => page.evaluate(() => document.getElementById('termTabs').scrollLeft);
+    const bar = await page.locator('#termTabs').boundingBox();
+    const chip = await page.locator(tabChip(ids[11]) + ' .term-tab-name').boundingBox();
+    const was = await at();
+    yes('(set-up) it is scrolled', was > 200, String(was));
+    await page.mouse.move(chip.x + 10, chip.y + 5);
+    await page.mouse.down();
+    await page.mouse.move(chip.x - 20, chip.y + 5, { steps: 3 });
+    await page.mouse.move(bar.x + 5, chip.y + 5, { steps: 3 });
+    await page.waitForFunction(() => document.getElementById('termTabs').scrollLeft === 0, null, { timeout: 8000, polling: 100 });
+    await page.mouse.move(bar.x + 12, chip.y + 5);
+    await page.mouse.up();
+    check('a drag at its end scrolls it, to the first place', await page.evaluate(() => [...state.sessions.values()].slice(0, 2).map((t) => t.serverName)), ['a-server-with-a-name-11', 'a-server-with-a-name-0']);
     check('no page errors', app.errors, []);
   });
 }
@@ -4816,6 +4982,9 @@ const SCENARIOS = [
   ['fix1 #17: header names', scenarioHeadNames],
   ['fix1 #19: RU6b warnings and errors', scenarioRu6bWarnings],
   ['fix2 #1: held lock and quit chords', scenarioHeldChords],
+  ['tabs: a middle click closes', scenarioTabClose],
+  ['tabs: Ctrl+Tab', scenarioTabKeys],
+  ['tabs: their order', scenarioTabOrder],
   ['fix2 #2: one connection test at a time', scenarioOneTest],
   ['fix2 #3: a server filter with no matches', scenarioServerNoMatch],
   ['JU6b item 10: Bitwarden approval names (JU5 F6)', scenarioBwPendingNames],

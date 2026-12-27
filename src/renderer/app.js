@@ -1578,7 +1578,7 @@ async function catReadBack() {
   if (state.categoryScope === 'host') renderServerList(); else renderKeyList();
 }
 
-// ─── pointer drag and drop (the sidebar tree; sftp.js uses it too) ────────
+// ─── pointer drag and drop (the sidebar tree, the tabs; sftp.js uses it too) ─
 //
 // In-page drags run on pointer events, not HTML5 drag and drop (A3-23). On
 // Windows the webview's drop handling belongs to Tauri while
@@ -1590,8 +1590,8 @@ async function catReadBack() {
 // follows the pointer, the target under it is lit, Escape cancels, and only
 // the release acts. Whatever is dragged can also be done without dragging
 // (WCAG 2.2 SC 2.5.7): the category menu's Move to..., Move up and Move down
-// (Alt+ArrowUp / Alt+ArrowDown on a focused row), and Move to... / Download /
-// Upload in the SFTP menus.
+// (Alt+ArrowUp / Alt+ArrowDown on a focused row), Ctrl+Shift+PageUp / PageDown
+// for a tab, and Move to... / Download / Upload in the SFTP menus.
 
 const POINTER_DRAG_THRESHOLD_PX = 5;
 /// So often a drag looks again at what is under the pointer, which can change while the
@@ -6703,6 +6703,17 @@ function chordLetter(ev) {
   return (/^[a-z]$/i.test(ev.key) ? ev.key : ev.code.replace(/^Key/, '')).toLowerCase();
 }
 
+/// The keys for the tabs, wherever the focus is: Ctrl+Tab and Ctrl+Shift+Tab go to the next and
+/// the previous one, Ctrl+Shift+PageDown and Ctrl+Shift+PageUp move the active one. On a Mac it is
+/// Ctrl too: Cmd+Tab is the system's. { go } or { move }, by how many places, or null. The code of
+/// Tab too, because WebKitGTK calls the key "Unidentified" with Ctrl and Shift.
+function tabKey(ev) {
+  if (!ev.ctrlKey || ev.altKey || ev.metaKey) return null;
+  if (ev.key === 'Tab' || ev.code === 'Tab') return { go: ev.shiftKey ? -1 : 1 };
+  const move = ev.shiftKey && { PageUp: -1, PageDown: 1 }[ev.key];
+  return move ? { move } : null;
+}
+
 /// A key the webview acts on itself: reload (F5, Ctrl+R, the refresh key some
 /// keyboards have), find (Ctrl+F, F3, Ctrl+G), print (Ctrl+P), open (Ctrl+O),
 /// downloads (Ctrl+J), caret browsing (F7) and back and forward (Alt+Left,
@@ -7110,6 +7121,14 @@ function wire() {
     // password, Ctrl+2 switched views under it, Ctrl+K stacked a palette over
     // it. Only Ctrl+L stays live (locking closes every dialog anyway).
     const dialogOpen = modalStack.length > 0;
+    const onTabs = tabKey(ev);
+    if (onTabs) {
+      // Not where no tab is on the screen, nor while something is dragged from the one in front.
+      if (dialogOpen || pointerDrag || state.view !== 'connect') return;
+      ev.preventDefault();
+      if (!ev.repeat) (onTabs.go ? stepSessionTab : shiftSessionTab)(onTabs.go || onTabs.move);
+      return;
+    }
     // Ctrl+Shift+1/2/3 switch the session surface (Shell/Files/Split) - the
     // mode buttons' tooltips advertise these. Must be handled BEFORE the
     // Ctrl+Shift-rejecting branch below, and only when a session surface is
@@ -8940,6 +8959,8 @@ async function openSessionTab(srv, opts = {}) {
   }
   switchView('connect');
   const tabId = newTabId();
+  // The local side of its files begins where that of the tab in front is.
+  const localFrom = window.sftpLocalStart?.(state.sessions.get(state.activeTabId));
   const tab = {
     tabId,
     sessionId: null,
@@ -8953,6 +8974,7 @@ async function openSessionTab(srv, opts = {}) {
     connecting: false,
     connectOpts: connectOptsFrom(opts),
     status: '',
+    localFrom,
   };
   state.sessions.set(tabId, tab);
   window.createTabTerminal(tabId);
@@ -9240,6 +9262,75 @@ function activateSessionTab(tabId) {
   activateSessionSurface(tabId);
 }
 
+/// Go to the next tab (1) or the previous one (-1), and round at the end. The keyboard goes along,
+/// to the shell or the files, and does not stay on the tab that was in front.
+function stepSessionTab(by) {
+  const ids = [...state.sessions.keys()];
+  const to = ids[(ids.indexOf(state.activeTabId) + by + ids.length) % ids.length];
+  if (!to || to === state.activeTabId) return;
+  if (el('termTabs').contains(document.activeElement)) document.activeElement.blur();
+  activateSessionTab(to);
+}
+
+/// Give a tab the place `to` among the others. The order is that of `state.sessions`, and is about
+/// nothing but the strip.
+function placeSessionTab(tabId, to) {
+  const all = [...state.sessions];
+  const [tab] = all.splice(all.findIndex(([id]) => id === tabId), 1);
+  all.splice(to, 0, tab);
+  state.sessions.clear();
+  for (const [id, t] of all) state.sessions.set(id, t);
+  renderTermTabs();
+}
+
+/// Move the active tab one place, by the keyboard.
+function shiftSessionTab(by) {
+  const ids = [...state.sessions.keys()];
+  const at = ids.indexOf(state.activeTabId);
+  if (at < 0 || !ids[at + by]) return;
+  placeSessionTab(state.activeTabId, at + by);
+  showActiveTab();
+}
+
+/// How near to an end of the strip a drag scrolls it, and how far at each beat, in px.
+const TAB_EDGE_PX = 24;
+const TAB_SCROLL_PX = 40;
+
+/// A press on a tab may become a drag along the strip. A line shows where the tab goes.
+function dragSessionTab(ev, tabId) {
+  const strip = el('termTabs');
+  const had = document.activeElement; // the press gives the focus to the tab
+  const others = () => [...strip.querySelectorAll('.term-tab')].filter((c) => c.dataset.tabId !== tabId);
+  const placeAt = (x) => others().filter((c) => { const r = c.getBoundingClientRect(); return (r.left + r.right) / 2 < x; }).length;
+  const isNear = (y) => { const r = strip.getBoundingClientRect(); return y > r.top - r.height && y < r.bottom + r.height; };
+  const unmark = () => { for (const c of others()) c.classList.remove('drop-before', 'drop-after'); };
+  beginPointerDrag(ev, {
+    label: spellOut(state.sessions.get(tabId).serverName),
+    over: (x, y, beat) => {
+      unmark();
+      if (!isNear(y)) return false;
+      const r = strip.getBoundingClientRect();
+      if (beat) strip.scrollLeft += x < r.left + TAB_EDGE_PX ? -TAB_SCROLL_PX : x > r.right - TAB_EDGE_PX ? TAB_SCROLL_PX : 0;
+      const at = placeAt(x);
+      if (others()[at]) others()[at].classList.add('drop-before');
+      else others().at(-1)?.classList.add('drop-after');
+      return true;
+    },
+    drop: (x, y) => {
+      if (!isNear(y) || !state.sessions.has(tabId)) return; // closed meanwhile, by a lock
+      const to = placeAt(x);
+      if (to !== [...state.sessions.keys()].indexOf(tabId)) { placeSessionTab(tabId, to); return; }
+      // In its own place: a click with a hand that moved. The keyboard goes along, as with a click.
+      document.activeElement.blur();
+      activateSessionTab(tabId);
+    },
+    cleanup: () => {
+      unmark();
+      if (strip.contains(document.activeElement)) had.focus(); // what is typed next goes where it went before
+    },
+  });
+}
+
 /// Scroll the strip of tabs to the active one.
 function showActiveTab() {
   el('termTabs').querySelector('.term-tab.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
@@ -9275,7 +9366,8 @@ function renderTermTabs() {
     const name = document.createElement('span');
     name.className = 'term-tab-name';
     name.textContent = spellOut(tab.serverName);
-    name.title = `${serverInText(tab.serverName)} (${serverInText(tab.host)}:${tab.port})`;
+    name.title = `${serverInText(tab.serverName)} (${serverInText(tab.host)}:${tab.port})
+Next tab: Ctrl+Tab. Close: middle click. Move: drag, or Ctrl+Shift+PageUp and PageDown.`;
     const close = document.createElement('button');
     close.type = 'button';
     close.className = 'term-tab-close';
@@ -9286,7 +9378,17 @@ function renderTermTabs() {
     chip.appendChild(dot);
     chip.appendChild(name);
     chip.appendChild(close);
-    chip.addEventListener('click', () => activateSessionTab(tabId));
+    // An older WebKit has a click for the middle button too.
+    chip.addEventListener('click', (ev) => { if (!ev.button) activateSessionTab(tabId); });
+    // The middle button, pressed and let go on the same tab. Windows would scroll the strip.
+    chip.addEventListener('mousedown', (ev) => {
+      strip._middle = ev.button === 1 && tabId;
+      if (strip._middle) ev.preventDefault();
+    });
+    chip.addEventListener('mouseup', (ev) => { if (ev.button === 1 && strip._middle === tabId) closeSessionTab(tabId); });
+    chip.addEventListener('pointerdown', (ev) => {
+      if (!ev.button && ev.pointerType !== 'touch' && ev.target !== close) dragSessionTab(ev, tabId); // a finger scrolls the strip
+    });
     chip.addEventListener('contextmenu', (ev) => {
       ev.preventDefault();
       activateSessionTab(tabId);
