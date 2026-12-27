@@ -1505,7 +1505,12 @@ pub(crate) fn sftp_error_detail(e: russh_sftp::client::error::Error) -> String {
             // A message that just repeats the code name ("Failure") adds nothing.
             let code_name = status.status_code.to_string();
             if msg.is_empty() || msg == code_name {
-                format!("SFTP server returned {code_name} (code {code}) with no further detail")
+                if status.status_code == russh_sftp::protocol::StatusCode::Failure {
+                    // The name tells no reason, so say that none was given.
+                    format!("SFTP server returned {code_name} (code {code}) with no further detail")
+                } else {
+                    format!("{code_name} (code {code})")
+                }
             } else {
                 format!("{code_name} (code {code}): {msg}")
             }
@@ -11154,10 +11159,7 @@ mod tests {
             russh_sftp::protocol::StatusCode::PermissionDenied,
             "Permission denied",
         );
-        assert_eq!(
-            sftp_error_detail(e),
-            "SFTP server returned Permission denied (code 3) with no further detail"
-        );
+        assert_eq!(sftp_error_detail(e), "Permission denied (code 3)");
         let e = status_err(
             russh_sftp::protocol::StatusCode::NoSuchFile,
             "/home/x/telus: no such file",
@@ -11993,8 +11995,7 @@ mod tests {
             [
                 "skipped /t/ln: symbolic links are not followed",
                 "skipped /t/secret: could not tell whether it is a file or a folder \
-                 (LSTAT failed: SFTP server returned Permission denied (code 3) with no \
-                 further detail)",
+                 (LSTAT failed: Permission denied (code 3))",
             ]
         );
         // ...and the picked root is recognised as a folder.
