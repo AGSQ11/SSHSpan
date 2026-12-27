@@ -154,10 +154,11 @@ function installFs(spec) {
     return { ok: true, mode: fs.modes[a.path] };
   };
   R.sftp_chmod = { ok: true, changed: 1, failed: [], failedCount: 0, skippedLinks: 0 };
+  R.sftp_remove = { ok: true, deleted: 1, atLeast: false, error: null };
   R.sftp_search = { ok: true };
   R.sftp_search_cancel = { ok: true, cancelled: true };
   for (const c of ['sftp_queue_cancel', 'sftp_queue_cancel_all', 'sftp_queue_remove', 'sftp_queue_pause', 'sftp_queue_resume', 'sftp_queue_resume_all',
-    'sftp_queue_retry', 'sftp_queue_pause_all', 'sftp_queue_clear_finished', 'sftp_remove', 'sftp_rename',
+    'sftp_queue_retry', 'sftp_queue_pause_all', 'sftp_queue_clear_finished', 'sftp_remove_cancel', 'sftp_rename',
     'sftp_mkdir', 'sftp_touch', 'sftp_local_remove', 'sftp_local_mkdir', 'sftp_local_rename',
     'sftp_close_edit', 'sftp_close', 'system_open_external']) {
     R[c] = { ok: true };
@@ -661,6 +662,107 @@ async function scenarioLocalPane(browser, server) {
     check('it says so until it ends', await toasts(page), [`Deleting "${inText('a.txt')}"...`]);
     await letGo(page, 'sftp_remove');
     await soon('then that it is done', () => toasts(page), [`Deleted "${inText('a.txt')}".`]);
+    check('no page errors', app.errors, []);
+  });
+}
+
+/// A delete on the server that takes long: the line under the list says how far it is, and has a Stop.
+async function scenarioDeleteStop(browser, server) {
+  await withFiles(browser, server, { remote: { '/home/u': ['api/', 'big/', 'photos/', 'a.txt', 'b.txt'] }, local: HOME_ONLY }, 'how far it is, and Stop', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    const COUNTS = '2 files and 3 folders. Total size: 20 B';
+    /// The line under the list: its text, and that of the button in it.
+    const line = () => page.evaluate(() => {
+      const shown = [...document.querySelectorAll('.sftp-remote .sftp-status :is(span, button)')].filter((n) => n.getClientRects().length && n.textContent);
+      return shown.map((n) => n.textContent);
+    });
+    const start = async (...names) => {
+      await clearToasts(page);
+      await page.evaluate((all) => {
+        const tab = state.sessions.get('t1');
+        document.activeElement.blur();
+        tab._remoteList.wrap.focus();
+        sftpRemoteDelete(sftpPick('t1', 'remote', all.map((n) => tab._entryMap.get(n))));
+      }, names);
+      await waitVisible(page, '#deleteModal');
+      await page.click('#deleteYesBtn');
+    };
+    const answer = async (reply) => {
+      await page.evaluate((r) => { window.__replies.sftp_remove = r; }, reply);
+      await letGo(page, 'sftp_remove');
+    };
+    const asked = async () => (await app.calls('sftp_remove')).map((c) => c.args.path.slice(8));
+    const lastId = async () => (await app.calls('sftp_remove')).pop().args.deleteId;
+    const tell = async (deleteId, deleted) => page.evaluate((p) => window.__emit('sftp-delete', p), { deleteId, deleted });
+    const stops = async () => (await app.calls('sftp_remove_cancel')).map((c) => c.args.deleteId);
+    const onList = () => page.evaluate(() => document.activeElement === state.sessions.get('t1')._remoteList.wrap);
+    const told = async (from) => (await logOf(page)).slice(from).filter((l) => /delet/i.test(l));
+    check('(set-up) the line has the counts of the folder', await line(), [COUNTS]);
+
+    await hold(page, 'sftp_remove');
+    let from = (await logOf(page)).length;
+    await start('photos');
+    await soon('a folder: the log says that it begins', () => told(from), [`Deleting ${inText('/home/u/photos')}`]);
+    check('the line is as before at first', await line(), [COUNTS]);
+    await soon('after a second it says how far it is', line, ['0 deleted so far', 'Stop']);
+    const id = await lastId();
+    await tell('another', 7);
+    await tell(id, 64);
+    await soon('the count goes on, by the events of this delete', line, ['64 deleted so far', 'Stop']);
+    yes('the list has the keyboard', await onList());
+    await page.keyboard.press('Tab');
+    check('Stop is the next stop of Tab, and says what it stops', await page.evaluate(() => document.activeElement.getAttribute('aria-label')), 'Stop deleting');
+    await press(page, 'Enter', 'Enter');
+    await soon('Enter stops it, once', line, ['Stopping. 64 deleted', 'Stop']);
+    check('the backend is told which one', await stops(), [id]);
+    await answer({ ok: false, deleted: 96, error: '' });
+    await soon('a message says what is gone and what stays', () => toasts(page), [`Stopped: 96 deleted. Still there, whole or in part: "${inText('photos')}".`]);
+    check('and the log', (await told(from)).slice(1).map(plain), ['Stopped deleting /home/u/photos: 96 deleted']);
+    await soon('the line has the counts again', line, [COUNTS]);
+    yes('and the list the keyboard', await onList());
+
+    // Several entries: the count goes on over all of them, and what comes after Stop is not asked for.
+    await page.evaluate(() => { window.__replies.sftp_remove = (a) => (a.path.endsWith('/api') ? { ok: true, deleted: 40, error: null } : window.__gate2.promise); });
+    await page.evaluate(() => { let go; window.__gate2 = { promise: new Promise((r) => { go = r; }), go }; });
+    const [calls, before] = [(await asked()).length, (await logOf(page)).length];
+    await start('api', 'big', 'a.txt', 'b.txt');
+    await soon('several entries: the first one is gone', line, ['40 deleted so far', 'Stop']);
+    await tell(await lastId(), 5);
+    await soon('the second one is counted on top', line, ['45 deleted so far', 'Stop']);
+    await page.click('.sftp-deletion button');
+    await page.evaluate(() => window.__gate2.go({ ok: false, deleted: 32, error: 'rm /home/u/big/x: Permission denied' }));
+    await soon('the message has all that is left, and what failed', () => toasts(page),
+      [`Stopped: 72 deleted, 1 failed. Still there, whole or in part: "${inText('big')}", "${inText('a.txt')}", "${inText('b.txt')}". rm /home/u/big/x: Permission denied`]);
+    check('the others were not asked for', (await asked()).slice(calls), ['api', 'big']);
+    check('the log has a line for the beginning, one for the end and one for what failed', (await told(before)).map(plain),
+      ['Deleting 4 items in /home/u', 'Could not delete /home/u/big: rm /home/u/big/x: Permission denied', 'Stopped deleting 4 items in /home/u: 72 deleted, 1 failed']);
+
+    // Not stopped: what is gone of a folder that stays is counted too.
+    await page.evaluate(() => { window.__replies.sftp_remove = { ok: false, deleted: 4999, error: 'rm /home/u/big/x: Permission denied' }; });
+    await start('big');
+    await soon('a folder that keeps one file', () => toasts(page), ['4999 deleted, 1 failed. rm /home/u/big/x: Permission denied']);
+    // Without an answer from the server more can be gone than was counted, also when it is stopped.
+    const lost = { ok: false, deleted: 64, atLeast: true, error: 'rm /home/u/big/x: Timeout' };
+    await page.evaluate((r) => { window.__replies.sftp_remove = r; }, lost);
+    const unsure = (await logOf(page)).length;
+    await start('big');
+    await soon('a server that does not answer', () => toasts(page), ['At least 64 deleted, 1 failed. rm /home/u/big/x: Timeout']);
+    check('the log does not say more than is known either', plain((await told(unsure)).pop()), 'Deleting /home/u/big: at least 64 deleted, 1 failed');
+    await hold(page, 'sftp_remove');
+    await start('big', 'photos');
+    await soon('(set-up) it takes long', line, ['0 deleted so far', 'Stop']);
+    await page.click('.sftp-deletion button');
+    await answer(lost);
+    await soon('the same after Stop', () => toasts(page),
+      [`Stopped: at least 64 deleted, 1 failed. Still there, whole or in part: "${inText('big')}", "${inText('photos')}". rm /home/u/big/x: Timeout`]);
+    // Stop came when the last file was on its way.
+    await hold(page, 'sftp_remove');
+    await start('a.txt');
+    await soon('(set-up) a slow file', line, ['0 deleted so far', 'Stop']);
+    await page.click('.sftp-deletion button');
+    await answer({ ok: true, deleted: 1, error: null });
+    await soon('what is gone was deleted, not stopped', () => toasts(page), [`Deleted "${inText('a.txt')}".`]);
     check('no page errors', app.errors, []);
   });
 }
@@ -11696,13 +11798,13 @@ async function scenarioLogActions(browser, server) {
       [[`Not queued: ${LOCAL_FILE}: could not be read (gone).`, 'error'], ['Note: Skipped symbolic link /home/me/l', '']]);
     await page.evaluate(() => {
       let n = 0;
-      window.__replies.sftp_remove = () => { if (++n === 2) throw 'Permission denied'; return { ok: true }; };
+      window.__replies.sftp_remove = () => { if (++n === 2) throw 'Permission denied'; return { ok: true, deleted: 1 }; };
     });
     await logs(page, 'of three files one cannot be deleted', async () => {
       await page.evaluate((t) => { const tab = state.sessions.get(t); sftpRemoteDelete(sftpPick(t, 'remote', ['file-01.txt', 'file-02.txt', 'file-03.txt'].map((n) => tab._entryMap.get(n)))); }, tabId);
       await waitVisible(page, '#deleteModal');
       await page.click('#deleteYesBtn');
-    }, [[`Could not delete /home/u/file-02.txt: ${NO}`, 'error'], ['Deleted 2 items in /home/u', 'ok']]);
+    }, [['Deleting 3 items in /home/u', ''], [`Could not delete /home/u/file-02.txt: ${NO}`, 'error'], ['Deleting 3 items in /home/u: 2 deleted, 1 failed', 'error']]);
     await logs(page, 'permissions that cannot be read', run((t) => { openChmodDialog(t, ['/home/u/file-01.txt']); }), [['Could not read the current permissions of /home/u/file-01.txt: stat failed: Permission denied (/home/u/file-01.txt)', 'error']]);
     await page.keyboard.press('Escape');
     await reply('sftp_get_permissions', { ok: true, mode: 0o100644 });
@@ -11724,7 +11826,7 @@ async function scenarioLogActions(browser, server) {
     await page.evaluate((t) => activateSessionTab(t), tabId);
     await logs(page, '"Send to" another server', run((t) => { sftpSendTo(t, '/home/u/docs/in-docs.txt', [...state.sessions.values()].find((x) => x.tabId !== t)); }), [[`Could not send /home/u/docs/in-docs.txt to db-1: ${NO}`, 'error']]);
     const red = (await logLines(page)).filter((l) => l[1] === 'error').map((l) => l[0]);
-    check('every red line says in words that something failed', [red.length, red.filter((l) => !/failed|^Could not|^Not queued|was lost/.test(l))], [17, []]);
+    check('every red line says in words that something failed', [red.length, red.filter((l) => !/failed|^Could not|^Not queued|was lost/.test(l))], [18, []]);
   });
 }
 
@@ -19289,7 +19391,7 @@ async function scenarioLockLateAnswers(browser, server) {
     ['a "Send to" of which a part is missing', 'sftp_server_copy', { $reject: `The rest of /home/u/secret is not sent. ${ENDED}` }, send, [`Could not send ${inText('/home/u/secret')} to ${inText('host-t2')}: The rest of /home/u/secret is not sent. ${ENDED}`]],
     ['Download as', 'sftp_download', { ok: true, added: 1, paused: false }, as, [`1 file queued for download to ${inText('/home/me/secret')}.`]],
     ['Download as that fails', 'sftp_download', { $reject: DENIED }, as, [`Could not queue "${SECRET}": ${DENIED}`]],
-    ['a delete', 'sftp_remove', { ok: true }, del, [`Deleted "${A}".`]],
+    ['a delete', 'sftp_remove', { ok: true, deleted: 1 }, del, [`Deleted "${A}".`]],
     ['a delete that fails', 'sftp_remove', { $reject: DENIED }, del, [`0 deleted, 1 failed. ${DENIED}`]],
     ['a move that fails', 'sftp_rename', { $reject: DENIED }, move, [DENIED]],
     ['the size of a folder', 'sftp_dir_size', { ok: true, bytes: 5000, files: 3, dirs: 1 }, size, [`Size of ${inText('/home/u/secret')}: 4.9 KB in 3 files and 1 folder`]],
@@ -22561,6 +22663,7 @@ const SCENARIOS = [
   ['menus of a row: Copy path and Copy URL', scenarioCopyPlaces],
   ['a new folder or file is selected, or opened', onBoth(scenarioNewEntry)],
   ['the question before a delete', onBoth(scenarioDeleteAsks)],
+  ['a delete on the server that takes long', scenarioDeleteStop],
   ['permissions: the keys and Recurse', scenarioChmodKeys],
   ['remote path: the focus after a choice in its drop-down', scenarioPathFocus],
   ['local list: ways up from odd places', scenarioLocalUpOdd],

@@ -231,7 +231,8 @@ watchdog and every exit:
 10. append `vault.lock` best-effort, with the number of connections that stay open and of their files.
 
 A command of the file browser that already runs, such as the delete of a folder, goes to its end
-over its connection, whatever the setting says. No new one can start.
+over its connection, whatever the setting says. No new one can start. The Stop of a delete goes with
+its tab.
 
 After the renderer observes the lock, it closes dialogs, wipes password and import fields,
 destroys terminal tabs (discarding terminal scrollback), and clears each tab's assistant
@@ -1284,8 +1285,24 @@ Each is a known, deliberate state, with the reason it was left.
 - **Recursive remote delete and chmod.** Each folder is re-checked with REALPATH before it is listed
   and before every change in it, so a folder (or ancestor) another user swaps for a link stops the
   walk there. SFTP v3 has no calls relative to an open folder, so one round trip stays open between
-  the check and the change, and chmod's SETSTAT follows a link swapped in at the last moment. It
-  needs write permission inside the folder being deleted or changed.
+  the check and the change. A folder swapped in this time can cost its new target one file with the
+  same name, and chmod's SETSTAT follows a link swapped in at the last moment. It needs write
+  permission in a folder above the one that is swapped.
+
+  A delete sends up to 32 files and links at once after one check, but only in a folder that no other
+  user can swap. Every folder above it, on its REALPATH and up to `/`, belongs to root or to the user
+  who is logged in, and its mode gives no write permission to group or others. The mode and the owner
+  of the folder itself do not matter: who can write in it can only change its entries, and REMOVE
+  takes an entry and never follows it. The requests use the REALPATH, so a link on the way to the
+  folder can be swapped without effect. Everywhere else, and when the server tells no owner or mode or
+  gives an error, files go one by one, each after a check of its own, and the one round trip stays
+  open there. Three things are taken on trust: what the server says of owners and modes; that the
+  owner of the login folder is the user who is logged in (when he is not known, only root counts); and
+  that the mode tells all. Access lists that it does not show (NFSv4, ZFS) are not seen.
+
+  What a listing calls a file or a link is deleted without another look at it, because
+  REMOVE does not follow a link and does not delete a folder. What it calls a folder is looked at
+  first, so a link is unlinked whatever the listing says.
 - **Servers that report no file types.** An entry is accepted as "not a link" when `READLINK` says
   it is not one or `REALPATH` resolves it to itself, and a size match (with the bytes just written)
   decides only when the folder probe is inconclusive; fooling that takes a server that answers those

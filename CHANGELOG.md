@@ -308,6 +308,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of one that is done, and folders are made when they turn out to be missing. With 50 ms to the server
   and back, 200 files of 4 KB came in 6 seconds instead of 71, and went there in 18 seconds instead
   of 83. Channels that nobody needs are closed after 5 seconds, and at once with the connection.
+- **A folder on the server is deleted much faster.** Each file took three round trips, one file after
+  the other. Now 32 go at once where no other user can change the folders above. Elsewhere the files
+  still go one by one, so that nobody can put another folder in the place of yours meanwhile, with two
+  round trips each. With 50 ms to the server and back, 520 small files took 83 seconds and take 2.5
+  now, or 55 one by one, and 5,000 took 13 minutes and take 19 seconds.
 - **Folders of a server open with half the round trips.** With 50 ms to the server and back that is
   0.1 seconds instead of 0.2. The files of a large folder are found sooner too, for a download or by
   the search.
@@ -442,7 +447,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   It was added to it, so a folder "photos" was made as "new-folderphotos". The ending of a file name
   stays.
 - **A long delete on the server says "Deleting ..." until it ends.** The message went after 4 seconds,
-  and nothing showed that the delete still ran.
+  and nothing showed that the delete still ran. The line under the list says how many entries are
+  deleted so far, and has a Stop. A message then says how many are gone and what is still there. The
+  activity log has a line when a delete begins and one when it ends. When a folder could not be
+  deleted as a whole, the message counts what is gone of it; it said "0 deleted". When the server
+  stops answering, the delete of a folder ends after 10 seconds, and the message says "at least",
+  because more can be gone. It says so too, and not that the folder has changed.
 - **The reason of a failed transfer is no longer cut before "Permission denied".** Words about the
   protocol filled the column.
 - **"Resume all" and "Retry all" name the server to connect** when no file can go on without it.

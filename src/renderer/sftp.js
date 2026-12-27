@@ -2812,7 +2812,14 @@ async function updateFsInfo(tabId) {
 // is kept per side: one flag meant ticking it while clearing out remote files
 // also switched off the prompt for permanent, recursive LOCAL deletes.
 const sftpDeleteConfirmSuppressed = { remote: false, local: false };
-let sftpDeleteInFlight = false;
+/// The delete on the server that runs, or null. `deleted`: how many entries are gone, without
+/// those of the call `id`, of which the backend says so (`now`). `atLeast`: it can be more, for
+/// the server left a request without an answer.
+let sftpDeletion = null;
+sftpListen('sftp-delete', (ev) => {
+  const p = (ev && ev.payload) || {};
+  if (sftpDeletion && sftpDeletion.id === p.deleteId) sftpDeletion.now = p.deleted;
+}).catch(() => {});
 
 /// `"a.txt", "b.txt", "c.txt" and 2 more` - what a confirmation is about, so
 /// it can never be agreed to without seeing what it deletes.
@@ -2879,6 +2886,43 @@ function sftpConfirmDelete(message, onYes, side = 'remote', byKey = false) {
   setTimeout(() => el('deleteCancelBtn').focus(), 0);
 }
 
+/// How often the count of a delete is drawn.
+const SFTP_DELETION_MS = 250;
+
+/// Say in the line under the remote list, in the place of its counts, how far a delete is. Its Stop
+/// is where Tab goes from the list. Returns what takes it away.
+function sftpShowDeletion(tab, deletion) {
+  const line = document.createElement('div');
+  line.className = 'sftp-deletion';
+  const text = document.createElement('span');
+  const stop = document.createElement('button');
+  stop.type = 'button';
+  stop.className = 'ghost-btn';
+  stop.textContent = 'Stop';
+  stop.setAttribute('aria-label', 'Stop deleting');
+  const draw = () => {
+    const count = `${deletion.deleted + deletion.now} deleted`;
+    text.textContent = deletion.stopped ? `Stopping. ${count}` : `${count} so far`;
+  };
+  stop.addEventListener('click', () => {
+    if (deletion.stopped) return;
+    deletion.stopped = true;
+    call('sftp_remove_cancel', { deleteId: deletion.id }).catch(() => {});
+    draw();
+  });
+  line.append(text, stop);
+  const { wrap } = tab._remoteList;
+  wrap.parentElement.querySelector('.sftp-status').prepend(line);
+  draw();
+  const timer = setInterval(draw, SFTP_DELETION_MS);
+  return () => {
+    clearInterval(timer);
+    const had = line.contains(document.activeElement);
+    line.remove();
+    if (had) wrap.focus();
+  };
+}
+
 /// Delete remote items (`picked`: sftpPick), after a question that names them.
 /// What was picked goes, each as the kind it was, also when a slow listing has
 /// put another folder in the pane since. `byKey`: see sftpConfirmDelete.
@@ -2887,27 +2931,46 @@ function sftpRemoteDelete({ tabId, dir, sessionId, items }, byKey) {
   const one = items.length === 1 && `"${sftpInText(items[0].name)}"`;
   sftpConfirmDelete(sftpDeleteQuestion(items, 'remote'), async () => {
     if (!sftpSameSession(tabId, tab, sessionId)) return;
-    if (sftpDeleteInFlight) { toast('A delete is already in progress - one moment.', 'info'); return; }
-    sftpDeleteInFlight = true;
-    const slow = sftpSlowStatus(`Deleting ${one || `${items.length} items`}...`, sessionId);
-    let ok = 0, fail = 0, lastErr = null;
+    if (sftpDeletion) { toast('A delete is already in progress - one moment.', 'info'); return; }
+    const deletion = sftpDeletion = { id: '', deleted: 0, now: 0, atLeast: false, stopped: false };
+    const all = one ? sftpInText(items[0].path) : `${items.length} items in ${sftpInText(dir)}`;
+    sftpLog(tabId, `Deleting ${all}`);
+    let hide = null;
+    const slow = sftpSlowStatus(`Deleting ${one || `${items.length} items`}...`, sessionId, () => { hide = sftpShowDeletion(tab, deletion); });
+    let fail = 0, lastErr = '';
     const gone = [];
-    for (const { path, isDir } of items) {
+    for (const [i, { path, isDir }] of items.entries()) {
+      if (deletion.stopped) break;
+      deletion.id = `${Date.now().toString(36)}-${i}`;
+      let error;
       try {
-        await sftpCall('sftp_remove', { sessionId, path, isDir });
-        gone.push(path);
-        ok++;
-      } catch (e) {
+        const r = await sftpCall('sftp_remove', { sessionId, path, isDir, deleteId: deletion.id });
+        deletion.now = r.deleted;
+        if (r.atLeast) deletion.atLeast = true;
+        if (r.ok) gone.push(path);
+        error = r.error; // none when it was only stopped
+      } catch (e) { error = e; }
+      deletion.deleted += deletion.now;
+      deletion.now = 0;
+      if (error) {
         fail++;
-        lastErr = errSpelled(e);
+        lastErr = errSpelled(error);
         sftpLog(tabId, `Could not delete ${sftpInText(path)}: ${lastErr}`, 'error');
       }
     }
-    sftpDeleteInFlight = false;
+    sftpDeletion = null;
     slow.done();
-    if (ok) sftpLog(tabId, `Deleted ${one ? sftpInText(items[0].path) : `${plural(ok, 'item')} in ${sftpInText(dir)}`}`, 'ok');
-    if (fail) toast(`${ok} deleted, ${fail} failed.${lastErr ? ' ' + lastErr : ''}`, 'err');
-    else toast(`Deleted ${one || `${ok} items`}.`, 'ok');
+    hide?.();
+    if (gone.length === items.length) {
+      sftpLog(tabId, `Deleted ${all}`, 'ok');
+      toast(`Deleted ${one || `${items.length} items`}.`, 'ok');
+    } else {
+      const count = `${deletion.atLeast ? 'at least ' : ''}${deletion.deleted} deleted${fail ? `, ${fail} failed` : ''}`;
+      const went = new Set(gone);
+      const left = sftpNameList(items.filter((i) => !went.has(i.path)).map((i) => i.name));
+      sftpLog(tabId, `${deletion.stopped ? 'Stopped deleting' : 'Deleting'} ${all}: ${count}`, fail ? 'error' : '');
+      toast((deletion.stopped ? `Stopped: ${count}. Still there, whole or in part: ${left}.` : `${count[0].toUpperCase()}${count.slice(1)}.`) + (fail ? ' ' + lastErr : ''), fail ? 'err' : 'warn');
+    }
     // A stale listing after a delete is worse than a slow one: the
     // folder they were in, and every cached listing at or under a deleted
     // path - a folder visited before it was deleted was otherwise served
@@ -4538,13 +4601,14 @@ const sftpSlowChecks = new Set();
 
 /// `text` in a message that stays until done() - once what it describes has
 /// taken longer than SFTP_SLOW_MS. Not over the locked page: neither after a lock
-/// meanwhile, nor once its session is gone (sftpPruneEditConflicts).
-function sftpSlowStatus(text, sessionId) {
+/// meanwhile, nor once its session is gone (sftpPruneEditConflicts). `also` is called with it.
+function sftpSlowStatus(text, sessionId, also) {
   const check = { sessionId };
   const timer = setTimeout(() => {
     if (!state.unlocked) return;
     check.item = toast(text, 'info', { sticky: true });
     sftpSlowChecks.add(check);
+    also?.();
   }, SFTP_SLOW_MS);
   return { done() { clearTimeout(timer); sftpSlowDone(check); } };
 }

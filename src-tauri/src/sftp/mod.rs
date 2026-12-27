@@ -29,6 +29,9 @@ pub struct SftpRegistry {
     /// cancel flag. One per session by design - the search bar has one result
     /// list, so a new search supersedes the old one (A7-21).
     searches: Mutex<HashMap<String, (String, Arc<std::sync::atomic::AtomicBool>)>>,
+    /// The delete that the user has stopped last. Only its name: the page runs one at a time, and
+    /// this way a Stop that comes before the delete begins counts too.
+    stopped_delete: Mutex<Option<String>>,
 }
 
 impl SftpRegistry {
@@ -36,6 +39,7 @@ impl SftpRegistry {
         Self {
             sessions: Mutex::new(HashMap::new()),
             searches: Mutex::new(HashMap::new()),
+            stopped_delete: Mutex::default(),
         }
     }
     /// Its keep-alive starts here. False when the SSH session has ended meanwhile: nobody
@@ -116,6 +120,15 @@ impl SftpRegistry {
         {
             searches.remove(session_id);
         }
+    }
+
+    pub fn stop_delete(&self, delete_id: String) {
+        *self.stopped_delete.lock().unwrap() = Some(delete_id);
+    }
+
+    /// Only the user stops a delete. A lock does not: one that runs goes to its end.
+    pub fn is_delete_stopped(&self, delete_id: &str) -> bool {
+        self.stopped_delete.lock().unwrap().as_deref() == Some(delete_id)
     }
 
     /// Cancel whatever search the session is running (tab closed).
@@ -1055,6 +1068,19 @@ mod tests {
         reg.begin_search("sess", "s3");
         reg.finish_search("sess", "s3");
         assert!(!reg.cancel_search("sess", "s3"));
+    }
+
+    /// Stop is for one delete, also when it comes before that begins. A lock and the end of the
+    /// session stop none.
+    #[test]
+    fn only_the_user_stops_a_delete() {
+        let reg = SftpRegistry::new();
+        reg.clear();
+        reg.remove("sess");
+        assert!(!reg.is_delete_stopped("d1"));
+        reg.stop_delete("d1".into());
+        assert!(reg.is_delete_stopped("d1"));
+        assert!(!reg.is_delete_stopped("d2"));
     }
 
     /// Closing the SFTP tab, or locking the vault, ends the walk too.

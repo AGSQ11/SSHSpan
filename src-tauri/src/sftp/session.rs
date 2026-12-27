@@ -123,7 +123,19 @@ impl Channel {
 
     /// The answer to `request`, if it comes in time.
     async fn ask<T>(&self, request: impl Future<Output = Result<T>>) -> Result<T> {
-        let patience = Duration::from_secs(self.patience.load(Ordering::Relaxed));
+        self.ask_for(self.patience(), request).await
+    }
+
+    fn patience(&self) -> Duration {
+        Duration::from_secs(self.patience.load(Ordering::Relaxed))
+    }
+
+    /// The answer to `request`, if it comes within `patience`. With none, if it is there.
+    async fn ask_for<T>(
+        &self,
+        patience: Duration,
+        request: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
         let in_time = tokio::time::timeout(patience, request);
         self.answer(async { in_time.await.unwrap_or(Err(Error::Timeout)) })
             .await
@@ -287,6 +299,46 @@ impl SftpSession {
     pub async fn remove_file(&self, path: impl Into<String>) -> Result<()> {
         let remove = self.channel.raw.remove(path);
         self.channel.ask(remove).await.map(drop)
+    }
+
+    /// [`SftpSession::remove_file`] for several files, see [`SftpSession::ask_all`].
+    pub async fn remove_files(&self, paths: &[String]) -> Vec<Result<()>> {
+        let remove = |channel: Arc<Channel>, path| async move { channel.raw.remove(path).await };
+        let answers = self.ask_all(paths, remove).await.into_iter();
+        answers.map(|answer| answer.map(drop)).collect()
+    }
+
+    /// [`SftpSession::symlink_metadata`] of several entries, see [`SftpSession::ask_all`].
+    pub async fn symlink_metadata_of(&self, paths: &[String]) -> Vec<Result<FileAttributes>> {
+        let lstat = |channel: Arc<Channel>, path| async move { channel.raw.lstat(path).await };
+        let answers = self.ask_all(paths, lstat).await.into_iter();
+        answers.map(|answer| Ok(answer?.attrs)).collect()
+    }
+
+    /// Send a request for each of `paths`, all at once. The answers are in the order of `paths`.
+    /// After the first one that does not come in time nobody waits for another: what is there by
+    /// then counts.
+    async fn ask_all<T, F>(
+        &self,
+        paths: &[String],
+        request: impl Fn(Arc<Channel>, String) -> F,
+    ) -> Vec<Result<T>>
+    where
+        T: Send + Sync + 'static,
+        F: Future<Output = Result<T>> + Send + Sync + 'static,
+    {
+        let send = |path: &String| self.channel.send(|channel| request(channel, path.clone()));
+        let sent: Vec<_> = paths.iter().map(send).collect();
+        let mut patience = self.channel.patience();
+        let mut answers = Vec::new();
+        for answer in sent {
+            let answer = self.channel.ask_for(patience, answer).await;
+            if !matches!(answer, Ok(_) | Err(Error::Status(_))) {
+                patience = Duration::ZERO;
+            }
+            answers.push(answer);
+        }
+        answers
     }
 
     /// SFTP v3 says that it fails when `to` exists.
@@ -1118,6 +1170,47 @@ mod tests {
         let names: Vec<_> = listed.map(|entry| entry.file_name()).collect();
         assert_eq!(names, ["a", "b"]);
         assert_eq!(server.await.unwrap(), 4, "the CLOSE");
+    }
+
+    /// The server gets all requests before it answers one, and can answer the last one first. It
+    /// does not answer all: what has come counts, and after the first wait there is no other.
+    #[tokio::test]
+    async fn several_files_are_deleted_at_once() {
+        let (near, far) = tokio::io::duplex(1 << 16);
+        let server = tokio::spawn(async move {
+            let (from_client, mut to_client) = tokio::io::split(far);
+            let mut requests = Odd::requests(from_client);
+            // INIT, then the REMOVEs: of "b" it says "permission denied", and of "-" nothing.
+            for (kind, many) in [(2, 1), (101, 5)] {
+                let mut asked = Vec::new();
+                for _ in 0..many {
+                    asked.push(requests.recv().await.unwrap());
+                }
+                for request in asked.iter().rev().filter(|r| r.last() != Some(&b'-')) {
+                    let code = if request.last() == Some(&b'b') { 3 } else { 0 };
+                    let rest: &[u8] = &[0, 0, 0, code, 0, 0, 0, 0, 0, 0, 0, 0];
+                    let rest = if kind == 101 { rest } else { &[] };
+                    let answer = [&[kind], &request[1..5], rest].concat();
+                    to_client.write_u32(answer.len() as u32).await.unwrap();
+                    to_client.write_all(&answer).await.unwrap();
+                }
+            }
+            requests
+        });
+        let sftp = SftpSession::new(near).await.unwrap();
+        sftp.set_timeout(1);
+        let paths = ["/a", "/-", "/b", "/-", "/c"].map(String::from);
+        let took = Instant::now();
+        let answers = sftp.remove_files(&paths).await;
+        assert!(took.elapsed() < Duration::from_millis(1900));
+        let answers = answers.iter().map(|answer| match answer {
+            Ok(()) => "gone",
+            Err(Error::Status(_)) => "refused",
+            Err(_) => "no answer",
+        });
+        let want = ["gone", "no answer", "refused", "no answer", "gone"];
+        assert_eq!(answers.collect::<Vec<_>>(), want);
+        server.await.unwrap();
     }
 
     /// A channel that waits for the next transfer does not keep the queue alive in which it waits. It

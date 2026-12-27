@@ -892,6 +892,9 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
 - **Remote disk usage** - the free space via `statvfs@openssh.com`, under the remote list. It is what
   your account can use, as `df` shows it; the tooltip has the total. Hidden automatically when the
   server lacks support.
+- **A long delete on the server can be stopped** - after a second the line under the list says how
+  many entries are deleted, and has a Stop, to which Tab goes from the list. It ends after the files
+  that are on their way (32 at most), and a message says how many are gone and what is still there.
 - **Keep-alive** - a 30-second round-trip keeps idle sessions alive through NATs and
   firewalls; stopped on close, disconnect, or vault lock.
 - **Per-tab activity log** - what happens on the connection, with the time, in a few lines above the

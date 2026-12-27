@@ -254,6 +254,7 @@ pub fn run() {
             sftp_dir_size,
             sftp_mkdir,
             sftp_remove,
+            sftp_remove_cancel,
             sftp_rename,
             sftp_download,
             sftp_open_for_edit,

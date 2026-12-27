@@ -1747,34 +1747,193 @@ async fn remote_mkdir(sftp: &crate::sftp::session::SftpSession, path: &str) -> C
     }
 }
 
+/// How many files of a folder are deleted at once, where no other user can swap it.
+const DELETE_AT_ONCE: usize = 32;
+/// How often the page hears how far a delete is, at most.
+const DELETE_TOLD_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// A delete on the server that runs.
+struct RemoteDelete<'a> {
+    sftp: &'a crate::sftp::session::SftpSession,
+    /// Whether the user has stopped it.
+    stopped: &'a (dyn Fn() -> bool + Sync),
+    /// Hears how many entries are gone.
+    tell: &'a (dyn Fn(u64) + Sync),
+    deleted: std::sync::atomic::AtomicU64,
+    /// The first request without an answer, and why. It ends the delete: the next one would only
+    /// wait as long again. When it was a REMOVE, more can be gone than was counted.
+    unanswered: std::sync::OnceLock<String>,
+    /// The uid of the user who is logged in, when it is known.
+    user: std::sync::OnceLock<u32>,
+}
+
+impl<'a> RemoteDelete<'a> {
+    fn new(
+        sftp: &'a crate::sftp::session::SftpSession,
+        stopped: &'a (dyn Fn() -> bool + Sync),
+        tell: &'a (dyn Fn(u64) + Sync),
+    ) -> Self {
+        Self {
+            sftp,
+            stopped,
+            tell,
+            deleted: 0.into(),
+            unanswered: Default::default(),
+            user: Default::default(),
+        }
+    }
+
+    fn is_over(&self) -> bool {
+        (self.stopped)() || self.unanswered.get().is_some()
+    }
+
+    /// The answer to `request`, or what to tell when there is none or the server has refused.
+    fn heard<T>(
+        &self,
+        request: &str,
+        answer: Result<T, russh_sftp::client::error::Error>,
+    ) -> Result<T, String> {
+        answer.map_err(|e| {
+            let refused = matches!(e, russh_sftp::client::error::Error::Status(_));
+            let why = format!("{request}: {}", sftp_error_detail(e));
+            if !refused {
+                self.unanswered.get_or_init(|| why.clone());
+            }
+            why
+        })
+    }
+
+    fn deleted(&self) -> u64 {
+        self.deleted.load(Ordering::SeqCst)
+    }
+
+    fn gone(&self, entries: u64) {
+        self.deleted.fetch_add(entries, Ordering::SeqCst);
+        (self.tell)(self.deleted());
+    }
+
+    /// REMOVE: a file goes, and a link itself. A folder stays.
+    async fn unlink(&self, path: &str) -> Result<(), String> {
+        let removed = self.sftp.remove_file(path).await;
+        self.heard(&format!("rm {path}"), removed)?;
+        self.gone(1);
+        Ok(())
+    }
+
+    async fn real(&self, path: &str) -> Result<String, String> {
+        let real = self.sftp.canonicalize(path).await;
+        self.heard(&format!("REALPATH {path} failed"), real)
+    }
+
+    /// [`still_resolves_to`] of a delete.
+    async fn still_resolves_to(&self, path: &str, real: &str) -> Result<(), String> {
+        must_be(path, real, &self.real(path).await?)
+    }
+
+    /// Whether only root and the user who is logged in can swap what is in `folder`, by its owner
+    /// and its mode.
+    fn is_ours(&self, folder: &russh_sftp::protocol::FileAttributes) -> bool {
+        let (Some(uid), Some(mode)) = (folder.uid, folder.permissions) else {
+            return false;
+        };
+        classify_attrs(folder) == Some(EntryKind::Dir)
+            && (uid == 0 || self.user.get() == Some(&uid))
+            && mode & 0o022 == 0
+    }
+
+    /// The attributes of the folder `real`, a REALPATH, if no other user can swap it for something
+    /// else. Who can write in a folder above it can. The user who is logged in is taken to be the
+    /// owner of the folder where a login begins.
+    async fn out_of_reach(&self, real: &str) -> Option<russh_sftp::protocol::FileAttributes> {
+        let above = real.match_indices('/').map(|(at, _)| &real[..at.max(1)]);
+        let asked: Vec<_> = above.chain([real, "."]).map(String::from).collect();
+        let answers = self.sftp.symlink_metadata_of(&asked).await;
+        let mut folders = Vec::new();
+        for (path, answer) in asked.iter().zip(answers) {
+            folders.push(self.heard(&format!("stat {path}"), answer).ok());
+        }
+        if let Some(uid) = folders.pop().flatten().and_then(|login| login.uid) {
+            let _ = self.user.set(uid);
+        }
+        let folder = folders.pop().flatten()?;
+        let is_ours = |above: &Option<_>| above.as_ref().is_some_and(|above| self.is_ours(above));
+        (real.starts_with('/') && folders.iter().all(is_ours)).then_some(folder)
+    }
+}
+
+/// What is told of something that is not done: what had failed `before`, if anything, and `why`.
+fn after(before: Option<String>, why: String) -> String {
+    match before {
+        Some(before) => format!("{before} ({why})"),
+        None => why,
+    }
+}
+
+/// Delete one entry of the server, a folder with everything in it. The page gives each call a
+/// `delete_id`: it hears of a long one by `sftp-delete` events with how many entries are gone, and
+/// ends it with [`sftp_remove_cancel`]. The answer says how many are gone at the end, and with
+/// `atLeast` that the server left a request without an answer, so it can be more. When it is not
+/// `ok`, `error` is the first thing that failed, or empty when nothing did and the user has stopped
+/// it.
 #[tauri::command]
 pub async fn sftp_remove(
     app: AppHandle,
     session_id: String,
     path: String,
     is_dir: bool,
+    delete_id: String,
 ) -> CmdResult<serde_json::Value> {
+    use tauri::Emitter;
     let sftp = sftp_from_session(&app, &session_id)?;
-    remote_remove(&sftp, &path, is_dir).await?;
+    let stopped = || app.state::<SftpRegistry>().is_delete_stopped(&delete_id);
+    let told = std::sync::Mutex::new(std::time::Instant::now());
+    let tell = |deleted| {
+        let mut told = told.lock().unwrap();
+        if told.elapsed() >= DELETE_TOLD_EVERY {
+            *told = std::time::Instant::now();
+            let event = serde_json::json!({ "deleteId": delete_id, "deleted": deleted });
+            let _ = app.emit("sftp-delete", event);
+        }
+    };
+    let run = RemoteDelete::new(&sftp, &stopped, &tell);
+    let error = remove_entry(&run, &path, is_dir).await.err();
+    Ok(serde_json::json!({
+        "ok": error.is_none(),
+        "deleted": run.deleted(),
+        "atLeast": run.unanswered.get().is_some(),
+        "error": error,
+    }))
+}
+
+/// Stop the delete `delete_id` ([`sftp_remove`]): what is on its way still goes, and nothing after
+/// it.
+#[tauri::command]
+pub fn sftp_remove_cancel(app: AppHandle, delete_id: String) -> CmdResult<serde_json::Value> {
+    app.state::<SftpRegistry>().stop_delete(delete_id);
     Ok(serde_json::json!({ "ok": true }))
 }
 
 /// Delete the remote file `path`, or the folder `path` with everything in it
-/// ([`sftp_remove`]).
-async fn remote_remove(
-    sftp: &crate::sftp::session::SftpSession,
-    path: &str,
-    is_dir: bool,
-) -> CmdResult<()> {
-    if is_dir {
+/// ([`sftp_remove`]). An empty error: the user has stopped it, and nothing had failed. A request
+/// without an answer ends it, so that is told too when something else had failed before.
+async fn remove_entry(run: &RemoteDelete<'_>, path: &str, is_dir: bool) -> Result<(), String> {
+    if (run.stopped)() {
+        return Err(String::new());
+    }
+    let removed = if is_dir {
         // Recursive delete: rmdir only succeeds on an EMPTY directory, so a
         // folder with contents must be emptied depth-first first.
-        remove_remote_tree(sftp, path).await.map_err(CmdError)
+        remove_tree(run, path).await
     } else {
-        sftp.remove_file(path)
-            .await
-            .map_err(|e| describe_sftp_error("rm", e))
-    }
+        let removed = run.sftp.remove_file(path).await;
+        run.heard("rm failed", removed).map(|()| run.gone(1))
+    };
+    removed.map_err(|first| match run.unanswered.get() {
+        Some(why) if !first.contains(why) => {
+            after(Some(first).filter(|first| !first.is_empty()), why.clone())
+        }
+        _ => first,
+    })
 }
 
 /// Delete the remote folder `path` and everything in it (the recursive
@@ -1782,15 +1941,14 @@ async fn remote_remove(
 /// folder must not empty the folder it points to (READDIR follows a link).
 /// LSTAT says what `path` is; on a server that leaves the type bits out it
 /// is walked only when it resolves to itself (see [`resolves_to_itself`]).
-fn remove_remote_tree<'a>(
-    sftp: &'a crate::sftp::session::SftpSession,
+fn remove_tree<'a>(
+    run: &'a RemoteDelete<'a>,
     path: &'a str,
 ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
     Box::pin(async move {
-        let md = sftp
-            .symlink_metadata(path)
-            .await
-            .map_err(|e| format!("stat {path}: {}", sftp_error_detail(e)))?;
+        let sftp = run.sftp;
+        let md = sftp.symlink_metadata(path).await;
+        let md = run.heard(&format!("stat {path}"), md)?;
         let is_link = match classify_attrs(&md) {
             Some(kind) => kind == EntryKind::Symlink,
             None => !matches!(
@@ -1799,16 +1957,16 @@ fn remove_remote_tree<'a>(
             ),
         };
         if is_link {
-            return sftp
-                .remove_file(path)
-                .await
-                .map_err(|e| format!("rm {path}: {}", sftp_error_detail(e)));
+            return run.unlink(path).await;
         }
-        let real = sftp
-            .canonicalize(path)
-            .await
-            .map_err(|e| format!("REALPATH {path} failed: {}", sftp_error_detail(e)))?;
-        remove_tree_below(sftp, path, &real).await
+        let real = run.real(path).await?;
+        let out_of_reach = run.out_of_reach(&real).await;
+        if run.is_over() {
+            return Err(String::new());
+        }
+        // Somebody can still swap a link on the way to it. Its REALPATH has none.
+        let path = out_of_reach.as_ref().map_or(path, |_| &real);
+        remove_tree_below(run, path, &real, out_of_reach.as_ref()).await
     })
 }
 
@@ -1825,13 +1983,20 @@ async fn still_resolves_to(
     path: &str,
     real: &str,
 ) -> Result<(), String> {
-    match sftp.canonicalize(path).await {
-        Ok(now) if now == real => Ok(()),
-        _ => Err(format!(
-            "{path} changed while it was being worked on (it no longer leads to {real}); \
-             nothing more was changed there"
-        )),
+    let now = sftp.canonicalize(path).await;
+    let now = now.map_err(|e| format!("REALPATH {path} failed: {}", sftp_error_detail(e)))?;
+    must_be(path, real, &now)
+}
+
+/// [`still_resolves_to`] when `now` is the REALPATH of `path`.
+fn must_be(path: &str, real: &str, now: &str) -> Result<(), String> {
+    if now == real {
+        return Ok(());
     }
+    Err(format!(
+        "{path} changed while it was being worked on (it no longer leads to {real}); \
+         nothing more was changed there"
+    ))
 }
 
 /// Depth-first recursive delete of a remote directory tree. Children are
@@ -1840,52 +2005,88 @@ async fn still_resolves_to(
 /// An entry whose type the server leaves out is removed by
 /// [`remove_untyped`]: REMOVE first, a folder only if it resolves to itself.
 ///
+/// What the listing calls neither a folder nor leaves open needs no LSTAT:
+/// REMOVE never follows a link and never removes a folder, so a listing that is
+/// wrong or old loses nothing. It goes in groups of [`DELETE_AT_ONCE`], all
+/// requests of one at once, where no other user can swap the folder while they
+/// are on their way. `out_of_reach` says that: it has the attributes of the
+/// folder then, which decide the same for the folders in it, and `path` is
+/// `real`. Elsewhere a group is one file, so that a swap costs one at most.
+///
 /// `real` is the REALPATH `path` had when it was classified as a folder
 /// ([`still_resolves_to`]): checked before the listing and before every
-/// change in the folder, so a folder another user swapped for a link stops
-/// the walk instead of being emptied through the link.
+/// change in the folder, a group being one, so a folder another user swapped
+/// for a link stops the walk instead of being emptied through the link.
+///
+/// When the user stops it, or a request had no answer, it ends before the next
+/// change, with the first error so far or an empty one.
 fn remove_tree_below<'a>(
-    sftp: &'a crate::sftp::session::SftpSession,
+    run: &'a RemoteDelete<'a>,
     path: &'a str,
     real: &'a str,
+    out_of_reach: Option<&'a russh_sftp::protocol::FileAttributes>,
 ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
     Box::pin(async move {
+        let sftp = run.sftp;
         let mut first_err: Option<String> = None;
-        still_resolves_to(sftp, path, real).await?;
-        let mut entries = sftp
-            .read_dir(path)
-            .await
-            .map_err(|e| format!("list {path}: {}", sftp_error_detail(e)))?;
-        while let Some(entry) = entries.next() {
-            let name = entry.file_name().to_string();
-            if name == "." || name == ".." {
-                continue;
+        run.still_resolves_to(path, real).await?;
+        let listed = sftp.read_dir(path).await;
+        let entries = run.heard(&format!("list {path}"), listed)?;
+        let (others, files): (Vec<_>, Vec<_>) = entries.partition(|entry| {
+            matches!(
+                classify_attrs(&entry.metadata()),
+                None | Some(EntryKind::Dir)
+            )
+        });
+        let at_once = out_of_reach.map_or(1, |_| DELETE_AT_ONCE);
+        for group in files.chunks(at_once) {
+            if run.is_over() {
+                return Err(first_err.unwrap_or_default());
             }
-            let child = format!("{}/{}", path.trim_end_matches('/'), name);
-            let md = match sftp.symlink_metadata(&child).await {
+            if let Err(why) = run.still_resolves_to(path, real).await {
+                return Err(after(first_err, why));
+            }
+            let paths = group.iter().map(|e| join_remote(path, &e.file_name()));
+            let group: Vec<_> = paths.collect();
+            let answers = sftp.remove_files(&group).await;
+            run.gone(answers.iter().filter(|answer| answer.is_ok()).count() as u64);
+            for (file, answer) in group.iter().zip(answers) {
+                if let Err(why) = run.heard(&format!("rm {file}"), answer) {
+                    first_err.get_or_insert(why);
+                }
+            }
+        }
+        for entry in others {
+            if run.is_over() {
+                return Err(first_err.unwrap_or_default());
+            }
+            let name = entry.file_name();
+            let child = join_remote(path, &name);
+            let md = sftp.symlink_metadata(&child).await;
+            let md = match run.heard(&format!("stat {child}"), md) {
                 Ok(m) => m,
-                Err(e) => {
+                Err(why) => {
                     // A child that vanishes mid-walk (or is unreadable) should
                     // not abort the whole delete - record and keep going.
-                    if first_err.is_none() {
-                        first_err = Some(format!("stat {child}: {}", sftp_error_detail(e)));
-                    }
+                    first_err.get_or_insert(why);
                     continue;
                 }
             };
             // Right before acting on the entry: the folder is still the one
             // that was classified, so `child` is inside it.
-            still_resolves_to(sftp, path, real).await?;
+            if let Err(why) = run.still_resolves_to(path, real).await {
+                return Err(after(first_err, why));
+            }
             let child_real = join_remote(real, &name);
             let res = match classify_attrs(&md) {
-                Some(EntryKind::Dir) => remove_tree_below(sftp, &child, &child_real).await,
+                Some(EntryKind::Dir) => {
+                    let is_ours = out_of_reach.is_some_and(|folder| run.is_ours(folder));
+                    remove_tree_below(run, &child, &child_real, is_ours.then_some(&md)).await
+                }
                 // Links and everything else are unlinked; a link is never
                 // followed.
-                Some(_) => sftp
-                    .remove_file(&child)
-                    .await
-                    .map_err(|e| format!("rm {child}: {}", sftp_error_detail(e))),
-                None => remove_untyped(sftp, &child, &child_real).await,
+                Some(_) => run.unlink(&child).await,
+                None => remove_untyped(run, &child, &child_real).await,
             };
             if let Err(e) = res {
                 if first_err.is_none() {
@@ -1893,16 +2094,19 @@ fn remove_tree_below<'a>(
                 }
             }
         }
-        still_resolves_to(sftp, path, real).await?;
+        if run.is_over() {
+            return Err(first_err.unwrap_or_default());
+        }
+        if let Err(why) = run.still_resolves_to(path, real).await {
+            return Err(after(first_err, why));
+        }
         // rmdir regardless, so a partially-emptied dir still goes away when it
         // became empty; surface the first child error only if the dir remains.
-        if let Err(e) = sftp.remove_dir(path).await {
-            let e = sftp_error_detail(e);
-            return Err(match first_err {
-                Some(fe) => format!("{fe} (rmdir {path}: {e})"),
-                None => format!("rmdir {path}: {e}"),
-            });
+        let removed = sftp.remove_dir(path).await;
+        if let Err(why) = run.heard(&format!("rmdir {path}"), removed) {
+            return Err(after(first_err, why));
         }
+        run.gone(1);
         Ok(())
     })
 }
@@ -1912,23 +2116,27 @@ fn remove_tree_below<'a>(
 /// simply gone - nothing to tell apart, and READLINK is not needed (it used
 /// to be, so a server without it kept every file). Only when REMOVE fails is
 /// the entry opened as a folder, and since that follows a link, it is
-/// emptied only when it resolves to itself (see [`resolves_to_itself`]);
-/// anything else is left, with REMOVE's error.
+/// emptied only when it resolves to itself (`child_real`, see
+/// [`resolves_to_itself`]); anything else is left, with REMOVE's error.
 async fn remove_untyped(
-    sftp: &crate::sftp::session::SftpSession,
+    run: &RemoteDelete<'_>,
     child: &str,
     child_real: &str,
 ) -> Result<(), String> {
-    let refused = match sftp.remove_file(child).await {
+    let refused = match run.unlink(child).await {
         Ok(()) => return Ok(()),
-        Err(e) => format!("rm {child}: {}", sftp_error_detail(e)),
+        Err(e) => e,
     };
-    if probe_folder(sftp, child).await != EntryKind::Dir {
+    if run.unanswered.get().is_some() {
         return Err(refused);
     }
-    match resolves_to_itself(sftp, child, &mut RealFolder::default()).await {
-        Ok(true) => remove_tree_below(sftp, child, child_real).await,
-        Ok(false) => Err(format!(
+    let listed = run.sftp.read_dir(child).await;
+    if run.heard(&format!("list {child}"), listed).is_err() {
+        return Err(refused);
+    }
+    match run.real(child).await {
+        Ok(real) if real == child_real => remove_tree_below(run, child, child_real, None).await,
+        Ok(_) => Err(format!(
             "{refused} (it leads to a folder somewhere else, which was left alone)"
         )),
         Err(why) => Err(format!("{refused} ({why})")),
@@ -13560,6 +13768,352 @@ mod tests {
             assert_eq!(fx.read("/outside/f1"), b"keep", "{opened}");
             assert_eq!(fx.read("/outside/b/f1"), b"keep", "{opened}");
         }
+    }
+
+    /// A delete that nobody watches or stops.
+    #[cfg(unix)]
+    async fn remote_remove(
+        sftp: &crate::sftp::session::SftpSession,
+        path: &str,
+        is_dir: bool,
+    ) -> CmdResult<()> {
+        let run = RemoteDelete::new(sftp, &|| false, &|_| ());
+        remove_entry(&run, path, is_dir).await.map_err(CmdError)
+    }
+
+    #[cfg(unix)]
+    async fn remove_remote_tree(
+        sftp: &crate::sftp::session::SftpSession,
+        path: &str,
+    ) -> Result<(), String> {
+        remote_remove(sftp, path, true).await.map_err(|e| e.0)
+    }
+
+    /// `/t/a` with 100 files. Nobody else can write there or above.
+    #[cfg(unix)]
+    async fn hundred_files() -> (
+        crate::sftp::session::SftpSession,
+        crate::sftp::testkit::Fixture,
+    ) {
+        let (sftp, fx) = crate::sftp::testkit::serve().await;
+        for i in 0..100 {
+            fx.write(&format!("/t/a/f{i}"), b"x");
+        }
+        for folder in ["/", "/t", "/t/a"] {
+            set_mode(&fx, folder, 0o755);
+        }
+        (sftp, fx)
+    }
+
+    #[cfg(unix)]
+    fn files_in(fx: &crate::sftp::testkit::Fixture, folder: &str) -> usize {
+        std::fs::read_dir(fx.path(folder)).unwrap().count()
+    }
+
+    /// One look at the folder for each group of files, and none at a file whose kind the
+    /// listing tells. It was one of each for every file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_files_of_a_folder_are_deleted_with_few_other_requests() {
+        let (sftp, fx) = hundred_files().await;
+        assert_eq!(remove_remote_tree(&sftp, "/t/a").await, Ok(()));
+        assert!(!fx.exists("/t/a"));
+        let knobs = fx.knobs.lock().unwrap();
+        // LSTAT: what it is, and at once itself, the 2 folders above it, and where a login begins.
+        // REALPATH: what it is, before the listing, before each of the 4 groups and at the end.
+        let asked = (knobs.lstat_calls, knobs.realpath_calls, knobs.ops.len());
+        assert_eq!(asked, (5, 7, 100), "LSTAT, REALPATH, REMOVE");
+    }
+
+    /// Groups are for folders that no other user can swap. Who can write in a folder above one can.
+    /// There each file has a REALPATH before it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sec_files_go_one_by_one_where_another_user_can_swap_their_folder() {
+        use crate::sftp::testkit::Fixture;
+        let own = |fx: &Fixture, owners: &[(&str, Option<u32>)]| {
+            let owners = owners.iter().map(|(path, uid)| (path.to_string(), *uid));
+            fx.knobs.lock().unwrap().owners.extend(owners);
+        };
+        const ROOT: Option<u32> = Some(0);
+        const OTHER: Option<u32> = Some(1001);
+        // What differs from a tree of the user 1000, who is logged in.
+        type Case<'a> = (&'a str, &'a dyn Fn(&Fixture), bool);
+        let cases: [Case; 13] = [
+            ("nothing", &|_| (), true),
+            ("root's", &|fx| own(fx, &[("/", ROOT), ("/t", ROOT)]), true),
+            (
+                "anyone can write in the folder itself",
+                &|fx| set_mode(fx, "/t/a", 0o777),
+                true,
+            ),
+            (
+                "another user's itself",
+                &|fx| own(fx, &[("/t/a", OTHER)]),
+                true,
+            ),
+            (
+                "root's, and nobody knows who asks",
+                &|fx| own(fx, &[("/", ROOT), ("/t", ROOT), (".", None)]),
+                true,
+            ),
+            (
+                "nobody knows who asks",
+                &|fx| own(fx, &[(".", None)]),
+                false,
+            ),
+            ("another user's", &|fx| own(fx, &[("/t", OTHER)]), false),
+            (
+                "another user's, further up",
+                &|fx| own(fx, &[("/", OTHER)]),
+                false,
+            ),
+            ("a group can write", &|fx| set_mode(fx, "/t", 0o775), false),
+            (
+                "all can write, further up",
+                &|fx| set_mode(fx, "/", 0o757),
+                false,
+            ),
+            ("as /tmp is", &|fx| set_mode(fx, "/t", 0o1777), false),
+            (
+                "no owners",
+                &|fx| own(fx, &[("/", None), ("/t", None), (".", None)]),
+                false,
+            ),
+            (
+                "nobody may look",
+                &|fx| fx.knobs.lock().unwrap().lstat_refused.push("/".into()),
+                false,
+            ),
+        ];
+        for (what, change, in_groups) in cases {
+            let (sftp, fx) = hundred_files().await;
+            own(
+                &fx,
+                &[("/", Some(1000)), ("/t", Some(1000)), (".", Some(1000))],
+            );
+            change(&fx);
+            assert_eq!(remove_remote_tree(&sftp, "/t/a").await, Ok(()), "{what}");
+            assert!(!fx.exists("/t/a"), "{what}");
+            let asked = fx.knobs.lock().unwrap().realpath_calls;
+            assert_eq!(asked, if in_groups { 7 } else { 103 }, "{what}");
+        }
+    }
+
+    /// Below a folder that others can write in, files go one by one, and that costs no request
+    /// more: the folder was looked at anyway.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sec_who_can_write_in_a_folder_counts_for_those_in_it() {
+        for (mode, realpaths) in [(0o755, 12), (0o777, 50)] {
+            let (sftp, fx) = hundred_files().await;
+            for i in 0..40 {
+                fx.write(&format!("/t/a/b/f{i}"), b"x");
+            }
+            set_mode(&fx, "/t/a", mode);
+            assert_eq!(remove_remote_tree(&sftp, "/t/a").await, Ok(()));
+            let knobs = fx.knobs.lock().unwrap();
+            let asked = (knobs.lstat_calls, knobs.realpath_calls);
+            assert_eq!(asked, (6, realpaths), "{mode:o}");
+        }
+    }
+
+    /// Another user sees the first file go, and swaps the folder for a link, or a link on the way to
+    /// it for another one. Nothing goes where that leads.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sec_recursive_delete_loses_nothing_to_a_swap_at_its_first_file() {
+        for (picked, swapped, target) in [
+            ("/t/a", "/t/a", "../outside/a"),
+            ("/shared/link/a", "/shared/link", "../outside"),
+        ] {
+            let (sftp, fx) = hundred_files().await;
+            for i in 0..100 {
+                fx.write(&format!("/outside/a/f{i}"), b"keep");
+            }
+            fx.symlink("../t", "/shared/link");
+            set_mode(&fx, swapped.rsplit_once('/').unwrap().0, 0o777);
+            let (at, moved) = (fx.path(swapped), fx.path("/moved"));
+            let mut is_first = true;
+            fx.knobs.lock().unwrap().on_removed = Some(Box::new(move |_| {
+                if std::mem::take(&mut is_first) {
+                    std::fs::rename(&at, &moved).unwrap();
+                    std::os::unix::fs::symlink(target, &at).unwrap();
+                }
+            }));
+
+            let deleted = remove_remote_tree(&sftp, picked).await;
+
+            assert_eq!(files_in(&fx, "/outside/a"), 100, "{picked}");
+            if swapped == picked {
+                let why = deleted.unwrap_err();
+                assert!(why.starts_with("/t/a changed while it was"), "{why}");
+                assert_eq!(files_in(&fx, "/moved"), 99);
+            } else {
+                assert_eq!(deleted, Ok(()), "what was picked is where it was");
+                assert!(!fx.exists("/t/a"));
+            }
+        }
+    }
+
+    /// The server falls silent. The first request without an answer ends the delete: nobody waits
+    /// for another one. What is told says so, after what had failed before.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_delete_ends_at_the_first_request_without_an_answer() {
+        // The mode of the folder above, where the server falls silent, and then: how many REMOVEs and
+        // REALPATHs it got, and how many files were counted. The first REMOVE fails: it has no
+        // answer, or is refused when a REALPATH has none later.
+        for (mode, from, removes, realpaths, counted) in [
+            (0o755, ("remove", 0), 32, 3, 0),
+            (0o777, ("remove", 0), 1, 3, 0),
+            (0o755, ("realpath", 4), 32, 4, 31),
+            (0o777, ("realpath", 5), 2, 5, 1),
+        ] {
+            let (sftp, fx) = hundred_files().await;
+            set_mode(&fx, "/t", mode);
+            {
+                let mut knobs = fx.knobs.lock().unwrap();
+                knobs.silent_from = Some(from);
+                knobs.remove_refusals_left = usize::from(from.0 == "realpath");
+            }
+            sftp.set_timeout(1);
+            let deletion = RemoteDelete::new(&sftp, &|| false, &|_| ());
+            let took = std::time::Instant::now();
+
+            let why = remove_entry(&deletion, "/t/a", true).await.unwrap_err();
+
+            let took = took.elapsed().as_millis();
+            assert!(took < 1900, "{from:?}: {took} ms");
+            let ops = fx.ops();
+            assert_eq!(ops.len(), removes, "{from:?}");
+            assert_eq!(
+                fx.knobs.lock().unwrap().realpath_calls,
+                realpaths,
+                "{from:?}"
+            );
+            assert_eq!(deletion.deleted(), counted, "{from:?}");
+            assert!(deletion.unanswered.get().is_some(), "so it can be more");
+            let first = ops[0].replace("remove", "rm");
+            let want = match from.0 {
+                "remove" => format!("{first}: Timeout"),
+                _ => format!("{first}: Permission denied (code 3) (REALPATH /t/a failed: Timeout)"),
+            };
+            assert_eq!(why, want, "{from:?}");
+        }
+    }
+
+    /// The folder is swapped when a group is done: the next one does not begin.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sec_recursive_delete_stops_between_two_groups_of_files() {
+        let (sftp, fx) = hundred_files().await;
+        for i in 0..100 {
+            fx.write(&format!("/outside/f{i}"), b"keep");
+        }
+        let (folder, mut gone) = (fx.path("/t/a"), 0);
+        fx.knobs.lock().unwrap().on_removed = Some(Box::new(move |_| {
+            gone += 1;
+            if gone == DELETE_AT_ONCE {
+                std::fs::rename(&folder, folder.with_extension("moved")).unwrap();
+                std::os::unix::fs::symlink("../outside", &folder).unwrap();
+            }
+        }));
+
+        let why = remove_remote_tree(&sftp, "/t").await.unwrap_err();
+
+        assert!(why.contains("/t/a changed while it was"), "{why}");
+        assert_eq!(files_in(&fx, "/outside"), 100);
+        assert_eq!(files_in(&fx, "/t/a.moved"), 100 - DELETE_AT_ONCE);
+    }
+
+    /// Files that the server keeps do not hold up the others, and the first one is named.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_that_cannot_be_deleted_does_not_hold_up_its_group() {
+        let (sftp, fx) = hundred_files().await;
+        let kept = ["/t/a/f7", "/t/a/f8", "/t/a/f70"];
+        fx.knobs.lock().unwrap().remove_refused = kept.map(String::from).into();
+        let gone = std::sync::atomic::AtomicU64::new(0);
+        let tell = |n| gone.store(n, Ordering::SeqCst);
+        let deletion = RemoteDelete::new(&sftp, &|| false, &tell);
+
+        let why = remove_entry(&deletion, "/t/a", true).await.unwrap_err();
+
+        let ops = fx.ops();
+        let first = ops
+            .iter()
+            .filter_map(|op| op.strip_prefix("remove "))
+            .find(|path| kept.contains(path))
+            .unwrap();
+        let begins = format!("rm {first}: Permission denied");
+        assert!(why.starts_with(&begins), "{why}");
+        assert!(why.contains("(rmdir /t/a: "), "{why}");
+        assert!(kept.iter().all(|path| fx.exists(path)));
+        assert_eq!(files_in(&fx, "/t/a"), 3);
+        assert_eq!(gone.into_inner(), 97);
+    }
+
+    /// Stop: what is on its way goes, and nothing after it. No error is told then.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_delete_that_is_stopped_ends_after_the_files_on_their_way() {
+        let (sftp, fx) = hundred_files().await;
+        fx.write("/t/b/f", b"x");
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (stops, mut gone) = (stop.clone(), 0);
+        fx.knobs.lock().unwrap().on_removed = Some(Box::new(move |_| {
+            gone += 1;
+            if gone == DELETE_AT_ONCE + 1 {
+                stops.store(true, Ordering::SeqCst);
+            }
+        }));
+        let stopped = || stop.load(Ordering::SeqCst);
+        let deletion = RemoteDelete::new(&sftp, &stopped, &|_| ());
+
+        let ended = remove_entry(&deletion, "/t/a", true).await;
+        assert_eq!(ended, Err(String::new()));
+        assert_eq!(deletion.deleted(), 2 * DELETE_AT_ONCE as u64);
+        assert_eq!(files_in(&fx, "/t/a"), 100 - 2 * DELETE_AT_ONCE);
+
+        for (path, is_dir) in [("/t/b/f", false), ("/t/b", true), ("/t", true)] {
+            let ended = remove_entry(&deletion, path, is_dir).await;
+            assert_eq!(ended, Err(String::new()), "{path}");
+        }
+        assert!(fx.exists("/t/b/f"));
+    }
+
+    /// The kinds that a listing tells can be wrong. What it calls a file and is a folder stays,
+    /// with all in it, and that is said. What it calls a folder is looked at, so a link to one
+    /// is unlinked and not emptied, and so is what it does not tell.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_listing_that_lies_loses_nothing() {
+        let (sftp, fx) = crate::sftp::testkit::serve().await;
+        fx.write("/keep/precious", b"keep me");
+        fx.write("/t/d/f", b"x");
+        fx.write("/t/untold/f", b"x");
+        fx.write("/t/f", b"x");
+        fx.symlink("../keep", "/t/link");
+        fx.symlink("../keep", "/t/other");
+        let mut kinds = vec![
+            ("/t/link".into(), 0o040000),
+            ("/t/other".into(), 0),
+            ("/t/untold".into(), 0),
+            ("/t/d".into(), 0o100000),
+        ];
+        fx.knobs.lock().unwrap().listed_as = kinds.clone();
+
+        let why = remove_remote_tree(&sftp, "/t").await.unwrap_err();
+
+        assert!(why.starts_with("rm /t/d: "), "{why}");
+        assert!(fx.exists("/t/d/f"));
+        assert_eq!(files_in(&fx, "/t"), 1);
+
+        kinds.pop();
+        fx.knobs.lock().unwrap().listed_as = kinds;
+        assert_eq!(remove_remote_tree(&sftp, "/t").await, Ok(()));
+        assert_eq!(fx.read("/keep/precious"), b"keep me");
     }
 
     #[cfg(unix)]

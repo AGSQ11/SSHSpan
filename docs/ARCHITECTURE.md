@@ -178,7 +178,7 @@ Tauri-managed state created in `lib.rs`:
 
 ## IPC surface
 
-`tauri::generate_handler!` registers **123 commands**. Default Tauri parameter mapping uses
+`tauri::generate_handler!` registers **124 commands**. Default Tauri parameter mapping uses
 camelCase on the JavaScript wire. `mcp_save_server` and `mcp_set_tool_state` explicitly use snake_case;
 `scripts/check-ipc-args.js` is the enforced source of truth and also rejects renderer calls to
 commands absent from `generate_handler!`. A command that takes `Option<T>` silently reads a
@@ -194,7 +194,7 @@ misspelled key as `None`, which is why that check exists.
 | Servers (14) | `server_list`, `server_save`, `putty_list_sessions`, `server_delete`, `quick_connect_open`, `quick_connect_forget`, `handoff_take_pending`, `category_ensure_host_path`, `pmxspan_status`, `pmxspan_pick_path`, `pmxspan_clear_path`, `pmxspan_manage_server`, `pmxspan_add_key`, `deep_link_set_registered` |
 | Terminal/host keys (8) | `terminal_connect`, `terminal_send`, `terminal_resize`, `terminal_disconnect`, `terminal_list`, `server_test`, `known_hosts_list`, `known_hosts_forget` |
 | Activity (1) | `heartbeat` |
-| SFTP (39) | `sftp_open`, `sftp_list_dir`, `sftp_resolve_link`, `sftp_dir_size`, `sftp_mkdir`, `sftp_remove`, `sftp_rename`, `sftp_download`, `sftp_open_for_edit`, `sftp_close_edit`, `sftp_edit_resolve`, `sftp_chmod`, `sftp_get_permissions`, `sftp_touch`, `sftp_fs_info`, `sftp_queue_add`, `sftp_queue_list`, `sftp_queue_cancel`, `sftp_queue_cancel_all`, `sftp_queue_remove`, `sftp_queue_retry`, `sftp_queue_answer`, `sftp_queue_pause`, `sftp_queue_resume`, `sftp_queue_pause_all`, `sftp_queue_resume_all`, `sftp_queue_set_rate_limit`, `sftp_queue_clear_finished`, `sftp_server_copy`, `sftp_search`, `sftp_search_cancel`, `sftp_bookmarks_list`, `sftp_bookmarks_save`, `sftp_local_list`, `sftp_local_mkdir`, `sftp_local_rename`, `sftp_local_remove`, `sftp_local_open_folder`, `sftp_close` |
+| SFTP (40) | `sftp_open`, `sftp_list_dir`, `sftp_resolve_link`, `sftp_dir_size`, `sftp_mkdir`, `sftp_remove`, `sftp_remove_cancel`, `sftp_rename`, `sftp_download`, `sftp_open_for_edit`, `sftp_close_edit`, `sftp_edit_resolve`, `sftp_chmod`, `sftp_get_permissions`, `sftp_touch`, `sftp_fs_info`, `sftp_queue_add`, `sftp_queue_list`, `sftp_queue_cancel`, `sftp_queue_cancel_all`, `sftp_queue_remove`, `sftp_queue_retry`, `sftp_queue_answer`, `sftp_queue_pause`, `sftp_queue_resume`, `sftp_queue_pause_all`, `sftp_queue_resume_all`, `sftp_queue_set_rate_limit`, `sftp_queue_clear_finished`, `sftp_server_copy`, `sftp_search`, `sftp_search_cancel`, `sftp_bookmarks_list`, `sftp_bookmarks_save`, `sftp_local_list`, `sftp_local_mkdir`, `sftp_local_rename`, `sftp_local_remove`, `sftp_local_open_folder`, `sftp_close` |
 | Bitwarden (5) | `bitwarden_get_config`, `bitwarden_save_config`, `bitwarden_test_connection`, `bitwarden_sync`, `bitwarden_allow_sync` |
 | Assistant (8) | `assistant_get_config`, `assistant_save_config`, `assistant_test_connection`, `assistant_chat`, `assistant_set_level`, `assistant_get_level`, `assistant_exec`, `assistant_type_text` |
 | MCP (6) | `mcp_list_servers`, `mcp_save_server`, `mcp_remove_server`, `mcp_test_connection`, `mcp_set_tool_state`, `mcp_call_tool` |
@@ -442,6 +442,7 @@ event. These events go to the renderer:
 | --- | --- | --- | --- |
 | `sftp-queue` | `sftp/queue.rs` | `{ seq, all, jobs: [...] }` (the jobs that changed, or the whole list: `all`; at most 500 at once) | patches queue rows in place, once per picture however many events came, and drops those that a whole list is without; ignores what is older than the state it has. Not sent while the vault is locked: the page asks with `sftp_queue_list` after the unlock |
 | `sftp-search` | `sftp_search` walk | one result or a final summary, each with a `searchId` | ignores events whose `searchId` is not the current one |
+| `sftp-delete` | `sftp_remove`, at most four times a second | `{ deleteId, deleted }`: how many entries are gone | the count in the line under the remote list; ignores another `deleteId` |
 | `sftp-edit-sync` | edit watcher, periodic check, `sftp_edit_resolve` | `{ sessionId, editId, remote }` plus `{ ok: true }`, `{ ok: false, error }`, a conflict, or `{ ok: true, reloaded: true }` | toast, or the conflict prompt |
 | `vault-locked-by-watchdog` | idle watchdog in `commands/mod.rs` | none | shows the locked state and disposes tabs |
 | `vault-lock-requested` | the tray's Lock Vault, after Rust has already locked | empty string | shows the locked state |
@@ -801,7 +802,15 @@ server has closed is not handed out. An upload does not look at the folders abov
 its `.part` fails and nothing has that name, they are made (`ensure_remote_dir`) and the OPEN is sent
 once more. A download sends the STAT and the OPEN of its source together. A folder is read with two
 READDIRs at once (`read_dir`), because the last answer only says that there are no more names, and
-nobody waits for the answer to its CLOSE.
+nobody waits for the answer to its CLOSE. The files of a folder that is deleted go in groups of 32
+(`remove_tree_below`, `remove_files`): one REALPATH says that the folder is still the same, then all
+REMOVEs of the group are sent at once. That is only where no other user can swap the folder
+(`out_of_reach`: the LSTATs of it, of all folders above and of the login folder, sent at once, one
+time for each delete); elsewhere a group is one file. Folders, and entries whose type the listing
+leaves out, go one by one. The first request without an answer ends a delete: nobody waits for
+another one, and `atLeast` in the answer of `sftp_remove` says that more can be gone than was
+counted. `sftp_remove_cancel` only notes which delete the user has stopped: `sftp_remove` looks at
+that before each group, so it also counts when it comes before the delete begins.
 
 Two jobs with one destination have one name for their `.part`. They never run at the same time
 (`next_jobs`), and when one has opened its `.part`, every other job in the list that had one there

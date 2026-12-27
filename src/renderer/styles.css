@@ -2028,6 +2028,11 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
 }
 .sftp-status-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .sftp-fsinfo { flex: none; }
+/* A delete on the server that takes long, in the place of the counts. */
+.sftp-deletion { min-width: 0; display: flex; align-items: center; gap: 8px; color: var(--text); font-variant-numeric: tabular-nums; }
+.sftp-deletion + .sftp-status-text { display: none; }
+.sftp-deletion span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.sftp-deletion .ghost-btn { flex: none; height: 20px; padding: 0 9px; border-radius: 5px; font-size: 11.5px; }
 
 /* search bar */
 .sftp-searchbar { flex: none; display: flex; flex-direction: column; gap: 4px; padding: 6px 8px; border-bottom: 1px solid var(--line); }
