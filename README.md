@@ -817,9 +817,16 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
 - **File permissions** - chmod dialog with an owner/group/other read/write/execute grid,
   live octal sync, and for folders recursion (symlinks are skipped) with files/directories/all
   targeting. Enter applies, Escape cancels.
-- **Recursive remote search** - case-insensitive search across the current directory tree, up to ten
-  folder levels down (deeper folders are skipped without a message), with live-streaming results;
-  click a result to jump to its folder.
+- **Recursive remote search** - F3 or Search looks for a text in the names of the present folder and
+  of all folders in it, up to ten levels down (deeper ones are skipped without a message). The
+  results come into a list like the file lists, with Name, Folder, Size and Modified: it sorts, and
+  typing, the arrow keys and selecting work as there. Down goes from the box into it. Enter or a
+  double-click opens the folder of the result and selects the file there. It is shown also when the
+  Hidden button or a name to leave out hides it, until you open another folder, and the filter bar
+  is closed. The menu has "Open its folder", Download, "Add to queue" and "Copy path", the last three
+  for several results too. Escape goes back to the files, and F3 brings the results again. The line
+  above them says how many there are, and why a search stopped (500 matches, 200,000 entries looked
+  at or 2 minutes).
 - **Per-server bookmarks** - the toolbar star saves the remote directory (and the local one while
   the local pane is open) and returns to it in one click.
 - **File-manager ergonomics** - multi-select (Ctrl-click, Shift-click, Ctrl+A), sortable columns, a
@@ -833,8 +840,7 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   flagged, and so is a name that shows nothing (blank, mark or format characters only), a name made
   only of dots, spaces or look-alikes of dots, and the name `~`; single-character emoji, symbols and
   punctuation are not flagged (an emoji written with a variation selector or a zero-width joiner is
-  spelled out and flagged). Search says why it stopped when it hit a cap (500 matches, 200,000
-  entries scanned or 2 minutes), and "Send to" says "Queued" when a file is only queued.
+  spelled out and flagged). "Send to" says "Queued" when a file is only queued.
 - **Refresh with F5** - lists the remote folder again, and the local one when its pane is open, and
   the folders that you have open in the trees. In a focused terminal F5 goes to the shell. A slow
   folder shows "Loading..." over the old rows, an empty one says so, and one that cannot be opened

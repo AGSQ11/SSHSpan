@@ -198,6 +198,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   activity log say how many were left out. The list is for all servers and is off until you make one.
   What you pick yourself is always sent. Delete, move, permissions, the folder size and the search act
   on everything.
+- **The results of a search are a list like the file lists**, with Name, Folder, Size and Modified. It
+  has all of them, up to 500; before it ended after 50. It sorts, and the arrow keys, typing to a
+  name and selecting several work as in the files. Enter or a double-click opens the folder and
+  selects the file there, also when it is hidden or left out. A click opened only the folder. New is
+  a menu: "Open its folder", Download, "Add to queue" and "Copy path".
 - **More keys.** Ctrl+O compares the two lists (by size, by time, off), F3 opens the search bar, and
   Ctrl+P pauses all transfers, or resumes all when none runs or waits. They work in Files, and in
   Split when the focus is not in the terminal, but not in a text field. The menus and the tooltips
@@ -547,8 +552,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The local path box shows the folder that is listed.** A path that was typed but not entered
   stayed in it.
 - **Icons no longer cover the column titles** when a file list scrolls.
-- **Many search results stay readable.** More than about six were squeezed into the box. The rows
-  now keep their height and the box scrolls.
+- **Many search results stay readable.** More than about six were squeezed into the box.
 - **Large local folders open fast.** The local list drew every row, again after each refresh: 20,000
   files took more than three seconds. It now draws the rows in view, as the remote list does.
 - **File lists keep their place on Linux.** The system webview put a list back to its top whenever

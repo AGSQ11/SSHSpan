@@ -162,6 +162,10 @@ const sftpIsListed = (name) => (sftpHiddenShown() || !name.startsWith('.')) && !
 /// Of the entries of a folder those that are listed.
 const sftpListed = (entries) => entries.filter((e) => sftpIsListed(e.name));
 
+/// The same for the remote folder on screen, with the search result that was opened there: it is
+/// shown whatever it is called (sftpShowFound).
+const sftpRemoteListed = (tab) => tab._entries.filter((e) => sftpIsListed(e.name) || (tab._found?.base === e.name && tab._found.folder === tab.sftpPath));
+
 /// A control's tooltip, with the key that does the same, if there is one.
 function sftpTitle(b, title, key) {
   b.title = key ? `${title} (${key})` : title;
@@ -1040,9 +1044,12 @@ function buildSftpPanel(tabId) {
   searchHint.className = 'sftp-searchhint';
   searchHint.id = 'sftpSearchHint-' + tabId;
   searchHint.textContent = 'Enter searches the names under this folder and its subfolders; Escape closes.';
+  const found = sftpMakeFoundList(tabId);
   const searchResults = document.createElement('div');
   searchResults.className = 'sftp-searchresults';
   searchResults.id = 'sftpSearchResults-' + tabId;
+  searchResults.hidden = true; // until the first search
+  searchResults.append(found.wrap, found.says);
   const searchStatus = document.createElement('span');
   searchStatus.className = 'sftp-searchstatus';
   searchStatus.id = 'sftpSearchStatus-' + tabId;
@@ -1053,15 +1060,18 @@ function buildSftpPanel(tabId) {
   searchBar.appendChild(searchStatus);
   searchBar.appendChild(searchResults);
 
-  searchInput.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Enter') {
-      ev.preventDefault();
-      runSearch(tabId, searchInput.value.trim());
-    } else if (ev.key === 'Escape') {
+  searchBar.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
       toggleSearchBar(tabId);
       sftpListInUse(tab).wrap.focus();
       ev.stopPropagation(); // the page's Escape leaves Maximize
-    }
+    } else if (ev.target !== searchInput) return;
+    else if (ev.key === 'Enter') runSearch(tabId, searchInput.value.trim());
+    else if (ev.key === 'ArrowDown' && !searchResults.hidden) {
+      found.wrap.focus();
+      if (!found.picked().length) found.select(found.shown()[0]?.name);
+    } else return;
+    ev.preventDefault();
   });
 
   // ── the two sides: path box, list, filter bar, status line ──
@@ -1201,6 +1211,7 @@ function sftpApplyHidden() {
   for (const [tabId, tab] of state.sessions) {
     if (!tab._remoteList) continue; // no panel yet
     sftpPaintToolbar(tabId);
+    tab._found = null;
     tab._remoteList.relist();
     tab._localList.relist();
     tab._remoteTree.draw();
@@ -1624,7 +1635,8 @@ function sftpFoldersAbove(path, local) {
 
 /// Show another folder on one side, chosen by its path. With synchronized browsing
 /// the other side goes with it, up as many folders or one down. To any other folder it cannot
-/// follow, and synchronized browsing ends: the sides are not in step any more.
+/// follow, and synchronized browsing ends: the sides are not in step any more. Resolves true when
+/// the folder is shown.
 async function sftpGoTo(tabId, side, path) {
   const tab = sftpTab(tabId);
   const local = side === 'local';
@@ -1634,19 +1646,19 @@ async function sftpGoTo(tabId, side, path) {
   const entries = (sftpSyncActive(tabId) && (local ? tab._localEntries : tab._entries)) || [];
   const [key, fromKey] = [path, from].map((p) => sftpFolderKey(p, local));
   const inList = entries.find((e) => e.isDir && sftpFolderKeyIn(fromKey, e.name) === key);
-  if (inList) { (local ? sftpLocalEnter : sftpRemoteEnter)(tabId, inList); return; }
+  if (inList) return (local ? sftpLocalEnter : sftpRemoteEnter)(tabId, inList);
   const up = sftpSyncActive(tabId) ? sftpFoldersAbove(from, local).findIndex((p) => sftpFolderKey(p, local) === key) + 1 : 0;
   if (up) {
     // One request moves both, so there is no race between them.
     let { sftpPath, localPath } = tab;
     for (let i = 0; i < up; i++) [sftpPath, localPath] = [sftpParent(sftpPath), sftpLocalParent(localPath)];
-    refreshSftpPanel(tabId, { path: sftpPath, localPath });
-    return;
+    return refreshSftpPanel(tabId, { path: sftpPath, localPath });
   }
   const went = await (local ? sftpLocalNavigate(tabId, path) : refreshSftpPanel(tabId, { path }));
-  if (!went || here() === from || !sftpSyncActive(tabId)) return;
+  if (!went || here() === from || !sftpSyncActive(tabId)) return went;
   sftpSyncToggle(tabId);
   toast(`Synchronized browsing is off: only the ${side} side went to another folder.`, 'warn');
+  return went;
 }
 
 /// A side of the tab shows the folder `path`: the newest of its recent folders,
@@ -2139,7 +2151,8 @@ async function sftpShowListing(tabId, tab, opts, seq) {
   if (opened) sftpLog(tabId, `Opened ${sftpInText(canonicalPath)}: ${entries.length ? sftpCountText(entries, '') : 'empty folder'}`);
   tab._remoteBox.show();
   sftpRemember(tab, 'remote', canonicalPath, !!opts.path);
-  const listed = sftpListed(tab._entries);
+  if (opts.path && tab._found?.folder !== canonicalPath) tab._found = null;
+  const listed = sftpRemoteListed(tab);
   // The list keeps the selection to what it shows: Delete reached a .ssh
   // folder that the dotfile toggle had hidden.
   if (canonicalPath === from) tab._remoteList.update(listed);
@@ -2540,8 +2553,7 @@ async function sftpRemoteEnter(tabId, entry, mayDownload) {
     }
     if (overtaken()) return;
   }
-  if (sftpSyncActive(tabId)) sftpSyncRemoteNav(tabId, entry.name, { path, localPath }, overtaken);
-  else refreshSftpPanel(tabId, { path });
+  return sftpSyncActive(tabId) ? sftpSyncRemoteNav(tabId, entry.name, { path, localPath }, overtaken) : refreshSftpPanel(tabId, { path });
 }
 
 /// Resolve a symlink's target (sftp_resolve_link), on demand, once - cached
@@ -2968,7 +2980,8 @@ function sftpRenameShown(tab, side, from, to) {
   if (selected.delete(from)) selected.add(to);
   entry.name = to;
   if (!local) sftpSetEntries(tab, entries);
-  (local ? tab._localList : tab._remoteList).update(sftpListed(entries));
+  if (local) tab._localList.update(sftpListed(entries));
+  else tab._remoteList.update(sftpRemoteListed(tab));
 }
 
 /// On-demand recursive directory size (Task 9, context menu "Calculate
@@ -3426,6 +3439,8 @@ function sftpDisposeSearch(tabId) {
   const search = sftpSearches.get(tabId);
   if (!search) return;
   sftpSearches.delete(tabId);
+  clearTimeout(search.timer);
+  search.status.textContent = 'Search stopped.'; // its last event is not listened to any more
   call('sftp_search_cancel', { sessionId: search.sessionId, searchId: search.id }).catch(() => {});
 }
 
@@ -3449,26 +3464,114 @@ function sftpOnSearchEvent(ev) {
   if (!search || p.sessionId !== search.sessionId) return;
   if (p.done) {
     sftpSearches.delete(search.tabId); // finished: nothing left to cancel
+    sftpDrawFound(search);
     search.status.textContent = p.cancelled
       ? 'Search stopped.'
       : `${p.matched} match(es)${p.capped ? ' (' + sftpSearchCapText(p) + ')' : ''} · ${p.scanned} scanned`;
     return;
   }
-  search.count++;
-  if (search.count > 50) return; // render only first 50
-  const item = document.createElement('div');
-  item.className = 'sftp-searchitem';
-  item.append(sftpEntryIcon(p.isDir, false, p.path.split('/').pop()), sftpSpell(p.path));
-  item.title = 'Navigate to containing folder';
-  const tabId = search.tabId;
-  item.addEventListener('click', () => {
-    const parent = p.path.slice(0, p.path.lastIndexOf('/')) || '/';
-    sftpGoTo(tabId, 'remote', parent);
-    toggleSearchBar(tabId);
-  });
-  search.results.appendChild(item);
+  const at = p.path.lastIndexOf('/');
+  search.rows.push({ name: p.path, base: p.path.slice(at + 1), folder: p.path.slice(0, at) || '/', isDir: !!p.isDir, size: p.size || 0, modifiedMs: p.modifiedMs });
+  search.timer = search.timer || setTimeout(sftpDrawFound, SFTP_FOUND_MS, search);
 }
 sftpListen('sftp-search', sftpOnSearchEvent).catch(() => {});
+
+/// How long the results of a search are collected before they are drawn: one by one, each would
+/// draw all of them.
+const SFTP_FOUND_MS = 100;
+
+/// Draw what was found so far. The current row, the selection and the place stay, and a list that
+/// nobody has used yet stays at its top.
+function sftpDrawFound(search) {
+  const { list, rows } = search;
+  clearTimeout(search.timer);
+  search.timer = 0;
+  if (sftpTab(search.tabId)?._foundOf !== search) return; // the list has a newer search
+  // Not under a button that is down: a click on a row that was drawn again never comes.
+  if (list.wrap.matches(':active')) { search.timer = setTimeout(sftpDrawFound, SFTP_FOUND_MS, search); return; }
+  if (list.picked().length || list.wrap.scrollTop || document.activeElement === list.wrap) list.update([...rows]);
+  else list.open([...rows], null);
+}
+
+/// The list of the results. What tells two of them apart is the path, their `name`; the user sees
+/// `base` in the folder `folder`.
+function sftpMakeFoundList(tabId) {
+  const tab = sftpTab(tabId);
+  const none = () => {};
+  const columns = [
+    { ...SFTP_NAME_COLUMN, cell: (e) => sftpNameCell({ name: e.base, isDir: e.isDir }, false) },
+    { key: 'folder', label: 'Folder', width: 300, className: 'sftp-foldercell', compare: (a, b) => sftpCompareNames(a.folder, b.folder),
+      cell: (e) => {
+        const td = document.createElement('td');
+        td.title = sftpSpell(e.folder);
+        td.append(bdiOf(td.title));
+        td.firstChild.dir = 'ltr'; // cut at its start (styles.css), where the folders are alike
+        return td;
+      } },
+    // Where it is narrow the folder is more use than these.
+    ...SFTP_LOCAL_COLUMNS.filter((c) => c.key === 'size' || c.key === 'modified').map((c, i) => ({ ...c, spare: i + 1 })),
+  ];
+  const list = tab._foundList = sftpListCreate({
+    label: 'Search results',
+    columns,
+    layout: sftpDefaultColumns(),
+    sort: { key: 'name', desc: false },
+    selected: new Set(),
+    nameOf: (e) => e.base,
+    opensFiles: true, // it only shows where they are
+    withFolders: (e) => e.isDir,
+    hasUp: () => false,
+    inUse: () => true,
+    covered: sftpDialogOpen,
+    emptyText: () => '',
+    rowTitle: (e) => (sftpUnusualName(e.base) ? sftpUnusualNote(e.base) + ' ' : '') + 'Double-click to show it in its folder',
+    onOpen: (entries) => {
+      if (entries.length === 1) sftpShowFound(tabId, entries[0]);
+      else toast('Select one result to open its folder.', 'info');
+    },
+    onSend: (entries) => queueDownloads(tabId, entries.map((e) => e.name)),
+    onMenu: (x, y, entry) => entry && openSftpFoundMenu(x, y, tabId, entry),
+    onUp: none, onRename: none, onDelete: none, onDrag: none, onSort: none, onLayout: none, onChange: none, onFilter: none,
+  });
+  list.tbody.id = 'sftpFoundTbody-' + tabId;
+  return list;
+}
+
+/// Right-click menu of the results, in the words of the remote list's.
+function openSftpFoundMenu(x, y, tabId, entry) {
+  const picked = sftpTab(tabId)._foundList.picked();
+  const n = picked.length;
+  const paths = picked.map((e) => e.name);
+  openMenu({ x, y }, [
+    { label: 'Open its folder', icon: 'folder-open', key: 'Enter', disabled: n > 1, onSelect: () => sftpShowFound(tabId, entry) },
+    'sep',
+    { label: n > 1 ? `Download ${n} items` : 'Download', icon: 'download', key: 'Alt+Down', onSelect: () => queueDownloads(tabId, paths) },
+    { label: sftpAddLabel(n), icon: 'panel-queue', onSelect: () => queueDownloads(tabId, paths, '', true) },
+    'sep',
+    { label: n > 1 ? `Copy ${n} paths` : 'Copy path', icon: 'copy', onSelect: () => sftpCopyPath(paths.join('\n'), n > 1 ? 'Paths copied.' : undefined) },
+  ], { label: n > 1 ? n + ' items' : 'File ' + sftpSpell(entry.base) });
+}
+
+/// Open the folder of a search result, with the result selected there. It is shown even when the
+/// Hidden button or a name to leave out hides it, until another folder opens (sftpRemoteListed): both
+/// are settings for every tab, and the second one is about what is sent too. A filter bar is closed.
+async function sftpShowFound(tabId, found) {
+  const tab = sftpTab(tabId);
+  const list = tab._remoteList;
+  document.getElementById('sftpSearchBar-' + tabId).hidden = true;
+  sftpPaintToolbar(tabId);
+  // That of one list narrows both while they are compared.
+  for (const l of sftpOpenFilters(tab)) if (l === list || tab.compare) l.closeBar();
+  list.wrap.focus();
+  tab._found = found;
+  sftpCacheInvalidate(tab, found.folder); // what was listed before can be older than the search
+  const went = await sftpGoTo(tabId, 'remote', found.folder);
+  if (tab._found !== found) return; // the user went elsewhere
+  if (!went) { tab._found = null; return; }
+  if (list.select(found.base)) return;
+  const there = tab._entries.some((e) => e.name === found.base);
+  toast(`${sftpInText(found.base)} is not ${there ? 'shown: identical files are hidden while the lists are compared' : 'there any more'}.`, 'warn');
+}
 
 function toggleSearchBar(tabId) {
   const bar = document.getElementById('sftpSearchBar-' + tabId);
@@ -3493,12 +3596,16 @@ async function runSearch(tabId, query) {
   const status = document.getElementById('sftpSearchStatus-' + tabId);
   if (!results || !status) return;
   sftpDisposeSearch(tabId); // a new search replaces the tab's previous walk
+  const list = tab._foundList;
   const search = {
     id: `${tabId}-${Date.now().toString(36)}-${++sftpSearchSeq}`,
-    tabId, sessionId: tab.sessionId, count: 0, results, status,
+    tabId, sessionId: tab.sessionId, list, rows: [], timer: 0, status,
   };
   sftpSearches.set(tabId, search);
-  results.innerHTML = '';
+  tab._foundOf = search;
+  results.hidden = false;
+  document.getElementById('sftpSearchHint-' + tabId).hidden = true; // the status takes its line
+  list.open([], null);
   status.textContent = 'Searching...';
   sftpLog(tabId, `Searching for "${sftpInText(query)}" in ${sftpInText(tab.sftpPath)}`);
   try {
@@ -6702,7 +6809,7 @@ async function sftpSyncRemoteNav(tabId, name, to, overtaken) {
     }
     if (!(await sftpSyncMake(tabId, 'local', to.localPath))) return;
   }
-  if (!overtaken()) refreshSftpPanel(tabId, sftpSyncIsOn(tabId) ? to : { path: to.path }); // it may have been switched off
+  if (!overtaken()) return refreshSftpPanel(tabId, sftpSyncIsOn(tabId) ? to : { path: to.path }); // it may have been switched off
 }
 
 /// The folder `name` of the local list is opened: with synchronized browsing the remote one of that

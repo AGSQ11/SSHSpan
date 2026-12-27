@@ -76,7 +76,9 @@
  * and the two lists compared ("compare: ..."): equal names on one line, blank rows that stand
  * for no file, one place for both when they scroll, also in a webview that scrolls a list back
  * when it is drawn again, what changes the lists meanwhile, identical files that are hidden, the
- * choice of what differs, and the question of synchronized browsing about a missing folder.
+ * choice of what differs, and the question of synchronized browsing about a missing folder;
+ * and the results of a search ("search results: ..."): their list with its keys and its menu,
+ * results that come while it is used, and the file selected in its folder, also a hidden one.
  *
  * Run with `npm run test:sftp`. Needs playwright (see check-renderer-ui.js);
  * without it this skips with exit 0. `--only <text>` runs the scenarios whose
@@ -244,6 +246,11 @@ const logOf = (page, tabId) => page.evaluate((t) => (state.sessions.get(t).log |
 /// A name the way a sentence quotes it: spelled out, between U+2068 and U+2069.
 const inText = (shown) => '\u2068' + shown + '\u2069';
 const settle = (page, ms) => page.waitForTimeout(ms || 120);
+/// The results of the search that are drawn, each as the texts of its cells.
+const foundRows = (page) => page.evaluate(() => [...document.querySelectorAll('#sftpFoundTbody-t1 tr.sftp-entry')].map((tr) => [...tr.children].map((td) => td.textContent)));
+const foundRow = (path) => `#sftpFoundTbody-t1 tr.sftp-entry[data-name="${path}"]`;
+/// A double-click on a result, whatever is over it.
+const openFound = (page, path) => page.evaluate((s) => document.querySelector(s).dispatchEvent(new MouseEvent('dblclick', { bubbles: true, cancelable: true })), foundRow(path));
 
 // ─── scenarios ──────────────────────────────────────────────────────────────
 
@@ -1564,12 +1571,11 @@ async function scenarioShownNames(browser, server) {
     await page.evaluate(() => runSearch('t1', 'fdp'));
     const searchId = (await app.calls('sftp_search')).pop().args.searchId;
     await page.evaluate(({ id, p }) => window.__emit('sftp-search', { sessionId: 'sess-t1', searchId: id, path: p, isDir: false }), { id: searchId, p: HERE + '/a.txt' });
-    await settle(page, 80);
-    check('a search result: its path spelled out', await page.evaluate(() =>
-      [...document.querySelectorAll('#sftpSearchResults-t1 .sftp-searchitem')].map((n) => n.textContent)), [SHOWN + '/a.txt']);
-    await page.evaluate(() => document.querySelector('#sftpSearchResults-t1 .sftp-searchitem').click());
+    await settle(page, 150);
+    check('a search result: its name and its folder, spelled out', (await foundRows(page)).map((r) => r.slice(0, 2)), [['a.txt', SHOWN]]);
+    await openFound(page, HERE + '/a.txt');
     await settle(page, 250);
-    check('and a click on it opens its folder, as it is', await tabField(page, 'sftpPath'), HERE);
+    check('and a double-click on it opens its folder, as it is', await tabField(page, 'sftpPath'), HERE);
     check('no page errors', app.errors, []);
   });
 
@@ -1847,7 +1853,7 @@ async function scenarioSearch(browser, server) {
       return (await app.calls('sftp_search')).pop().args;
     };
     const ev = (p) => page.evaluate((x) => window.__emit('sftp-search', Object.assign({ sessionId: 'sess-t1' }, x)), p);
-    const resultCount = () => page.evaluate(() => document.querySelectorAll('#sftpSearchResults-t1 .sftp-searchitem').length);
+    const resultCount = async () => (await foundRows(page)).length;
     const s1 = await search('conf');
     yes('a search sends an id', typeof s1.searchId === 'string' && s1.searchId.length > 0, JSON.stringify(s1));
     const s2 = await search('nginx');
@@ -1874,7 +1880,7 @@ async function scenarioSearch(browser, server) {
     await settle(page);
     const s4 = (await app.calls('sftp_search')).pop().args;
     await ev({ searchId: s4.searchId, done: false, path: '/home/u/etc/hosts', name: 'hosts', isDir: false });
-    await settle(page, 60);
+    await settle(page, 200);
     check('A3-34 a double Enter still renders each result once', await resultCount(), 1);
     check('no page errors', app.errors, []);
   });
@@ -5084,39 +5090,6 @@ async function scenarioStickyHeader(browser, server) {
     const z = await mouseDrag(page, localRow('file-00'), head, { escape: true, during: () => page.evaluate(() =>
       ['.drag-ghost', '.sftp-drop-hint', '.sftp-remote th'].map((s) => Number(getComputedStyle(document.querySelector(s)).zIndex) || 0)) });
     yes('the drag picture and the drop frame are above it', z[0] > z[2] && z[1] > z[2] && z[2] > 0, JSON.stringify(z));
-    check('no page errors', app.errors, []);
-  });
-}
-
-/// The remote search's results: readable however many there are.
-async function scenarioSearchRows(browser, server) {
-  await withFiles(browser, server, { remote: { '/home/u': ['a.txt'] }, local: HOME_ONLY }, 'the height of search results', async (app) => {
-    const { page } = app;
-    await page.setViewportSize({ width: 1100, height: 720 });
-    await openFilesTab(page);
-    await page.click('#sftpPanel-t1 .sftp-toolbar button[title^="Search"]');
-    for (const n of [12, 50]) {
-      await page.fill('#sftpSearchInput-t1', 'conf');
-      await page.press('#sftpSearchInput-t1', 'Enter');
-      await settle(page);
-      const searchId = (await app.calls('sftp_search')).pop().args.searchId;
-      await page.evaluate(({ id, count }) => {
-        for (let i = 0; i < count; i++) window.__emit('sftp-search', { sessionId: 'sess-t1', searchId: id, path: `/home/u/etc/app-${i}/site.conf`, isDir: false });
-      }, { id: searchId, count: n });
-      const box = await page.evaluate(() => {
-        const b = document.getElementById('sftpSearchResults-t1');
-        const h = [...b.children].map((c) => c.getBoundingClientRect().height);
-        return { rows: h.length, least: Math.min(...h), height: b.clientHeight, scrolls: b.scrollHeight > b.clientHeight };
-      });
-      yes(`${n} results are at least 20 px high each, and the box scrolls`, box.rows === n && box.least >= 20 && box.height <= 160 && box.scrolls, JSON.stringify(box));
-      const last = await page.evaluate(() => {
-        const b = document.getElementById('sftpSearchResults-t1');
-        b.scrollTop = b.scrollHeight;
-        const r = b.lastElementChild.getBoundingClientRect();
-        return document.elementFromPoint(r.left + 40, r.top + r.height / 2).closest('.sftp-searchitem') === b.lastElementChild;
-      });
-      yes(`the last of ${n} can be reached`, last);
-    }
     check('no page errors', app.errors, []);
   });
 }
@@ -10114,7 +10087,7 @@ async function scenarioFirstFolder(browser, server) {
 async function scenarioSyncByPath(browser, server, P) {
   const O = PANES.find((o) => o !== P);
   const tree = (root) => ({ [`${root}/a/b/c`]: ['x.txt'], [`${root}/a/b`]: ['c/'], [`${root}/a`]: ['b/'], [root]: ['a/'], '/': ['x/'] });
-  await withFiles(browser, server, specFor(P, { ...tree('/one'), '/home/me': [], '/else': [] }, { ...tree('/two'), [P.otherHome]: [] }), 'synchronized browsing by the path box', async (app) => {
+  await withFiles(browser, server, specFor(P, { ...tree('/one'), '/home/me': [], '/else': ['x.txt'] }, { ...tree('/two'), [P.otherHome]: [] }), 'synchronized browsing by the path box', async (app) => {
     const { page } = app;
     await openList(page, P);
     const now = async () => [await P.folder(page), await O.folder(page), await pressed(page, 'sync')];
@@ -10152,7 +10125,8 @@ async function scenarioSyncByPath(browser, server, P) {
           await runSearch('t1', 'x');
           window.__emit('sftp-search', { sessionId: 'sess-t1', searchId: window.__calls.filter((c) => c.cmd === 'sftp_search').pop().args.searchId, path: p, isDir: false });
         }, '/else/x.txt');
-        await page.evaluate(() => document.querySelector('#sftpSearchResults-t1 .sftp-searchitem').click());
+        await soon('(set-up) a result', async () => (await foundRows(page)).length, 1);
+        await openFound(page, '/else/x.txt');
       };
       for (const [how, go, want] of [['a bookmark of a remote folder alone', mark('else'), ['/else', '/two/a/b/c', false]], ['a bookmark of both sides', mark('two'), ['/one', '/two', true]],
         ['a search result', found, ['/else', '/two/a/b/c', false]]]) {
@@ -10618,7 +10592,7 @@ async function scenarioDoubleClick(browser, server) {
     /// not, with the mode).
     const rest = () => page.evaluate(() => [
       [...document.querySelectorAll('.modal-backdrop')].filter((n) => !n.hidden).map((n) => n.id), document.getElementById('assistantPanel').getClientRects().length, !!document.getElementById('keyConnectMenu'),
-      [...document.querySelectorAll('.sftp-panel th.sorted')].map((t) => t.textContent + ' ' + t.className), document.querySelectorAll('.sftp-entry.selected').length, state.sessions.size,
+      [...document.querySelectorAll('.sftp-pane th.sorted')].map((t) => t.textContent + ' ' + t.className), document.querySelectorAll('.sftp-entry.selected').length, state.sessions.size,
       [...document.querySelectorAll('.sftp-tb[aria-pressed="true"]:not(.sftp-tb-log, .sftp-tb-trees)')].map((b) => b.textContent),
     ]);
     const mode = () => page.evaluate(() => state.sessions.get(state.activeTabId).mode);
@@ -11302,12 +11276,13 @@ async function scenarioLogRoom(browser, server) {
     }
 
     await page.click(tool('search'));
-    /// The results of a search, when there are many, and the part of the files that they take.
+    await page.fill('.sftp-searchbar input:visible', 'x');
+    await press(page, 'Enter');
+    /// The results of a search and the part of the files that they take.
     const found = () => page.evaluate(() => {
       const list = [...document.querySelectorAll('.sftp-searchresults')].find((n) => n.getClientRects().length);
-      list.replaceChildren(...Array.from({ length: 40 }, (_, i) => Object.assign(document.createElement('div'), { className: 'sftp-searchitem', textContent: 'x' + i })));
       const px = list.getBoundingClientRect().height;
-      return [px >= 60 && px <= 160, px <= document.getElementById('sftpBody').getBoundingClientRect().height * 0.31];
+      return [px >= 60 && px <= 240, px <= document.getElementById('sftpBody').getBoundingClientRect().height * 0.31];
     });
     for (const mode of ['split', 'sftp']) {
       await page.click(modeBtn(mode));
@@ -15204,7 +15179,8 @@ async function scenarioKeptFolders(browser, server) {
       await runSearch(state.activeTabId, 'x');
       const { searchId } = window.__calls.filter((c) => c.cmd === 'sftp_search').pop().args;
       window.__emit('sftp-search', { sessionId: 'conn-2', searchId, path, isDir: false });
-      document.querySelector(`#sftpSearchResults-${state.activeTabId} .sftp-searchitem`).click();
+      window.__emit('sftp-search', { sessionId: 'conn-2', searchId, done: true, matched: 1, scanned: 1 });
+      document.querySelector(`#sftpFoundTbody-${state.activeTabId} tr`).dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
     }, DEEP_R + '/x.txt');
     for (const [how, go, want] of [
       ['a double-click', () => page.dblclick(inRow('remote', 'sub')), [DEEP_R, '/home/me/Documents']],
@@ -18871,7 +18847,7 @@ async function scenarioTreeDropRoom(browser, server) {
     await withDrops(browser, server, `the room of the trees in ${mode === 'sftp' ? 'Files' : 'Split'}`, DROP(), async (app) => {
       const { page } = app;
       const trees = async () => (await treesAt(page)).slice(0, 2).map(Math.floor);
-      const lists = () => page.evaluate(() => Math.min(...[...document.querySelectorAll('.sftp-tablewrap')].map((n) => n.offsetHeight)));
+      const lists = () => page.evaluate(() => Math.min(...[...document.querySelectorAll('.sftp-pane .sftp-tablewrap')].map((n) => n.offsetHeight)));
       for (const [height, some, less] of sizes) {
         await resize(page, 1100, height);
         await afterScheduledTimers(page, 200); // the terminal follows the window a moment later
@@ -21816,6 +21792,272 @@ async function scenarioDragText(browser, server) {
   });
 }
 
+// ─── the results of a search ────────────────────────────────────────────────
+
+/// The list of the results, as listAt wants a list, and its selection by path.
+const RESULTS = {
+  list: '#sftpSearchResults-t1 .sftp-tablewrap',
+  selected: (page) => page.evaluate(() => [...document.querySelectorAll('#sftpFoundTbody-t1 tr.selected')].map((tr) => tr.dataset.name)),
+};
+const foundNames = async (page) => (await foundRows(page)).map((r) => r[0]);
+/// A result as the backend sends it.
+const HIT = (path, o) => Object.assign({ path, name: path.split('/').pop(), isDir: false, size: 2048, modifiedMs: 1700000000000, done: false }, o);
+/// Send results to the search of the tab that runs, and with `end` its last event.
+const emitFound = (page, hits, end) => page.evaluate(([list, done]) => {
+  const { searchId } = window.__calls.filter((c) => c.cmd === 'sftp_search').pop().args;
+  for (const x of done ? [...list, { done: true, cancelled: false, capped: false, matched: list.length, scanned: 1000, ...done }] : list) window.__emit('sftp-search', { sessionId: 'sess-t1', searchId, ...x });
+}, [hits, end]);
+/// Type a search into its box; its results are in the list then.
+async function searchFor(page, hits, end = {}) {
+  if (!(await searchOpen(page))) await page.click('#sftpPanel-t1 .sftp-tb-search');
+  await page.fill('#sftpSearchInput-t1', 'conf');
+  await press(page, 'Enter');
+  await settle(page);
+  if (hits) await emitFound(page, hits, end);
+}
+const searchOpen = (page) => page.isVisible('#sftpSearchBar-t1');
+
+/// The results are a list like the file lists: all of them, sorted, with the keys, the selection and the menu.
+async function scenarioFoundList(browser, server) {
+  const spec = { remote: { '/home/u': ['a.txt'] }, local: { '/home/me': [] } };
+  const THREE = [HIT('/home/u/b/site.conf', { size: 100, modifiedMs: 1700000000000 }), HIT('/home/u/a/site.conf', { size: 3000, modifiedMs: 1600000000000 }), HIT('/home/u/conf.d', { isDir: true, size: 4096 }), HIT('/home/u/image10.conf', { size: 5 }), HIT('/home/u/image2.conf', { size: 7 })];
+  await withFiles(browser, server, spec, 'columns, order and keys', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    await page.focus(REMOTE.list);
+    await searchFor(page, null);
+    check('nothing is found yet: the titles are there', await page.evaluate(() => [...document.querySelectorAll('#sftpSearchResults-t1 th')].map((th) => th.textContent)), ['Name', 'Folder', 'Size', 'Modified']);
+    await emitFound(page, THREE, {});
+    await soon('folders first, then by name with the numbers in order; two of one name by their folder', async () => (await foundRows(page)).map((r) => r.slice(0, 3)), [
+      ['conf.d', '/home/u', ''], ['image2.conf', '/home/u', '7 B'], ['image10.conf', '/home/u', '5 B'], ['site.conf', '/home/u/a', '2.9 KB'], ['site.conf', '/home/u/b', '100 B']]);
+    check('the time as in the file lists', (await foundRows(page))[4][3], await page.evaluate(() => sftpTimeText(new Date(1700000000000))));
+    check('the count stays in view', [await page.textContent('#sftpSearchStatus-t1'), await page.isVisible('#sftpSearchStatus-t1')], ['5 match(es) · 1000 scanned', true]);
+    const sortBy = async (key) => { await page.click(`#sftpSearchResults-t1 th[data-sort="${key}"]`); return (await foundRows(page)).map((r) => `${r[0]} ${r[1]}`); };
+    check('sorted by size', (await sortBy('size')).slice(1), ['image10.conf /home/u', 'image2.conf /home/u', 'site.conf /home/u/b', 'site.conf /home/u/a']);
+    check('by folder', (await sortBy('folder')).slice(1), ['image2.conf /home/u', 'image10.conf /home/u', 'site.conf /home/u/a', 'site.conf /home/u/b']);
+    await sortBy('name');
+
+    await press(page, 'F3', 'ArrowDown');
+    check('Down in the box goes to the first result', await listAt(page, RESULTS), { on: '/home/u/conf.d', seen: true, selected: ['/home/u/conf.d'], focus: true });
+    await page.keyboard.type('site');
+    check('typing goes to a name, not to a path', (await listAt(page, RESULTS)).selected, ['/home/u/a/site.conf']);
+    await press(page, 'Shift+ArrowUp');
+    check('Shift selects a range', (await listAt(page, RESULTS)).selected, ['/home/u/image10.conf', '/home/u/a/site.conf']);
+    await press(page, 'F2', 'Delete', 'Backspace');
+    await settle(page);
+    check('F2, Delete and Backspace do nothing here', [await searchOpen(page), await app.open('deleteModal'), await app.open('promptModal'), await tabField(page, 'sftpPath'), (await listAt(page, RESULTS)).focus], [true, false, false, '/home/u', true]);
+    await clearToasts(page);
+    await press(page, 'Enter');
+    check('Enter with several says to select one', [await toasts(page), await searchOpen(page), await tabField(page, 'sftpPath')], [['Select one result to open its folder.'], true, '/home/u']);
+    await press(page, 'Escape');
+    check('Escape goes back to the files', [await searchOpen(page), (await listAt(page, REMOTE)).focus], [false, true]);
+    await press(page, 'F3', 'ArrowDown');
+    check('F3 brings the results back, and Down the place in them', [(await foundRows(page)).length, (await listAt(page, RESULTS)).selected], [5, ['/home/u/image10.conf', '/home/u/a/site.conf']]);
+  });
+
+  await withFiles(browser, server, spec, 'the menu', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    await openDual(page);
+    await searchFor(page, THREE);
+    await soon('(set-up) five results', async () => (await foundRows(page)).length, 5);
+    await page.evaluate(() => { window.__copied = []; window.copyText = async (t) => { window.__copied.push(t); return true; }; });
+    const [ONE, TWO] = ['/home/u/a/site.conf', '/home/u/b/site.conf'];
+    const choose = async (row, label) => { await page.click(foundRow(row), { button: 'right' }); return clickMenuItem(page, label); };
+    await page.click(foundRow(ONE), { button: 'right' });
+    check('of one result', await menuItems(page), ['Open its folder', 'Download', 'Add to queue', 'Copy path']);
+    await press(page, 'Escape');
+    yes('(set-up) Copy path', await choose(ONE, 'Copy path'));
+    yes('(set-up) Download', await choose(ONE, 'Download'));
+    yes('(set-up) Add to queue', await choose(ONE, 'Add to queue'));
+    await page.click(foundRow(ONE));
+    await page.click(foundRow(TWO), { modifiers: ['Control'] });
+    await page.click(foundRow(TWO), { button: 'right' });
+    check('of two', await menuItems(page), ['Open its folder', 'Download 2 items', 'Add 2 items to queue', 'Copy 2 paths']);
+    check('a folder is opened for one only', await page.evaluate(() => document.querySelector('#keyConnectMenu .ctx-item').disabled), true);
+    await press(page, 'Escape');
+    yes('(set-up) Copy 2 paths', await choose(TWO, 'Copy 2 paths'));
+    await press(page, 'Alt+ArrowDown');
+    await soon('each does it for its files', async () => [await page.evaluate(() => window.__copied), (await queueAdds(app)).map((a) => [a.items.map((i) => i.remote), a.destDir, a.paused])],
+      [[ONE, `${ONE}\n${TWO}`], [[[ONE], '/home/me', false], [[ONE], '/home/me', true], [[ONE, TWO], '/home/me', false]]]);
+    check('and the results stay', await searchOpen(page), true);
+    check('no page errors', app.errors, []);
+  });
+
+  await withFiles(browser, server, spec, 'many results, and results that come while the list is used', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    const many = Array.from({ length: 500 }, (_, i) => HIT(`/home/u/etc/app-${i}/site-${String(i).padStart(3, '0')}.conf`));
+    await searchFor(page, many.slice(250));
+    await soon('the first 250 of 500, in the order of their names', async () => (await foundNames(page)).slice(0, 2), ['site-250.conf', 'site-251.conf']);
+    await searchFor(page, null);
+    await emitFound(page, many.slice(250));
+    await soon('(set-up) a new search', async () => (await foundRows(page)).length, 250);
+    const row = await page.evaluate(() => { const r = document.querySelector('#sftpFoundTbody-t1 tr').getBoundingClientRect(); return r.height; });
+    yes('a row is as high as one of the files', Math.abs(row - 23) < 1, String(row));
+    await emitFound(page, many.slice(200, 250));
+    await soon('nobody has used the list: it stays at its top', async () => [(await foundNames(page))[0], (await listAt(page, RESULTS)).selected], ['site-200.conf', []]);
+    await press(page, 'ArrowDown');
+    await page.keyboard.type('site-260');
+    await press(page, 'Shift+ArrowDown');
+    const place = async () => { const { on, seen, selected } = await listAt(page, RESULTS); return [on.slice(-13), seen, selected.map((p) => p.slice(-13))]; };
+    const was = await place();
+    check('(set-up) two are selected', was, ['site-261.conf', true, ['site-260.conf', 'site-261.conf']]);
+    await emitFound(page, many.slice(0, 200), { matched: 500, capped: true });
+    await soon('200 more, above them: the row, the selection and the view stay', async () => [await place(), await page.evaluate(() => sftpTab('t1')._foundList.shown().length)], [was, 500]);
+    check('the limit is named', [await page.textContent('#sftpSearchStatus-t1'), await page.isVisible('#sftpSearchStatus-t1')], ['500 match(es) (stopped at 500 matches) · 1000 scanned', true]);
+    yes('only the rows in view are drawn', (await foundRows(page)).length < 100, String((await foundRows(page)).length));
+    await press(page, 'End');
+    check('the last one can be reached', await place(), ['site-499.conf', true, ['site-499.conf']]);
+    check('no page errors', app.errors, []);
+  });
+
+  await withFiles(browser, server, { remote: { '/home/u': ['x/'], '/home/u/x': ['c.conf'] }, local: { '/home/me': [] } }, 'the mouse while results come', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    await searchFor(page, null);
+    await emitFound(page, [HIT('/home/u/b.conf'), HIT('/home/u/x/c.conf')]);
+    await soon('(set-up) two results', () => foundNames(page), ['b.conf', 'c.conf']);
+    /// Click on a result, and one more comes while the button is down.
+    const slowClick = async (path, more, clickCount = 1) => {
+      await page.hover(foundRow(path));
+      await page.mouse.down({ clickCount });
+      await emitFound(page, [HIT(more)]);
+      await settle(page, 200);
+      await page.mouse.up({ clickCount });
+    };
+    await slowClick('/home/u/b.conf', '/home/u/d.conf');
+    check('a click selects its row, also when a result comes before the button is let go', await RESULTS.selected(page), ['/home/u/b.conf']);
+    await soon('that one is drawn then', () => foundNames(page), ['b.conf', 'c.conf', 'd.conf']);
+    await slowClick('/home/u/x/c.conf', '/home/u/e.conf');
+    await slowClick('/home/u/x/c.conf', '/home/u/f.conf', 2);
+    await soon('a double-click opens its folder', async () => [await searchOpen(page), await tabField(page, 'sftpPath')], [false, '/home/u/x']);
+
+    await press(page, 'F3', 'Enter');
+    await settle(page);
+    await emitFound(page, [HIT('/home/u/b.conf')]);
+    await soon('(set-up) a new search', () => foundNames(page), ['b.conf']);
+    await page.hover(foundRow('/home/u/b.conf'));
+    await page.mouse.down();
+    await emitFound(page, [HIT('/home/u/z.conf')], {});
+    await press(page, 'F3', 'Enter');
+    await page.mouse.up();
+    await settle(page, 250);
+    check('what the last search found does not come into the list of a new one', [await foundNames(page), await page.textContent('#sftpSearchStatus-t1')], [[], 'Searching...']);
+
+    await emitFound(page, [HIT('/home/u/b.conf')]);
+    await soon('(set-up) it finds one', () => foundNames(page), ['b.conf']);
+    await page.evaluate(() => {
+      window.onSessionClosed('t1');
+      Object.assign(state.sessions.get('t1'), { sessionId: 'sess-next', ended: false, sftpReady: true, mode: 'sftp' });
+      activateSessionSurface('t1');
+    });
+    await press(page, 'F3');
+    check('a search that ended with its session does not say that it goes on', [await searchOpen(page), await page.textContent('#sftpSearchStatus-t1')], [true, 'Search stopped.']);
+    check('no page errors', app.errors, []);
+  });
+}
+
+/// Enter or a double-click on a result: its folder opens, and the file is selected and in view there.
+async function scenarioFoundShown(browser, server) {
+  const deep = MANY(400);
+  const spec = {
+    remote: { '/home/u': ['x/', 'a.txt'], '/home/u/x': [...deep, '.env', 'node_modules/', 'sub/'], '/home/u/x/sub': ['f.txt'], '/other': ['o.txt'] },
+    local: { '/home/me': ['l.txt'] },
+  };
+  const LAST = deep[390];
+  const open = async (page, path, how = 'Enter') => {
+    await searchFor(page, [HIT(path)]);
+    await soon('(set-up) one result', async () => (await foundRows(page)).length, 1);
+    await clearToasts(page);
+    if (how === 'Enter') await press(page, 'ArrowDown', 'Enter');
+    else await page.dblclick(foundRow(path));
+  };
+  const at = async (page) => { const { on, seen, selected, focus } = await listAt(page, REMOTE); return [await tabField(page, 'sftpPath'), on, seen, selected, focus, await searchOpen(page)]; };
+  const SHOWS = (name, dir = '/home/u/x') => [dir, name, true, [name], true, false];
+
+  await withFiles(browser, server, spec, 'in a long folder, by a key and by the mouse', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    await open(page, `/home/u/x/${LAST}`);
+    await soon('Enter opens its folder, far down in a long list', () => at(page), SHOWS(LAST));
+    await open(page, `/home/u/x/${deep[3]}`, 'mouse');
+    await soon('a double-click too, in the folder that is open', () => at(page), SHOWS(deep[3]));
+    await open(page, '/home/u/x');
+    await soon('a folder is selected in the one it is in', () => at(page), SHOWS('x', '/home/u'));
+    // The listing of a moment ago does not have a file that the search has.
+    await page.evaluate(() => { window.__fs.remote['/home/u'].push(window.__fs.entry('new.txt')); });
+    await open(page, '/home/u/new.txt');
+    await soon('a file that is newer than the last listing', () => at(page), SHOWS('new.txt', '/home/u'));
+    check('no message', await toasts(page), []);
+    await open(page, '/home/u/gone.txt');
+    await soon('a file that is gone by now: a message', async () => [await tabField(page, 'sftpPath'), await toasts(page), await searchOpen(page)], ['/home/u', [`${inText('gone.txt')} is not there any more.`], false]);
+    await open(page, '/no/such/f.txt');
+    await soon('a folder that is gone', async () => [await tabField(page, 'sftpPath'), (await toasts(page)).map((t) => t.split(':')[0])], ['/home/u', [`Could not open ${inText('/no/such')}`]]);
+    check('no page errors', app.errors, []);
+  });
+
+  await withFiles(browser, server, Object.assign({ app: { settings: { sftpShowHidden: '0', sftpLeaveOut: JSON.stringify({ on: true, names: ['node_modules'] }) } } }, spec), 'a file that the list does not show', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    await page.focus(REMOTE.list);
+    await press(page, 'Control+f');
+    await page.keyboard.type('zzz');
+    await soon('(set-up) a filter without a match', () => rowNames(page), []);
+    await press(page, 'Escape', 'Control+f');
+    await page.keyboard.type('a.t');
+    await open(page, '/home/u/x/.env');
+    await soon('it is shown, and the filter bar is closed', async () => [await at(page), await page.isVisible(REMOTE.bar)], [SHOWS('.env'), false]);
+    await page.focus(REMOTE.list);
+    await press(page, 'F5');
+    await settle(page);
+    check('also after F5', (await listAt(page, REMOTE)).selected, ['.env']);
+    check('no setting has changed', [(await argsOf(app, 'settings_set')).filter((a) => /Hidden|LeaveOut/.test(a.key)), await pressed(page, 'hidden'), await pressed(page, 'leaveout')], [[], false, true]);
+    await press(page, 'Control+Space');
+    yes('the other one that is hidden is counted', (await page.textContent('#sftpPanel-t1 .sftp-remote .sftp-status-text')).endsWith('Not shown: 1'));
+    await open(page, '/home/u/x/node_modules');
+    await soon('a name that is left out too, and the one before is not shown any more', async () => [await at(page), await page.evaluate(() => sftpTab('t1')._remoteList.shown().some((e) => e.name === '.env'))], [SHOWS('node_modules'), false]);
+    await page.evaluate(() => sftpGoTo('t1', 'remote', '/other'));
+    await page.evaluate(() => sftpGoTo('t1', 'remote', '/home/u/x'));
+    await soon('back from another folder it is as the settings say', () => page.evaluate(() => sftpTab('t1')._remoteList.shown().some((e) => e.name === 'node_modules')), false);
+    await open(page, '/home/u/x/.env');
+    await soon('(set-up) shown again', () => at(page), SHOWS('.env'));
+    await page.click('#sftpPanel-t1 .sftp-tb-hidden');
+    await settle(page);
+    await page.click('#sftpPanel-t1 .sftp-tb-hidden');
+    await soon('the Hidden button hides it with the others', () => page.evaluate(() => sftpTab('t1')._remoteList.shown().some((e) => e.name === '.env')), false);
+    check('no page errors', app.errors, []);
+  });
+
+  await withFiles(browser, server, { remote: { '/home/u': ['x/'], '/home/u/x': ['same.txt', 'b.txt'] }, local: { '/home/me': ['x/'], '/home/me/x': ['same.txt'] } }, 'while the lists are compared', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    await openDual(page);
+    await page.evaluate(() => sftpLocalNavigate('t1', '/home/me/x'));
+    await press(page, 'Control+o');
+    await chooseMore(page, 'Hide identical files while comparing');
+    await page.focus(LOCAL.list);
+    await press(page, 'Control+f');
+    await page.keyboard.type('same');
+    await open(page, '/home/u/x/b.txt');
+    await soon('the filter of the other list, which narrows both, is closed', async () => [await at(page), await page.isVisible(LOCAL.bar)], [SHOWS('b.txt'), false]);
+    await open(page, '/home/u/x/same.txt');
+    await soon('an identical file that is hidden: a message says so', () => toasts(page), [`${inText('same.txt')} is not shown: identical files are hidden while the lists are compared.`]);
+    check('no page errors', app.errors, []);
+  });
+
+  await withFiles(browser, server, spec, 'the user goes elsewhere meanwhile', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    await page.evaluate(() => { window.__fs.delays['/home/u/x'] = 500; });
+    await open(page, '/home/u/x/.env');
+    await typePath(page, '/other');
+    await settle(page, 700);
+    check('the last folder that was asked for counts', [await tabField(page, 'sftpPath'), await rowNames(page), await toasts(page), await page.evaluate(() => sftpTab('t1')._found)], ['/other', ['o.txt'], [], null]);
+    check('no page errors', app.errors, []);
+  });
+}
+
 const SCENARIOS = [
   ['navigation: transactional, sequenced, path box, dot segments (A3-04 A3-09 A3-15 A3-16)', scenarioNavigation],
   ['selection: only what is on screen in this folder (A3-05)', scenarioSelection],
@@ -21857,7 +22099,8 @@ const SCENARIOS = [
   ['empty folders: the list says so', scenarioEmptyFolder],
   ['failed listings: the folder, the reason, the log', scenarioFailedListing],
   ['list header: above scrolled icons', scenarioStickyHeader],
-  ['search results: readable rows', scenarioSearchRows],
+  ['search results: a list like the others', scenarioFoundList],
+  ['search results: the file is shown in its folder', scenarioFoundShown],
   ['lists: moving and selecting with the keyboard', onBoth(scenarioListKeys)],
   ['lists: open, rename, delete and menu keys', onBoth(scenarioListActKeys)],
   ['lists: the ".." row', onBoth(scenarioListUpRow)],

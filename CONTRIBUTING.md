@@ -184,7 +184,7 @@ and say so; `test:assistant` refuses to run.
   drag, files from the desktop, moves on this computer, one `sftp_open` per tab, settings that revert, listings refreshed after a
   change, "Stop editing" and the backend's guard (an Edit of a file whose stop is deciding is
   refused), the backend's texts in the edit flow shown spelled out, the SFTP menus from the
-  keyboard, search caps and "Send to";
+  keyboard, the results of a search (their list, the file shown in its folder, caps) and "Send to";
 - `npm run test:polish` (`check-ui-polish.js`): keyboard behavior, ARIA roles and names, menus, the
   palette, the audit log and settings, plus static checks for dead CSS and JavaScript, for
   `errText` and the shared path join, and that no IPC call site is left unchecked

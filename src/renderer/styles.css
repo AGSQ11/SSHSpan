@@ -1901,6 +1901,7 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
    others. */
 :is(.sftp-up, .sftp-blank) td:empty::before { content: '\a0'; }
 .sftp-table td:first-child { color: var(--text); font-size: 13px; }
+.sftp-table td.sftp-foldercell { direction: rtl; text-align: left; }
 .sftp-table td.sftp-permcell { font-family: var(--mono); font-size: 11px; }
 .sftp-entry, .sftp-up, .sftp-node { cursor: pointer; -webkit-user-select: none; user-select: none; }
 /* While a list has the focus (sftp-list.js) its current row, which the
@@ -2032,18 +2033,10 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
   padding: 6px 9px; color: var(--text); font-size: 13px;
 }
 .sftp-searchhint, .sftp-searchstatus { font-size: 11px; color: var(--text-dim); }
-/* About a quarter of the file surface, which has half of the window in Split. */
-.sftp-searchresults { max-height: min(160px, 25vh); overflow: auto; display: flex; flex-direction: column; gap: 2px; }
-.split .sftp-searchresults { max-height: min(160px, 12vh); }
-.sftp-searchitem {
-  padding: 4px 8px; border-radius: 6px; font-size: 12px; cursor: pointer;
-  font-family: var(--mono); color: var(--text);
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  display: flex; align-items: center; gap: 7px;
-  flex: none; /* whole rows: the box scrolls, they were squeezed into it */
-}
-.sftp-searchitem svg { width: 13px; height: 13px; flex: none; }
-.sftp-searchitem:hover { background: var(--hover); color: var(--accent); }
+/* The results, a list like those below it. About a quarter of the file surface, which has
+   half of the window in Split: the files keep their room. */
+.sftp-searchresults { display: flex; height: min(240px, 28vh); border: 1px solid var(--line); border-radius: 5px; overflow: hidden; }
+.split .sftp-searchresults { height: min(160px, 12vh); }
 
 /* The activity log, above the two sides: one line in Split and in a low window, else
    three, until the user drags its border (sftp.js sets --log-lines, --split-log-lines).

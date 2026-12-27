@@ -1,7 +1,7 @@
 /**
  * sftp-list.js - the rows of a file list.
  * ---------------------------------------------------------------------------
- * One list (sftpListCreate), which both panes use: it sorts, filters and draws
+ * One list (sftpListCreate), which both panes and the search use: it sorts, filters and draws
  * the entries it is given, keeps the selection and the current row, and turns
  * keys and clicks into calls of the pane that owns it. It calls no backend and
  * knows no tab: what opening, renaming or deleting an entry means is the pane's
@@ -472,6 +472,8 @@ function sftpTyping({ count, current, name, go }) {
 ///   o.sort           { key, desc }, shared with the pane: the order
 ///   o.onSort()       the user chose another one
 ///   o.withFolders(e) whether an entry sorts with the folders
+///   o.nameOf(e)      its name for the user, in a list where `name`, which tells an entry from the
+///                    others, is something else
 ///   o.selected       a Set, shared with the pane: the names selected
 ///   o.inUse()        whether it is the one of the two lists that was used last
 ///   o.hasUp()        whether the folder has a parent, and so a ".." row
@@ -480,6 +482,7 @@ function sftpTyping({ count, current, name, go }) {
 ///   o.onOpen(entries, chosen)   Enter or a double-click: what it is about, and
 ///                           whether the user chose it, by a selection or a
 ///                           click, or the keyboard is merely on it
+///   o.opensFiles            whether that takes a file too when nobody chose it: it sends nothing
 ///   o.onSend(entries)       Alt+Down: send the selection
 ///   o.onUp()                the way up: ".." opened, Backspace, Alt+Up, Alt+Left
 ///   o.onMenu(x, y, entry)   the menu, of an entry or (null) of the folder
@@ -523,7 +526,7 @@ function sftpListCreate(o) {
   table.append(thead, tbody);
   wrap.appendChild(table);
 
-  const { selected, sort } = o;
+  const { selected, sort, nameOf = (e) => e.name } = o;
   let shown = [];     // the columns on the screen, in order: Name first
   let onTitle = null; // the one whose title the keyboard is on; null when it is on a row
   let all = [];     // as the pane gave them
@@ -549,7 +552,7 @@ function sftpListCreate(o) {
   /// What Enter is about: the selection, or a folder or link the keyboard is on.
   /// Not a file: the row it is on may have come there by itself, in the place
   /// of one that is gone, and a file nobody chose must not be sent.
-  const folderHere = () => [entryAt(sel.current)].filter((e) => e && (e.isDir || e.isLink));
+  const folderHere = () => [entryAt(sel.current)].filter((e) => e && (e.isDir || e.isLink || o.opensFiles));
   const opened = () => (selected.size ? picked() : folderHere());
 
   // ── drawing ──
@@ -649,7 +652,7 @@ function sftpListCreate(o) {
   function arrange() {
     if (beside) { beside.lineUp(list); return; }
     if (all.some((e) => !ranks.has(e.name))) {
-      ranks = new Map(all.map((e) => e.name).sort(sftpCompareNames).map((name, i) => [name, i]));
+      ranks = new Map([...all].sort((a, b) => sftpCompareNames(nameOf(a), nameOf(b)) || sftpCompareNames(a.name, b.name)).map((e, i) => [e.name, i]));
     }
     const { compare, text } = o.columns.find((c) => c.key === sort.key);
     const dir = sort.desc ? -1 : 1;
@@ -893,10 +896,12 @@ function sftpListCreate(o) {
     changed: () => changed(),
   });
 
-  /// Select the entry `name` alone and bring it into view, with the keyboard on it.
+  /// Select the entry `name` alone and bring it into view, with the keyboard on it; false when
+  /// the list does not show it.
   function select(name) {
     const i = rows.findIndex((row) => row.name === name);
     if (i >= 0) sel.move(i);
+    return i >= 0;
   }
 
   // ── a name that is edited in its row ──
@@ -1082,7 +1087,7 @@ function sftpListCreate(o) {
   const typing = sftpTyping({
     count: () => rows.length,
     current: () => sel.current,
-    name: (i) => entryAt(i)?.name || '',
+    name: (i) => (entryAt(i) ? nameOf(entryAt(i)) : ''),
     go: (i) => { sel.move(i); wrap.scrollLeft = 0; }, // a name was looked for
   });
   wrap.addEventListener('keydown', (ev) => {
