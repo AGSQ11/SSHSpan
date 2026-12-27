@@ -6233,6 +6233,30 @@ async function scenarioRemoteStays(browser, server) {
     check('no page errors', app.errors, []);
   });
 
+  await withFiles(browser, server, spec, 'what is typed replaces the name that a dialog suggests', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    const type = async (text) => { await focusIs(page, 'promptInput'); await page.keyboard.type(text); await press(page, 'Enter'); await settle(page); };
+    for (let i = 0; i < 2; i++) { // the second time the field was in use before
+      await chooseMore(page, 'New folder on the server...');
+      await type('new stuff');
+      check('New folder', (await last(app, 'sftp_mkdir')).path, '/home/u/new stuff');
+    }
+    await chooseMore(page, 'New file on the server...');
+    await type('notes');
+    check('New file: the ending stays, as for a rename in the row', (await last(app, 'sftp_touch')).path, '/home/u/notes.txt');
+    await page.evaluate(() => sftpRenamePrompt('t1', state.sessions.get('t1')._entryMap.get('same.txt')));
+    await type('other');
+    check('Rename of a file in a dialog too', (await last(app, 'sftp_rename')).to, '/home/u/other.txt');
+    await page.evaluate(() => sftpRenamePrompt('t1', state.sessions.get('t1')._entryMap.get('docs')));
+    await type('papers');
+    check('and of a folder', (await last(app, 'sftp_rename')).to, '/home/u/papers');
+    await page.evaluate(() => sftpAddBookmark('t1'));
+    await type('mine');
+    check('Bookmark', (await last(app, 'sftp_bookmarks_save')).bookmarks.map((b) => b.name), ['mine']);
+    check('no page errors', app.errors, []);
+  });
+
   await withFiles(browser, server, spec, 'a question over a remote folder that was replaced', async (app) => {
     const { page } = app;
     await openFilesTab(page);

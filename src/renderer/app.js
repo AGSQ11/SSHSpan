@@ -2075,6 +2075,8 @@ function treeHasMatchingDescendant(catId, lower) {
 /// opts.exact marks it as the name of a file that exists, whose spaces are part
 /// of it: it is handed over as typed too, and as `initial` when the field was
 /// not changed. The field itself may show another text: it drops line breaks.
+///
+/// What is typed replaces `initial`; opts.file: but not the ending of that file name.
 function promptModal(title, message, initial, onOk, opts) {
   const secret = !!(opts && opts.secret);
   const input = el('promptInput');
@@ -2092,7 +2094,11 @@ function promptModal(title, message, initial, onOk, opts) {
   state.promptCallback = onOk;
   state.promptSecret = secret;
   el('promptModal').hidden = false;
-  setTimeout(() => input.focus(), 0);
+  setTimeout(() => {
+    input.focus();
+    if (opts?.file) sftpSelectStem(input);
+    else input.select();
+  }, 0);
 }
 function closePrompt() {
   const input = el('promptInput');

@@ -438,6 +438,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A link that leads nowhere can be renamed on this computer.** It said "Not found".
 - **A path as the new name of a file on this computer is refused.** It moved the file without a word.
 - **"New folder" on the server says when the name is taken.** It said "Failure (code 4)".
+- **What you type replaces the name that a dialog suggests**, as in New folder, New file and Bookmark.
+  It was added to it, so a folder "photos" was made as "new-folderphotos". The ending of a file name
+  stays.
 - **The end of an answer of the assistant no longer takes the keyboard** from where you type.
 - **Enter applies the permissions dialog.** It did nothing. Half a number, such as 64, is not applied
   any more: Apply took the boxes of before.

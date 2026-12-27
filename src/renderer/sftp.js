@@ -2771,7 +2771,7 @@ function sftpCreatePrompt(tabId, dir, title, ask, initial, create, kind, open) {
       await sftpAfterRemoteChange(tabId, tab, { dirs: [dir] });
       sftpShowNew(tab, 'remote', was, dir, name, open);
     } catch (e) { sftpFailed(tabId, `Could not create ${what}`, e); }
-  });
+  }, { file: kind === 'file' });
 }
 
 /// `name` was made in the folder `dir` of a side: go there (`open`), or select it where the list
@@ -2976,7 +2976,7 @@ function sftpAskNewName(entry, rename) {
   const from = entry.name; // an earlier rename that finishes now changes it
   promptModal('Rename', 'New name:', entry.name, (name) => {
     if (name !== from && name.trim()) rename(name);
-  }, { exact: true });
+  }, { exact: true, file: !entry.isDir });
 }
 
 /// An entry was renamed: in its list too, whose next listing may be slow or
