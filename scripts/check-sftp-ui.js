@@ -15133,7 +15133,7 @@ async function scenarioOfflineTransfers(browser, server) {
       await transferButtonAll(page, 'Retry all');
       await chooseTransferItem(page, 'f11', 'Retry');
       check('Retry all, and Retry of one, say what they need and send nothing', [await toasts(page), await app.count('sftp_queue_retry')],
-        [['Those failed transfers need a reconnect first.', `Reconnect to "${inText('web-1')}" to retry.`], 0]);
+        [[`Reconnect to "${inText('web-1')}" and "${inText('old-1')}" to retry these transfers.`, `Reconnect to "${inText('web-1')}" to retry.`], 0]);
       await keys(page, 'Delete');
       check('Delete takes a failed one off the list', [await queueRowNames(page), (await now())[2]], [['f12', 'f13', 'f15', 'f14'], 'sftpQueueList']);
       await showQueueTab(page, 'queued');
@@ -17415,7 +17415,7 @@ async function scenarioDropPause(browser, server) {
     await lose(page);
     await clearToasts(page);
     await transferButtonAll(page, 'Resume all');
-    check('no server is connected: the message is for what the user had paused', [await toasts(page), await states()], [['Those paused transfers need a reconnect first.'], ['waits', 'waits', 'paused', 'paused', 'failed', 'failed']]);
+    check('no server is connected: the message is for what the user had paused', [await toasts(page), await states()], [[`Reconnect to "${inText('web-1')}" and "${inText('db-1')}" to resume these transfers.`], ['waits', 'waits', 'paused', 'paused', 'failed', 'failed']]);
     check('and those that wait still say so', (await waitRows(page)).slice(0, 2).map((r) => r.split(' | ')[1]), [WAITS, WAITS]);
     await connect(page, DB);
     await clearToasts(page);

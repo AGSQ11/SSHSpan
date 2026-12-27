@@ -5851,21 +5851,23 @@ function sftpQueueClear() {
 /// keep their reason in the list.
 async function sftpQueueRetry(jobs) {
   const ready = jobs.filter(sftpQueueJobResumable);
+  const apart = jobs.filter((j) => !sftpQueueJobResumable(j));
   try {
     if (ready.length) await call('sftp_queue_retry', { jobIds: sftpQueueIds(ready) });
   } catch (e) { toast(errSpelled(e), 'err'); return; }
   if (jobs.length === 1 && !ready.length) {
     toast(`Reconnect to ${sftpEndNames(sftpQueueAway(jobs[0])).join(' and ')} to retry.`, 'info');
-  } else sftpQueueSayApart('failed', 'Retried', ready.length, jobs.length - ready.length);
+  } else sftpQueueSayApart('retry', 'Retried', ready.length, apart);
 }
 /// Not the cancelled ones: the user did not want those.
 const sftpQueueRetryAll = () => sftpQueueRetry([...queueJobs.values()].filter((j) => j.state === 'failed'));
 
-/// Say how many transfers could not go on because their server is not connected.
-function sftpQueueSayApart(state, done, went, apart) {
-  if (!apart) return;
-  if (!went) toast(`Those ${state} transfers need a reconnect first.`, 'info');
-  else toast(`${done} ${went} - ${apart} more need a reconnect first.`, 'info');
+/// Say which servers to connect for the transfers `apart`, or how many they are when others went on.
+function sftpQueueSayApart(what, done, went, apart) {
+  if (!apart.length) return;
+  const servers = sftpEndNames(apart.flatMap(sftpQueueAway));
+  if (!went) toast(`Reconnect to ${[1, 2].includes(servers.length) ? servers.join(' and ') : 'their servers'} to ${what} these transfers.`, 'info');
+  else toast(`${done} ${went} - ${apart.length} more need a reconnect first.`, 'info');
 }
 
 async function sftpQueuePauseAll() {
@@ -5900,12 +5902,12 @@ async function sftpQueueResumeAllResumable() {
     toast(asking ? `Nothing runs. ${filesAskText(asking)}.` : 'Nothing paused to resume.', 'info');
     return;
   }
-  const skipped = paused.filter(j => !sftpQueueJobResumable(j)).length;
+  const apart = paused.filter((j) => !sftpQueueJobResumable(j));
   sftpHoldLooking(false);
   try {
     await call('sftp_queue_resume_all');
   } catch (e) { sftpHoldLooking(true); toast(errSpelled(e), 'err'); return; }
-  sftpQueueSayApart('paused', 'Resumed', paused.length - skipped, skipped);
+  sftpQueueSayApart('resume', 'Resumed', paused.length - apart.length, apart);
 }
 
 // ─── transfer queue: rows, patched in place ─────────────────────────────────

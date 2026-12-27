@@ -445,6 +445,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and nothing showed that the delete still ran.
 - **The reason of a failed transfer is no longer cut before "Permission denied".** Words about the
   protocol filled the column.
+- **"Resume all" and "Retry all" name the server to connect** when no file can go on without it.
 - **The end of an answer of the assistant no longer takes the keyboard** from where you type.
 - **Enter applies the permissions dialog.** It did nothing. Half a number, such as 64, is not applied
   any more: Apply took the boxes of before.
