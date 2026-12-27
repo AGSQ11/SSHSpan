@@ -1504,6 +1504,10 @@ function sftpUiNormalizeRemotePath(input) {
 /// one.
 const SFTP_RECENT_MAX = 20;
 
+/// What a typed path has to be.
+const SFTP_TYPE_LOCAL = 'Type the full path of a folder on this computer, such as /home/you or C:\\Users\\you.';
+const SFTP_TYPE_REMOTE = 'Remote paths must start with /';
+
 /// The head of a pane: which side it is, and the box with the path of the folder
 /// on screen, a field with a drop-down (sftpFolderMenu). At rest the box shows
 /// the path spelled out, as the lists show names (sftpSpell). Enter goes to what
@@ -1554,7 +1558,7 @@ function sftpMakePathBox(tabId, side) {
       const path = sftpRealNames(typed, shown, real);
       const norm = local ? sftpNormalizeLocalPath(path, real) : (sftpUiNormalizeRemotePath(path) || {}).path;
       if (!norm) {
-        toast(local ? 'Type the full path of a folder on this computer, such as /home/you or C:\\Users\\you.' : 'Remote paths must start with /', 'err');
+        toast(local ? SFTP_TYPE_LOCAL : SFTP_TYPE_REMOTE, 'err');
         put();
         input.select();
         return;
@@ -3620,15 +3624,37 @@ async function runSearch(tabId, query) {
 
 // ─── bookmarks ──────────────────────────────────────────────────────────────
 
+const sftpBookmarks = async (serverId) => (await sftpCall('sftp_bookmarks_list', { serverId })).bookmarks || [];
+
+const sftpBookmarkTaken = (name) => `A bookmark named ${sftpInText(name)} is there already.`;
+
+/// Save all the bookmarks of a server. False when it failed, which a message says.
+async function sftpSaveBookmarks(tabId, serverId, bookmarks) {
+  try {
+    await sftpCall('sftp_bookmarks_save', { serverId, bookmarks });
+    return true;
+  } catch (e) {
+    sftpFailed(tabId, 'Could not save the bookmarks', e);
+    return false;
+  }
+}
+
 async function openBookmarkMenu(ev, tabId) {
   const tab = sftpTab(tabId);
   if (!tab) return;
   // The button, taken BEFORE the first await: ev.currentTarget is reset to
   // null once event dispatch completes.
   const anchor = ev.currentTarget;
-  const r = await sftpCall('sftp_bookmarks_list', { serverId: tab.serverId });
+  const { serverId } = tab;
+  if (isEphemeralId(serverId)) {
+    openMenu(anchor, [
+      { label: 'An unsaved server keeps no bookmarks', icon: 'star', disabled: true, onSelect: () => {} },
+      { label: 'Save this server...', icon: 'server', onSelect: () => saveEphemeralServer(serverId) },
+    ], { label: 'Bookmarks' });
+    return;
+  }
+  const bookmarks = await sftpBookmarks(serverId);
   if (sftpTab(tabId) !== tab) return; // closed meanwhile
-  const bookmarks = r.bookmarks || [];
 
   // The shared menu (openMenu, app.js): the keyboard walks it, Escape closes
   // it and the focus goes back to the button (A2-50). It closes any other
@@ -3640,29 +3666,152 @@ async function openBookmarkMenu(ev, tabId) {
       onSelect: () => (b.localPath ? refreshSftpPanel(tabId, { path: b.remotePath, localPath: b.localPath }) : sftpGoTo(tabId, 'remote', b.remotePath)),
     }))
     : [{ label: 'No bookmarks yet', icon: 'star', disabled: true, onSelect: () => {} }];
-  items.push('sep', {
-    label: 'Bookmark this directory...', icon: 'plus',
-    onSelect: () => promptModal('Bookmark', `Name for ${sftpInText(tab.sftpPath)}:`, tab.sftpPath.split('/').filter(Boolean).pop() || 'root', async (name) => {
-      if (!name) return;
-      const list = await sftpCall('sftp_bookmarks_list', { serverId: tab.serverId });
-      const updated = [...(list.bookmarks || []), {
-        name, remotePath: tab.sftpPath, localPath: tab.dualPane ? tab.localPath : null,
-      }];
-      await sftpCall('sftp_bookmarks_save', { serverId: tab.serverId, bookmarks: updated });
-      sftpLog(tabId, `Bookmark "${sftpInText(name)}" saved for ${sftpInText(tab.sftpPath)}`, 'ok');
-      toast('Bookmark saved.', 'ok');
-    }),
+  items.push('sep',
+    { label: 'Bookmark this directory...', icon: 'plus', onSelect: () => sftpAddBookmark(tabId) },
+    { label: 'Edit bookmarks...', icon: 'pencil', disabled: !bookmarks.length, onSelect: () => sftpEditBookmarks(tabId) });
+  openMenu(anchor, items, { label: 'Bookmarks' });
+}
+
+/// Ask for a name for the folder on screen, and again when that is taken: `initial` is the text then.
+function sftpAddBookmark(tabId, initial) {
+  const tab = sftpTab(tabId);
+  const { serverId, sftpPath: remotePath } = tab;
+  const localPath = tab.dualPane ? tab.localPath : null;
+  promptModal('Bookmark', `Name for ${sftpInText(remotePath)}:`, initial || remotePath.split('/').filter(Boolean).pop() || 'root', async (name) => {
+    if (!name) return;
+    const there = await sftpBookmarks(serverId);
+    if (there.some((b) => b.name === name)) {
+      toast(sftpBookmarkTaken(name), 'err');
+      if (sftpTab(tabId) === tab && tab.sftpPath === remotePath) sftpAddBookmark(tabId, name);
+      return;
+    }
+    if (!(await sftpSaveBookmarks(tabId, serverId, [...there, { name, remotePath, localPath }]))) return;
+    sftpLog(tabId, `Bookmark "${sftpInText(name)}" saved for ${sftpInText(remotePath)}`, 'ok');
+    toast('Bookmark saved.', 'ok');
   });
-  const menu = openMenu(anchor, items, { label: 'Bookmarks' });
-  // A right-click on a bookmark removes it.
-  const rows = menu ? [...menu.querySelectorAll('.ctx-item')].slice(0, bookmarks.length) : [];
-  rows.forEach((row, i) => row.addEventListener('contextmenu', async (e) => {
-    e.preventDefault();
-    const updated = bookmarks.filter((x) => x !== bookmarks[i]);
-    await sftpCall('sftp_bookmarks_save', { serverId: tab.serverId, bookmarks: updated });
-    toast('Bookmark removed.', 'ok');
-    closeKeyConnectMenu();
-  }));
+}
+
+/// The dialog for the bookmarks of the server of a tab. Save writes what was changed in one step.
+/// One that was removed is gone at once, also when Cancel follows: the user has said yes to that.
+async function sftpEditBookmarks(tabId) {
+  const tab = sftpTab(tabId);
+  const { serverId } = tab;
+  let saved = await sftpBookmarks(serverId);
+  if (sftpTab(tabId) !== tab || sftpDialogOpen()) return;
+  const modal = el('bookmarksModal');
+  const [list, up, down, remove] = ['bookmarksList', 'bookmarkUpBtn', 'bookmarkDownBtn', 'bookmarkRemoveBtn'].map(el);
+  const fields = { name: el('bookmarkName'), remotePath: el('bookmarkRemote'), localPath: el('bookmarkLocal') };
+  const rows = saved.map((was) => ({ ...was, was }));
+  const row = () => rows[list.selectedIndex];
+  let at = 0;
+
+  /// Show the bookmark that is selected in the list. Ctrl+click takes the selection away: it stays.
+  const pick = () => {
+    if (!row()) list.selectedIndex = at;
+    at = list.selectedIndex;
+    for (const [key, input] of Object.entries(fields)) {
+      input.value = row()[key] || '';
+      input.removeAttribute('aria-invalid');
+    }
+    const had = document.activeElement;
+    up.disabled = at === 0;
+    down.disabled = at === rows.length - 1;
+    if (had.disabled) list.focus(); // the button that was pressed
+  };
+  const show = (i) => {
+    list.replaceChildren(...rows.map((b) => {
+      const option = document.createElement('option');
+      option.textContent = option.title = sftpSpell(b.name);
+      return option;
+    }));
+    list.selectedIndex = Math.min(i, rows.length - 1);
+    pick();
+  };
+  const move = (by) => {
+    const i = list.selectedIndex;
+    if (!rows[i + by]) return;
+    [rows[i], rows[i + by]] = [rows[i + by], rows[i]];
+    show(i + by);
+  };
+  const close = () => {
+    unregisterModalCloser(modal);
+    modal.hidden = true;
+    list.replaceChildren();
+    for (const input of Object.values(fields)) input.value = '';
+  };
+  const removeRow = async () => {
+    const b = row();
+    if (!(await confirmModal('Remove bookmark', `Remove the bookmark ${sftpInText(b.was.name)}?`, 'Remove'))) return;
+    const rest = saved.filter((x) => x !== b.was);
+    if (!(await sftpSaveBookmarks(tabId, serverId, rest)) || modal.hidden) return;
+    saved = rest;
+    const i = rows.indexOf(b);
+    rows.splice(i, 1);
+    if (!rows.length) { close(); return; }
+    show(i);
+    list.focus();
+  };
+
+  list.onchange = pick;
+  list.onkeydown = (ev) => {
+    const by = ev.altKey && { ArrowUp: -1, ArrowDown: 1 }[ev.key];
+    if (by) move(by);
+    else if (ev.key === 'Delete' && !ev.repeat) removeRow();
+    else return;
+    ev.preventDefault();
+  };
+  up.onclick = () => move(-1);
+  down.onclick = () => move(1);
+  remove.onclick = removeRow;
+  // Only what is typed is taken over: a field cannot show every character that a path can have.
+  for (const [key, input] of Object.entries(fields)) {
+    input.oninput = () => {
+      row()[key] = input.value;
+      input.removeAttribute('aria-invalid');
+      if (key === 'name') list.options[list.selectedIndex].textContent = sftpSpell(input.value);
+    };
+  }
+  /// Put what was typed in form. Says which field cannot be saved so, and why.
+  const wrong = (b) => {
+    const typed = Object.keys(fields).filter((key) => b[key] !== b.was[key]);
+    for (const key of typed) b[key] = b[key].trim();
+    if (typed.includes('name')) {
+      if (!b.name) return ['name', 'A bookmark needs a name.'];
+      if (rows.some((x) => x !== b && x.name.trim() === b.name)) return ['name', sftpBookmarkTaken(b.name)];
+    }
+    if (typed.includes('remotePath')) {
+      const to = sftpUiNormalizeRemotePath(b.remotePath);
+      if (!to) return ['remotePath', SFTP_TYPE_REMOTE];
+      b.remotePath = to.path;
+    }
+    if (typed.includes('localPath') && b.localPath) {
+      const to = sftpNormalizeLocalPath(b.localPath, tab._localHome || tab.localPath);
+      if (!to) return ['localPath', SFTP_TYPE_LOCAL];
+      b.localPath = to;
+    }
+    return null;
+  };
+  registerModalCloser(modal, close); // Escape and a lock
+  for (const b of modal.querySelectorAll('[data-close]')) b.onclick = close;
+  modal.onclick = (ev) => { if (ev.target === modal) close(); };
+  modal.querySelector('form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    for (const b of rows) {
+      const no = wrong(b);
+      if (!no) continue;
+      list.selectedIndex = rows.indexOf(b);
+      pick();
+      fields[no[0]].setAttribute('aria-invalid', 'true');
+      fields[no[0]].focus();
+      toast(no[1], 'err');
+      return;
+    }
+    const next = rows.map(({ name, remotePath, localPath }) => ({ name, remotePath, localPath: localPath || null }));
+    if (await sftpSaveBookmarks(tabId, serverId, next)) close();
+  };
+  show(0);
+  modal.hidden = false;
+  setTimeout(() => list.focus(), 0); // not at once: what had the focus is noted first, and gets it back
 }
 
 // ─── local pane (dual mode) ─────────────────────────────────────────────────

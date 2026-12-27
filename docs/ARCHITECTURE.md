@@ -646,7 +646,8 @@ and registers a `ServerRecord` named `user@host` in `EphemeralRegistry` under a 
 in the database first (never for a `quick-` id) and in the registry otherwise, so every tab action
 that calls `terminal_connect` or `server_test` works; the record's password, when one was typed,
 is used like a saved one for its own user name only. `sftp_bookmarks_save` and the settings
-`sftpLocalDir:quick-...` and `sftpRemoteDir:quick-...` are refused. `connect.quick` replaces
+`sftpLocalDir:quick-...` and `sftpRemoteDir:quick-...` are refused, and the menu of the bookmarks
+says so. `connect.quick` replaces
 `connect.start` in the audit log. The renderer calls `quick_connect_forget` when the last tab of the
 id closes; the vault lock clears the registry.
 

@@ -2011,7 +2011,7 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
   background: var(--panel-3); font-size: 13px;
 }
 .sftp-edit input:focus { background: var(--panel-3); box-shadow: 0 0 0 1px var(--accent); }
-.sftp-edit input[aria-invalid] { border-color: var(--danger); box-shadow: 0 0 0 1px var(--danger); }
+:is(.sftp-edit, #bookmarksModal) input[aria-invalid] { border-color: var(--danger); box-shadow: 0 0 0 1px var(--danger); }
 .sftp-edit input:read-only { border-color: var(--line-strong); box-shadow: none; color: var(--text-dim); cursor: progress; }
 .sftp-entry:hover, .sftp-up:hover, .sftp-node:hover { background: var(--hover); }
 .sftp-entry.selected, .sftp-node.here { background: rgba(var(--accent-rgb), 0.24); }
@@ -2263,6 +2263,11 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
 #leaveOutSuggestions { display: flex; flex-wrap: wrap; gap: 6px; }
 #leaveOutSuggestions button { padding: 4px 9px; font: 12px var(--mono); }
 #leaveOutSuggestions button[aria-pressed="true"] { background: var(--accent-weak); border-color: rgba(var(--accent-rgb), 0.5); color: var(--accent); }
+
+.bookmarks-pick { display: flex; gap: 8px; }
+.bookmarks-pick select { flex: 1; min-width: 0; padding: 4px; background-image: none; }
+.bookmarks-pick option { padding: 3px 6px; border-radius: 4px; background: none; overflow: hidden; text-overflow: ellipsis; }
+.bookmarks-do { display: flex; flex-direction: column; gap: 6px; }
 
 /* The question of the transfer queue. One size whatever the file, so the buttons stay where
    they were when the next question comes. A long path scrolls in its box. */

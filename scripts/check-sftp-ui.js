@@ -78,7 +78,8 @@
  * when it is drawn again, what changes the lists meanwhile, identical files that are hidden, the
  * choice of what differs, and the question of synchronized browsing about a missing folder;
  * and the results of a search ("search results: ..."): their list with its keys and its menu,
- * results that come while it is used, and the file selected in its folder, also a hidden one.
+ * results that come while it is used, and the file selected in its folder, also a hidden one;
+ * and the bookmarks ("bookmarks: ..."): their menu, and the dialog that edits them.
  *
  * Run with `npm run test:sftp`. Needs playwright (see check-renderer-ui.js);
  * without it this skips with exit 0. `--only <text>` runs the scenarios whose
@@ -1566,7 +1567,7 @@ async function scenarioShownNames(browser, server) {
     await page.keyboard.press('Escape');
     await page.evaluate((b) => { window.__replies.sftp_bookmarks_list = { ok: true, bookmarks: [b] }; }, { name: RLO, remotePath: HERE, localPath: null });
     await bookmarkMenu(page);
-    check('the Bookmarks menu: the name of a bookmark spelled out', await menuItems(page), [SPELLED, 'Bookmark this directory...']);
+    check('the Bookmarks menu: the name of a bookmark spelled out', await menuItems(page), [SPELLED, 'Bookmark this directory...', 'Edit bookmarks...']);
     await page.keyboard.press('Escape');
     await page.evaluate(() => runSearch('t1', 'fdp'));
     const searchId = (await app.calls('sftp_search')).pop().args.searchId;
@@ -22058,6 +22059,184 @@ async function scenarioFoundShown(browser, server) {
   });
 }
 
+// ─── bookmarks ──────────────────────────────────────────────────────────────
+
+/// A page whose bookmarks are kept as the backend does it, `marks` at first; `saved()` is what it has.
+const withMarks = (browser, server, title, marks, fn, o = {}) => withFiles(browser, server, {
+  remote: { '/home/u': ['a.txt'], '/srv': ['s.txt'], '/var': [] }, local: { '/home/me': ['l.txt'], '/home/me/web': [] },
+}, title, async (app) => {
+  const { page } = app;
+  await page.evaluate((list) => {
+    window.__marks = list;
+    window.__replies.sftp_bookmarks_list = () => ({ ok: true, bookmarks: JSON.parse(JSON.stringify(window.__marks)) });
+    window.__replies.sftp_bookmarks_save = ({ bookmarks }) => { if (window.__refuse) throw window.__refuse; window.__marks = bookmarks; return { ok: true }; };
+  }, marks);
+  await openFilesTab(page, o);
+  await fn(app, () => page.evaluate(() => window.__marks.map((b) => [b.name, b.remotePath, b.localPath])));
+  check('no page errors', app.errors, []);
+});
+const markMenu = async (page) => { await page.click('#sftpPanel-t1 .sftp-tb-bookmarks'); await waitVisible(page, '#keyConnectMenu'); return menuItems(page); };
+const editMarks = async (page) => { await markMenu(page); await clickMenuItem(page, 'Edit bookmarks...'); if (!(await waitVisible(page, '#bookmarksModal'))) throw new Error('the dialog is not open'); };
+/// The dialog: its list with the selected one in [], and the three fields.
+const marksShown = (page) => page.evaluate(() => [
+  [...document.querySelectorAll('#bookmarksList option')].map((o) => (o.selected ? `[${o.textContent}]` : o.textContent)).join(' '),
+  ...['bookmarkName', 'bookmarkRemote', 'bookmarkLocal'].map((id) => document.getElementById(id).value)]);
+const THREE_MARKS = () => [{ name: 'web', remotePath: '/srv', localPath: '/home/me/web' }, { name: 'logs', remotePath: '/var', localPath: null }, { name: 'home', remotePath: '/home/u', localPath: null }];
+const AS_SAVED = THREE_MARKS().map((b) => [b.name, b.remotePath, b.localPath]);
+
+async function scenarioBookmarkMenu(browser, server) {
+  await withMarks(browser, server, 'the menu', THREE_MARKS(), async (app, saved) => {
+    const { page } = app;
+    check('the bookmarks, then what is done with them', await markMenu(page), ['web', 'logs', 'home', 'Bookmark this directory...', 'Edit bookmarks...']);
+    await page.click('#keyConnectMenu .ctx-item >> nth=1', { button: 'right' });
+    await settle(page);
+    check('a right click removes none', await saved(), AS_SAVED);
+    await press(page, 'Escape');
+    await markMenu(page);
+    await clickMenuItem(page, 'logs');
+    await soon('one opens its folder, as before', () => tabField(page, 'sftpPath'), '/var');
+    const add = async (name) => { await markMenu(page); await clickMenuItem(page, 'Bookmark this directory...'); await waitVisible(page, '#promptModal'); await page.fill('#promptInput', name); await press(page, 'Enter'); };
+    await add('logs');
+    await soon('a name that is taken: a message, and the question again with that name', async () => [await toasts(page), await page.isVisible('#promptModal'), await page.inputValue('#promptInput'), await saved()],
+      [[`A bookmark named ${inText('logs')} is there already.`], true, 'logs', AS_SAVED]);
+    await page.fill('#promptInput', 'logs 2');
+    await press(page, 'Enter');
+    await soon('another name is saved', saved, [...AS_SAVED, ['logs 2', '/var', null]]);
+    await clearToasts(page);
+    await page.evaluate(() => { window.__refuse = 'The remote folder of a bookmark must start with /.'; });
+    await add('x');
+    await soon('what the backend refuses is said', () => toasts(page), ['The remote folder of a bookmark must start with /.']);
+  });
+  await withMarks(browser, server, 'no bookmarks yet', [], async (app) => {
+    const { page } = app;
+    check('there is nothing to edit', [await markMenu(page), await page.evaluate(() => [...document.querySelectorAll('#keyConnectMenu .ctx-item')].map((b) => b.disabled))], [['No bookmarks yet', 'Bookmark this directory...', 'Edit bookmarks...'], [true, false, true]]);
+  });
+  await withMarks(browser, server, 'a Quick connect that is not saved', [], async (app) => {
+    const { page } = app;
+    check('the menu says why there are none, and has the way out', [await markMenu(page), await page.evaluate(() => [...document.querySelectorAll('#keyConnectMenu .ctx-item')].map((b) => b.disabled))],
+      [['An unsaved server keeps no bookmarks', 'Save this server...'], [true, false]]);
+    await page.evaluate(() => { state.ephemeral.set('quick-1', { id: 'quick-1', name: 'me@box', host: 'box', port: 22, username: 'me', authMethod: 'password' }); });
+    await clickMenuItem(page, 'Save this server...');
+    yes('which opens the dialog of the server', await waitVisible(page, '#serverModal'));
+  }, { tab: { serverId: 'quick-1' } });
+}
+
+async function scenarioBookmarkDialog(browser, server) {
+  const invalid = (page) => page.evaluate(() => { const n = document.querySelector('#bookmarksModal [aria-invalid]'); return n && [n.id, n === document.activeElement]; });
+  await withMarks(browser, server, 'with the keyboard', THREE_MARKS(), async (app, saved) => {
+    const { page } = app;
+    await editMarks(page);
+    yes('the focus is in the list', await focusIs(page, 'bookmarksList'));
+    check('it shows the first one', await marksShown(page), ['[web] logs home', 'web', '/srv', '/home/me/web']);
+    await press(page, 'ArrowDown');
+    check('the arrow keys go to the next', await marksShown(page), ['web [logs] home', 'logs', '/var', '']);
+    await press(page, 'Alt+ArrowUp');
+    check('Alt+Up moves it up', await marksShown(page), ['[logs] web home', 'logs', '/var', '']);
+    await press(page, 'Alt+ArrowUp', 'Alt+ArrowDown', 'Alt+ArrowDown', 'Alt+ArrowDown');
+    check('Alt+Down down, and it ends at both ends', await marksShown(page), ['web home [logs]', 'logs', '/var', '']);
+    check('nothing is saved yet', await saved(), AS_SAVED);
+    await page.fill('#bookmarkName', ' log files ');
+    await page.fill('#bookmarkRemote', '/var//log/../log/');
+    await page.fill('#bookmarkLocal', '/home/me/./web');
+    check('the list follows the name', (await marksShown(page))[0].endsWith('log files<U+0020>]'), true);
+    await press(page, 'Enter');
+    await soon('Enter saves all in one step, in the new order', async () => [await saved(), await page.isVisible('#bookmarksModal'), await app.count('sftp_bookmarks_save')],
+      [[AS_SAVED[0], AS_SAVED[2], ['log files', '/var/log', '/home/me/web']], false, 1]);
+    check('the focus is back at the button', await page.evaluate(() => document.activeElement.classList.contains('sftp-tb-bookmarks')), true);
+
+    await editMarks(page);
+    await focusIs(page, 'bookmarksList');
+    await press(page, 'ArrowDown', 'Delete');
+    yes('Delete asks', await waitVisible(page, '#confirmModal'));
+    check('which one', await page.textContent('#confirmMessage'), `Remove the bookmark ${inText('home')}?`);
+    await press(page, 'Escape');
+    await settle(page);
+    check('Escape is a no', [(await marksShown(page))[0], (await saved()).length], ['web [home] log files', 3]);
+    await page.focus('#bookmarksList');
+    await press(page, 'Delete');
+    await waitVisible(page, '#confirmModal');
+    await page.click('#confirmOkBtn');
+    await soon('a yes removes it at once, and the next one is selected', async () => [(await marksShown(page))[0], (await saved()).map((b) => b[0])], ['web [log files]', ['web', 'log files']]);
+    yes('with the focus in the list', await focusIs(page, 'bookmarksList'));
+    await page.fill('#bookmarkName', 'other');
+    await press(page, 'Escape');
+    check('Escape closes the dialog and saves nothing more', [await page.isVisible('#bookmarksModal'), (await saved()).map((b) => b[0])], [false, ['web', 'log files']]);
+  });
+
+  await withMarks(browser, server, 'with the mouse, and what cannot be saved', THREE_MARKS(), async (app, saved) => {
+    const { page } = app;
+    await editMarks(page);
+    const may = () => page.evaluate(() => ['bookmarkUpBtn', 'bookmarkDownBtn'].map((id) => !document.getElementById(id).disabled));
+    check('the first one cannot go up', await may(), [false, true]);
+    await page.click('#bookmarkDownBtn');
+    await page.click('#bookmarkDownBtn');
+    check('Down twice, and the focus leaves the button that is off now', [(await marksShown(page))[0], await may(), await page.evaluate(() => document.activeElement.id)], ['logs home [web]', [true, false], 'bookmarksList']);
+    for (const [what, id, text, why] of [
+      ['a name that is taken', 'bookmarkName', 'home', `A bookmark named ${inText('home')} is there already.`],
+      ['no name', 'bookmarkName', '  ', 'A bookmark needs a name.'],
+      ['a remote folder without /', 'bookmarkRemote', 'srv', 'Remote paths must start with /'],
+      ['a local folder that is no full path', 'bookmarkLocal', 'web', 'Type the full path of a folder on this computer, such as /home/you or C:\\Users\\you.'],
+    ]) {
+      const was = await page.inputValue('#' + id);
+      await page.fill('#' + id, text);
+      await page.selectOption('#bookmarksList', { index: 0 });
+      await clearToasts(page);
+      await page.click('#bookmarksModal .primary-btn');
+      await soon(`${what}: the bookmark, its field and a message`, async () => [(await marksShown(page))[0].endsWith(']'), await invalid(page), await toasts(page)], [true, [id, true], [why]]);
+      await page.fill('#' + id, was);
+      check('typing takes the mark away', await invalid(page), null);
+    }
+    check('nothing was saved', await app.count('sftp_bookmarks_save'), 0);
+    await page.fill('#bookmarkLocal', '');
+    await page.evaluate(() => { window.__refuse = 'disk full'; });
+    await clearToasts(page);
+    await page.click('#bookmarksModal .primary-btn');
+    await soon('a save that fails: the dialog stays', async () => [await toasts(page), await page.isVisible('#bookmarksModal'), (await marksShown(page))[0]], [['disk full'], true, 'logs home [web]']);
+    await page.evaluate(() => { window.__refuse = null; });
+    await page.click('#bookmarksModal .primary-btn');
+    await soon('and saves later, the local folder is taken off', saved, [AS_SAVED[1], AS_SAVED[2], ['web', '/srv', null]]);
+    for (const [how, close] of [['Cancel', () => page.click('#bookmarksModal .modal-footer .ghost-btn')], ['the X', () => page.click('#bookmarksModal .icon-btn')], ['a lock', () => page.evaluate(() => lockNow())]]) {
+      await editMarks(page);
+      await page.fill('#bookmarkName', 'secret');
+      await close();
+      await soon(`${how} closes it, and leaves nothing in it`, async () => [await page.isVisible('#bookmarksModal'), await marksShown(page), (await saved()).length], [false, ['', '', '', ''], 3]);
+    }
+  });
+
+  // A name with a line break, which no text field can show, and two of one name from an earlier version.
+  const ODD = [{ name: 'a\nb', remotePath: '/x\ny', localPath: '' }, { name: 'two', remotePath: '/1', localPath: null }, { name: 'two', remotePath: '/2', localPath: null }];
+  await withMarks(browser, server, 'odd ones that are there', ODD, async (app, saved) => {
+    const { page } = app;
+    await editMarks(page);
+    check('a name is spelled out', (await marksShown(page))[0], '[a\\nb] two two');
+    await page.selectOption('#bookmarksList', { index: 2 });
+    await page.fill('#bookmarkRemote', '/3');
+    await press(page, 'Enter');
+    await soon('what nobody touched is saved as it was', saved, [['a\nb', '/x\ny', null], ['two', '/1', null], ['two', '/3', null]]);
+    for (const n of [2, 1, 0]) {
+      if (n === 2) await editMarks(page);
+      await page.click('#bookmarkRemoveBtn');
+      await waitVisible(page, '#confirmModal');
+      await page.click('#confirmOkBtn');
+      await soon(`removed: ${n} left`, async () => [(await saved()).length, await page.isVisible('#bookmarksModal')], [n, n > 0]);
+    }
+  });
+
+  await withMarks(browser, server, 'its room', Array.from({ length: 30 }, (_, i) => ({ name: `bookmark ${i} ${'x'.repeat(i * 5)}`, remotePath: '/srv', localPath: null })), async (app) => {
+    const { page } = app;
+    for (const [w, h] of [[1100, 720], [440, 280]]) {
+      await resize(page, w, h);
+      await editMarks(page);
+      check(`${w}x${h}: it is in the window, and does not scroll sideways`, await page.evaluate(() => {
+        const [box, body] = ['.modal', '.modal-body'].map((s) => document.querySelector('#bookmarksModal ' + s));
+        const r = box.getBoundingClientRect();
+        return [r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight, body.scrollWidth <= body.clientWidth];
+      }), [true, true]);
+      await press(page, 'Escape');
+    }
+  });
+}
+
 const SCENARIOS = [
   ['navigation: transactional, sequenced, path box, dot segments (A3-04 A3-09 A3-15 A3-16)', scenarioNavigation],
   ['selection: only what is on screen in this folder (A3-05)', scenarioSelection],
@@ -22101,6 +22280,8 @@ const SCENARIOS = [
   ['list header: above scrolled icons', scenarioStickyHeader],
   ['search results: a list like the others', scenarioFoundList],
   ['search results: the file is shown in its folder', scenarioFoundShown],
+  ['bookmarks: the menu', scenarioBookmarkMenu],
+  ['bookmarks: the dialog', scenarioBookmarkDialog],
   ['lists: moving and selecting with the keyboard', onBoth(scenarioListKeys)],
   ['lists: open, rename, delete and menu keys', onBoth(scenarioListActKeys)],
   ['lists: the ".." row', onBoth(scenarioListUpRow)],

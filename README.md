@@ -828,7 +828,11 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   above them says how many there are, and why a search stopped (500 matches, 200,000 entries looked
   at or 2 minutes).
 - **Per-server bookmarks** - the toolbar star saves the remote directory (and the local one while
-  the local pane is open) and returns to it in one click.
+  the local pane is open) and returns to it in one click. "Edit bookmarks..." at the end of its menu
+  opens a dialog in which you rename them, change both folders, remove them (it asks) and change
+  their order, with the buttons or with Alt+Up, Alt+Down and Delete. A name can be there only once.
+  For a Quick connect that you did not save, the menu says that there are none and offers to save
+  the server.
 - **File-manager ergonomics** - multi-select (Ctrl-click, Shift-click, Ctrl+A), sortable columns, a
   Hidden button that shows or hides dotfiles in both lists of every tab (shown until you hide them),
   the same groups in the menus of both lists (open, download or upload, new folder, new folder and

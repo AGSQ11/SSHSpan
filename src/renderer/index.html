@@ -1278,6 +1278,42 @@
     </form>
   </div>
 
+  <!-- The bookmarks of one server (sftp.js sftpEditBookmarks). -->
+  <div class="modal-backdrop" id="bookmarksModal" hidden>
+    <form class="modal modal-sm" role="dialog" aria-modal="true" aria-labelledby="bookmarksTitle" novalidate>
+      <header class="modal-header">
+        <div class="modal-title">
+          <span class="modal-title-ico" data-ico="star"></span>
+          <h2 id="bookmarksTitle">Edit bookmarks</h2>
+        </div>
+        <button type="button" class="icon-btn" data-close title="Close" aria-label="Close" data-ico-x=""></button>
+      </header>
+      <div class="modal-body">
+        <div class="bookmarks-pick">
+          <select id="bookmarksList" size="7" aria-label="Bookmarks" aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown Delete"></select>
+          <div class="bookmarks-do">
+            <button type="button" class="ghost-btn" id="bookmarkUpBtn" title="Move up (Alt+Up)"><span data-ico="arrow-up"></span>Up</button>
+            <button type="button" class="ghost-btn" id="bookmarkDownBtn" title="Move down (Alt+Down)"><span data-ico="arrow-down"></span>Down</button>
+            <button type="button" class="ghost-btn" id="bookmarkRemoveBtn" title="Remove (Del)"><span data-ico="trash-2"></span>Remove</button>
+          </div>
+        </div>
+        <label>Name
+          <input type="text" id="bookmarkName" spellcheck="false" autocomplete="off" />
+        </label>
+        <label>Remote folder
+          <input type="text" class="mono" id="bookmarkRemote" spellcheck="false" autocomplete="off" />
+        </label>
+        <label>Local folder
+          <input type="text" class="mono" id="bookmarkLocal" spellcheck="false" autocomplete="off" placeholder="None: the local side stays where it is" />
+        </label>
+      </div>
+      <footer class="modal-footer">
+        <button type="button" class="ghost-btn" data-close>Cancel</button>
+        <button type="submit" class="primary-btn">Save</button>
+      </footer>
+    </form>
+  </div>
+
   <!-- The question of the transfer queue: the name that a transfer writes to is taken. One
        file at a time, and the next one in the same dialog. Filled with text and <bdi> only
        (sftp.js sftpQuestionShow). One live region says when another file comes, the other one

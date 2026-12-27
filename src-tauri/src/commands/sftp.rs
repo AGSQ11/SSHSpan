@@ -6428,6 +6428,57 @@ pub fn sftp_search_cancel(
 
 // ─── bookmarks (per-server, settings-backed) ──────────────────────────────
 
+/// A folder of a server that the user goes back to, with one on this computer
+/// if both sides were open.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Bookmark {
+    name: String,
+    remote_path: String,
+    local_path: Option<String>,
+}
+
+/// Whether the list `new` may take the place of `old`. The page sends all of
+/// it, so one that was added and one that was edited are checked alike. What
+/// is saved already is not looked at: an older version checked nothing, and
+/// such a list could not be changed any more.
+fn check_bookmarks(new: &[Bookmark], old: &[Bookmark]) -> Result<(), String> {
+    let mut kept = old.to_vec();
+    for b in new {
+        if let Some(at) = kept.iter().position(|o| o == b) {
+            kept.remove(at);
+            continue;
+        }
+        if b.name.trim().is_empty() {
+            return Err("A bookmark needs a name.".into());
+        }
+        let named = |list: &[Bookmark]| list.iter().filter(|o| o.name == b.name).count();
+        if named(new) > named(old).max(1) {
+            return Err(format!("A bookmark named \"{}\" is there already.", b.name));
+        }
+        if !b.remote_path.starts_with('/') {
+            return Err("The remote folder of a bookmark must start with /.".into());
+        }
+        // Full on any system: the vault may have come from another one.
+        let full = |p: &str| {
+            let c = p.as_bytes();
+            c[0] == b'/'
+                || p.starts_with(r"\\")
+                || (c.len() > 2
+                    && c[0].is_ascii_alphabetic()
+                    && c[1] == b':'
+                    && matches!(c[2], b'/' | b'\\'))
+        };
+        if b.local_path
+            .as_deref()
+            .is_some_and(|p| !p.is_empty() && !full(p))
+        {
+            return Err("The local folder of a bookmark must be a full path.".into());
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn sftp_bookmarks_list(app: AppHandle, server_id: String) -> CmdResult<serde_json::Value> {
     let key = format!("sftp.bookmarks.{server_id}");
@@ -6447,15 +6498,21 @@ pub fn sftp_bookmarks_list(app: AppHandle, server_id: String) -> CmdResult<serde
 pub fn sftp_bookmarks_save(
     app: AppHandle,
     server_id: String,
-    bookmarks: serde_json::Value,
+    bookmarks: Vec<Bookmark>,
 ) -> CmdResult<serde_json::Value> {
     // A Quick connect that was not saved leaves nothing in the database.
     if crate::quick_connect::is_ephemeral_id(&server_id) {
         return Err("Save this server to keep bookmarks for it.".into());
     }
     let key = format!("sftp.bookmarks.{server_id}");
+    let state = app.state::<AppState>();
+    let old = state.db.get_config(&key).map_err(|e| e.to_string())?;
+    let old = old
+        .and_then(|s| serde_json::from_str::<Vec<Bookmark>>(&s).ok())
+        .unwrap_or_default();
+    check_bookmarks(&bookmarks, &old)?;
     let json = serde_json::to_string(&bookmarks).map_err(|e| e.to_string())?;
-    app.state::<AppState>()
+    state
         .db
         .set_config(&key, &json)
         .map_err(|e| e.to_string())?;
@@ -10403,6 +10460,79 @@ mod tests {
                 "must refuse to delete {p}"
             );
         }
+    }
+
+    // ─── bookmarks ───────────────────────────────────────────────────────────
+
+    /// A bookmark that is added and one that is edited go through the same
+    /// checks, and one that an older version saved is left alone.
+    #[test]
+    fn a_bookmark_that_is_new_or_changed_is_checked() {
+        let b = |name: &str, remote: &str, local: Option<&str>| Bookmark {
+            name: name.into(),
+            remote_path: remote.into(),
+            local_path: local.map(String::from),
+        };
+        let www = b("www", "/var/www", None);
+        for local in [
+            None,
+            Some(""),
+            Some("/home/me"),
+            Some(r"C:\Users\me"),
+            Some("D:/x"),
+            Some(r"\\nas\share"),
+        ] {
+            let new = [www.clone(), b("two", "/", local)];
+            assert_eq!(check_bookmarks(&new, &[]), Ok(()), "{local:?}");
+        }
+        for (new, why) in [
+            (b(" ", "/a", None), "A bookmark needs a name."),
+            (
+                b("www", "/a", None),
+                "A bookmark named \"www\" is there already.",
+            ),
+            (www.clone(), "A bookmark named \"www\" is there already."),
+            (
+                b("a", "a", None),
+                "The remote folder of a bookmark must start with /.",
+            ),
+            (
+                b("a", "", None),
+                "The remote folder of a bookmark must start with /.",
+            ),
+            (
+                b("a", "/a", Some("me/x")),
+                "The local folder of a bookmark must be a full path.",
+            ),
+            (
+                b("a", "/a", Some("C:x")),
+                "The local folder of a bookmark must be a full path.",
+            ),
+        ] {
+            let saved = [www.clone()];
+            assert_eq!(
+                check_bookmarks(&[www.clone(), new.clone()], &saved),
+                Err(why.into())
+            );
+            assert_eq!(
+                check_bookmarks(&[new, www.clone()], &[b("old", "/old", None), www.clone()])
+                    .map_err(|e| e.contains("bookmark")),
+                Err(true)
+            );
+        }
+
+        // Two of one name from before: they can be moved, removed and changed,
+        // but no third one comes.
+        let odd = b("", "home", Some("x"));
+        let old = [www.clone(), b("www", "/srv", None), odd.clone()];
+        let moved = [odd, old[1].clone(), www.clone()];
+        assert_eq!(check_bookmarks(&moved, &old), Ok(()));
+        assert_eq!(check_bookmarks(&old[1..], &old), Ok(()));
+        for other in [b("srv", "/srv", None), b("www", "/new", None)] {
+            assert_eq!(check_bookmarks(&[www.clone(), other], &old), Ok(()));
+        }
+        let third = [&old[..], &[b("www", "/x", None)]].concat();
+        assert!(check_bookmarks(&third, &old).is_err());
     }
 
     // ─── search ids and cancellation (A7-21) ─────────────────────────────────

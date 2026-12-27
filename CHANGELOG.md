@@ -203,6 +203,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   name and selecting several work as in the files. Enter or a double-click opens the folder and
   selects the file there, also when it is hidden or left out. A click opened only the folder. New is
   a menu: "Open its folder", Download, "Add to queue" and "Copy path".
+- **Edit bookmarks.** The menu of the star has a new last item, "Edit bookmarks...": rename a
+  bookmark, change its remote and its local folder, move it up or down, or remove it. A right click
+  in the menu removed one without a question, which nothing on the screen said. That is gone. A name
+  that is taken is refused. For a Quick connect that is not saved the menu says why there are no
+  bookmarks.
 - **More keys.** Ctrl+O compares the two lists (by size, by time, off), F3 opens the search bar, and
   Ctrl+P pauses all transfers, or resumes all when none runs or waits. They work in Files, and in
   Split when the focus is not in the terminal, but not in a text field. The menus and the tooltips
