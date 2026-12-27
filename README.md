@@ -653,6 +653,10 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   folder is gone, that side opens in its start folder, and a message says so. When the connection
   ends, Files and Split stay: a line says "Disconnected" and why, and has a Reconnect button. The
   local side goes on working, and Reconnect opens both folders again.
+- **Accounts that give files but no shell** - an account for SFTP only, such as one with
+  `ForceCommand internal-sftp` or `/usr/sbin/nologin`, works with "Open files" and with Connect, which
+  goes to the files by itself. What the server says of its missing shell is in Shell. It does
+  not work when the program in the place of the shell ends with status 0, as `/bin/true` does.
 - **Local and remote files side by side** - the local files are on the left and the remote files on
   the right from the start; the Local button closes the local side, and SSHSpan remembers it. Drag or
   double-click a local file to upload, double-click folders to navigate, drop files from your OS onto

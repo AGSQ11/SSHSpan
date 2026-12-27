@@ -213,7 +213,8 @@ watchdog and every exit:
 2. clear the proposals that links handed to dialogs;
 3. end every interactive SSH session. Its shell gets a hangup and then its channel is closed: with
    the close alone a server would first give the shell all that was typed or pasted, and the shell
-   would run it. A connection that files in the queue need stays open for them (see
+   would run it. One that goes on [without its shell](#a-connection-without-a-shell) ends within a
+   second. A connection that files in the queue need stays open for them (see
    [Transfers behind a lock](#transfers-behind-a-lock));
 4. stop SFTP edit watches and best-effort delete their staged local copies;
 5. clear SFTP handles and backend AI access levels;
@@ -316,6 +317,23 @@ There is no time limit: a server that hangs, or that is slow on purpose, holds i
 until its files are paused or cancelled, which needs the unlock, or until the app quits. Someone at
 the locked window can quit the app, change the number of parallel transfers (1 to 4) and, for files
 that are queued later, the SHA-256 check and the fixed answer about files that exist.
+
+### A connection without a shell
+
+A connection ends with its shell, as after `exit`. It stays open for files when the account gives
+files but no shell: the server refuses the shell, or runs a program in its place that fails at once
+("This service allows sftp connections only."). SSHSpan then asks once for SFTP, and the connection
+stays when it gets that.
+
+The tab shows that it is connected, and Shell and the activity log say that there is no shell.
+Nothing can be typed: `terminal_send` and the commands of the assistant are refused, and the assistant
+goes back to Read, as at the end of a session. The connection ends with Disconnect, with the tab, with
+the lock of the vault and with the app, but not because its last file is done.
+
+By itself SSHSpan asks for SFTP only within ten seconds after it asked for the shell, when nothing was
+typed and the shell did not end with status 0. A server with a forced command runs that also for SFTP,
+so with Connect a forced command that fails at once runs twice. "Open files" asks for SFTP in any case,
+which is one more run.
 
 ## Key import and deployment
 

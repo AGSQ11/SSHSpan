@@ -9288,6 +9288,7 @@ mod tests {
                 input_tx,
                 resize_tx,
                 taken: false,
+                has_shell: true,
             });
         }
 

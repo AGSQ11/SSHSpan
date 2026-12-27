@@ -441,6 +441,7 @@ pub fn terminal_list(app: AppHandle) -> CmdResult<serde_json::Value> {
             serde_json::json!({
                 "sessionId": id, "serverName": name,
                 "host": host, "port": port, "sinceMs": since,
+                "hasShell": !registry.is_without_shell(&id),
             })
         })
         .collect();

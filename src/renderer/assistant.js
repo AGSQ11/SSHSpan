@@ -1377,7 +1377,7 @@ function aiRepairHistory(messages) {
 }
 
 /// The tab's SSH session ended (dropped, or closed from the other side) but
-/// the tab stays for a reconnect. The conversation stays readable, and goes
+/// the tab stays for a reconnect, or it goes on without its shell. The conversation stays readable, and goes
 /// on after a reconnect; what it must not keep is power over the session:
 /// a pending card is denied, the running turn is dropped (the tab gets a new
 /// state object, so a late reply goes nowhere), busy clears, and the access
@@ -1396,7 +1396,7 @@ function assistantSessionEnded(tabId) {
   s.listEl = old.listEl;
   s.level = 'read';
   aiCall('assistant_set_level', { tabId, level: 'read' }).catch(() => {});
-  if (s.listEl) aiNotice(tabId, 'The session ended - the assistant is back at Read. The conversation is kept.');
+  if (s.listEl) aiNotice(tabId, 'The shell ended - the assistant is back at Read. The conversation is kept.');
   aiPaintBusy(tabId);
   aiPaintLevel(tabId);
 }
@@ -1702,6 +1702,7 @@ function aiWire() {
 window.assistantToggle = assistantToggle;
 window.assistantOnTabSwitch = assistantOnTabSwitch;
 window.assistantClearTab = assistantClearTab;
+window.assistantSessionEnded = assistantSessionEnded;
 // The built-in tool names (mcp.js refuses to merge any MCP tool whose
 // model-facing name collides with one of these, so built-ins stay unique).
 window.aiBuiltinToolNames = () => AI_TOOL_SPECS.map(t => t.name);

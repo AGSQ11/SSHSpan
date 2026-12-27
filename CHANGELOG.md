@@ -49,6 +49,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that you have open in the trees. The new Trees button shows or hides both trees, and their lower
   edge changes their height; both are kept after a restart. In Split and in low windows they are off
   until you switch them on.
+- **Accounts that give files but no shell.** Files works now with an account for SFTP only, such as one
+  with `ForceCommand internal-sftp` or `/usr/sbin/nologin`. The connection ended with the shell that the
+  server refused, so Files could not be used at all. Connect goes to the files by itself, and Shell has
+  what the server said.
 - **Open files.** This new item in the menu of a server shows its files at once. You can work with the
   local ones while it connects. If the server is open already, you go to that tab.
 - **The files of a saved server open where you left them**, on both sides: in the local and the

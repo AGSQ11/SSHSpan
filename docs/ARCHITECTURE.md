@@ -605,9 +605,15 @@ decoded with a per-session UTF-8 carry so a character split across packets survi
 over the channel; input returns by `terminal_send`. `run_session` carries a session until it ends, and
 says whether the connection broke: the server did not close the shell, and this side did not end it.
 After the end of the output it waits two seconds for the exit status, and after the status for the rest
-of the output. A shell that ended is not a lost connection. At the end the shell gets a hangup before
-its channel is closed, because something else can hold the connection, and the shell would live on and
-run what was pasted into it. What waits for the server (typing, the
+of the output. A shell that ended is not a lost connection. When it was refused, or failed at once
+before anything was typed (`AT_ONCE`), a file channel is tried: many accounts give files but no shell.
+If that opens, the session stays in the registry without its shell (`has_shell`), and `run_session`
+goes on opening file channels until the page ends the session. `terminal_list` tells the page
+(`hasShell`), which looks there every
+1.2 seconds (`onShellGone`): the assistant is back at Read, and a tab in Shell goes to its files. Not
+when something was typed in it, because what is typed next would work on the files. At the end the shell
+gets a hangup before its channel is closed, because something else can hold the connection, and the
+shell would live on and run what was pasted into it. What waits for the server (typing, the
 window's size, a new SFTP channel) runs beside the reading of the output, because russh stops the whole
 connection when nobody takes that. The last line, `[connection lost]` or `[connection closed]`, tells
 the page which it was. russh gives up a silent connection after 120 seconds, but not while it waits to

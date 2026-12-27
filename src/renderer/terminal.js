@@ -726,6 +726,8 @@ function terminalConnectInTab(tabId, server, opts) {
     rec.endedBy = null; // 'closed' | 'lost', from the closing line
     rec.closedLineWritten = false;
     rec.exitStatus = null;
+    rec.hasShell = true; // until the session goes on without it (onShellGone, app.js)
+    rec.typed = false;
     rec.sentCols = undefined;
     rec.sentRows = undefined;
 
@@ -795,6 +797,7 @@ function terminalConnectInTab(tabId, server, opts) {
     const encoder = new TextEncoder();
     const dataSub = t.onData(async (data) => {
       if (!rec.sessionId) return;
+      rec.typed = true;
       try {
         await tcore.invoke('terminal_send', {
           sessionId: rec.sessionId,
@@ -864,8 +867,12 @@ function terminalConnectInTab(tabId, server, opts) {
         }
         try {
           const res = await tcore.invoke('terminal_list', {});
-          const stillThere = (res.active || []).some(s => s.sessionId === sessionId);
-          if (!stillThere) teardown(sessionId);
+          const now = (res.active || []).find(s => s.sessionId === sessionId);
+          if (!now) teardown(sessionId);
+          else if (now.hasShell === false && rec.hasShell && rec.sessionId === sessionId) {
+            rec.hasShell = false;
+            window.onShellGone?.(tabId);
+          }
         } catch (e) { teardown(sessionId); }
       }, 1200);
       rec.pollHandle = handle;

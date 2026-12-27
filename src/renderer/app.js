@@ -9094,7 +9094,7 @@ async function disconnectActiveTab() {
   const tab = state.sessions.get(state.activeTabId);
   const sessionId = tab ? liveSessionId(tab.tabId) : null;
   if (!sessionId) return;
-  const lost = [tab.mode !== 'ssh' && 'The shell of this tab ends too', window.sftpCutOff && window.sftpCutOff(tab)].filter(Boolean);
+  const lost = [tab.mode !== 'ssh' && window.tabRecord(tab.tabId).hasShell && 'The shell of this tab ends too', window.sftpCutOff && window.sftpCutOff(tab)].filter(Boolean);
   if (lost.length && !(await confirmModal('Disconnect', `Disconnect from ${serverInText(tab.serverName)}? ${lost.join('. ')}.`, 'Disconnect'))) return;
   tab.leaving = true;
   try { await call('terminal_disconnect', { sessionId }); } catch (e) { tab.leaving = false; }
@@ -9146,7 +9146,7 @@ async function reconnectActiveTab() {
   if (window.tabSessionLive(tab.tabId)) {
     const lost = window.sftpCutOff?.(tab);
     const ok = await confirmModal('Restart session?',
-      `Restart the session to ${serverInText(tab.serverName)}? Its shell ends - anything running in it stops - and a new one starts in this tab.${lost ? ` ${lost}.` : ''}`,
+      `Restart the session to ${serverInText(tab.serverName)}?${window.tabRecord(tab.tabId).hasShell ? ' Its shell ends - anything running in it stops - and a new one starts in this tab.' : ''}${lost ? ` ${lost}.` : ''}`,
       'Restart session');
     if (!ok) return;
     // Asked, not frozen: the tab can have closed, ended or started connecting.
@@ -9486,6 +9486,22 @@ function setModeSeg(visible, mode) {
     b.tabIndex = on ? 0 : -1;
   }
 }
+
+/// Called by terminal.js, once, when a session goes on without its shell, because the account has
+/// none. A tab in Shell goes to its files, but not after something was typed: more can come, and in
+/// the files a letter chooses a row and Enter sends it.
+function onShellGone(tabId) {
+  const tab = state.sessions.get(tabId);
+  if (!tab) return;
+  const text = 'No shell: the connection stays open for files until you disconnect';
+  setTabStatus(tabId, text);
+  window.sftpLog?.(tabId, text);
+  window.assistantSessionEnded?.(tabId);
+  if (tab.mode !== 'ssh' || window.tabRecord(tabId).typed) return;
+  toast(`${serverInText(tab.serverName)}: ${text}.`, 'info');
+  window.setSessionMode('sftp', tab);
+}
+window.onShellGone = onShellGone;
 
 /// Called by terminal.js when a tab's SSH session ends (server side or drop).
 function onSessionClosed(tabId) {

@@ -9810,6 +9810,80 @@ async function scenarioDisconnect(browser, server) {
   });
 }
 
+/// A session that goes on without its shell, because the account has none. `terminal_list` says so.
+async function scenarioWithoutShell(browser, server) {
+  const NO_SHELL = 'No shell: the connection stays open for files until you disconnect';
+  const shells = (page, hasShell) => page.evaluate((has) => {
+    window.__replies.terminal_list = () => ({ active: window.__backend.sessions.map((sessionId) => ({ sessionId, hasShell: has })) });
+  }, hasShell);
+  const mode = (page) => page.evaluate(() => [state.sessions.get(state.activeTabId).mode, window.tabSessionLive(state.activeTabId)]);
+  await withSessions(browser, server, 'without a shell', async (app) => {
+    const { page } = app;
+    await shells(page, true);
+    await connect(page, WEB, 'ssh');
+    await delay(1400);
+    const levels = async () => (await app.calls('assistant_set_level')).map((c) => c.args.level);
+    check('(set-up) with a shell the tab stays in Shell', [await mode(page), await levels()], [['ssh', true], []]);
+    await logs(page, 'without one it goes to its files, and the log says why', () => shells(page, false), [[NO_SHELL, ''], LOG_FIRST]);
+    check('it is connected, in the frame of the files', [await mode(page), await frameOf(page)], [['sftp', true], IN_FILES]);
+    check('a message says it too', await toasts(page), [`${inText('web-1')}: ${NO_SHELL}.`]);
+    check('the assistant has no more power over it than over a session that ended', await levels(), ['read']);
+    await page.evaluate(() => setSessionMode('ssh'));
+    await logs(page, 'that is once: the user can read in Shell what the server said', () => delay(1400), []);
+    check('and stays there', [await mode(page), await page.textContent('#termStrip')], [['ssh', true], NO_SHELL]);
+
+    await page.evaluate(() => setSessionMode('sftp'));
+    await page.evaluate(() => { reconnectActiveTab(); });
+    await soon('Restart does not speak of a shell', () => question(page), `Restart the session to ${inText('web-1')}?`);
+    await page.click('#confirmCancelBtn');
+    await page.click(tool('disconnect'));
+    await soon('Disconnect ends nothing that the screen does not show, and does not ask', async () => [await question(page), (await app.calls('terminal_disconnect')).length], [null, 1]);
+    await soon('the tab sees it', () => mode(page), ['sftp', false], 6000);
+    await shells(page, true);
+    await logs(page, '(set-up) connected again', () => page.click('.sftp-offline:visible button'), [...LOG_CONNECT, LOG_FIRST]);
+    await page.click(tool('disconnect'));
+    await soon('the next session can have a shell', () => question(page), `Disconnect from ${inText('web-1')}? The shell of this tab ends too.`);
+    await page.click('#confirmCancelBtn');
+  });
+
+  await withSessions(browser, server, 'the shell ends, and the tab shows its files already', async (app) => {
+    const { page } = app;
+    for (const [where, title] of [['split', 'Split'], ['sftp', 'Files']]) {
+      await shells(page, true);
+      await connect(page, WEB, where);
+      await logs(page, `${title}: the log says it`, () => shells(page, false), [[NO_SHELL, '']]);
+      check('nothing else changes', [await mode(page), await toasts(page)], [[where, true], []]);
+    }
+    await shells(page, true);
+    const hidden = await connect(page, WEB, 'ssh');
+    await connect(page, DB, 'ssh');
+    await page.evaluate((id) => {
+      window.__replies.terminal_list = () => ({ active: window.__backend.sessions.map((sessionId) => ({ sessionId, hasShell: sessionId !== state.sessions.get(id).sessionId })) });
+    }, hidden);
+    await soon('a tab out of sight is on its files when it is shown', () => page.evaluate((id) => [state.sessions.get(id).mode, state.sessions.get(state.activeTabId).mode], hidden), ['sftp', 'ssh'], 4000);
+  });
+
+  await withSessions(browser, server, 'the user leaves the shell, and types on', async (app) => {
+    const { page } = app;
+    const inTerminal = () => page.evaluate(() => !!document.activeElement.closest('.xterm'));
+    await shells(page, true);
+    await connect(page, WEB, 'ssh');
+    await soon('(set-up) the terminal has the keyboard', inTerminal, true);
+    await page.keyboard.type('exit');
+    await page.keyboard.press('Enter');
+    await logs(page, 'the log says it', () => shells(page, false), [[NO_SHELL, '']]);
+    check('the tab stays in Shell with the keyboard: in the files a letter chooses a row, and Enter sends it',
+      [await mode(page), await inTerminal(), await toasts(page), await page.textContent('#termStrip')], [['ssh', true], true, [], NO_SHELL]);
+    await shells(page, true);
+    await page.evaluate(() => { reconnectActiveTab(); });
+    await soon('(set-up) Restart', () => question(page), `Restart the session to ${inText('web-1')}?`);
+    await page.click('#confirmOkBtn');
+    await soon('(set-up) a new session', async () => [await mode(page), (await app.calls('terminal_connect')).length], [['ssh', true], 2]);
+    await shells(page, false);
+    await soon('nothing was typed in the next one: it goes to its files', () => mode(page), ['sftp', true], 4000);
+  });
+}
+
 /// Both lists as they are drawn. Rows count when they are whole between the
 /// column titles and the end of the list, on screen.
 const listsOf = (page) => page.evaluate(() => {
@@ -22511,6 +22585,7 @@ const SCENARIOS = [
   ['connection: what the line says, and the focus', scenarioLine],
   ['connection: the transfers without one', scenarioOfflineTransfers],
   ['connection: "Open files" of a server', scenarioOpenFiles],
+  ['connection: a session goes on without its shell', scenarioWithoutShell],
   ['connection: the next session begins in the last folders', scenarioKeptFolders],
   ['connection: folders are stored for saved servers only', scenarioFoldersNotKept],
   ['connection: the last folder is gone', scenarioGoneFolder],
