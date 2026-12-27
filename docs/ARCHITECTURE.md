@@ -140,7 +140,7 @@ liabilities; see [Large files and deferred splits](#large-files-and-deferred-spl
 | PMXSpan links | `handoff/mod.rs`, `handoff/state.rs`, `commands/handoff.rs` | `sshspan://connect` / `sshspan://import` parsing and validation, bundle reading, `pmxspan://` URL building; the waiting link and the proposals handed to dialogs; `receive`, `handoff_take_pending`, the import listing and `apply_proposal` |
 | PMXSpan discovery | `pmxspan/mod.rs`, `pmxspan/registry.rs` | the discovery list of INTEGRATION-SPEC section 1 (Uninstall registry entries on Windows), path validation, the `pmxspan://` handler check, the launch question and the detached start; the commands are in `commands/handoff.rs` |
 | PuTTY import | `putty_sessions/mod.rs`, `putty_sessions/registry.rs` | PuTTY's saved sessions as servers to save: the registry reader (Windows only) and the listing rules (every platform); the command, `putty_list_sessions`, is in `commands/server.rs`. Not the PPK parser, which is `crypto/putty.rs` |
-| SFTP | `commands/sftp.rs`, `sftp/mod.rs`, `sftp/queue.rs`, `sftp/posix_rename.rs`, `sftp/testkit.rs` | SFTP IPC, edit sessions, local-path policy, bounded walks, persistent queue; the request that replaces a file in one step; the in-process test server |
+| SFTP | `commands/sftp.rs`, `sftp/mod.rs`, `sftp/queue.rs`, `sftp/session.rs`, `sftp/testkit.rs` | SFTP IPC, edit sessions, local-path policy, bounded walks, persistent queue; the SFTP session and its open files; the in-process test server |
 | Crypto | `crypto/*.rs` | Argon2id/AES-GCM vault, SSH formats, PPK, PKCS#8, Bitwarden primitives |
 | Persistence | `db/mod.rs` | schema, migrations, queries, transactions and the backup restore transaction |
 | Deployment/config | `ssh/mod.rs`, `config/mod.rs` | secret files, deploy planning/apply/undeploy, managed SSH config, read-only parser of the user's config |
@@ -744,12 +744,27 @@ before the place where it goes on are the source's, and the source has the size 
 when the partial file was begun (`Version`; not saved, so not known after a restart).
 `open_upload_part` and `open_download_part` read both through the opened files (`continues_source`);
 otherwise the transfer starts over. If the server does not answer during this check, or not in time,
-the transfer fails like at any other moment and keeps its partial file. An upload goes on 2 MiB before
-the end of the partial file (`UNCONFIRMED`): up to eight writes are on their way at once, and when the
-server refused one and took the next, the file has a hole that its length and its end do not show.
+the transfer fails like at any other moment and keeps its partial file. An upload goes on eight blocks
+of 255 KB before the end of the partial file (`UNCONFIRMED`): so much can be on its way at once, and
+when the server refused one write and took the next, the file has a hole that its length and its end
+do not show.
 Every write names its place and never appends: data of a lost connection can still arrive, and there
 it has the same bytes. With SHA-256 checking on, `finish_remote` and `finish_download` compare the
 partial file with its source before the rename.
+
+`sftp/session.rs` has the session and the open file that all SFTP code uses. The packets are the work
+of russh-sftp (`RawSftpSession`), but its own `SftpSession` waits for each block of a file before it
+asks for the next one, and does not know posix-rename. A file whose size is known is read ahead
+(`File::read_ahead`): at most eight READs of 255 KB are on their way, or 64 smaller ones, and none
+goes beyond the size, because some servers answer that with a failure. What has come is handed over in
+the order of the file, so a partial file is a true beginning of its source at every moment. After a
+short answer the rest of it is asked for first. READs and WRITEs keep the same pace: the first one
+goes alone, and one more goes out as long as the answers take at most twice as long as the quickest
+one, or 150 ms longer, else one less. So little waits on a slow line, and the shell on the same
+connection stays usable. Of the READs, only those of a file whose size is known count for this.
+A READ has 10 seconds from the moment when its block is the next one, and a WRITE has no limit. When
+the server ends the channel, everyone who waits hears of it (`Watched`), for an answer or for room in
+the window; russh-sftp and russh would go on waiting.
 
 Two jobs with one destination have one name for their `.part`. They never run at the same time
 (`next_jobs`), and when one has opened its `.part`, every other job in the list that had one there
@@ -761,10 +776,8 @@ a download has the resolved path of its folder, also that of "Download as...".
 
 `rename_over` replaces a file in one step where the server offers posix-rename@openssh.com, so the
 file is there all the time (OpenSSH for Windows does it in one step from version 8.6). SFTP itself
-has no such request, so elsewhere, and after a refusal, the old file is removed first. `SftpSession`
-of russh-sftp 2.4 does not know posix-rename, but its request for a hard link has the same form, and
-`sftp/posix_rename.rs` sends that one under the other name. So every session is opened there, and
-nothing may ask for a hard link. A free name is always taken with RENAME, which replaces nothing.
+has no such request, so elsewhere, and after a refusal, the old file is removed first. A free name is
+always taken with RENAME, which replaces nothing.
 
 When the answer to one of these requests is late, the server can still carry it out, and would take
 or replace the file of the next attempt. So `over` asks the same channel until the server answers: it

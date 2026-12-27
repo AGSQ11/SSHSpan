@@ -1479,7 +1479,7 @@ fn require_unlocked(app: &AppHandle) -> CmdResult<()> {
 fn sftp_from_session(
     app: &AppHandle,
     session_id: &str,
-) -> Result<Arc<russh_sftp::client::SftpSession>, CmdError> {
+) -> Result<Arc<crate::sftp::session::SftpSession>, CmdError> {
     // Single choke point: every command that reaches the remote filesystem
     // resolves its session here, so the gate belongs here rather than in ~40
     // command bodies where one would eventually be missed.
@@ -1639,7 +1639,7 @@ pub async fn sftp_list_dir(
 /// The entries of the remote folder `path` for [`sftp_list_dir`]: folders
 /// first, then files, each alphabetical (case-insensitive).
 async fn list_entries(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     path: &str,
 ) -> CmdResult<Vec<SftpEntry>> {
     let mut entries: Vec<SftpEntry> = Vec::new();
@@ -1731,7 +1731,7 @@ pub async fn sftp_mkdir(
 /// here, a failure is said once through [`describe_sftp_error`]: a bare SFTP
 /// failure used to read "mkdir failed: Failure: Failure". That is all that a server
 /// says of a name that is taken, so then the name is looked at.
-async fn remote_mkdir(sftp: &russh_sftp::client::SftpSession, path: &str) -> CmdResult<()> {
+async fn remote_mkdir(sftp: &crate::sftp::session::SftpSession, path: &str) -> CmdResult<()> {
     use russh_sftp::client::error::Error::Status;
     match sftp.create_dir(path).await {
         Ok(()) => Ok(()),
@@ -1757,7 +1757,7 @@ pub async fn sftp_remove(
 /// Delete the remote file `path`, or the folder `path` with everything in it
 /// ([`sftp_remove`]).
 async fn remote_remove(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     path: &str,
     is_dir: bool,
 ) -> CmdResult<()> {
@@ -1778,7 +1778,7 @@ async fn remote_remove(
 /// LSTAT says what `path` is; on a server that leaves the type bits out it
 /// is walked only when it resolves to itself (see [`resolves_to_itself`]).
 fn remove_remote_tree<'a>(
-    sftp: &'a russh_sftp::client::SftpSession,
+    sftp: &'a crate::sftp::session::SftpSession,
     path: &'a str,
 ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
     Box::pin(async move {
@@ -1816,7 +1816,7 @@ fn remove_remote_tree<'a>(
 /// REALPATH resolves links, as OpenSSH's does; one round trip stays open
 /// between the check and the change - see docs/SECURITY.md.)
 async fn still_resolves_to(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     path: &str,
     real: &str,
 ) -> Result<(), String> {
@@ -1840,7 +1840,7 @@ async fn still_resolves_to(
 /// change in the folder, so a folder another user swapped for a link stops
 /// the walk instead of being emptied through the link.
 fn remove_tree_below<'a>(
-    sftp: &'a russh_sftp::client::SftpSession,
+    sftp: &'a crate::sftp::session::SftpSession,
     path: &'a str,
     real: &'a str,
 ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
@@ -1910,7 +1910,7 @@ fn remove_tree_below<'a>(
 /// emptied only when it resolves to itself (see [`resolves_to_itself`]);
 /// anything else is left, with REMOVE's error.
 async fn remove_untyped(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     child: &str,
     child_real: &str,
 ) -> Result<(), String> {
@@ -1943,7 +1943,10 @@ pub async fn sftp_rename(
 }
 
 /// Refuse the remote `path` when something is there, also when that is not known.
-async fn remote_name_is_free(sftp: &russh_sftp::client::SftpSession, path: &str) -> CmdResult<()> {
+async fn remote_name_is_free(
+    sftp: &crate::sftp::session::SftpSession,
+    path: &str,
+) -> CmdResult<()> {
     match remote_entry(sftp, path).await {
         Ok(None) => Ok(()),
         Ok(Some(_)) => Err(already_exists(path)),
@@ -1960,7 +1963,7 @@ fn already_exists(path: &str) -> CmdError {
 /// name that is taken by itself, but on other servers a RENAME replaces what is there. What
 /// comes to `to` between the check and the RENAME such a server still replaces.
 async fn remote_rename(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     from: &str,
     to: &str,
 ) -> CmdResult<()> {
@@ -2027,7 +2030,7 @@ pub async fn sftp_download(
 /// not follow the settings, whose "Skip" would swallow a file that the user has named himself.
 pub(crate) async fn download_as<R: tauri::Runtime>(
     app: &AppHandle<R>,
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     session_id: String,
     remote: &str,
     local: String,
@@ -2076,7 +2079,7 @@ fn server_name_of<R: tauri::Runtime>(app: &AppHandle<R>, session_id: &str) -> Cm
 /// type before anything is opened - on a server that leaves the type bits out, after asking
 /// (see [`picked_root_kind`]).
 async fn file_to_download(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     remote: &str,
 ) -> Result<russh_sftp::protocol::FileAttributes, CmdError> {
     let md = sftp
@@ -2139,7 +2142,7 @@ struct Downloaded {
 /// is fsynced before that rename, so a crash right after it cannot leave an
 /// empty or partial file under the final name.
 async fn download_to_hashed(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     remote: &str,
     local: &str,
 ) -> Result<Downloaded, CmdError> {
@@ -2156,6 +2159,9 @@ async fn download_to_hashed(
         .open(remote)
         .await
         .map_err(|e| describe_sftp_error("open", e))?;
+    if let Some(size) = md.size {
+        remote_file.read_ahead(size);
+    }
     let part = tfq::part_path(local);
     // The queue's rules for what is there: the copy from before is replaced and its
     // permissions are kept, but not a link, and not a file that turns up during the
@@ -2621,7 +2627,7 @@ struct EditUpload {
 /// edit session picks it, so it knows which file a failed swap left (see
 /// [`EditSync::upload`]).
 async fn upload_edited_file_as(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     local: &std::path::Path,
     target: &str,
     mode: Option<u32>,
@@ -2749,7 +2755,7 @@ async fn upload_edited_file_as(
 /// [`upload_edited_file_as`] with a fresh temporary name.
 #[cfg(all(test, unix))]
 async fn upload_edited_file(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     local: &std::path::Path,
     target: &str,
     mode: Option<u32>,
@@ -2771,7 +2777,7 @@ fn edit_temp_name(target: &str) -> String {
 /// does not carry the underlying Win32 error number. A permanent refusal is
 /// still reported with the leftover's path.
 async fn remove_edit_temp(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     path: &str,
 ) -> Result<(), russh_sftp::client::error::Error> {
     use russh_sftp::protocol::StatusCode;
@@ -2787,7 +2793,7 @@ async fn remove_edit_temp(
 /// One live edit session: the staged copy, the remote file it syncs back to,
 /// and what the session knows about both.
 pub(crate) struct EditSync {
-    sftp: Arc<russh_sftp::client::SftpSession>,
+    sftp: Arc<crate::sftp::session::SftpSession>,
     session_id: String,
     /// The renderer's handle on this session (events, `sftp_edit_resolve`).
     edit_id: String,
@@ -3397,7 +3403,7 @@ pub async fn sftp_open_for_edit(
 /// session's SFTP channel, the folder to stage in and where events go.
 async fn open_for_edit_in(
     edit_registry: &EditRegistry,
-    sftp: Arc<russh_sftp::client::SftpSession>,
+    sftp: Arc<crate::sftp::session::SftpSession>,
     session_id: String,
     remote: String,
     temp_dir: PathBuf,
@@ -3614,7 +3620,7 @@ struct StagedEdit {
 /// bytes it wrote. The path a save writes is `remote` with symbolic links
 /// resolved, so editing through a link updates the file it points at.
 async fn stage_for_edit(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     remote: &str,
     local: &std::path::Path,
 ) -> Result<StagedEdit, String> {
@@ -4164,7 +4170,7 @@ fn classify_attrs(md: &russh_sftp::protocol::FileAttributes) -> Option<EntryKind
 /// (its LSTAT fails, say) is `Unknown` - left alone by every walk - and
 /// carries the reason.
 async fn list_remote_dir(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     dir: &str,
 ) -> Result<Vec<ListedEntry>, String> {
     let entries = sftp.read_dir(dir).await.map_err(sftp_error_detail)?;
@@ -4219,7 +4225,7 @@ struct Untyped {
 /// refused or the entry gone, REALPATH failing, the folder probe refused -
 /// is `Unknown`: left alone, never guessed, and returned with what failed.
 async fn classify_untyped(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     path: &str,
 ) -> (EntryKind, Option<String>) {
     let untyped = classify_untyped_in(sftp, path, &mut RealFolder::default()).await;
@@ -4229,7 +4235,7 @@ async fn classify_untyped(
 /// [`classify_untyped`], with what it found out; the REALPATH of the folder
 /// `path` is in is kept in `parent` for the next entry of that folder.
 async fn classify_untyped_in(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     path: &str,
     parent: &mut RealFolder,
 ) -> Untyped {
@@ -4298,7 +4304,7 @@ struct RealFolder(Option<(String, String)>);
 /// why it could not be checked. The folder's REALPATH is kept in `parent`:
 /// one round trip per folder, not per entry.
 async fn resolves_to_itself(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     path: &str,
     parent: &mut RealFolder,
 ) -> Result<bool, String> {
@@ -4342,7 +4348,7 @@ async fn resolves_to_itself(
 /// when it is known not to be a link and LSTAT reports exactly `written`
 /// bytes: only a positive sign of a link or a folder refuses it.
 pub(crate) async fn regular_file_attrs(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     path: &str,
     written: Option<u64>,
 ) -> Result<russh_sftp::protocol::FileAttributes, String> {
@@ -4355,7 +4361,7 @@ pub(crate) async fn regular_file_attrs(
 
 /// [`regular_file_attrs`] for attributes `md` that LSTAT has just reported.
 pub(crate) async fn if_regular_file(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     path: &str,
     md: russh_sftp::protocol::FileAttributes,
     written: Option<u64>,
@@ -4389,7 +4395,7 @@ pub(crate) async fn if_regular_file(
 /// error, never "nothing there". `Unknown` is never a link here: an entry that
 /// cannot be told from one is an error too.
 pub(crate) async fn remote_entry(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     path: &str,
 ) -> Result<Option<(EntryKind, russh_sftp::protocol::FileAttributes)>, String> {
     use russh_sftp::protocol::StatusCode;
@@ -4420,7 +4426,7 @@ pub(crate) async fn remote_entry(
 /// What LSTAT says `path` is (`None` when nothing is there), with
 /// [`classify_untyped`] for a server that leaves the type bits out.
 pub(crate) async fn lstat_kind(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     path: &str,
 ) -> Option<EntryKind> {
     let md = sftp.symlink_metadata(path).await.ok()?;
@@ -4441,7 +4447,7 @@ fn readlink_says_not_a_link(e: &russh_sftp::client::error::Error) -> bool {
 
 /// Whether `path` opens as a folder (following a link, like STAT); see
 /// [`folder_probe_kind`].
-async fn probe_folder(sftp: &russh_sftp::client::SftpSession, path: &str) -> EntryKind {
+async fn probe_folder(sftp: &crate::sftp::session::SftpSession, path: &str) -> EntryKind {
     folder_probe_kind(sftp.read_dir(path).await.map(drop))
 }
 
@@ -4749,7 +4755,7 @@ fn join_local(root: &std::path::Path, rel: &[String]) -> Option<PathBuf> {
 /// (Its tests need the unix-only in-process SFTP server.)
 #[cfg(all(test, unix))]
 async fn expand_download(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     remote: &str,
     root: &std::path::Path,
     ctx: &ItemCtx,
@@ -4760,7 +4766,7 @@ async fn expand_download(
 /// [`expand_download`] with the sensitive locations given.
 #[cfg(all(test, unix))]
 async fn expand_download_with(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     remote: &str,
     root: &std::path::Path,
     ctx: &ItemCtx,
@@ -4794,7 +4800,7 @@ enum Prepared {
 /// bits out a folder was queued as one file) and walk it if it is a folder.
 /// Touches nothing locally.
 async fn prepare_download(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     remote: &str,
 ) -> Result<Prepared, String> {
     let md = sftp
@@ -5435,7 +5441,7 @@ fn materialize_download_batch(
 
 /// Expand the download items of one `sftp_queue_add` call into `dest`.
 async fn expand_download_batch(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     items: &[serde_json::Value],
     dest: &std::path::Path,
     ctx: ItemCtx,
@@ -5797,7 +5803,7 @@ pub(crate) async fn server_copy<R: tauri::Runtime>(
 #[allow(clippy::too_many_arguments)]
 fn expand_server_copy<'a>(
     enqueue: &'a (dyn Fn(Vec<QueuedItem>) -> Result<(), String> + Send + Sync),
-    sftp: &'a russh_sftp::client::SftpSession,
+    sftp: &'a crate::sftp::session::SftpSession,
     remote_dir: String,
     target_base: String,
     from_session_id: String,
@@ -5930,7 +5936,7 @@ fn expand_server_copy<'a>(
 /// (one job) - settled like any picked path (see [`picked_root_kind`]); a
 /// pipe, socket or device, or a path whose type cannot be told, is refused.
 async fn server_copy_root_is_dir(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     remote: &str,
 ) -> Result<bool, String> {
     let md = sftp
@@ -5980,7 +5986,7 @@ type SearchEmit = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
 
 /// Everything one search walk shares across its recursion.
 struct SearchRun {
-    sftp: Arc<russh_sftp::client::SftpSession>,
+    sftp: Arc<crate::sftp::session::SftpSession>,
     emit: SearchEmit,
     session_id: String,
     /// Echoed in EVERY event of this search so the renderer can tell
@@ -6590,7 +6596,7 @@ pub async fn sftp_get_permissions(
 }
 
 async fn chmod_one(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     path: &str,
     mode: u32,
 ) -> Result<(), String> {
@@ -6610,7 +6616,7 @@ async fn chmod_one(
 /// to get a silent root-only chmod that ignored the files/dirs scope, and a
 /// folder it downloaded as if it were a file.
 async fn picked_root_kind(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     path: &str,
     stat: &russh_sftp::protocol::FileAttributes,
 ) -> EntryKind {
@@ -6657,7 +6663,7 @@ pub async fn sftp_chmod(
 
 /// [`sftp_chmod`] on an open SFTP session.
 async fn chmod_path(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     path: &str,
     mode: u32,
     recursive: bool,
@@ -6753,7 +6759,7 @@ pub async fn sftp_touch(
 
 /// Create the empty remote file `path` ([`sftp_touch`]). The server refuses a name that is
 /// taken too (EXCLUDE): a file that comes after the check is not emptied.
-async fn remote_touch(sftp: &russh_sftp::client::SftpSession, path: &str) -> CmdResult<()> {
+async fn remote_touch(sftp: &crate::sftp::session::SftpSession, path: &str) -> CmdResult<()> {
     use russh_sftp::protocol::OpenFlags;
     remote_name_is_free(sftp, path).await?;
     let f = sftp
@@ -6923,7 +6929,7 @@ pub async fn sftp_dir_size(
 /// cancelled queue job stops hashing promptly instead of running to
 /// completion first.
 pub(crate) async fn remote_sha256(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     path: &str,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<String, CmdError> {
@@ -6941,6 +6947,10 @@ pub(crate) async fn remote_sha256(
         .open(path)
         .await
         .map_err(|e| describe_sftp_error("open", e))?;
+
+    if let Some(size) = size {
+        remote_file.read_ahead(size);
+    }
 
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
@@ -6974,7 +6984,7 @@ pub(crate) async fn remote_sha256(
 /// size, where [`remote_sha256`]'s size clamp cannot work), or `None` once it
 /// is larger than `cap` bytes.
 async fn remote_sha256_capped(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     path: &str,
     cap: u64,
 ) -> Result<Option<String>, String> {
@@ -7935,7 +7945,7 @@ mod tests {
         fx.mkdir("/shared/storage");
         fx.symlink("../shared/storage", "/t/storage");
         let before = fx.mode("/shared/storage");
-        let sftp_ref: &russh_sftp::client::SftpSession = &sftp;
+        let sftp_ref: &crate::sftp::session::SftpSession = &sftp;
 
         let outcome = chmod_walk(
             "/t",
@@ -7971,7 +7981,7 @@ mod tests {
     /// link to `/outside` (0755), on a server that leaves the type bits out.
     #[cfg(unix)]
     async fn untyped_tree() -> (
-        russh_sftp::client::SftpSession,
+        crate::sftp::session::SftpSession,
         crate::sftp::testkit::Fixture,
     ) {
         let (sftp, fx) = crate::sftp::testkit::serve().await;
@@ -8685,7 +8695,7 @@ mod tests {
     /// `synced_content` hashes to (`None`: unknown).
     #[cfg(unix)]
     async fn edit_sync_with(
-        sftp: russh_sftp::client::SftpSession,
+        sftp: crate::sftp::session::SftpSession,
         local: &std::path::Path,
         target: &str,
         mode: Option<u32>,
@@ -8705,7 +8715,7 @@ mod tests {
     /// [`edit_sync_with`] whose saves settle after `window` (80 ms there).
     #[cfg(unix)]
     async fn edit_sync_settling_in(
-        sftp: russh_sftp::client::SftpSession,
+        sftp: crate::sftp::session::SftpSession,
         local: &std::path::Path,
         target: &str,
         mode: Option<u32>,
@@ -8810,7 +8820,7 @@ mod tests {
     /// [`edit_sync_with`] for a session that knows nothing about the content.
     #[cfg(unix)]
     async fn edit_sync(
-        sftp: russh_sftp::client::SftpSession,
+        sftp: crate::sftp::session::SftpSession,
         local: &std::path::Path,
         target: &str,
         mode: Option<u32>,
@@ -9630,7 +9640,7 @@ mod tests {
     /// An `EditSync` with no baseline and no events, for registry tests.
     #[cfg(unix)]
     fn bare_sync(
-        sftp: russh_sftp::client::SftpSession,
+        sftp: crate::sftp::session::SftpSession,
         session: &str,
         edit_id: &str,
         path: &std::path::Path,
@@ -10145,7 +10155,7 @@ mod tests {
     /// `on_match` runs inside the emit callback for every non-final event.
     #[cfg(unix)]
     fn search_run(
-        sftp: russh_sftp::client::SftpSession,
+        sftp: crate::sftp::session::SftpSession,
         search_id: Option<&str>,
         needle: &str,
         cancel: Arc<std::sync::atomic::AtomicBool>,
@@ -10320,7 +10330,7 @@ mod tests {
     /// [`super::download_to_hashed`], without what it says of the file.
     #[cfg(unix)]
     async fn download_to(
-        sftp: &russh_sftp::client::SftpSession,
+        sftp: &crate::sftp::session::SftpSession,
         remote: &str,
         local: &str,
     ) -> Result<(), CmdError> {
@@ -11614,7 +11624,7 @@ mod tests {
     /// pairs of the queued jobs, sorted.
     #[cfg(unix)]
     async fn send_to_walk(
-        sftp: &russh_sftp::client::SftpSession,
+        sftp: &crate::sftp::session::SftpSession,
         root: &str,
     ) -> Vec<(String, String)> {
         let queued: Arc<std::sync::Mutex<Vec<(String, String)>>> = Arc::default();
@@ -11635,7 +11645,7 @@ mod tests {
 
     #[cfg(unix)]
     async fn walk_to(
-        sftp: &russh_sftp::client::SftpSession,
+        sftp: &crate::sftp::session::SftpSession,
         root: &str,
         enqueue: &(dyn Fn(Vec<QueuedItem>) -> Result<(), String> + Send + Sync),
     ) -> Result<(), String> {
@@ -12147,7 +12157,7 @@ mod tests {
             .unwrap()
             .lstat_refused
             .push("/t/d".to_string());
-        let sftp_ref: &russh_sftp::client::SftpSession = &sftp;
+        let sftp_ref: &crate::sftp::session::SftpSession = &sftp;
 
         let plan = plan_download("/t", "t", |dir| async move {
             list_remote_dir(sftp_ref, &dir).await
@@ -12692,7 +12702,7 @@ mod tests {
     async fn untyped_tree_with_links(
         readlink: russh_sftp::protocol::StatusCode,
     ) -> (
-        russh_sftp::client::SftpSession,
+        crate::sftp::session::SftpSession,
         crate::sftp::testkit::Fixture,
     ) {
         let (sftp, fx) = crate::sftp::testkit::serve().await;
@@ -12860,7 +12870,7 @@ mod tests {
                 ],
                 "{readlink:?}"
             );
-            let sftp_ref: &russh_sftp::client::SftpSession = &sftp;
+            let sftp_ref: &crate::sftp::session::SftpSession = &sftp;
             let plan = plan_download("/t", "t", |dir| async move {
                 list_remote_dir(sftp_ref, &dir).await
             })
@@ -14068,7 +14078,7 @@ mod tests {
     /// empty folder, a link that leads nowhere and one that leads to a file.
     #[cfg(unix)]
     async fn taken_names() -> (
-        russh_sftp::client::SftpSession,
+        crate::sftp::session::SftpSession,
         crate::sftp::testkit::Fixture,
         [&'static str; 4],
     ) {

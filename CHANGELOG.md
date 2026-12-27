@@ -263,6 +263,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   place**, so that you do not cancel the wrong file. They are dim until then. When your own click has
   moved the row there, it takes a quarter of a second. A list that you have scrolled stays where it
   is while files end.
+- **Large files are much faster with a distant server.** SSHSpan asked for one block of a file and
+  waited for it before it asked for the next one. Now several are on their way at once, and an upload
+  sends more at once too. On a slow line there are fewer, so that the terminal and the file lists stay
+  usable. With 50 ms to the server and back, a file of 32 MB came in about 2 seconds instead of 13,
+  and went there in less than 2 instead of 3.
 - **Thousands of transfers are saved in one step.** Each file was saved on its own, so adding,
   pausing or resuming 5,000 of them, or locking the vault meanwhile, took seconds.
 - **File transfers go on when the vault locks.** A lock used to pause them, so a long upload stopped
@@ -451,6 +456,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Wi-Fi. It stayed active, took one of the places for running transfers and could not be paused or
   cancelled. Pause, Cancel and Disconnect now stop a transfer at once, and a connection without a sign
   of life counts as lost after two minutes. For an upload on Windows and macOS the system decides when.
+- **An upload no longer hangs when the SFTP process of the server ends.** It waited until you stopped
+  it. Now it is tried again, like after other faults of the connection.
 - **A busy shell no longer blocks the whole connection.** When it printed much while a transfer
   started, or while a long text was pasted, everything else on the connection could stop.
 - **An upload or a "Send to" whose last answer was lost is not listed as failed.** The file was

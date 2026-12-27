@@ -494,7 +494,7 @@ fn remote_parent_chain(remote_path: &str) -> Vec<String> {
 /// an SFTP server does not create missing parents on open, and the upload
 /// expansion enqueues one job per FILE (A7-09 - without this every file of an
 /// uploaded folder failed with "No such file").
-async fn ensure_remote_dir(sftp: &russh_sftp::client::SftpSession, remote_path: &str) {
+async fn ensure_remote_dir(sftp: &crate::sftp::session::SftpSession, remote_path: &str) {
     // Walk down from the outermost level, creating each missing component.
     for cur in remote_parent_chain(remote_path) {
         match sftp.metadata(&cur).await {
@@ -550,7 +550,7 @@ fn part_alignment(part_len: u64, total: u64) -> Result<u64, String> {
 /// It goes on [`UNCONFIRMED`] bytes before the end of the `.part`. When the server does
 /// not answer, nothing is known: that is an error, and the `.part` stays.
 async fn remote_part_offset(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     rpart: &str,
     total: u64,
 ) -> Result<u64, String> {
@@ -574,7 +574,7 @@ async fn remote_part_offset(
 
 /// Rename a COMPLETE remote file `from` onto `to`, replacing whatever is at
 /// `to`. Where the server offers posix-rename that is one request, and `to` is
-/// there all the time ([`super::posix_rename`]; OpenSSH for Windows does it so
+/// there all the time ([`SftpSession::posix_rename`]; OpenSSH for Windows does it so
 /// from version 8.6). Elsewhere, and when that is refused for any reason (a
 /// server can offer it and only carry out a RENAME):
 /// SFTP v3 says RENAME must fail when the target exists and OpenSSH's
@@ -604,7 +604,7 @@ async fn remote_part_offset(
 /// that leaves the type bits out it is how `from` is recognised as the file
 /// that was written (see [`crate::commands::sftp::regular_file_attrs`]).
 pub(crate) async fn rename_over(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     from: &str,
     to: &str,
     written: Option<u64>,
@@ -618,7 +618,7 @@ pub(crate) async fn rename_over(
         .map_err(|why| format!("{why}, so {to} was left as it was"))?;
     let mut offered = true;
     let replace = async {
-        offered = super::posix_rename::replace(sftp, from, to).await?;
+        offered = sftp.posix_rename(from, to).await?;
         Ok(())
     };
     match over(sftp, from, Some(to), replace).await {
@@ -664,7 +664,7 @@ const NO_ANSWER: &str = "no answer from the server";
 /// ([`left_alone_remote`]). An edit has another temporary name for each save: there a
 /// posix-rename puts the older save over the newer.
 async fn over(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     path: &str,
     to: Option<&str>,
     request: impl std::future::Future<Output = Result<(), russh_sftp::client::error::Error>>,
@@ -769,7 +769,7 @@ impl<M> Target<M> {
 /// user's choice. `Ok(None)`: skip this file. A destination that cannot be checked is an
 /// error, not "free": only the server's "no such file" means free. `source`: the file to send.
 async fn remote_target(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     remote: &str,
     on_exists: OnExists,
     source: SizeTime,
@@ -785,7 +785,7 @@ async fn remote_target(
 /// What is at `path`, for the user's choice. `Err`: a folder or a special file, which no
 /// choice replaces.
 async fn remote_existing(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     path: &str,
     kind: crate::commands::sftp::EntryKind,
     md: russh_sftp::protocol::FileAttributes,
@@ -838,7 +838,7 @@ async fn remote_existing(
 /// The `.part` must hold the `written` bytes. Another transfer can have started
 /// it over: `next_jobs` cannot see that two saved servers are one machine.
 async fn put_remote_in_place(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     part: &str,
     target: &RemoteTarget,
     written: Option<u64>,
@@ -885,7 +885,7 @@ async fn put_remote_in_place(
 /// Setuid, setgid and sticky never come back on new content. `Some(note)`: the
 /// server refused something, which does not fail the transfer.
 async fn keep_attributes(
-    file: &russh_sftp::client::fs::File,
+    file: &crate::sftp::session::File,
     old: &russh_sftp::protocol::FileAttributes,
     extra: u32,
 ) -> Option<String> {
@@ -1122,7 +1122,7 @@ pub(crate) fn put_local_in_place(
 /// open - so without making the directory here every file of an uploaded
 /// folder failed with "No such file" (A7-09).
 async fn prepare_upload(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     remote: &str,
     local_size: u64,
     resume: Option<ResumeMode>,
@@ -1140,7 +1140,7 @@ async fn prepare_upload(
 }
 
 /// Remove a stale `.part`; which kinds, and why, is said at [`prepare_upload`].
-async fn remove_remote_part(sftp: &russh_sftp::client::SftpSession, rpart: &str) {
+async fn remove_remote_part(sftp: &crate::sftp::session::SftpSession, rpart: &str) {
     use crate::commands::sftp::{lstat_kind, EntryKind};
     if let Some(EntryKind::File | EntryKind::Symlink | EntryKind::Unknown) =
         lstat_kind(sftp, rpart).await
@@ -1155,7 +1155,7 @@ async fn remove_remote_part(sftp: &russh_sftp::client::SftpSession, rpart: &str)
 /// is of no use any more. If the job never opened one (`resume` is `None`), a `.part` there
 /// is another transfer's and stays.
 async fn left_alone_remote(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     remote: &str,
     on_exists: OnExists,
     resume: Option<ResumeMode>,
@@ -1171,7 +1171,7 @@ async fn left_alone_remote(
 /// Then it does not stay without a word, whatever the choice is: the question, as an `Err`,
 /// says that the file has changed.
 async fn not_our_part(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     remote: &str,
     source: SizeTime,
     resume: Option<ResumeMode>,
@@ -1211,7 +1211,7 @@ async fn left_alone_local(local: &str, on_exists: OnExists, resume: Option<Resum
 /// file there, and in [`arrived_late`]. Then it is ours when our `.part` is gone and the
 /// file is regular and has the size and the last 64 KiB of the `source`.
 async fn arrived<L>(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     remote: &str,
     source: &mut L,
     size: u64,
@@ -1236,7 +1236,7 @@ where
 /// For [`arrived`] when transfers are verified, and for [`arrived_late`]: whether the whole
 /// file is the source, which has this hash.
 async fn same_content(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     remote: &str,
     source_hash: impl std::future::Future<Output = Result<String, String>>,
     cancel: &AtomicBool,
@@ -1252,7 +1252,7 @@ async fn same_content(
 /// when transfers are not verified: it can be the old file, or that of another transfer,
 /// which has taken the `.part` away.
 async fn arrived_late<L>(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     to: &str,
     source: &mut L,
     size: u64,
@@ -1278,15 +1278,16 @@ fn part_in_the_way(rpart: &str) -> String {
     )
 }
 
-/// The most that one read of a transfer takes, and so one write.
-const CHUNK: usize = 256 * 1024;
+/// The most that one read of a transfer takes, and so one write: as much as OpenSSH allows. A
+/// longer one would go out as two, and the second would be a few bytes.
+const CHUNK: usize = super::session::BLOCK as usize;
 
-/// How far before the end of its `.part` an upload goes on. Up to eight writes are on
-/// their way at once (`max_concurrent_writes` of russh-sftp). When an attempt ends, the
+/// How far before the end of its `.part` an upload goes on. Several writes are on
+/// their way at once ([`super::session::AHEAD`]). When an attempt ends, the
 /// server can have refused one of them and taken those after it, and maybe nobody has
 /// heard that. Then the `.part` has a hole that neither its length nor its end shows. All
 /// before these writes was confirmed.
-const UNCONFIRMED: u64 = 8 * CHUNK as u64;
+const UNCONFIRMED: u64 = super::session::AHEAD;
 
 /// Bytes before the resume point that are read back from a `.part` and
 /// compared with the source before it is continued.
@@ -1324,12 +1325,12 @@ const RESUME_CHECK_BYTES: u64 = 64 * 1024;
 /// write until the end (0444 is 0644 meanwhile), or a paused upload could not
 /// be continued.
 async fn open_upload_part<L>(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     rpart: &str,
     offset: u64,
     local: &mut L,
     old: Option<&russh_sftp::protocol::FileAttributes>,
-) -> Result<(russh_sftp::client::fs::File, u64), String>
+) -> Result<(crate::sftp::session::File, u64), String>
 where
     L: tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin,
 {
@@ -1401,7 +1402,7 @@ where
 /// the other its source. Leaves both at `offset` when they are. `Err`: the remote
 /// ones could not be read.
 async fn continues_source<L>(
-    remote: &mut russh_sftp::client::fs::File,
+    remote: &mut crate::sftp::session::File,
     local: &mut L,
     offset: u64,
 ) -> std::io::Result<bool>
@@ -1426,7 +1427,7 @@ where
 /// Whether `e`, from a read of `remote`, means that the server does not answer, or not
 /// in time. After a timeout it can answer again, but the block was only late. (The
 /// error is a text by now.)
-async fn unanswered(remote: &russh_sftp::client::fs::File, e: &std::io::Error) -> bool {
+async fn unanswered(remote: &crate::sftp::session::File, e: &std::io::Error) -> bool {
     use russh_sftp::client::error::Error;
     let answers = |md| matches!(md, Ok(_) | Err(Error::Status(_)));
     e.to_string() == Error::Timeout.to_string() || !answers(remote.metadata().await)
@@ -1448,7 +1449,7 @@ async fn unanswered(remote: &russh_sftp::client::fs::File, e: &std::io::Error) -
 /// Anything else starts over. A server that does not answer, or not in time, is an
 /// error like any other, and the `.part` stays for the next attempt.
 async fn open_download_part(
-    remote: &mut russh_sftp::client::fs::File,
+    remote: &mut crate::sftp::session::File,
     lpart: &str,
     size: u64,
     resume: Option<ResumeMode>,
@@ -3067,7 +3068,7 @@ async fn connection_gone<R: tauri::Runtime>(
 pub(crate) async fn open_transfer_channel<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     session_id: &str,
-) -> Result<russh_sftp::client::SftpSession, String> {
+) -> Result<crate::sftp::session::SftpSession, String> {
     let registry = app.state::<Arc<SessionRegistry>>();
     let tx = registry
         .file_tx(session_id)
@@ -3348,7 +3349,7 @@ struct StageGuard(std::path::PathBuf);
 /// Core setstat: push `secs` as mtime (and atime) onto a remote path.
 /// Tolerant - some servers refuse SETSTAT, which must never fail a
 /// completed transfer.
-async fn set_remote_mtime(sftp: &russh_sftp::client::SftpSession, dest_remote: &str, secs: u32) {
+async fn set_remote_mtime(sftp: &crate::sftp::session::SftpSession, dest_remote: &str, secs: u32) {
     let mut attrs = russh_sftp::protocol::FileAttributes::default();
     attrs.mtime = Some(secs);
     attrs.atime = Some(secs);
@@ -3365,7 +3366,7 @@ async fn set_remote_mtime(sftp: &russh_sftp::client::SftpSession, dest_remote: &
 /// files"): after the data has landed on the remote end, stat the LOCAL
 /// source file's mtime and push it onto the remote destination via setstat.
 async fn apply_preserved_mtime(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     source_local: &std::path::Path,
     dest_remote: &str,
 ) {
@@ -3426,7 +3427,7 @@ impl Drop for StageGuard {
 async fn read_via_session<RT: tauri::Runtime>(
     app: &tauri::AppHandle<RT>,
     job_id: u64,
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     source_remote: &str,
     stage: &std::path::Path,
     size: u64,
@@ -3456,10 +3457,10 @@ async fn read_via_session<RT: tauri::Runtime>(
 /// [`arrived`] for a server copy, with its source as `md` says, and with `verify` also
 /// [`same_content`].
 async fn copy_arrived(
-    source: &russh_sftp::client::SftpSession,
+    source: &crate::sftp::session::SftpSession,
     source_remote: &str,
     md: &russh_sftp::protocol::FileAttributes,
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     there: &str,
     verify: bool,
     cancel: &AtomicBool,
@@ -3575,15 +3576,18 @@ async fn run_server_copy<RT: tauri::Runtime>(
         }
         drop(guard);
     }
-    // Unknown remote size must never mean "0-byte file": clamp to an
-    // effectively unbounded stream so the copy reads until a real short read
-    // (the EOF signal on well-behaved servers).
-    let size = size.unwrap_or(u64::MAX);
     let mut rf = sftp.open(source_remote).await.map_err(|e| {
         let d = crate::commands::sftp::sftp_error_detail(e);
         log::error!("[sshspan-sftp] sendto leg1 open {source_remote}: {d}");
         format!("source open: {d}")
     })?;
+    if let Some(size) = size {
+        rf.read_ahead(size);
+    }
+    // Unknown remote size must never mean "0-byte file": clamp to an
+    // effectively unbounded stream so the copy reads until a real short read
+    // (the EOF signal on well-behaved servers).
+    let size = size.unwrap_or(u64::MAX);
     let mut lf = tokio::fs::File::create(&stage)
         .await
         .map_err(|e| format!("local create failed: {e}"))?;
@@ -3835,7 +3839,7 @@ async fn look_at_remote<RT: tauri::Runtime>(
     app: &tauri::AppHandle<RT>,
     job_id: u64,
     kind: JobKind,
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     remote: &str,
     on_exists: OnExists,
     source: SizeTime,
@@ -4189,13 +4193,16 @@ async fn transfer<RT: tauri::Runtime + 'static>(
                         // reads until a real short read (the EOF signal on
                         // well-behaved servers). An unknown size also makes
                         // resume alignment unverifiable → start over.
-                        let size = size.unwrap_or(u64::MAX);
                         let mut rf = sftp.open(&remote).await.map_err(|e| {
                             format!(
                                 "remote open failed: {}",
                                 crate::commands::sftp::sftp_error_detail(e)
                             )
                         })?;
+                        if let Some(size) = size {
+                            rf.read_ahead(size);
+                        }
+                        let size = size.unwrap_or(u64::MAX);
                         // Stage into `<local>.sshspan-part` (same directory as the
                         // final file, so the completion rename is atomic on
                         // the same filesystem, never a cross-volume move).
@@ -4294,7 +4301,7 @@ const CHECKSUM_MISMATCH: &str = "checksum mismatch: the new copy differs from it
 /// file it was to replace. `last_step` is told when that is done: from there on the
 /// worker is not stopped any more.
 async fn finish_remote(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     part: &str,
     dest: &RemoteTarget,
     written: Option<u64>,
@@ -4319,7 +4326,7 @@ async fn finish_remote(
 /// file's time when timestamps are preserved (A7-36).
 #[allow(clippy::too_many_arguments)]
 async fn finish_download(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     remote: &str,
     file: &mut Option<tokio::fs::File>,
     (part, written): (String, u64),
@@ -6292,7 +6299,7 @@ mod tests {
     /// opened source to the last byte. The offset it went on from.
     #[cfg(unix)]
     async fn resume_download(
-        sftp: &russh_sftp::client::SftpSession,
+        sftp: &crate::sftp::session::SftpSession,
         remote: &str,
         part: &std::path::Path,
     ) -> Result<u64, String> {
@@ -6727,11 +6734,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn upload_preparation_resumes_a_matching_part_and_clears_a_stale_one() {
-        // As russh-sftp sends them.
-        let config = russh_sftp::client::Config::default();
-        let on_their_way = config.max_concurrent_writes as u64 * u64::from(config.max_packet_len);
-        assert_eq!(on_their_way, UNCONFIRMED);
-
         let (sftp, fx) = crate::sftp::testkit::serve().await;
         let part = noise(1, AT_WORST + 4);
         let len = part.len() as u64;
@@ -6787,7 +6789,7 @@ mod tests {
     /// write, close, rename) and return the `.part` offset it went on from.
     #[cfg(unix)]
     async fn upload_via_part(
-        sftp: &russh_sftp::client::SftpSession,
+        sftp: &crate::sftp::session::SftpSession,
         remote: &str,
         bytes: &[u8],
         resume: ResumeMode,
@@ -6812,7 +6814,7 @@ mod tests {
     /// to the rename. `Ok(None)`: skipped; `Ok(Some(note))`: done.
     #[cfg(unix)]
     async fn upload(
-        sftp: &russh_sftp::client::SftpSession,
+        sftp: &crate::sftp::session::SftpSession,
         remote: &str,
         bytes: &[u8],
         on_exists: OnExists,
@@ -6822,7 +6824,7 @@ mod tests {
 
     #[cfg(unix)]
     async fn upload_judged(
-        sftp: &russh_sftp::client::SftpSession,
+        sftp: &crate::sftp::session::SftpSession,
         remote: &str,
         bytes: &[u8],
         on_exists: OnExists,
@@ -6854,7 +6856,7 @@ mod tests {
     /// with, if any.
     #[cfg(unix)]
     pub(crate) async fn upload_file(
-        sftp: &russh_sftp::client::SftpSession,
+        sftp: &crate::sftp::session::SftpSession,
         local: &std::path::Path,
         remote: &str,
         on_exists: OnExists,
@@ -6876,7 +6878,7 @@ mod tests {
     /// [`upload_file`] in the other direction, as the download leg does it.
     #[cfg(unix)]
     pub(crate) async fn download_file(
-        sftp: &russh_sftp::client::SftpSession,
+        sftp: &crate::sftp::session::SftpSession,
         remote: &str,
         local: &std::path::Path,
         on_exists: OnExists,
@@ -8610,7 +8612,7 @@ mod tests {
         )
         .await;
         assert_eq!(copied, Ok(size));
-        assert_eq!(reports.first(), Some(&(1000 + 256 * 1024)));
+        assert_eq!(reports.first(), Some(&(1000 + CHUNK as u64)));
         assert_eq!(reports.last(), Some(&(1000 + size)));
     }
 
@@ -9493,6 +9495,24 @@ mod tests {
             });
             enqueue(self.app.handle(), vec![item]).unwrap();
         }
+    }
+
+    /// The server ends the channel of an upload and nothing else: its process has died. The
+    /// upload hears of it, and is tried again. It used to wait for the answers to its writes
+    /// until the user stopped it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_upload_whose_channel_dies_is_tried_again() {
+        let rig = Rig::new().await;
+        rig.connect("s1");
+        rig.stall(true);
+        rig.upload("s1", 1, 1000);
+        rig.until_job(|j| j.resume.is_some()).await;
+        rig.fx.cut();
+        rig.until_job(|j| j.attempts == 1).await;
+        rig.stall(false);
+        rig.until_count("1 done").await;
+        rig.assert_sent(0..1, 1000);
     }
 
     /// More bytes than are on their way at once: a worker whose writes get no answer still
@@ -11073,7 +11093,7 @@ mod tests {
     }
 
     /// The connection breaks in the last step of a paused file, and its server is connected
-    /// again. The worker still waits for the dead line, and Resume all is for this file too.
+    /// again. Resume all is for this file too.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn resume_all_after_a_reconnect_is_also_for_a_file_that_has_yet_to_stop() {
@@ -11085,7 +11105,6 @@ mod tests {
         rig.until_job(|j| j.finishing).await;
         pause_all(app);
         rig.drop_line("s1");
-        rig.stays("1 active").await;
         rig.connect("s2");
         resume_jobs(app, None);
         rig.until_count("1 done").await;

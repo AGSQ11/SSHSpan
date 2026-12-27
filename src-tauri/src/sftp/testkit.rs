@@ -19,7 +19,7 @@ use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use russh_sftp::client::SftpSession;
+use crate::sftp::session::SftpSession;
 use russh_sftp::extensions::HardlinkExtension;
 use russh_sftp::protocol::{
     Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Packet, Status, StatusCode, Version,
@@ -245,7 +245,7 @@ pub async fn connect(fx: &Fixture) -> SftpSession {
         }
     });
     answer(fx, server_io).await;
-    let sftp = super::posix_rename::open(client_io)
+    let sftp = SftpSession::new(client_io)
         .await
         .expect("sftp handshake with the test server");
     if let Some(secs) = fx.knobs.lock().unwrap().patience {

@@ -22,6 +22,7 @@ use tauri::AppHandle;
 use zeroize::Zeroizing;
 
 use crate::db::{Database, ServerRecord};
+use crate::sftp::session::SftpSession;
 
 /// One live interactive session.
 pub struct SessionHandle {
@@ -54,9 +55,8 @@ pub struct Connection {
     pub is_lost: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
-type SftpRequests = tokio::sync::mpsc::UnboundedSender<
-    tokio::sync::oneshot::Sender<anyhow::Result<russh_sftp::client::SftpSession>>,
->;
+type SftpRequests =
+    tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<anyhow::Result<SftpSession>>>;
 
 /// Registry of all live SSH sessions (Tauri-managed state).
 #[derive(Default)]
@@ -1736,6 +1736,9 @@ fn base_client_config() -> client::Config {
         // session the moment the channel went quiet between commands.
         inactivity_timeout: None,
         keepalive_interval: Some(Duration::from_secs(30)),
+        // Several files are transferred at once over one connection. Without this a small
+        // request waits until the answer to the one before it has come.
+        nodelay: true,
         ..<_>::default()
     }
 }
@@ -2234,7 +2237,7 @@ pub async fn start_interactive(
     let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     let (resize_tx, resize_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, u32)>();
     let (sftp_tx, sftp_rx) = tokio::sync::mpsc::unbounded_channel::<
-        tokio::sync::oneshot::Sender<anyhow::Result<russh_sftp::client::SftpSession>>,
+        tokio::sync::oneshot::Sender<anyhow::Result<SftpSession>>,
     >();
     let session = Arc::new(session);
     let connection = Arc::downgrade(&session);
@@ -2352,7 +2355,7 @@ struct SessionRequests {
     input_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
     resize_rx: tokio::sync::mpsc::UnboundedReceiver<(u32, u32)>,
     sftp_rx: tokio::sync::mpsc::UnboundedReceiver<
-        tokio::sync::oneshot::Sender<anyhow::Result<russh_sftp::client::SftpSession>>,
+        tokio::sync::oneshot::Sender<anyhow::Result<SftpSession>>,
     >,
 }
 
@@ -2405,7 +2408,7 @@ async fn run_session(
                 ch.request_subsystem(true, "sftp")
                     .await
                     .map_err(|e| anyhow::anyhow!("sftp subsystem failed: {e}"))?;
-                crate::sftp::posix_rename::open(ch.into_stream())
+                SftpSession::new(ch.into_stream())
                     .await
                     .map_err(|e| anyhow::anyhow!("sftp init failed: {e}"))
             })()
@@ -4141,17 +4144,14 @@ mod ru4_tests {
         }
 
         /// A transfer asks for its channel.
-        fn asks_for_files(
-            &self,
-        ) -> tokio::sync::oneshot::Receiver<anyhow::Result<russh_sftp::client::SftpSession>>
-        {
+        fn asks_for_files(&self) -> tokio::sync::oneshot::Receiver<anyhow::Result<SftpSession>> {
             let (reply, answer) = tokio::sync::oneshot::channel();
             self.sftp_tx.send(reply).ok().unwrap();
             answer
         }
 
         #[cfg(unix)]
-        async fn files(&self) -> russh_sftp::client::SftpSession {
+        async fn files(&self) -> SftpSession {
             let answer = tokio::time::timeout(GUARD, self.asks_for_files()).await;
             answer.unwrap().unwrap().unwrap()
         }

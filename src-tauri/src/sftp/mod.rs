@@ -2,8 +2,8 @@
 //! keyed by the tab's SSH session id, alongside a registry of "open with
 //! system editor" watches that re-upload files when the local copy changes.
 
-pub(crate) mod posix_rename;
 pub mod queue;
+pub(crate) mod session;
 
 /// In-process SFTP server (a real `SftpSession` over an in-memory stream) for
 /// the unit tests of everything that talks to a remote filesystem. Unix only:
@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
-use russh_sftp::client::SftpSession;
+use self::session::SftpSession;
 
 use crate::ssh_client::SessionRegistry;
 
