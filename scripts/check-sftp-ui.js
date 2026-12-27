@@ -906,6 +906,11 @@ async function scenarioQueue(browser, server) {
     check('a file that was cleared at once is not left as active', await now(), [{ queued: ['e.txt'], failed: [], done: [] }, '']);
     await emit(9, c('failed'));
     check('nor listed when its last event is late', await now(), [{ queued: ['e.txt'], failed: [], done: [] }, '']);
+    // A long list comes in parts with one number, and only the last part says that it is a list.
+    await emit(11, a('queued'), b('queued'));
+    check('the first part of a long list: nothing is gone yet', (await shown()).queued, ['a.txt', 'b.txt', 'e.txt']);
+    await emitAll(11, c('queued'));
+    check('its last part: what is in none of them is gone', await shown(), { queued: ['a.txt', 'b.txt', 'c.txt'], failed: [], done: [] });
     check('no page errors', app.errors, []);
   });
 

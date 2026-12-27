@@ -429,7 +429,7 @@ event. These events go to the renderer:
 
 | Event | Emitted by | Payload | Renderer reaction |
 | --- | --- | --- | --- |
-| `sftp-queue` | `sftp/queue.rs` | `{ seq, all, jobs: [...] }` (the jobs that changed, or the whole list: `all`) | patches queue rows in place, once per picture however many events came, and drops those that a whole list is without; ignores what is older than the state it has. Not sent while the vault is locked: the page asks with `sftp_queue_list` after the unlock |
+| `sftp-queue` | `sftp/queue.rs` | `{ seq, all, jobs: [...] }` (the jobs that changed, or the whole list: `all`; at most 500 at once) | patches queue rows in place, once per picture however many events came, and drops those that a whole list is without; ignores what is older than the state it has. Not sent while the vault is locked: the page asks with `sftp_queue_list` after the unlock |
 | `sftp-search` | `sftp_search` walk | one result or a final summary, each with a `searchId` | ignores events whose `searchId` is not the current one |
 | `sftp-edit-sync` | edit watcher, periodic check, `sftp_edit_resolve` | `{ sessionId, editId, remote }` plus `{ ok: true }`, `{ ok: false, error }`, a conflict, or `{ ok: true, reloaded: true }` | toast, or the conflict prompt |
 | `vault-locked-by-watchdog` | idle watchdog in `commands/mod.rs` | none | shows the locked state and disposes tabs |
@@ -855,7 +855,9 @@ queues one of a worker. `TransferQueue::event` therefore numbers them (`seq`) wh
 locked, and `queueEventJobs` in `app.js` skips a job whose newer state the page already has. A whole
 list says so (`all`): the page drops the rows that it is without ("Clear finished"), also when an
 older event brings one back. A job that starts or ends sends an event of its own, made with the
-change, and jobs that lose their `.part` send one about themselves. `sftp_queue_clear_finished`
+change, and jobs that are added or that lose their `.part` send one about themselves. An event for
+more than 500 jobs reaches the page in parts with one number (`EVENT_JOBS`), because the page stands
+still while it reads one; only the last part of a whole list has `all`. `sftp_queue_clear_finished`
 empties one of the page's two lists of ended jobs (`EndedList`): `failed`, with the cancelled ones,
 or `done`.
 

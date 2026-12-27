@@ -277,7 +277,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   0.1 seconds instead of 0.2. The files of a large folder are found sooner too, for a download or by
   the search.
 - **Thousands of transfers are saved in one step.** Each file was saved on its own, so adding,
-  pausing or resuming 5,000 of them, or locking the vault meanwhile, took seconds.
+  pausing or resuming 5,000 of them, or locking the vault meanwhile, took seconds. The window takes
+  them in 500 at a time, so it no longer stands still for a moment when there are many. "Send to"
+  sent it the whole list again for every 64 files that it found.
 - **File transfers go on when the vault locks.** A lock used to pause them, so a long upload stopped
   15 minutes after the last key press. Now files in the queue go on over the connection that is open,
   and it closes after the last one. Terminals end and the vault is locked as before. The locked

@@ -1957,6 +1957,31 @@ struct QueueEvent {
     jobs: Vec<serde_json::Value>,
 }
 
+/// The most jobs that the page gets at once. It reads 10,000 in 140 ms, and stands still for so
+/// long. Between two parts it can draw.
+const EVENT_JOBS: usize = 500;
+
+impl QueueEvent {
+    /// The event in parts, all with its number. Only the last one of a whole list says that it
+    /// is one: before that the page cannot know which jobs are missing.
+    fn parts(self) -> Vec<QueueEvent> {
+        let mut jobs = self.jobs.into_iter();
+        let mut parts = Vec::new();
+        loop {
+            let part = jobs.by_ref().take(EVENT_JOBS).collect();
+            let is_last = jobs.len() == 0;
+            parts.push(QueueEvent {
+                seq: self.seq,
+                all: self.all && is_last,
+                jobs: part,
+            });
+            if is_last {
+                return parts;
+            }
+        }
+    }
+}
+
 /// What a command does to a job (see [`change_jobs`]).
 #[derive(PartialEq)]
 enum Change {
@@ -2115,17 +2140,17 @@ impl TransferQueue {
     /// Put new jobs in the list, after `save` has stored the first row of each. A
     /// row stored later could replace the last one of a job that has ended by then.
     /// The jobs of a `collection` that is on hold are added paused. Their rows still say
-    /// queued, which a restart brings back as paused too. An error, and none is added, if all
-    /// jobs were cancelled since the `collection` began, or if a session is not `open` any
-    /// more: its end may have missed these jobs. That is no harm to a paused one. The caller
-    /// then removes their rows.
+    /// queued, which a restart brings back as paused too. The event about them. An error, and
+    /// none is added, if all jobs were cancelled since the `collection` began, or if a session
+    /// is not `open` any more: its end may have missed these jobs. That is no harm to a paused
+    /// one. The caller then removes their rows.
     fn add(
         &self,
         mut new: Vec<TransferJob>,
         collection: &Collection,
         open: impl Fn(&str) -> bool,
         save: impl FnOnce(&[crate::db::QueueJobRow]),
-    ) -> Result<(), &'static str> {
+    ) -> Result<QueueEvent, &'static str> {
         let rows: Vec<_> = new.iter().map(TransferJob::to_row).collect();
         save(&rows);
         let mut jobs = self.jobs.lock().unwrap();
@@ -2148,8 +2173,9 @@ impl TransferQueue {
                 job.on_exists = rest;
             }
         }
+        let from = jobs.len();
         jobs.extend(new);
-        Ok(())
+        Ok(self.event(&jobs[from..], None))
     }
 
     /// Run `act`, which changes saved rows, with no other such change beside it.
@@ -2401,7 +2427,9 @@ pub fn emit_queue<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
 /// unlock the page asks for the whole list.
 fn tell<R: tauri::Runtime>(app: &tauri::AppHandle<R>, event: QueueEvent) {
     if !locked(app) {
-        let _ = app.emit("sftp-queue", event);
+        for event in event.parts() {
+            let _ = app.emit("sftp-queue", event);
+        }
     }
 }
 
@@ -2748,14 +2776,19 @@ pub fn enqueue_more<R: tauri::Runtime>(
         return Err(HAS_ENDED.into());
     }
     let save = |rows: &[_]| write_rows(&state.db, rows, &[]);
-    let added = q.add(jobs, collection, open, save);
+    // Added and told in one turn: the page shows waiting files in the order in which it hears
+    // of them, so those of the next command must not come between.
+    let added = q.alone(|| {
+        let event = q.add(jobs, collection, open, save)?;
+        tell(app, event);
+        Ok::<(), &str>(())
+    });
     if added.is_err() || collection.rest.lock().unwrap().is_some() {
         persist_jobs(app, &ids); // the rows go, or get the answer
     }
     added?;
     q.generation.fetch_add(1, Ordering::SeqCst);
     drop(q);
-    emit_queue(app);
     dispatch(app);
     Ok(())
 }
@@ -5587,6 +5620,92 @@ mod tests {
         }
     }
 
+    /// The page reads a list of 10,000 files in 140 ms, and nothing else goes on there until it
+    /// is done. So it comes in parts. Files that are added tell of themselves alone: "Send to"
+    /// adds 64 at a time.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_long_list_reaches_the_page_in_parts() {
+        let rig = Rig::new().await;
+        let app = rig.app.handle();
+        rig.register("s1");
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let page = heard.clone();
+        tauri::Listener::listen(app, "sftp-queue", move |event| {
+            let event: serde_json::Value = serde_json::from_str(event.payload()).unwrap();
+            let jobs = event["jobs"].as_array().unwrap();
+            let id = |j: Option<&serde_json::Value>| j.map(|j| j["id"].as_u64().unwrap());
+            let part = (id(jobs.first()), id(jobs.last()), event["all"] == true);
+            page.lock().unwrap().push((event["seq"].clone(), part));
+        });
+        let parts = || {
+            let heard = std::mem::take(&mut *heard.lock().unwrap());
+            assert!(heard.iter().all(|(seq, _)| *seq == heard[0].0), "one event");
+            heard.into_iter().map(|(_, part)| part).collect::<Vec<_>>()
+        };
+        let part = |from, to, all| (Some(from), Some(to), all);
+
+        rig.add(0..1200, OnExists::Ask);
+        let new = [
+            part(0, 499, false),
+            part(500, 999, false),
+            part(1000, 1199, false),
+        ];
+        assert_eq!(parts(), new);
+        rig.add(1200..1264, OnExists::Ask);
+        assert_eq!(parts(), [part(1200, 1263, false)], "only the new ones");
+        emit_queue(app);
+        let list = [
+            part(0, 499, false),
+            part(500, 999, false),
+            part(1000, 1263, true),
+        ];
+        assert_eq!(parts(), list);
+        cancel_all(app);
+        assert_eq!(parts(), [(None, None, true)], "an empty list is one, too");
+    }
+
+    /// The page shows waiting files in the order in which it hears of them. A file that is added
+    /// while the page still hears of a long list comes after that one, as in the queue.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_page_hears_of_added_files_in_their_order() {
+        let rig = Rig::new().await;
+        let app = rig.app.handle();
+        rig.register("s1");
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let last = Mutex::new(Some(rig.files_to_send("s1", [1200], 1000, OnExists::Ask)));
+        let (page, queue) = (heard.clone(), app.clone());
+        tauri::Listener::listen(app, "sftp-queue", move |event| {
+            let event: serde_json::Value = serde_json::from_str(event.payload()).unwrap();
+            let ids = event["jobs"].as_array().unwrap().iter();
+            page.lock()
+                .unwrap()
+                .extend(ids.map(|j| j["id"].as_u64().unwrap()));
+            // At the first part of the list.
+            if let Some(items) = last.lock().unwrap().take() {
+                let app = queue.clone();
+                let (told, wait) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let held = collecting(&app, vec!["s1".into()], true);
+                    enqueue_more(&app, items, &held).unwrap();
+                    let _ = told.send(());
+                });
+                let _ = wait.recv_timeout(std::time::Duration::from_millis(500));
+            }
+        });
+        rig.add(0..1200, OnExists::Ask);
+        rig.until_count("1201 paused").await;
+        let q = app.state::<TransferQueue>();
+        let listed: Vec<_> = q.jobs.lock().unwrap().iter().map(|j| j.id).collect();
+        let start = std::time::Instant::now();
+        while heard.lock().unwrap().len() < listed.len() {
+            assert!(start.elapsed().as_secs() < 20);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(*heard.lock().unwrap() == listed);
+    }
+
     /// Every place that sends the event sends a numbered one. A job that ends sends
     /// its own, made with the change: in a list that is taken later, a job that was
     /// cleared meanwhile is missing, and with 20,000 jobs a list has 7 MB.
@@ -5603,8 +5722,8 @@ mod tests {
         assert_eq!(count(".emit(\"sftp-queue\", event)"), 1);
         assert_eq!(
             count("    tell("),
-            8,
-            "list, start, lost partial file, new name, progress, end and failure of a job, answer"
+            9,
+            "list, new jobs, start, lost partial file, new name, progress, end and failure of a job, answer"
         );
         assert_eq!(count("q.event(std::slice::from_ref(j), "), 3);
         assert_eq!(count("= q.list_event();"), 1);
@@ -12279,14 +12398,15 @@ mod tests {
             let open = |session: &str| registry.is_lost(session) == Some(false);
             let q = app.state::<TransferQueue>();
             assert_eq!(
-                q.add(vec![job.clone()], &Collection::default(), open, |_| ()),
+                q.add(vec![job.clone()], &Collection::default(), open, |_| ())
+                    .map(drop),
                 Ok(())
             );
             q.jobs.lock().unwrap().clear();
             let added = q.add(vec![job], &Collection::default(), open, |_| {
                 rig.end(lost, true)
             });
-            assert_eq!(added, Err(HAS_ENDED), "{lost}");
+            assert_eq!(added.map(drop), Err(HAS_ENDED), "{lost}");
             assert_eq!(rig.count(), "");
             rig.connect("s1");
         }
