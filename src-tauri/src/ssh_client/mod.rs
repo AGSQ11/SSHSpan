@@ -3642,7 +3642,9 @@ mod ru4_tests {
             signal: russh::Sig,
             _session: &mut russh::server::Session,
         ) -> Result<(), Self::Error> {
-            assert!(self.shell == Some(channel) && matches!(signal, russh::Sig::HUP));
+            // Nothing may have been typed in it.
+            assert!(self.shell.is_none_or(|shell| shell == channel));
+            assert!(matches!(signal, russh::Sig::HUP));
             self.shell_end.lock().unwrap().push("hangup");
             Ok(())
         }

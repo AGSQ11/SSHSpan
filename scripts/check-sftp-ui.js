@@ -17592,14 +17592,14 @@ async function scenarioDropMore(browser, server) {
 
   await withDrops(browser, server, 'a folder that is being opened when the connection is lost', [], async (app) => {
     const { page } = app;
-    for (const lost of [true, false]) {
+    for (const [lost, error] of [[true, 'List failed: session closed'], [true, 'SFTP is not open for this session - switch to SFTP first.'], [false, 'List failed: session closed']]) {
       const from = (await logLines(page)).length;
-      await page.evaluate(() => { window.__fs.errors['/home/u/docs'] = 'List failed: session closed'; });
+      await page.evaluate((e) => { window.__fs.errors['/home/u/docs'] = e; }, error);
       await page.dblclick(inRow('remote', 'docs'));
       if (lost) await lose(page);
       await settle(page, 2300);
       const said = lost ? [] : [`Could not open ${inText('/home/u/docs')}: List failed: session closed`];
-      check(lost ? 'the end of the connection says it all' : 'when only the files have lost their channel, it is said', [await toasts(page), (await logLines(page)).slice(from).map(([l]) => l)], [said, lost ? [`Disconnected from ${LOG_HOST}: the connection was lost`] : ['Could not open /home/u/docs: List failed: session closed']]);
+      check(lost ? `the end of the connection says it all: ${error}` : 'when only the files have lost their channel, it is said', [await toasts(page), (await logLines(page)).slice(from).map(([l]) => l)], [said, lost ? [`Disconnected from ${LOG_HOST}: the connection was lost`] : ['Could not open /home/u/docs: List failed: session closed']]);
       if (lost) { await page.click(RECONNECT); await showsPlace(page, '(set-up) connected', ['sftp', null, HOME_L, HOME_R]); }
     }
   });

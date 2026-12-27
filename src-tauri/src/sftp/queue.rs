@@ -14048,7 +14048,11 @@ mod tests {
             }
             // What was asked is carried out all the same, and it was the last.
             sftp.set_timeout(5);
-            tokio::time::sleep(long).await;
+            while !fx.ops().iter().any(|op| op.starts_with(late)) {
+                assert!(start.elapsed().as_secs() < 20, "{late}");
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             if late == "posix-rename" {
                 assert_eq!(fx.read("/timeout"), b"new");
                 assert_eq!(fx.ops().len(), 1, "{:?}", fx.ops());

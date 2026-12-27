@@ -2097,7 +2097,7 @@ const SFTP_END_SEEN_MS = 2000;
 /// moment later (terminal.js), and then the line above the files says it. If not, only the
 /// files have lost their channel, and the next failure of that session is said at once.
 async function sftpEndSeen(tab, sessionId, e) {
-  if (tab._outlived === sessionId || !/session closed|channel closed/i.test(errText(e))) return;
+  if (tab._outlived === sessionId || !/session closed|channel closed|not open for this session/i.test(errText(e))) return;
   await new Promise((seen) => setTimeout(seen, SFTP_END_SEEN_MS));
   if (tab.sessionId === sessionId) tab._outlived = sessionId;
 }
