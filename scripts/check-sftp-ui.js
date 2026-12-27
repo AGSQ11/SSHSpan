@@ -9862,6 +9862,9 @@ async function scenarioWithoutShell(browser, server) {
       window.__replies.terminal_list = () => ({ active: window.__backend.sessions.map((sessionId) => ({ sessionId, hasShell: sessionId !== state.sessions.get(id).sessionId })) });
     }, hidden);
     await soon('a tab out of sight is on its files when it is shown', () => page.evaluate((id) => [state.sessions.get(id).mode, state.sessions.get(state.activeTabId).mode], hidden), ['sftp', 'ssh'], 4000);
+    await press(page, 'Control+Tab');
+    await delay(200); // a terminal takes the keyboard a moment later
+    check('Ctrl+Tab to the one in Split: its files have the keyboard, for its terminal takes nothing', [await mode(page), await focusOf(page)], [['split', true], 'remote list']);
   });
 
   await withSessions(browser, server, 'the user leaves the shell, and types on', async (app) => {

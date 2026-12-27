@@ -9195,12 +9195,12 @@ function activateSessionSurface(tabId) {
 }
 
 /// Files shows no terminal to take the keyboard, and that of Split is dead without
-/// a session: when what had it cannot have it any more, the files get it. Not from
-/// under a dialog or the drawer with the servers, which would close.
+/// a session or its shell: when what had it cannot have it any more, the files get it.
+/// Not from under a dialog or the drawer with the servers, which would close.
 function focusFilesIfLost() {
   const tab = state.sessions.get(state.activeTabId);
   if (!tab || modalStack.length || serverDrawerOpen()) return;
-  if (tab.mode === 'ssh' || (tab.mode === 'split' && window.tabSessionLive(tab.tabId))) return;
+  if (tab.mode === 'ssh' || (tab.mode === 'split' && window.tabSessionLive(tab.tabId) && window.tabRecord(tab.tabId)?.hasShell)) return;
   const had = document.activeElement;
   if (!had || had === document.body || had.disabled || had.closest('[inert]') || !had.getClientRects().length) window.sftpFocusList(tab.tabId);
 }
