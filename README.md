@@ -674,8 +674,9 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
 - **One line of buttons** - icons in groups, with labels where there is room. A pressed button means
   on: Log, Trees, Local, Queue, Filter, Leave out, Hidden, Compare, Sync, Search. Pause becomes
   Resume when transfers are only paused. Disconnect ends the session of the tab, its shell included,
-  and asks first. The question counts the transfers that pause and the open edits that end with it,
-  also when you close the tab or restart its session. What is needed less often is under More:
+  and asks first, unless the tab has no shell and nothing else stops. The question counts the
+  transfers that pause and the open edits that end with it, also when you close the tab or restart
+  its session. What is needed less often is under More:
   upload, new folder and file, the file times, the columns, what to hide or select while comparing,
   the speed limit and the command palette.
 - **Path boxes** - each side shows its folder in a box: type a path, or open the drop-down with the
