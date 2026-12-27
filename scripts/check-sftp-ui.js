@@ -20525,6 +20525,23 @@ async function scenarioCompareLines(browser, server) {
     check('no page errors', app.errors, []);
   });
 
+  const some = { local: { '/home/me': [CD('docs'), CF('a.txt'), CF('b.txt')] }, remote: { '/home/u': [] } };
+  await withFiles(browser, server, some, 'names that only the other side has', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    await openDual(page);
+    await compare(page);
+    const both = async () => [await statusOf(page, LOCAL), await statusOf(page)];
+    check('an empty folder does not say that there are no differences', await both(), ['By size: + 3 only here', 'By size: 3 missing here']);
+    await relist(page, REMOTE, '/home/u', { add: [CD('docs'), CF('a.txt')] });
+    await press(page, 'F5');
+    await soon('nor does one that has the others', both, ['By size: + 1 only here, 1 identical', 'By size: 1 missing here, 1 identical']);
+    await relist(page, REMOTE, '/home/u', { add: [CF('b.txt')] });
+    await press(page, 'F5');
+    await soon('with all of them there are none', both, ['By size: no differences, 2 identical', 'By size: no differences, 2 identical']);
+    check('no page errors', app.errors, []);
+  });
+
   await withFiles(browser, server, spec, 'the way up on one side only', async (app) => {
     const { page } = app;
     await openFilesTab(page, { tab: { sftpPath: '/home' } });

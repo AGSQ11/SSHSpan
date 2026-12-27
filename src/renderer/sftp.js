@@ -1781,7 +1781,7 @@ function sftpCompareLegend(tab, kinds, left) {
   });
   const same = kinds.hidden ? `, ${kinds.hidden} identical hidden` : kinds.same ? `, ${kinds.same} identical` : '';
   const rest = left > kinds.hidden ? `. Not shown: ${left - kinds.hidden}` : '';
-  return [`By ${tab.compare === 'size' ? 'size' : 'time'}: `, ...(parts.length ? parts.slice(1) : ['no differences']), same + rest];
+  return [`By ${tab.compare === 'size' ? 'size' : 'time'}: `, ...(parts.length ? parts.slice(1) : [kinds.missing ? `${kinds.missing} missing here` : 'no differences']), same + rest];
 }
 
 // ─── directory listing cache (Task 6) ───────────────────────────────────────

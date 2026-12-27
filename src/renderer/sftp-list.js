@@ -1402,8 +1402,9 @@ function sftpListCreate(o) {
     shown: () => entries,
     /// The menu of the columns, not of one of them, from a button.
     openColumns: (at) => columnMenu(at),
-    /// How many of the entries shown are what beside the other list, by kind, and how many files
-    /// are left out as `hidden`, being the same; null while the lists are not compared.
+    /// How many of the entries shown are what beside the other list, by kind, how many files are
+    /// left out as `hidden`, being the same, and how many names only the other list has, as
+    /// `missing`; null while the lists are not compared.
     kinds() {
       if (!beside) return null;
       const n = { hidden: beside.hidden.size };
@@ -1411,6 +1412,7 @@ function sftpListCreate(o) {
         const kind = kindAt(i);
         if (kind) n[kind] = (n[kind] || 0) + 1;
       }
+      n.missing = facing.filter((e, i) => sftpIsEntry(e) && !sftpIsEntry(rows[i])).length;
       return n;
     },
     /// Select what has a mark, but not what is older than in the other list. The keyboard goes to
