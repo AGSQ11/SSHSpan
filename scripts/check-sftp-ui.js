@@ -9810,7 +9810,8 @@ async function scenarioDisconnect(browser, server) {
   });
 }
 
-/// A session that goes on without its shell, because the account has none. `terminal_list` says so.
+/// A session that goes on without its shell: the account has none, or it ended while files were
+/// on their way. `terminal_list` says so.
 async function scenarioWithoutShell(browser, server) {
   const NO_SHELL = 'No shell: the connection stays open for files until you disconnect';
   const shells = (page, hasShell) => page.evaluate((has) => {

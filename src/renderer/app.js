@@ -9487,9 +9487,9 @@ function setModeSeg(visible, mode) {
   }
 }
 
-/// Called by terminal.js, once, when a session goes on without its shell, because the account has
-/// none. A tab in Shell goes to its files, but not after something was typed: more can come, and in
-/// the files a letter chooses a row and Enter sends it.
+/// Called by terminal.js, once, when a session goes on without its shell: the account has none, or
+/// the shell ended while files were on their way. A tab in Shell goes to its files, but not after
+/// something was typed: more can come, and in the files a letter chooses a row and Enter sends it.
 function onShellGone(tabId) {
   const tab = state.sessions.get(tabId);
   if (!tab) return;

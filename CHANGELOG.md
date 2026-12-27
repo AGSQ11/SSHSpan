@@ -53,6 +53,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with `ForceCommand internal-sftp` or `/usr/sbin/nologin`. The connection ended with the shell that the
   server refused, so Files could not be used at all. Connect goes to the files by itself, and Shell has
   what the server said.
+- **`exit` stops no transfer.** When the shell ends while files run or wait for their turn, the
+  connection stays open for them until you disconnect. With no file on its way it ends with the shell, as
+  before.
 - **Open files.** This new item in the menu of a server shows its files at once. You can work with the
   local ones while it connects. If the server is open already, you go to that tab.
 - **The files of a saved server open where you left them**, on both sides: in the local and the
@@ -326,7 +329,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   locks" in Settings.
 - **Quit in the tray asks first while files are being transferred**, also when the vault is locked. It
   paused them without a word.
-- **Disconnect and `exit` pause the transfers of the connection**, and so does closing the tab. The
+- **Disconnect pauses the transfers of the connection**, and so does closing the tab. The
   waiting ones used to fail, and the running ones kept the connection open until they were done. A
   file that is just being put in its place is finished first. Resume continues the others after you
   connect again.

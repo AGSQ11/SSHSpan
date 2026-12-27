@@ -607,9 +607,9 @@ says whether the connection broke: the server did not close the shell, and this 
 After the end of the output it waits two seconds for the exit status, and after the status for the rest
 of the output. A shell that ended is not a lost connection. When it was refused, or failed at once
 before anything was typed (`AT_ONCE`), a file channel is tried: many accounts give files but no shell.
-If that opens, the session stays in the registry without its shell (`has_shell`), and `run_session`
-goes on opening file channels until the page ends the session. `terminal_list` tells the page
-(`hasShell`), which looks there every
+If that opens, or if files of the queue still need the connection (`queue::shell_gone`), the session
+stays in the registry without its shell (`has_shell`), and `run_session` goes on opening file channels
+until the page ends the session. `terminal_list` tells the page (`hasShell`), which looks there every
 1.2 seconds (`onShellGone`): the assistant is back at Read, and a tab in Shell goes to its files. Not
 when something was typed in it, because what is typed next would work on the files. At the end the shell
 gets a hangup before its channel is closed, because something else can hold the connection, and the

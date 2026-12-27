@@ -2093,9 +2093,9 @@ impl TransferQueue {
     }
 
     /// Whether a file needs this session.
-    fn needs(&self, jobs: &[TransferJob], session_id: &str) -> bool {
+    fn needs<'a>(&self, jobs: impl IntoIterator<Item = &'a TransferJob>, session_id: &str) -> bool {
         let runs_on = |j: &TransferJob| j.sessions().any(|id| id == session_id);
-        jobs.iter().any(|j| j.on_its_way() && runs_on(j))
+        jobs.into_iter().any(|j| j.on_its_way() && runs_on(j))
             || self
                 .collections()
                 .iter()
@@ -4952,10 +4952,10 @@ pub fn clear_finished<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, ended: End
 //
 // A job whose session has ended pauses and does not fail ([`session_ended`]). What a
 // LOST connection stopped goes on by itself when the server is connected again; after a
-// Disconnect, a closed tab or the end of the shell the user has to press Resume. A lock of
-// the vault stops no job that has its connection, unless the user has switched that off
-// ([`vault_locked`]). A connection that is lost behind the lock is not opened again: its files
-// wait for the next connect like all others.
+// Disconnect or a closed tab the user has to press Resume. The end of the shell stops no
+// job that is on its way ([`shell_gone`]). A lock of the vault stops no job that has its
+// connection, unless the user has switched that off ([`vault_locked`]). A connection that is
+// lost behind the lock is not opened again: its files wait for the next connect like all others.
 
 /// A live SSH session as far as rebinding queued transfers is concerned.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5134,7 +5134,7 @@ pub fn end_sessions<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>) {
     // So no file is queued meanwhile on a session that ends.
     let jobs = q.jobs.lock().unwrap();
     app.state::<Arc<SessionRegistry>>()
-        .lock(|id| q.needs(&jobs, id));
+        .lock(|id| q.needs(jobs.iter(), id));
 }
 
 /// The vault is locked. With `go_on` the files go on over the connections that
@@ -5164,7 +5164,24 @@ pub fn still_needed<RT: tauri::Runtime>(app: &tauri::AppHandle<RT>, session_id: 
     let q = app.state::<TransferQueue>();
     let jobs = q.jobs.lock().unwrap();
     app.state::<Arc<SessionRegistry>>()
-        .still_files_only(session_id, || q.needs(&jobs, session_id))
+        .still_files_only(session_id, || q.needs(jobs.iter(), session_id))
+}
+
+/// The shell of a session has ended. The session goes on without it when the account gives
+/// files but no shell, or when a file still needs the connection. Not one that has to stop: nobody
+/// asks again when it has. If not, it is over in a moment ([`session_ended`]).
+pub fn shell_gone<RT: tauri::Runtime>(
+    app: &tauri::AppHandle<RT>,
+    session_id: &str,
+    gives_files: bool,
+) {
+    let q = app.state::<TransferQueue>();
+    let jobs = q.jobs.lock().unwrap();
+    let stays = jobs.iter().filter(|j| !j.must_stop());
+    if gives_files || q.needs(stays, session_id) {
+        app.state::<Arc<SessionRegistry>>()
+            .go_on_without_shell(session_id);
+    }
 }
 
 /// Pause jobs, or all. Of an Active job only the flag is raised here: its worker stops
@@ -12019,9 +12036,9 @@ mod tests {
         }
     }
 
-    /// Four ends after which a connect starts nothing: a Disconnect or `exit`, a lock that
-    /// stops the files, such a lock after a drop, and a dead tab that the user closes. And
-    /// the user has a hung file back at once, also with Pause alone.
+    /// Four ends after which a connect starts nothing: a Disconnect, a lock that stops the
+    /// files, such a lock after a drop, and a dead tab that the user closes. And the user has
+    /// a hung file back at once, also with Pause alone.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn after_every_other_end_a_connect_starts_nothing() {
@@ -12208,6 +12225,66 @@ mod tests {
         assert_eq!(rig.registry().is_lost("s1"), Some(false));
         rig.end("s1", false);
         rig.until_count("6 paused").await;
+    }
+
+    /// The shell of a session ends while files are on their way: they go on, and so does the
+    /// session, which the page can still use, until the user ends it. If no file needs it, it is
+    /// over, unless the account gives files but no shell.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_shell_that_ends_leaves_the_files_alone() {
+        let rig = Rig::new().await;
+        let app = rig.app.handle();
+        let goes_on = |session: &str| rig.registry().is_without_shell(session);
+        rig.connect("s1");
+        rig.stall(true);
+        rig.upload("s1", 6, HALF_WAY);
+        rig.until_count("4 active, 2 queued").await;
+        assert!(!goes_on("s1"));
+        shell_gone(app, "s1", false);
+        assert!(goes_on("s1") && rig.registry().get_sftp_tx("s1").is_some());
+        rig.stays("4 active, 2 queued").await;
+        rig.stall(false);
+        rig.until_count("6 done").await;
+        assert!(goes_on("s1"), "the user is still in it");
+        // Disconnect pauses what runs, and a lock does not.
+        rig.stall(true);
+        rig.send_files("s1", 6..8, HALF_WAY, OnExists::Ask);
+        rig.until_count("2 active, 6 done").await;
+        tab_closed(app, "s1", None);
+        rig.until_count("2 paused, 6 done").await;
+        assert!(!goes_on("s1"));
+        rig.connect("s2");
+        rig.send_files("s2", 8..10, HALF_WAY, OnExists::Ask);
+        rig.until_count("2 active, 2 paused, 6 done").await;
+        shell_gone(app, "s2", false);
+        assert_eq!(rig.lock(), "1 connection stays open for 2 files");
+        assert!(!goes_on("s2") && rig.needed("s2"));
+        rig.stall(false);
+        rig.until_over("s2").await;
+        rig.unlock();
+
+        // Paused files do not keep a session.
+        rig.connect("s3");
+        shell_gone(app, "s3", false);
+        assert!(!goes_on("s3"));
+        shell_gone(app, "s3", true);
+        assert!(goes_on("s3"));
+        // It has ended meanwhile.
+        rig.end("s3", false);
+        shell_gone(app, "s3", true);
+        assert_eq!(rig.registry().is_lost("s3"), None);
+        // Nor does a file keep one whose worker has yet to stop.
+        rig.connect("s1");
+        for stops in [true, false] {
+            let running = TransferJob {
+                pause: Some(Arc::new(AtomicBool::new(stops))),
+                ..test_job(1, JobState::Active)
+            };
+            *app.state::<TransferQueue>().jobs.lock().unwrap() = vec![running];
+            shell_gone(app, "s1", false);
+            assert_eq!(goes_on("s1"), !stops);
+        }
     }
 
     /// A connection that breaks behind the lock is not opened again, and its files wait, as
@@ -12592,7 +12669,7 @@ mod tests {
         ] {
             *q.jobs.lock().unwrap() = vec![job];
             assert_eq!((q.left(), q.waiting()), numbers);
-            assert!(q.needs(&q.jobs.lock().unwrap(), "s1"));
+            assert!(q.needs(q.jobs.lock().unwrap().iter(), "s1"));
         }
     }
 

@@ -320,10 +320,12 @@ that are queued later, the SHA-256 check and the fixed answer about files that e
 
 ### A connection without a shell
 
-A connection ends with its shell, as after `exit`. It stays open for files when the account gives
-files but no shell: the server refuses the shell, or runs a program in its place that fails at once
-("This service allows sftp connections only."). SSHSpan then asks once for SFTP, and the connection
-stays when it gets that.
+A connection ends with its shell, as after `exit`, but for two cases in which it stays open for files:
+
+- The account gives files but no shell. The server refuses the shell, or runs a program in its place
+  that fails at once ("This service allows sftp connections only."). SSHSpan then asks once for SFTP,
+  and the connection stays when it gets that.
+- Files of the queue run or wait for their turn on the connection when the shell ends.
 
 The tab shows that it is connected, and Shell and the activity log say that there is no shell.
 Nothing can be typed: `terminal_send` and the commands of the assistant are refused, and the assistant

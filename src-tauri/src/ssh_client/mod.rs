@@ -2337,9 +2337,7 @@ pub async fn start_interactive(
             needed
         };
         let shell_gone = |gives_files: bool| {
-            if gives_files {
-                registry2.go_on_without_shell(&reg_session_id);
-            }
+            crate::sftp::queue::shell_gone(&task_app, &reg_session_id, gives_files);
             if registry2.is_without_shell(&reg_session_id) {
                 let _ = on_data.send(WITHOUT_SHELL.to_string());
             }
@@ -4204,8 +4202,7 @@ mod ru4_tests {
         input_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
         resize_tx: Option<tokio::sync::mpsc::UnboundedSender<(u32, u32)>>,
         sftp_tx: SftpRequests,
-        /// Whether files need the connection after a lock, or the account gives files without a
-        /// shell.
+        /// Whether files need the connection after a lock, or without the shell.
         needed: Arc<AtomicBool>,
         /// What was said when the shell had ended: whether the account gives files without one.
         gives_files: Arc<Mutex<Vec<bool>>>,
@@ -4540,6 +4537,42 @@ mod ru4_tests {
         }
     }
 
+    /// The user leaves the shell while files are on their way. They go on, also one that was
+    /// just being opened, and more begin. When the connection breaks then, that is a loss.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn files_on_their_way_outlive_the_shell() {
+        for cut in [false, true] {
+            let session = Running::new().await;
+            session.needed.store(true, Ordering::SeqCst);
+            let first = session.files().await;
+            if cut {
+                session.types("cut later");
+            }
+            session.types("slow channels");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let late = session.asks_for_files();
+            session.types("exit");
+            late.await
+                .unwrap()
+                .unwrap()
+                .canonicalize("/")
+                .await
+                .unwrap();
+            first.canonicalize("/").await.unwrap();
+            session.files().await.canonicalize("/").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            assert!(!session.end.is_finished());
+            assert_eq!(*session.gives_files.lock().unwrap(), [false]);
+            if cut {
+                session.server.cut.notify_one();
+            } else {
+                session.needed.store(false, Ordering::SeqCst);
+            }
+            assert_eq!(session.end().await, (cut, cut));
+        }
+    }
+
     /// A server that never answers a request for a channel can keep a transfer waiting,
     /// but not a connection that no file needs any more.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4672,7 +4705,7 @@ mod ru4_tests {
         let (_, then) = then.split_once(left).unwrap();
         assert!(then.contains("queue::still_needed(&task_app, &reg_session_id);"));
         assert!(then.contains("kept.fetch_or(left || needed, "));
-        assert!(start.contains("registry2.go_on_without_shell(&reg_session_id);"));
+        assert!(start.contains("queue::shell_gone(&task_app, &reg_session_id, gives_files);"));
         let list = body(commands, "pub fn terminal_list(");
         assert!(list.contains("\"hasShell\": !registry.is_without_shell(&id),"));
         let end = "socket.filter(|_| !lost) {\n            give_up_after(&socket, SILENT_END);";

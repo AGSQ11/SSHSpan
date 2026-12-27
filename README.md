@@ -803,8 +803,9 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
 - **A lost connection fails no transfer** - its files wait in their places, and go on by themselves
   from where they were when the server is connected again, in the same tab or in another one. A
   message says so when the list of transfers is not in view. What you had paused stays paused. After
-  Disconnect, Restart, a closed tab or the end of the shell (`exit`) nothing goes on by itself: the
-  files are paused until you press Resume. A connection that gives no sign of life for two minutes
+  Disconnect, Restart or a closed tab nothing goes on by itself: the files are paused until you press
+  Resume. `exit` in the shell stops no file that runs or waits for its turn: the connection stays open
+  for the files until you disconnect. A connection that gives no sign of life for two minutes
   counts as lost; for an upload on Windows and macOS the system decides how long that takes.
 - **Transfers go on behind a lock** - when the vault locks, the files that run or wait for their
   turn go on over the connection that is open, and it closes after the last one. The locked window
