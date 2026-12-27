@@ -14,6 +14,7 @@ for (const [name, shapes] of Object.entries({
   play: '<path d="M6 4l14 8-14 8z"/>',
   unplug: '<path d="M9 3v3M15 3v5h3v3a6 6 0 0 1-.7 2.8M12 17v4M6 8.5V11a6 6 0 0 0 8.3 5.5M4 4l16 16"/>',
   filter: '<path d="M3.5 5h17L14 12.6V19l-4 2v-8.4z"/>',
+  'leave-out': '<path d="M12.6 15v4.7l-2.6 1.3v-8.4L3.5 5h17L15 11.4"/><path d="M16.2 15.2l5 5M21.2 15.2l-5 5"/>',
   compare: '<rect x="3" y="4" width="7" height="16" rx="1.5"/><rect x="14" y="4" width="7" height="16" rx="1.5"/><path d="M5.5 9h2M5.5 13h2M16.5 9h2M16.5 15h2"/>',
   link: '<path d="M9.5 14.5l5-5M11 7l2-2a4.2 4.2 0 0 1 6 6l-2 2M13 17l-2 2a4.2 4.2 0 0 1-6-6l2-2"/>',
   check: '<path d="M4.5 12.8l5 5L19.5 7"/>',

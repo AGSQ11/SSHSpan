@@ -2041,6 +2041,7 @@ pub(crate) async fn download_as<R: tauri::Runtime>(
         server_name: server_name_of(app, &session_id)?,
         on_exists: OnExists::Ask,
         preserve_ts,
+        leave_out: LeaveOut::default(),
         session_id: session_id.clone(),
     };
     let collecting = tfq::collecting(app, vec![session_id], false);
@@ -3781,6 +3782,7 @@ pub fn sftp_close(app: AppHandle, session_id: String) -> CmdResult<serde_json::V
 
 // ─── transfer queue ────────────────────────────────────────────────────────
 
+use crate::sftp::leave_out::LeaveOut;
 use crate::sftp::queue::{
     self as tfq, clear_finished as q_clear, emit_queue, JobKind, OnExists, QueuedItem,
 };
@@ -3816,21 +3818,22 @@ pub(crate) fn name_refusal(kind: JobKind, name: &str) -> Option<String> {
 /// parent's plus its name - and is checked once, and a file is judged by its
 /// folder's resolved path plus its own name, without touching the disk. Only
 /// a linked file is resolved, because it is followed.
-fn expand_upload(
+fn expand_upload<'a>(
     local: &std::path::Path,
     remote: &str,
-    ctx: &ItemCtx,
-    sensitive: &SensitiveLocations,
-) -> Result<(Vec<QueuedItem>, Vec<LoneFolder>, Notes), String> {
+    ctx: &'a ItemCtx,
+    sensitive: &'a SensitiveLocations,
+) -> Result<UploadWalk<'a>, String> {
     let mut walk = UploadWalk {
         ctx,
         sensitive,
         jobs: Vec::new(),
         folders: Vec::new(),
         notes: Notes::default(),
+        left_out: 0,
     };
     walk.pick(local, remote)?;
-    Ok((walk.jobs, walk.folders, walk.notes))
+    Ok(walk)
 }
 
 /// A folder of an upload or a "Send to" with no file to send in it or below it: its path here, or
@@ -3846,6 +3849,7 @@ struct UploadWalk<'a> {
     /// Those above others come first.
     folders: Vec<LoneFolder>,
     notes: Notes,
+    left_out: usize,
 }
 
 impl UploadWalk<'_> {
@@ -3900,6 +3904,10 @@ impl UploadWalk<'_> {
                     }
                 };
                 let (path, name) = (entry.path(), entry.file_name());
+                if self.ctx.leave_out.has(&name.to_string_lossy()) {
+                    self.left_out += 1;
+                    continue;
+                }
                 let child_remote = join_remote(&dir_remote, &name.to_string_lossy());
                 // DirEntry::file_type does not follow a link.
                 match entry.file_type() {
@@ -4575,6 +4583,7 @@ struct DownloadPlan {
     dirs: Vec<PlannedDir>,
     files: Vec<PlannedFile>,
     notes: Notes,
+    left_out: usize,
 }
 
 /// A local folder a download plan creates.
@@ -4720,6 +4729,8 @@ struct ItemCtx {
     server_name: String,
     on_exists: OnExists,
     preserve_ts: bool,
+    /// Not sent with a folder that has them. What the user picked is not looked at.
+    leave_out: LeaveOut,
 }
 
 impl ItemCtx {
@@ -4756,6 +4767,7 @@ struct ExpandedDownload {
     /// The folders that are new here and get no file, neither in them nor below them.
     folders: Vec<String>,
     notes: Notes,
+    left_out: usize,
 }
 
 /// `root` + `rel`, each component re-checked by [`safe_join_under`] so a
@@ -4802,7 +4814,7 @@ async fn expand_download_with(
     ctx: &ItemCtx,
     sensitive: &SensitiveLocations,
 ) -> Result<ExpandedDownload, String> {
-    let prepared = prepare_download(sftp, remote).await?;
+    let prepared = prepare_download(sftp, remote, &ctx.leave_out).await?;
     let mut out = ExpandedDownload::default();
     if let Some(why) = materialize_download(prepared, root, ctx, sensitive, &mut out) {
         out.notes.push(why);
@@ -4832,6 +4844,7 @@ enum Prepared {
 async fn prepare_download(
     sftp: &crate::sftp::session::SftpSession,
     remote: &str,
+    leave_out: &LeaveOut,
 ) -> Result<Prepared, String> {
     let md = sftp
         .metadata(remote)
@@ -4861,10 +4874,18 @@ async fn prepare_download(
                     "skipped {remote}: {raw_dir:?} cannot be used as a local folder name"
                 )));
             };
-            let plan = plan_download(remote, &root_name, |dir| async move {
-                list_remote_dir(sftp, &dir).await
-            })
-            .await?;
+            // What is left out is no part of the walk: it does not count for its limit either.
+            let left_out = std::sync::atomic::AtomicUsize::new(0);
+            let count = &left_out;
+            let list = |dir: String| async move {
+                let mut entries = list_remote_dir(sftp, &dir).await?;
+                let all = entries.len();
+                entries.retain(|entry| !leave_out.has(&entry.name));
+                count.fetch_add(all - entries.len(), Ordering::SeqCst);
+                Ok(entries)
+            };
+            let mut plan = plan_download(remote, &root_name, list).await?;
+            plan.left_out = left_out.into_inner();
             Ok(Prepared::Folder(plan))
         }
         // Reading a FIFO blocks the server until a writer appears.
@@ -4925,6 +4946,7 @@ fn materialize_download(
         }
     }
     out.notes.extend(plan.notes);
+    out.left_out = plan.left_out;
 
     // The walk is within its caps; now (and only now) touch the disk.
     // `made`: each folder created, with its resolved path.
@@ -5239,6 +5261,7 @@ pub async fn sftp_queue_add(
         server_name,
         on_exists: tfq::choice_in_settings(&app, kind),
         preserve_ts,
+        leave_out: LeaveOut::in_settings(&app),
     };
     let mut expansion = match kind {
         JobKind::Upload => {
@@ -5298,7 +5321,7 @@ pub async fn sftp_queue_add(
     let warnings = expansion.warnings();
     Ok(serde_json::json!({
         "ok": true, "added": count, "folders": made, "paused": collecting.holds(),
-        "warnings": warnings, "items": expansion.outcomes,
+        "leftOut": expansion.left_out, "warnings": warnings, "items": expansion.outcomes,
     }))
 }
 
@@ -5474,6 +5497,8 @@ struct BatchExpansion {
     errors: Vec<String>,
     /// What the walks left out.
     notes: Notes,
+    /// How many of [`ItemCtx::leave_out`] they met. A folder is one.
+    left_out: usize,
     outcomes: Vec<ItemOutcome>,
 }
 
@@ -5531,9 +5556,10 @@ fn expand_upload_batch(
             continue;
         }
         match expand_upload(std::path::Path::new(local), remote, ctx, sensitive) {
-            Ok((jobs, folders, notes)) => {
-                out.queued(local, jobs, notes);
-                out.folders.extend(folders);
+            Ok(walk) => {
+                out.queued(local, walk.jobs, walk.notes);
+                out.folders.extend(walk.folders);
+                out.left_out += walk.left_out;
             }
             Err(why) => out.fail(local, format!("{local}: {why}")),
         }
@@ -5579,6 +5605,7 @@ fn materialize_download_batch(
                     Some(why) => out.fail(&remote, why),
                     None => {
                         out.made.extend(expanded.folders);
+                        out.left_out += expanded.left_out;
                         out.queued(&remote, expanded.items, expanded.notes);
                     }
                 }
@@ -5609,7 +5636,8 @@ async fn expand_download_batch(
         if remote.is_empty() {
             continue;
         }
-        prepared.push((remote.to_string(), prepare_download(sftp, remote).await));
+        let result = prepare_download(sftp, remote, &ctx.leave_out).await;
+        prepared.push((remote.to_string(), result));
     }
     // The local half - creating folders, checking every local path - is
     // filesystem work: off the async runtime, in one blocking task.
@@ -5838,7 +5866,10 @@ pub(crate) async fn server_copy<R: tauri::Runtime>(
         // the walk) instead of waiting for a full scan of a huge tree. The
         // command returns after the scan completes; scan errors surface here
         // while already-queued jobs keep running.
-        let found = SendWalk::default();
+        let found = SendWalk {
+            leave_out: LeaveOut::in_settings(&app),
+            ..SendWalk::default()
+        };
         let enqueue = |batch: Vec<QueuedItem>| {
             tfq::enqueue_more(&app, batch, &collecting)
                 .map_err(|why| format!("The rest of {remote} is not sent. {why}"))
@@ -5918,7 +5949,7 @@ pub(crate) async fn server_copy<R: tauri::Runtime>(
         }
         return Ok(serde_json::json!({
             "ok": true, "target": base_target, "added": found.files(), "folders": made,
-            "paused": collecting.holds(), "warnings": notes.into_vec(),
+            "leftOut": found.left_out.load(Ordering::SeqCst), "paused": collecting.holds(), "warnings": notes.into_vec(),
         }));
     }
 
@@ -5959,18 +5990,21 @@ struct SendWalk {
     files: std::sync::atomic::AtomicUsize,
     /// Those above others come first.
     folders: std::sync::Mutex<Vec<LoneFolder>>,
-    /// What is not sent.
+    /// Not sent, and how many of them there were. A folder is one.
+    leave_out: LeaveOut,
+    left_out: std::sync::atomic::AtomicUsize,
+    /// What else is not sent.
     notes: std::sync::Mutex<Notes>,
     /// It has found as much as it may, and did not look at the rest.
     cut_off: std::sync::atomic::AtomicBool,
 }
 
 impl SendWalk {
-    /// What is not sent of `root`. That there is a rest comes first, because only so many notes
-    /// are kept.
+    /// What is not sent of `root`, but for the names to leave out. That there is a rest comes
+    /// first, because only so many notes are kept.
     fn skipped(&self, root: &str) -> Notes {
         let mut notes = Notes::default();
-        if self.cut_off.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.cut_off.load(Ordering::SeqCst) {
             notes.push(format!(
                 "{root} has more than {MAX_SENT} files and empty folders. The rest is not sent."
             ));
@@ -5980,12 +6014,11 @@ impl SendWalk {
     }
 
     fn queued(&self, files: usize) {
-        self.files
-            .fetch_add(files, std::sync::atomic::Ordering::SeqCst);
+        self.files.fetch_add(files, Ordering::SeqCst);
     }
 
     fn files(&self) -> usize {
-        self.files.load(std::sync::atomic::Ordering::SeqCst)
+        self.files.load(Ordering::SeqCst)
     }
 
     /// The files, and the folders without any: a tree of nothing but folders has an end too.
@@ -6045,14 +6078,16 @@ fn expand_server_copy<'a>(
         let mut batch: Vec<QueuedItem> = Vec::new();
         while let Some(entry) = entries.next() {
             if found.count() >= MAX_SENT {
-                found
-                    .cut_off
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                found.cut_off.store(true, Ordering::SeqCst);
                 has_file = true; // not known: it must not arrive as an empty one
                 break;
             }
             let name = entry.file_name();
             if name == "." || name == ".." {
+                continue;
+            }
+            if found.leave_out.has(&name) {
+                found.left_out.fetch_add(1, Ordering::SeqCst);
                 continue;
             }
             // The source is read under its REAL name; only the target gets
@@ -7643,6 +7678,7 @@ mod tests {
             server_name: "srv".to_string(),
             on_exists: OnExists::Overwrite,
             preserve_ts,
+            leave_out: LeaveOut::default(),
         }
     }
 
@@ -11980,6 +12016,7 @@ mod tests {
             server_name: "srv".into(),
             on_exists,
             preserve_ts: false,
+            leave_out: LeaveOut::default(),
         }
     }
 
@@ -12797,6 +12834,87 @@ mod tests {
         assert!(out.folders.iter().all(|(_, to)| to != "/up/site/config"));
         let left_out = |w: &String| w.contains("config and everything in it");
         assert!(out.warnings().iter().any(left_out));
+    }
+
+    /// A folder is sent without the names to leave out, be they files, folders or links, and says
+    /// how many there were. One that loses all that is in it arrives as an empty folder. What the
+    /// user has picked himself is sent, whatever its name.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_folder_goes_without_the_names_to_leave_out() {
+        let (sftp, fx) = crate::sftp::testkit::serve().await;
+        let local = LocalDir::new();
+        let base = canonical(&local);
+        let home = base.join("home");
+        for file in [
+            "site/a.txt",
+            "site/node_modules/deep/x.js",
+            "site/.git/HEAD",
+            "site/src/b.txt",
+            "site/src/Node_Modules/x.js",
+            "site/only/c.swp",
+            "node_modules/m.js",
+            "node_modules/node_modules/x.js",
+            "c.swp",
+        ] {
+            fx.write(&format!("/{file}"), b"x");
+            std::fs::create_dir_all(home.join(file).parent().unwrap()).unwrap();
+            std::fs::write(home.join(file), b"x").unwrap();
+        }
+        fx.symlink("/site/a.txt", "/site/latest.swp");
+        std::os::unix::fs::symlink("nowhere", home.join("site/latest.swp")).unwrap();
+        let picks = ["site", "node_modules", "c.swp"];
+        let names = r#"{"on":true,"names":["node_modules",".git","*.swp"]}"#;
+        let ctx = || ItemCtx {
+            leave_out: LeaveOut::read(names).unwrap(),
+            ..batch()
+        };
+        let sent = ["c.swp", "node_modules/m.js", "site/a.txt", "site/src/b.txt"];
+        let below = |root: &str, paths: Vec<String>| {
+            let mut names: Vec<String> = paths
+                .iter()
+                .map(|p| p.strip_prefix(root).expect(p).to_string())
+                .collect();
+            names.sort();
+            names
+        };
+
+        let items = picks.map(|name| {
+            let path = home.join(name).display().to_string();
+            serde_json::json!({ "local": path, "remote": format!("/up/{name}") })
+        });
+        let up = expand_upload_batch(&items, &ctx(), &sensitive_fixture(&base));
+        let to = up.jobs.iter().map(|j| j.remote_path.clone()).collect();
+        assert_eq!(below("/up/", to), sent);
+        assert_eq!(up.left_out, 6);
+        let lone = up.folders.iter().map(|(_, to)| to.clone()).collect();
+        assert_eq!(below("/up/", lone), ["site/only"]);
+        assert_eq!(up.warnings(), Vec::<String>::new());
+
+        let dest = base.join("down");
+        let root = format!("{}/", dest.display());
+        let items = picks.map(|name| serde_json::json!({ "remote": format!("/{name}") }));
+        let get =
+            |ctx| expand_download_batch(&sftp, &items, &dest, ctx, SensitiveLocations::current());
+        let down = get(ctx()).await.unwrap();
+        let to = down.jobs.iter().map(|j| j.local_path.clone()).collect();
+        assert_eq!(below(&root, to), sent);
+        assert_eq!(down.left_out, 6);
+        assert_eq!(below(&root, down.made.clone()), ["site/only"]);
+        assert_eq!(down.warnings(), Vec::<String>::new());
+        let asked = fx.ops();
+        assert!(!asked.iter().any(|op| op.contains("/site/node_modules")));
+        assert!(!dest.join("site/node_modules").exists());
+
+        let all = get(batch()).await.unwrap();
+        assert_eq!((all.jobs.len(), all.left_out), (9, 0));
+
+        // The command, which needs a window, takes the names of the settings and says how many.
+        let code = include_str!("sftp.rs");
+        let add = code.split("pub async fn sftp_queue_add(").nth(1).unwrap();
+        let add = add.split("\n}\n").next().unwrap();
+        assert!(add.contains("leave_out: LeaveOut::in_settings(&app),"));
+        assert!(add.contains(r#""leftOut": expansion.left_out,"#));
     }
 
     /// A download makes its folders before its files. It names the new ones that no file will

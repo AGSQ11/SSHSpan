@@ -1770,7 +1770,7 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
 .sftp-tb:focus-visible { outline-offset: -1px; }
 /* Icons alone where the labels do not fit; the label stays the button's name,
    the title its tooltip. */
-@container sftp-panel (max-width: 74.9375rem) {
+@container sftp-panel (max-width: 81.9375rem) {
   .sftp-tb .btn-label {
     position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0;
     overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
@@ -1778,8 +1778,9 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
 }
 /* The smallest window at an Interface scale of 200%. */
 @container sftp-panel (max-width: 29.375rem) {
+  .sftp-toolbar { padding: 0 2px; }
   .sftp-tb { min-width: 24px; padding: 0 2px; }
-  .sftp-tb-group { gap: 1px; }
+  .sftp-tb-group { gap: 0; }
   .sftp-tb-group + .sftp-tb-group { margin-left: 3px; }
   .sftp-tb-group + .sftp-tb-group::before { margin-right: 1px; }
 }
@@ -2264,6 +2265,11 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
 .chmod-grid thead th { font-size: 11px; color: var(--text-faint); text-transform: uppercase; }
 .chmod-grid tbody th { text-align: left; font-size: 13px; color: var(--text); }
 .chmod-grid input[type="checkbox"] { accent-color: var(--accent); width: 16px; height: 16px; }
+
+/* The names to leave out: the suggestions. Pressed means that they are in the list. */
+#leaveOutSuggestions { display: flex; flex-wrap: wrap; gap: 6px; }
+#leaveOutSuggestions button { padding: 4px 9px; font: 12px var(--mono); }
+#leaveOutSuggestions button[aria-pressed="true"] { background: var(--accent-weak); border-color: rgba(var(--accent-rgb), 0.5); color: var(--accent); }
 
 /* The question of the transfer queue. One size whatever the file, so the buttons stay where
    they were when the next question comes. A long path scrolls in its box. */

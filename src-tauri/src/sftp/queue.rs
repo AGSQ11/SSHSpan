@@ -11464,6 +11464,45 @@ mod tests {
         }
     }
 
+    /// "Send to" leaves names out as the list was when it began. The folder that was picked is
+    /// sent, whatever its name.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_send_to_leaves_names_out() {
+        let rig = Rig::new().await;
+        let app = rig.app.handle();
+        for file in ["a", ".git/HEAD", "sub/.git/HEAD", "sub/b", "only/c.swp"] {
+            rig.fx.write(&format!("/.git/{file}"), b"x");
+        }
+        rig.connect("s1");
+        rig.connect("s2");
+        let db = &app.state::<crate::AppState>().db;
+        let leave_out = |value| db.set_config("setting.sftpLeaveOut", value).unwrap();
+        leave_out(r#"{"on":true,"names":[".git","*.swp"]}"#);
+        // Only the folder itself.
+        rig.fx.knobs.lock().unwrap().listings_left = Some(1);
+        let send = tokio::spawn(crate::commands::sftp::server_copy(
+            app.clone(),
+            "s1".into(),
+            "/.git".into(),
+            "s2".into(),
+            "/backup".into(),
+        ));
+        while rig.fx.knobs.lock().unwrap().listings_left != Some(0) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        leave_out(r#"{"on":false,"names":[]}"#);
+        rig.fx.knobs.lock().unwrap().listings_left = None;
+        let said = send.await.unwrap().unwrap();
+        assert_eq!((&said["added"], &said["leftOut"]), (&2.into(), &3.into()));
+        assert_eq!(said["folders"], serde_json::json!(["/backup/.git/only"]));
+        rig.until_count("2 done").await;
+        let is_there = |file: &&str| rig.fx.exists(&format!("/backup/.git/{file}"));
+        let sent = ["a", ".git", "sub/.git", "sub/b", "only", "only/c.swp"];
+        let sent: Vec<_> = sent.into_iter().filter(is_there).collect();
+        assert_eq!(sent, ["a", "sub/b", "only"]);
+    }
+
     /// Resume beside a lock of the vault. When the lock comes first, the session has ended
     /// and nothing is queued. When it comes last, the session stays for the files, or they
     /// are paused again. None fails.

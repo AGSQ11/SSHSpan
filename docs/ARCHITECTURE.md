@@ -117,6 +117,15 @@ local side, hidden files, the comparison and "Keep file times" keep the settings
 they had (`sftpDualPane`, `sftpShowHidden`, `sftpCmpMode`, `sftpPreserveTs`). The older
 `sftpShowOwnerCols` is only read, as long as `sftpLayout` has no columns.
 
+The names to leave out are the setting `sftpLeaveOut`, `{ on, names }`. `sftp/leave_out.rs` checks it:
+at most 100 names in 4096 bytes, none with a slash, a backslash or a control character, and none that
+looks like several with commas between them. `sftp_queue_add` and `sftp_server_copy` read it once when
+they begin (`LeaveOut::in_settings`). Their walks look at a name before anything else, except at that
+of the item that the user picked. A folder that is left out is not read. The answer has the number
+(`leftOut`). The page asks for every entry that it lists (`sftpIsListed()` in `sftp.js`, for the lists
+and the trees), so it has the same few steps itself (`sftpFits()`); the tests of both sides run the
+cases in `sftp/leave_out_cases.json`.
+
 `sftp-list.js` decides which columns a list shows and how wide they are; `styles.css` has no rule
 for that. A column that the user ticked or unticked stays so. Type, Permissions and Owner otherwise
 show from a certain width of the list on, and at any width while the list is sorted by them. Only
@@ -142,7 +151,7 @@ liabilities; see [Large files and deferred splits](#large-files-and-deferred-spl
 | PMXSpan links | `handoff/mod.rs`, `handoff/state.rs`, `commands/handoff.rs` | `sshspan://connect` / `sshspan://import` parsing and validation, bundle reading, `pmxspan://` URL building; the waiting link and the proposals handed to dialogs; `receive`, `handoff_take_pending`, the import listing and `apply_proposal` |
 | PMXSpan discovery | `pmxspan/mod.rs`, `pmxspan/registry.rs` | the discovery list of INTEGRATION-SPEC section 1 (Uninstall registry entries on Windows), path validation, the `pmxspan://` handler check, the launch question and the detached start; the commands are in `commands/handoff.rs` |
 | PuTTY import | `putty_sessions/mod.rs`, `putty_sessions/registry.rs` | PuTTY's saved sessions as servers to save: the registry reader (Windows only) and the listing rules (every platform); the command, `putty_list_sessions`, is in `commands/server.rs`. Not the PPK parser, which is `crypto/putty.rs` |
-| SFTP | `commands/sftp.rs`, `sftp/mod.rs`, `sftp/queue.rs`, `sftp/session.rs`, `sftp/testkit.rs` | SFTP IPC, edit sessions, local-path policy, bounded walks, persistent queue; the SFTP session and its open files; the in-process test server |
+| SFTP | `commands/sftp.rs`, `sftp/mod.rs`, `sftp/queue.rs`, `sftp/session.rs`, `sftp/leave_out.rs`, `sftp/testkit.rs` | SFTP IPC, edit sessions, local-path policy, bounded walks, persistent queue; the SFTP session and its open files; the names to leave out; the in-process test server |
 | Crypto | `crypto/*.rs` | Argon2id/AES-GCM vault, SSH formats, PPK, PKCS#8, Bitwarden primitives |
 | Persistence | `db/mod.rs` | schema, migrations, queries, transactions and the backup restore transaction |
 | Deployment/config | `ssh/mod.rs`, `config/mod.rs` | secret files, deploy planning/apply/undeploy, managed SSH config, read-only parser of the user's config |
@@ -735,17 +744,17 @@ the dialog empties it.
 SFTP channels are derived from live SSH sessions. Queue jobs persist in SQLite, record the server id
 so a restored or paused job rebinds to a new session of the same server, and restore as paused after
 restart. A transfer that ends short of its expected size is an error. Folder downloads walk to depth
-64 and at most 10,000 entries per picked item (a recursive chmod to depth 64 and 200,000 entries),
-skip symlinks, and collect per-item warnings; `sftp_queue_add` returns one result per picked item. The
-queue has only files. A download creates its folders on this computer before it queues its files. An
-upload and "Send to" queue their files first; the jobs create the folders above them, and
-`create_folders` those without a file. It creates none while the files are on hold,
-because nothing happens on the server before Resume, and it looks at that and at Cancel all for each
-folder. The answer of all three names the folders that are new and get no file (`folders`), and
+64 and at most 10,000 entries per picked item, without the names to leave out (a recursive chmod to
+depth 64 and 200,000 entries), skip symlinks, and collect per-item warnings; `sftp_queue_add` returns
+one result per picked item. The queue has only files. A download creates its folders on this computer
+before it queues its files. An upload and "Send to" queue their files first; the jobs create the
+folders above them, and `create_folders` those without a file. It creates none while the files are on
+hold, because nothing happens on the server before Resume, and it looks at that and at Cancel all for
+each folder. The answer of all three names the folders that are new and get no file (`folders`), and
 `sftpSaySent()` in `sftp.js` says it in the same words. "Send to" skips the same entries as a download,
-with the same warnings, and ends its walk at 10,000 files and such folders with one more. A server that reports no file type bits is
-handled without assuming entries are files (deletes try remove first and empty a folder only when it
-really is one). Transfers write `<name>.sshspan-part`
+with the same warnings, and ends its walk at 10,000 files and such folders with one more. A server that
+reports no file type bits is handled without assuming entries are files (deletes try remove first and
+empty a folder only when it really is one). Transfers write `<name>.sshspan-part`
 (`PART_SUFFIX`) and rename it when it is complete; downloads sync it to disk first. A job that has
 opened one goes on from it after a pause, a lost connection, an automatic retry and Retry
 (`continue_part`), but only when it is not longer than the source, the 64 KiB (`RESUME_CHECK_BYTES`)

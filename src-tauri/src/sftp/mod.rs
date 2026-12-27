@@ -2,6 +2,7 @@
 //! keyed by the tab's SSH session id, alongside a registry of "open with
 //! system editor" watches that re-upload files when the local copy changes.
 
+pub(crate) mod leave_out;
 pub mod queue;
 pub(crate) mod session;
 

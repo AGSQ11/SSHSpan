@@ -656,12 +656,12 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   A move replaces nothing, and local files are not moved to another disk. The menus do all of this
   without dragging (Move to..., Download, Upload, Add to queue).
 - **One line of buttons** - icons in groups, with labels where there is room. A pressed button means
-  on: Log, Trees, Local, Queue, Filter, Hidden, Compare, Sync, Search. Pause becomes Resume when
-  transfers are only paused. Disconnect ends the session of the tab, its shell included, and asks
-  first. The question counts the transfers that pause and the open edits that end with it, also when
-  you close the tab or restart its session. What is needed less often is under More: upload, new
-  folder and file, the file times, the columns, what to hide or select while comparing, the speed
-  limit and the command palette.
+  on: Log, Trees, Local, Queue, Filter, Leave out, Hidden, Compare, Sync, Search. Pause becomes
+  Resume when transfers are only paused. Disconnect ends the session of the tab, its shell included,
+  and asks first. The question counts the transfers that pause and the open edits that end with it,
+  also when you close the tab or restart its session. What is needed less often is under More:
+  upload, new folder and file, the file times, the columns, what to hide or select while comparing,
+  the speed limit and the command palette.
 - **Path boxes** - each side shows its folder in a box: type a path, or open the drop-down with the
   folders above and up to 20 recent folders of this tab. Of a long path the end is in view.
 - **A folder tree above each list** - click a folder to open it: tree, path box and list always show
@@ -676,8 +676,8 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
   shows or hides both, and their lower edge makes them higher or lower. They are off at first in
   Split and in windows up to 640 px high, and where the room is short the lists come first.
 - **Status lines** - under each list: how many files, folders and links it shows or you selected,
-  the size of the files, and how many entries the Hidden button or the filter bar leaves out; or,
-  while comparing, what differs.
+  the size of the files, and how many entries the Hidden button, the names to leave out or the filter
+  bar do not show; or, while comparing, what differs.
 - **Room for the files** - with the queue empty each side shows 15 whole rows in the smallest window
   (880x560) and 17 at the default size (1100x720), with transfers listed 9 and 11. Without the
   folder trees it is 21 and 15 at the default size. In Split it is 7 and 11, with transfers 3 and 5.
@@ -736,6 +736,14 @@ Runs over the same live SSH connection as the terminal - no second login, no ext
 - **Filter bar** - Ctrl+F opens a bar under the list. It shows only the names that contain the text,
   or with Invert only the others, and counts them ("3 of 40"). It stays with its text when you open
   another folder. What it hides is not selected, sent or deleted.
+- **Names to leave out** - "Leave out", beside Filter, opens a list of names for all servers, one on
+  each line, such as `node_modules` or `*.swp` (`*` is any text, `?` one character, upper and lower
+  case are the same). It is off until you make a list, and suggestions such as `.git` and
+  `.DS_Store` go in with a click. While it is on, the button is pressed: files and folders with these
+  names show in neither list nor tree, and a folder that you upload, download, add to the queue or
+  send to another server goes without them. A message and the activity log say how many were left
+  out; a folder counts as one. What you pick yourself is always sent, and so is a file that you drop
+  from your OS. Delete, move, permissions, the folder size and the search act on everything.
 - **Rename in the row** - F2 or Rename in the menu makes the name an input, on both sides. Of a file
   the part before the last dot is selected. Enter or a click elsewhere saves, Escape does not.
   Sorting, scrolling and changing a width leave the input open. A name that is taken is marked, and a

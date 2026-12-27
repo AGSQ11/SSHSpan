@@ -118,10 +118,49 @@ function sftpHiddenShown() {
   return state.settings?.sftpShowHidden !== '0';
 }
 
-/// Of the entries of a folder those that are listed.
-function sftpListed(entries) {
-  return sftpHiddenShown() ? entries : entries.filter((e) => !e.name.startsWith('.'));
+/// The names to leave out: the setting sftpLeaveOut, { on, names }. What cannot be read leaves
+/// out nothing, as in Rust (sftp/leave_out.rs), which leaves them out of the folders it sends.
+function sftpLeaveOut() {
+  try {
+    const { on, names } = JSON.parse(sftpSettingGet('sftpLeaveOut', ''));
+    if (Array.isArray(names) && names.every((n) => typeof n === 'string')) return { on: on === true, names };
+  } catch { /* never set, or damaged */ }
+  return { on: false, names: [] };
 }
+
+/// Character by character: the lower case of a text can depend on what is around a character.
+const sftpLetters = (text) => Array.from(text, (c) => c.toLowerCase());
+
+/// Whether the whole name fits: "*" is any text, or none, and "?" one character. The steps are
+/// those of `fits` in Rust, and leave_out_cases.json holds the two equal.
+function sftpFits(pattern, name) {
+  let [p, n, after, from] = [0, 0, -1, 0]; // what follows the last "*", and where in the name that is looked for
+  while (n < name.length) {
+    if (pattern[p] === '*') { after = ++p; from = n; }
+    else if (pattern[p] === '?' || pattern[p] === name[n]) { p++; n++; }
+    else if (after >= 0) { p = after; n = ++from; }
+    else return false;
+  }
+  return pattern.slice(p).every((c) => c === '*');
+}
+
+let sftpLeftOut = { of: null, patterns: [] }; // of the setting as it was asked for last
+function sftpIsLeftOut(name) {
+  const of = sftpSettingGet('sftpLeaveOut', '');
+  if (sftpLeftOut.of !== of) {
+    const { on, names } = sftpLeaveOut();
+    sftpLeftOut = { of, patterns: on ? names.map(sftpLetters) : [] };
+  }
+  if (!sftpLeftOut.patterns.length) return false;
+  const letters = sftpLetters(name);
+  return sftpLeftOut.patterns.some((pattern) => sftpFits(pattern, letters));
+}
+
+/// Whether an entry with this name is listed, and is in the trees.
+const sftpIsListed = (name) => (sftpHiddenShown() || !name.startsWith('.')) && !sftpIsLeftOut(name);
+
+/// Of the entries of a folder those that are listed.
+const sftpListed = (entries) => entries.filter((e) => sftpIsListed(e.name));
 
 /// A control's tooltip, with the key that does the same, if there is one.
 function sftpTitle(b, title, key) {
@@ -820,6 +859,7 @@ const sftpToolbarGroups = (tabId) => [
     ['disconnect', 'unplug', 'Disconnect', 'Disconnect this session and its shell', '', () => disconnectActiveTab()],
   ], [
     ['filter', 'filter', 'Filter', 'Filter the list', 'Ctrl+F', () => sftpToggleFilter(tabId)],
+    ['leaveout', 'leave-out', 'Leave out', '', '', sftpOpenLeaveOut],
     ['hidden', 'eye', 'Hidden', 'Show hidden files, on both sides', '', sftpToggleHidden],
     ['compare', 'compare', 'Compare', '', 'Ctrl+O', () => sftpCmpToggle(tabId)],
     ['sync', 'link', 'Sync', 'Synchronized browsing: a folder opened on one side opens on the other', 'Ctrl+Y', () => sftpSyncToggle(tabId)],
@@ -866,6 +906,7 @@ function sftpPaintToolbar(tabId) {
   if (!tab || !bar) return;
   const b = (name) => bar.querySelector('.sftp-tb-' + name);
   const compared = sftpCmpModeOf(tabId);
+  const out = sftpLeaveOut();
   const jobs = [...queueJobs.values()];
   const on = {
     log: sftpLogIsOpen(tab),
@@ -873,6 +914,7 @@ function sftpPaintToolbar(tabId) {
     local: !!tab.dualPane,
     queue: jobs.length > 0 && !sftpQueueIsClosed(),
     filter: !!sftpOpenFilters(tab).length,
+    leaveout: out.on,
     hidden: sftpHiddenShown(),
     compare: !!compared,
     sync: sftpSyncIsOn(tabId),
@@ -884,6 +926,8 @@ function sftpPaintToolbar(tabId) {
   // Without a connection there is the local side, or nothing, to use these on.
   for (const name of ['refresh', 'filter']) b(name).disabled = !tab.sftpReady && !tab.dualPane;
   for (const name of ['compare', 'sync', 'search', 'bookmarks']) b(name).disabled = !tab.sftpReady;
+  sftpTitle(b('leaveout'), out.on ? `Leaving out ${plural(out.names.length, 'name')}, on both sides and of folders that are sent - click to change`
+    : 'Names to leave out, on both sides and of folders that are sent');
   sftpTitle(b('compare'), compared === 'size' ? 'Comparing by size - click to compare by time'
     : compared === 'mtime' ? 'Comparing by time - click to stop' : 'Compare the two lists by size, then by time', 'Ctrl+O');
   // Pause while a transfer runs or waits, else Resume, as Ctrl+P does.
@@ -1150,8 +1194,9 @@ async function sftpToggleHidden() {
   if (await sftpSaveSetting('sftpShowHidden', sftpHiddenShown() ? '0' : '1')) sftpApplyHidden();
 }
 
-/// Draw the lists of every tab again as the Hidden switch has them, from what
-/// was listed before. Settings and a restored backup change it too (app.js).
+/// Draw the lists of every tab again as the Hidden switch and the names to leave
+/// out have them, from what was listed before. Settings and a restored backup
+/// change these too (app.js).
 function sftpApplyHidden() {
   for (const [tabId, tab] of state.sessions) {
     if (!tab._remoteList) continue; // no panel yet
@@ -1161,6 +1206,59 @@ function sftpApplyHidden() {
     tab._remoteTree.draw();
     tab._localTree.draw();
   }
+}
+
+/// What the dialog offers for the list, one name each: two on a button look like a way to type them.
+const SFTP_LEAVE_OUT_OFFERS = ['node_modules', '.git', '.svn', '__pycache__', '.DS_Store', 'Thumbs.db', 'desktop.ini', '*.swp', '*~'];
+
+/// The dialog for the names to leave out. Its switch is on while there is no list: who opens it
+/// then wants to make one.
+function sftpOpenLeaveOut() {
+  const modal = el('leaveOutModal');
+  const [on, box, offers] = ['leaveOutOn', 'leaveOutNames', 'leaveOutSuggestions'].map(el);
+  const is = sftpLeaveOut();
+  on.checked = is.on || !is.names.length;
+  box.value = is.names.join('\n');
+  const typed = () => [...new Set(box.value.split('\n').map((line) => line.trim()).filter(Boolean))];
+  offers.replaceChildren(...SFTP_LEAVE_OUT_OFFERS.map((name) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'ghost-btn';
+    b.textContent = name;
+    // Into the list, or out again.
+    b.onclick = () => {
+      const now = typed();
+      box.value = (now.includes(name) ? now.filter((n) => n !== name) : [...now, name]).join('\n');
+      paint();
+    };
+    return b;
+  }));
+  const paint = () => {
+    const now = typed();
+    for (const b of offers.children) b.setAttribute('aria-pressed', String(now.includes(b.textContent)));
+  };
+  box.oninput = paint;
+  paint();
+  const close = () => {
+    unregisterModalCloser(modal);
+    modal.hidden = true;
+    box.value = '';
+  };
+  registerModalCloser(modal, close); // Escape and a lock
+  for (const b of modal.querySelectorAll('[data-close]')) b.onclick = close;
+  modal.onclick = (ev) => { if (ev.target === modal) close(); };
+  modal.querySelector('form').onsubmit = async (ev) => {
+    ev.preventDefault();
+    const names = typed();
+    if (!(await sftpSaveSetting('sftpLeaveOut', JSON.stringify({ on: on.checked && names.length > 0, names })))) {
+      box.focus(); // the reason is see-through while it lies over the focus, which is on Save
+      return;
+    }
+    close();
+    sftpApplyHidden();
+  };
+  modal.hidden = false;
+  setTimeout(() => on.focus(), 0); // not at once: what had the focus is noted first, and gets it back
 }
 
 /// More: what is needed less often. An item that switches something says what
@@ -1615,7 +1713,8 @@ function sftpCountText(entries, what) {
 }
 
 /// The status line of one side: what is selected, or else what the list shows
-/// and how many entries it does not, for the Hidden switch or the filter bar.
+/// and how many entries it does not, for the Hidden switch, the names to leave
+/// out or the filter bar.
 /// Empty until the folder was listed. The count of a whole folder is kept until
 /// the list shows others: it would be done again for every arrow key. The tooltip
 /// has all of it, for a pane too narrow for the line.
@@ -2196,7 +2295,8 @@ function sftpMakeList(tabId, side, { enter, send, entries, ...o }) {
       if (side === 'remote' && !tab.sftpReady) return 'Not connected.';
       const is = entries();
       if (!is) return side === 'remote' && tab._notOpened ? 'This folder could not be opened. F5 tries again.' : '';
-      return is.length ? `Only hidden items in this folder: ${is.length}.` : 'This folder is empty.';
+      const out = is.some((e) => sftpIsLeftOut(e.name));
+      return is.length ? `Only hidden ${out ? 'or left-out ' : ''}items in this folder: ${is.length}.` : 'This folder is empty.';
     },
     ...o,
   });
@@ -2289,7 +2389,7 @@ function sftpMakeTree(tabId, side) {
     above: (path) => sftpFoldersAbove(path, local),
     join: local ? joinPlatformPath : sftpJoin,
     name: (path) => (local ? sftpLocalName(path) : path.split('/').pop()),
-    listed: (name) => sftpHiddenShown() || !name.startsWith('.'),
+    listed: sftpIsListed,
     read: (path) => sftpReadFolders(tabId, side, path),
     onOpen: (path) => sftpOpenFromTree(tabId, side, path),
     onMenu: (x, y, path) => openSftpTreeMenu(x, y, tabId, side, path),
@@ -3974,16 +4074,21 @@ const sftpAddedText = ({ added, paused }) => `${plural(added, 'file')} added to 
 /// `into`: where they go on this computer, for a download.
 const sftpQueuedText = (added, into) => `${plural(added, 'file')} queued for ${into ? `download to ${sftpLocalInText(into)}` : 'upload'}.`;
 
-/// What became of what was sent, in the log and in one message: `queued`, when files are in the
-/// queue. A folder without a file is not in it. The command itself has made it, if it was not
-/// there `on` the other side. `verb`: what cannot be done without files. The folders that are new.
-function sftpSaySent(tabId, r, queued, verb, on, nameOf = sftpInText) {
+/// What became of `names`, which were sent, in the log and in one message: `queued`, when files
+/// are in the queue. A folder without a file is not in it. The command itself has made it, if it
+/// was not there `on` the other side. `verb`: what cannot be done without files. The folders that
+/// are new.
+function sftpSaySent(tabId, names, r, queued, verb, on, nameOf = sftpInText) {
   sftpReportQueueWarnings(tabId, r);
   const folders = arrayOrEmpty(r.folders);
   for (const f of folders) sftpLog(tabId, `Created folder ${nameOf(f)}`, 'ok');
-  if (r.added > 0) toast(queued, 'ok');
-  else if (folders.length) toast(`${plural(folders.length, 'folder')} created on ${on}. There are no files to ${verb}.`, 'ok');
-  else if (!arrayOrEmpty(r.warnings).length) toast(`There are no files to ${verb}, and the folders are on ${on} already.`, 'info');
+  const left = r.leftOut > 0 && plural(r.leftOut, 'item');
+  if (left) sftpLog(tabId, `Left out by name, of ${sftpNameList(names)}: ${left}`);
+  const say = (text, kind) => toast(text + (left ? ` Left out by name: ${left}.` : ''), kind);
+  if (r.added > 0) say(queued, 'ok');
+  else if (folders.length) say(`${plural(folders.length, 'folder')} created on ${on}. There are no files to ${verb}.`, 'ok');
+  else if (!arrayOrEmpty(r.warnings).length) say(`There are no files to ${verb}, and the folders are on ${on} already.`, 'info');
+  else if (left) toast(`Left out by name: ${left}.`, 'info');
   return folders;
 }
 
@@ -4057,7 +4162,7 @@ async function queueDownloads(tabId, remotePaths, into, later) {
       preserveTs: !!tab.sftpPreserveTs,
       paused: !!later,
     }), later);
-    const folders = sftpSaySent(tabId, r, later || r.paused ? sftpAddedText(r) : sftpQueuedText(r.added, dir), 'download', 'this computer', sftpLocalInText);
+    const folders = sftpSaySent(tabId, names, r, later || r.paused ? sftpAddedText(r) : sftpQueuedText(r.added, dir), 'download', 'this computer', sftpLocalInText);
     if (folders.length && sftpTab(tabId) === tab) {
       for (const parent of new Set(folders.map(sftpLocalParent))) tab._localTree.changed(parent);
       await refreshLocalPane(tabId);
@@ -4087,7 +4192,7 @@ async function queueUploads(tabId, pairs, report, later) {
       report(r);
       return;
     }
-    const folders = sftpSaySent(tabId, r, later || r.paused ? sftpAddedText(r) : sftpQueuedText(r.added), 'upload', 'the server');
+    const folders = sftpSaySent(tabId, names, r, later || r.paused ? sftpAddedText(r) : sftpQueuedText(r.added), 'upload', 'the server');
     if (folders.length) await sftpAfterRemoteChange(tabId, tab, { dirs: [...new Set(folders.map(sftpParent))] });
   } catch (e) { sftpNotQueued(tabId, names, e); } // as in queueDownloads
 }
@@ -4568,7 +4673,7 @@ async function sftpAnswerEditConflict(action) {
 // sentence here, and a refusal, which quotes the path, is spelled out too
 // (errSpelled, app.js).
 async function sftpSendTo(fromTabId, fullPath, targetTab) {
-  const name = sftpInText(fullPath.split('/').filter(Boolean).pop() || 'file');
+  const name = fullPath.split('/').filter(Boolean).pop() || 'file';
   const to = serverInText(targetTab.serverName);
   try {
     const r = await sftpLook(sftpCall('sftp_server_copy', {
@@ -4577,7 +4682,7 @@ async function sftpSendTo(fromTabId, fullPath, targetTab) {
       targetSessionId: targetTab.sessionId,
       targetDir: targetTab.sftpPath || '/',
     }));
-    const folders = sftpSaySent(fromTabId, r, `Queued ${name} for sending to ${to} - see Transfers.`, 'send', to, (f) => `${sftpInText(f)} on ${to}`);
+    const folders = sftpSaySent(fromTabId, [name], r, `Queued ${sftpInText(name)} for sending to ${to} - see Transfers.`, 'send', to, (f) => `${sftpInText(f)} on ${to}`);
     if (folders.length) await sftpAfterRemoteChange(targetTab.tabId, targetTab, { dirs: [...new Set(folders.map(sftpParent))] });
   } catch (e) { sftpFailed(fromTabId, `Could not send ${sftpInText(fullPath)} to ${to}`, e); }
 }

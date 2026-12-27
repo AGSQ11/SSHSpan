@@ -1559,7 +1559,8 @@ const SFTP_UNREAD_FOLDER = Object.freeze({ names: Object.freeze([]), read: false
 ///   o.keyIn(key, name)   the same of a folder in the one with that key
 ///   o.above(path)    the folders above one, nearest first, up to the root
 ///   o.join(dir, name), o.name(path)   the path of a folder in another, and its name there
-///   o.listed(name)   whether a folder with this name is shown (the Hidden switch)
+///   o.listed(name)   whether a folder with this name is shown (the Hidden switch, the names to
+///                    leave out)
 ///   o.read(path)     the names of the folders in one: a promise, of null when it failed
 ///   o.onOpen(path)   the user chose a folder: a click, Enter
 ///   o.onMenu(x, y, path)

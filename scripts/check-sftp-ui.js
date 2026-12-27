@@ -6930,6 +6930,200 @@ async function scenarioCompareShown(browser, server) {
   });
 }
 
+/// The names to leave out, where the switch for hidden files is: in both lists and both trees, the
+/// counts, Compare and Sync. The walks of folders have the same rules, and take the same cases.
+async function scenarioLeaveOut(browser, server) {
+  const CASES = require('../src-tauri/src/sftp/leave_out_cases.json');
+  const setTo = (page, on, names) => page.evaluate((v) => applyStoredSettings({ ...state.settings, sftpLeaveOut: v }), JSON.stringify({ on, names }));
+  const F = (name, size) => ({ name, isDir: false, isLink: false, size, modifiedMs: 1700000000000 });
+  const spec = {
+    remote: { '/home/u': ['.git/', 'node_modules/', 'site/', F('a.txt', 10), 'a.txt~'], '/home/u/site': ['x~'], '/home/u/node_modules': ['left-pad/'], '/srv': ['.git/', 'x'] },
+    local: { '/home/me': ['Node_Modules/', 'docs/', F('a.txt', 11), 'Thumbs.db'], '/home/me/docs': ['.env', 'x~'], '/home/me/Node_Modules': [] },
+  };
+  const NAMES = ['node_modules', '.git', '*~', 'thumbs.db'];
+  const ALL = [['.git', 'node_modules', 'site', 'a.txt', 'a.txt~'], ['docs', 'Node_Modules', 'a.txt', 'Thumbs.db']];
+  const LEFT = [['site', 'a.txt'], ['docs', 'a.txt']];
+  const lists = async (page) => [await rowNames(page), await localRowNames(page)];
+  const trees = async (page) => (await Promise.all([REMOTE, LOCAL].map((P) => treeRows(page, P)))).map((rows) => rows.filter((r) => /^ {6}\S/.test(r)).map((r) => r.replace(/[^\w.]+(\w+|\.git).*/, '$1')));
+
+  await withFiles(browser, server, spec, 'what is left out', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    check('the page and the walks of folders leave out the same names', await page.evaluate((cases) => cases.flatMap(({ names, out, kept }) => {
+      const set = (on) => { state.settings.sftpLeaveOut = JSON.stringify({ on, names }); };
+      set(true);
+      const wrong = [...out.filter((n) => !sftpIsLeftOut(n)), ...kept.filter(sftpIsLeftOut)];
+      set(false);
+      return [...wrong, ...out.filter(sftpIsLeftOut)];
+    }), CASES), []);
+    await page.evaluate(() => { delete state.settings.sftpLeaveOut; });
+
+    await openDual(page);
+    for (const P of [REMOTE, LOCAL]) await page.click(arrow(P, P === REMOTE ? '/home/u' : '/home/me'));
+    await soon('as delivered all shows, in the lists and the trees', async () => [await lists(page), await trees(page), await pressed(page, 'leaveout')],
+      [ALL, [['.git', 'node_modules', 'site'], ['docs', 'Node_Modules']], false]);
+    await page.click(REMOTE.row('.git'));
+    const listed = await listCounts(app);
+    await setTo(page, true, NAMES);
+    await soon('switched on, nothing of it shows on either side', async () => [await lists(page), await trees(page), await pressed(page, 'leaveout')], [LEFT, [['site'], ['docs']], true]);
+    check('nothing is listed for that, it is not selected, and the lines count it',
+      [await listCounts(app, listed), await tabField(page, 'sftpSelected'), await statusOf(page), await statusOf(page, LOCAL)],
+      [{ remote: 0, local: 0 }, [], '1 file and 1 folder. Total size: 10 B. Not shown: 3', '1 file and 1 folder. Total size: 11 B. Not shown: 2']);
+
+    await openFilesTab(page, { tabId: 't2', tab: { sftpPath: '/srv' } });
+    check('a new tab follows', await rowNames(page, 't2'), ['x']);
+    await page.evaluate(() => activateSessionSurface('t1'));
+
+    await page.click('#sftpPanel-t1 .sftp-tb-filter');
+    check('the funnel still opens the filter bar with one click', [await pressed(page, 'filter'), await page.evaluate(() => document.activeElement.closest('.sftp-filterbar') !== null)], [true, true]);
+    await page.keyboard.press('Escape');
+
+    await page.dblclick(REMOTE.row('site'));
+    await soon('a folder with nothing else says so', () => page.textContent('#sftpTbody-t1 .sftp-emptyrow'), 'Only hidden or left-out items in this folder: 1.');
+    await typePath(page, '/home/u/node_modules');
+    await soon('a folder that is left out can be opened by its path, and the tree has the way to it',
+      async () => [await rowNames(page), (await trees(page))[0]], [['left-pad'], ['node_modules', 'site']]);
+    await typePath(page, '/home/u');
+    await soon('(set-up) back', () => rowNames(page), LEFT[0]);
+
+    await page.click('#sftpPanel-t1 .sftp-tb-compare');
+    await soon('Compare does not know them, and counts them', async () => [await statusOf(page), await statusOf(page, LOCAL)],
+      ['By size: + 1 only here, \u2260 1 different. Not shown: 3', 'By size: + 1 only here, \u2260 1 different. Not shown: 2']);
+
+    // The folder is deleted with what does not show in it, as with hidden files.
+    await page.click(REMOTE.row('site'));
+    await page.keyboard.press('Delete');
+    yes('(set-up) the question', await waitVisible(page, '#deleteModal'));
+    check('the question before a delete', await page.textContent('#deleteMessage'), `Delete the folder "${inText('site')}" with everything in it from the server? This cannot be undone.`);
+    await page.click('#deleteCancelBtn');
+
+    await page.click('#sftpPanel-t1 .sftp-tb-hidden');
+    await setTo(page, false, NAMES);
+    await soon('switched off, only the hidden files are not shown', () => rowNames(page), ['node_modules', 'site', 'a.txt', 'a.txt~']);
+    for (const damaged of ['', '{', '[]', 'null', '{"on":true}', '{"on":true,"names":"a.txt"}', '{"on":true,"names":[1,null]}']) {
+      await page.evaluate((v) => applyStoredSettings({ sftpLeaveOut: v }), damaged);
+      check(`a damaged value leaves out nothing: ${damaged}`, [await rowNames(page), await pressed(page, 'leaveout')], [ALL[0], false]);
+    }
+    check('no page errors', app.errors, []);
+  });
+
+  // Synchronized browsing in a folder that does not show in the one above it, on either side.
+  await withFiles(browser, server, { remote: { '/home/u': ['node_modules/'], '/home/u/node_modules': ['r'] }, local: { '/home/me': ['node_modules/'], '/home/me/node_modules': ['l'] } }, 'left out, with Sync', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    await openDual(page);
+    await page.click('#sftpPanel-t1 .sftp-tb-sync');
+    await page.dblclick(LOCAL.row('node_modules'));
+    await soon('(set-up) both went', () => lists(page), [['r'], ['l']]);
+    await setTo(page, true, ['node_modules']);
+    await press(page, 'Backspace');
+    await soon('up on both sides, without a question', async () => [await lists(page), await asks(page)], [[[], []], null]);
+    check('no page errors', app.errors, []);
+  });
+}
+
+/// The dialog with these names: what it offers, takes, keeps and saves.
+async function scenarioLeaveOutDialog(browser, server) {
+  const spec = { remote: { '/home/u': ['.git/', 'node_modules/', 'a.txt'] }, local: { '/home/me': ['b.txt', 'b.txt~'] } };
+  const button = '#sftpPanel-t1 .sftp-tb-leaveout';
+  const saved = async (app) => (await app.calls('settings_set')).filter((c) => c.args.key === 'sftpLeaveOut').map((c) => JSON.parse(c.args.value));
+  const chips = (page) => page.evaluate(() => [...document.querySelectorAll('#leaveOutSuggestions button')].map((b) => (b.getAttribute('aria-pressed') === 'true' ? '[x] ' : '[ ] ') + b.textContent));
+  const chipsOn = async (page) => (await chips(page)).filter((c) => c.startsWith('[x]')).map((c) => c.slice(4));
+  const box = (page) => page.inputValue('#leaveOutNames');
+  const chip = (page, text) => page.click(`#leaveOutSuggestions button:text-is("${text}")`);
+  const openIt = async (page) => { await page.click(button); if (!(await waitVisible(page, '#leaveOutModal'))) throw new Error('the dialog is not open'); };
+  await withFiles(browser, server, spec, 'the dialog', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    await openDual(page);
+    const title = () => page.getAttribute(button, 'title');
+    const off = await title();
+    await openIt(page);
+    check('the first time the list is empty, and the switch is on for the list to come', [await box(page), await page.isChecked('#leaveOutOn'), await chips(page)],
+      ['', true, ['node_modules', '.git', '.svn', '__pycache__', '.DS_Store', 'Thumbs.db', 'desktop.ini', '*.swp', '*~'].map((n) => '[ ] ' + n)]);
+    await focusIs(page, 'leaveOutOn');
+    await chip(page, 'node_modules');
+    await chip(page, '.git');
+    await chip(page, '*~');
+    check('a click on a suggestion takes it over', [await box(page), await chipsOn(page)], ['node_modules\n.git\n*~', ['node_modules', '.git', '*~']]);
+    await chip(page, '.git');
+    check('and a second click takes it out again', await box(page), 'node_modules\n*~');
+    await page.fill('#leaveOutNames', '  node_modules \n\n.git\nnode_modules\n*~\n*.swp2');
+    check('the suggestions follow what is typed', await chipsOn(page), ['node_modules', '.git', '*~']);
+    await page.fill('#leaveOutNames', '  node_modules \n\n.git\nnode_modules\n*~');
+    check('nothing is saved or left out before Save', [await saved(app), await rowNames(page)], [[], ['.git', 'node_modules', 'a.txt']]);
+    await page.click('#leaveOutModal .primary-btn');
+    await soon('Save: each name once, without the blanks around it', async () => [await saved(app), await page.isVisible('#leaveOutModal'), await rowNames(page), await localRowNames(page), await pressed(page, 'leaveout')],
+      [[{ on: true, names: ['node_modules', '.git', '*~'] }], false, ['a.txt'], ['b.txt'], true]);
+    check('the button says how many', [off !== await title(), /\b3 names\b/.test(await title())], [true, true]);
+    yes('the focus is on the button again', await page.evaluate((s) => document.activeElement === document.querySelector(s), button));
+
+    await page.keyboard.press('Enter');
+    yes('(set-up) open again, by the keyboard', await waitVisible(page, '#leaveOutModal'));
+    check('it shows what is saved', [await box(page), await page.isChecked('#leaveOutOn')], ['node_modules\n.git\n*~', true]);
+    await focusIs(page, 'leaveOutOn');
+    await press(page, 'Space', 'Enter');
+    await soon('off with two keys: all shows, and the names are kept', async () => [(await saved(app)).at(-1), await rowNames(page), await pressed(page, 'leaveout')],
+      [{ on: false, names: ['node_modules', '.git', '*~'] }, ['.git', 'node_modules', 'a.txt'], false]);
+    await openIt(page);
+    check('it is still off there', [await page.isChecked('#leaveOutOn'), await box(page)], [false, 'node_modules\n.git\n*~']);
+
+    // Saved with no name there is nothing to be on.
+    await page.check('#leaveOutOn', { force: true });
+    await page.fill('#leaveOutNames', ' \n');
+    await page.click('#leaveOutModal .primary-btn');
+    await soon('an empty list is off', async () => [(await saved(app)).at(-1), await pressed(page, 'leaveout')], [{ on: false, names: [] }, false]);
+
+    const n = (await saved(app)).length;
+    for (const [how, close] of [['Escape', () => page.keyboard.press('Escape')], ['Cancel', () => page.click('#leaveOutModal .modal-footer .ghost-btn')], ['the X', () => page.click('#leaveOutModal .icon-btn')],
+      ['a click beside it', () => page.mouse.click(5, 5)]]) {
+      await openIt(page);
+      check(`(set-up) ${how}: nothing of before is left`, await box(page), '');
+      await page.fill('#leaveOutNames', 'a.txt');
+      await close();
+      await soon(`${how} closes it and saves nothing`, async () => [await page.isVisible('#leaveOutModal'), (await saved(app)).length, await rowNames(page)], [false, n, ['.git', 'node_modules', 'a.txt']]);
+    }
+
+    const WHY = '"dist/" is not a name. Only names can be left out, not paths.';
+    await page.evaluate((why) => { window.__replies.settings_set = { $reject: why }; }, WHY);
+    await resize(page, 1100, 720); // the message is over Save there
+    await openIt(page);
+    await page.fill('#leaveOutNames', 'dist/');
+    await clearToasts(page);
+    await page.click('#leaveOutModal .primary-btn');
+    await soon('a list that is refused: the reason, and the dialog stays with it', async () => [await toasts(page), await page.isVisible('#leaveOutModal'), await box(page), await pressed(page, 'leaveout')], [[WHY], true, 'dist/', false]);
+    yes('the focus goes there from Save', await focusIs(page, 'leaveOutNames'));
+    await page.mouse.move(5, 5);
+    await soon('the reason can be read: it is see-through over the focus', () => page.evaluate(() => getComputedStyle(document.querySelector('.toast-item')).opacity), '1');
+    await page.keyboard.press('Escape');
+    check('no page errors', app.errors, []);
+  });
+
+  await withSessions(browser, server, 'the dialog in every window, and a lock', async (app) => {
+    const { page } = app;
+    await connect(page);
+    for (const [w, h] of [[440, 280], [704, 448], ...WINDOWS]) {
+      await resize(page, w, h);
+      await page.click(tool('leaveout'));
+      yes(`(set-up) open at ${w}x${h}`, await waitVisible(page, '#leaveOutModal'));
+      const parts = ['#leaveOutModal .primary-btn', '#leaveOutModal .modal-footer .ghost-btn', '#leaveOutModal .icon-btn', '#leaveOutNames', '#leaveOutSuggestions button:last-child'];
+      const bad = [];
+      for (const sel of parts) {
+        await page.locator(sel).scrollIntoViewIfNeeded();
+        if (!(await hitAt(page, sel, await centreOf(page, sel))).ok) bad.push(sel);
+      }
+      check(`${w}x${h}: all of it is in reach`, bad, []);
+      check(`${w}x${h}: it does not scroll sideways`, await page.evaluate(() => { const b = document.querySelector('#leaveOutModal .modal-body'); return b.scrollWidth <= b.clientWidth; }), true);
+      await page.keyboard.press('Escape');
+    }
+    await page.click(tool('leaveout'));
+    await page.fill('#leaveOutNames', 'secret-project');
+    await page.evaluate(() => lockNow());
+    await soon('a lock closes it, and leaves no name in it', async () => [await page.isVisible('#leaveOutModal'), await page.inputValue('#leaveOutNames')], [false, '']);
+    check('no page errors', app.errors, []);
+  });
+}
+
 /// The keys of the panel's switches, and where they are not the panel's.
 async function scenarioSwitchKeys(browser, server) {
   const spec = { remote: { '/home/u': ['a.txt', 'b.txt'], '/home': ['u/'] }, local: { '/home/me': ['l1.txt'] } };
@@ -9337,7 +9531,7 @@ const menuInWindow = (page) => page.evaluate(() => {
   return r.width > 0 && r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight;
 });
 
-const TOOLS = ['Log', 'Trees', 'Local', 'Queue', 'Refresh', 'Pause', 'Disconnect', 'Filter', 'Hidden', 'Compare', 'Sync', 'Search', 'Bookmarks', 'More'];
+const TOOLS = ['Log', 'Trees', 'Local', 'Queue', 'Refresh', 'Pause', 'Disconnect', 'Filter', 'Leave out', 'Hidden', 'Compare', 'Sync', 'Search', 'Bookmarks', 'More'];
 const tool = (name) => `.sftp-tb-${name}:visible`;
 /// Whether a button of the toolbar on screen is pressed (pressed, of its tab).
 const isOn = async (page, name) => pressed(page, name, await page.evaluate(() => state.activeTabId));
@@ -9483,7 +9677,7 @@ async function scenarioToolbar(browser, server) {
     const { page } = app;
     await connect(page);
     const line = (what, labels) => soon(`${what}: one line, nothing cut, ${labels ? 'with' : 'without'} labels`, () => toolbarOf(page), { names: TOOLS, lines: 1, cut: [], labels: [labels] });
-    for (const [w, labels] of [[440, false], [880, false], [1100, false], [1247, false], [1248, true], [1600, true]]) {
+    for (const [w, labels] of [[440, false], [880, false], [1100, false], [1359, false], [1360, true], [1600, true]]) {
       await resize(page, w, 720);
       await line(`${w} px`, labels);
     }
@@ -9492,7 +9686,7 @@ async function scenarioToolbar(browser, server) {
     await line('1600 px with the assistant beside the files', false);
     await page.click('#assistantCloseBtn');
     await page.addStyleTag({ content: '.sftp-toolbar * { letter-spacing: 1px !important; line-height: calc(1em + 8px) !important; }' });
-    for (const [w, labels] of [[880, false], [1248, true]]) {
+    for (const [w, labels] of [[880, false], [1360, true]]) {
       await resize(page, w, 720);
       await line(`${w} px with larger text`, labels);
     }
@@ -9504,8 +9698,8 @@ async function scenarioToolbar(browser, server) {
     const db = await connect(page, DB);
     const front = async (id) => { await page.click(chip(id) + ' .term-tab-name'); await page.focus('.sftp-remote .sftp-tablewrap:visible'); };
     await front(web);
-    const all = async () => Object.fromEntries(await Promise.all(['log', 'trees', 'local', 'queue', 'filter', 'hidden', 'compare', 'sync', 'search'].map(async (n) => [n, await isOn(page, n)])));
-    const start = { log: true, trees: true, local: true, queue: false, filter: false, hidden: true, compare: false, sync: false, search: false };
+    const all = async () => Object.fromEntries(await Promise.all(['log', 'trees', 'local', 'queue', 'filter', 'leaveout', 'hidden', 'compare', 'sync', 'search'].map(async (n) => [n, await isOn(page, n)])));
+    const start = { log: true, trees: true, local: true, queue: false, filter: false, leaveout: false, hidden: true, compare: false, sync: false, search: false };
     check('what is on at first is pressed', await all(), start);
     // Each by its button and, where it has one, its key: on, then off.
     const box = '.sftp-remote .sftp-tablewrap:visible';
@@ -14176,6 +14370,26 @@ async function scenarioTransferFolders(browser, server) {
       [[`Queued ${inText('site')} for sending to ${DB} - see Transfers.`], [`Created folder ${inText('/srv/more')} on ${DB}`]]);
     const why = 'skipped /home/u/site: a file on the server has this name';
     check('a file is in its way: only the reason', await sendTo({ warnings: [why] }), [[why], [`Note: ${why}`]]);
+
+    // The names to leave out: how many there were, wherever the folder goes.
+    const add = (answer) => send('sftp_queue_add', { paused: true, ...answer }, async () => {
+      await page.click(REMOTE.row('site'), { button: 'right' });
+      yes('(set-up) the menu', await clickMenuItem(page, 'Add to queue'));
+    });
+    const upload = (answer) => send('sftp_queue_add', answer, async () => {
+      await page.click(LOCAL.row('site'), { button: 'right' });
+      yes('(set-up) the menu', await clickMenuItem(page, 'Upload folder'));
+    });
+    const left = (n) => `Left out by name, of "${inText('site')}": ${n}`;
+    check('left out of an upload', await upload({ added: 3, leftOut: 2 }), [['3 files queued for upload. Left out by name: 2 items.'], [left('2 items')]]);
+    check('of a download', await download({ added: 1, leftOut: 1 }), [[`1 file queued for download to ${inText('/home/me')}. Left out by name: 1 item.`], [left('1 item')]]);
+    check('of what is only added', await add({ added: 3, leftOut: 2 }), [['3 files added to the queue. Resume all starts them. Left out by name: 2 items.'], [left('2 items')]]);
+    check('of a "Send to"', await sendTo({ added: 3, leftOut: 2 }), [[`Queued ${inText('site')} for sending to ${DB} - see Transfers. Left out by name: 2 items.`], [left('2 items')]]);
+    check('all of the folder', await upload({ folders: ['/srv/all'], leftOut: 2 }), [['1 folder created on the server. There are no files to upload. Left out by name: 2 items.'], [...created('/srv/all'), left('2 items')]]);
+    check('beside a note', await upload({ added: 1, leftOut: 2, warnings: [why] }), [[why, '1 file queued for upload. Left out by name: 2 items.'], [`Note: ${why}`, left('2 items')]]);
+    const waits = 'skipped /home/u/site: it has no files to send, and only files can wait in the queue. Upload creates the folder.';
+    check('all of it, of what is only added', await add({ leftOut: 2, warnings: [waits] }), [[waits, 'Left out by name: 2 items.'], [`Note: ${waits}`, left('2 items')]]);
+    check('and none', await upload({ added: 1, leftOut: 0 }), [['1 file queued for upload.'], []]);
     check('no page errors', app.errors, []);
   });
 }
@@ -21661,6 +21875,8 @@ const SCENARIOS = [
   ['lists: which filter bar Ctrl+F opens', scenarioFilterWhich],
   ['lists: a refresh keeps what the user has set up', onBoth(scenarioRefreshKeeps)],
   ['lists: the Hidden switch', scenarioHiddenSwitch],
+  ['lists: names to leave out', scenarioLeaveOut],
+  ['lists: the dialog for names to leave out', scenarioLeaveOutDialog],
   ['lists: comparing what is shown', scenarioCompareShown],
   ['lists: Alt with the arrow keys', onBoth(scenarioListAltKeys)],
   ['keys: compare, synchronized browsing, transfers, search', scenarioSwitchKeys],

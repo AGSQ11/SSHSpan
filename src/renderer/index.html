@@ -1251,6 +1251,33 @@
     </div>
   </div>
 
+  <!-- The names that the file browser does not show, and does not send with a folder (sftp.js
+       sftpOpenLeaveOut) -->
+  <div class="modal-backdrop" id="leaveOutModal" hidden>
+    <form class="modal modal-sm" role="dialog" aria-modal="true" aria-labelledby="leaveOutTitle" novalidate>
+      <header class="modal-header">
+        <div class="modal-title">
+          <span class="modal-title-ico" data-ico="leave-out"></span>
+          <h2 id="leaveOutTitle">Names to leave out</h2>
+        </div>
+        <button type="button" class="icon-btn" data-close title="Close" aria-label="Close" data-ico-x=""></button>
+      </header>
+      <div class="modal-body">
+        <label class="toggle-chip"><input type="checkbox" id="leaveOutOn" /><span class="toggle-box"></span>Leave these names out</label>
+        <label>One name on each line
+          <textarea class="mono" id="leaveOutNames" rows="6" spellcheck="false" autocomplete="off" aria-describedby="leaveOutHow"></textarea>
+        </label>
+        <p class="hint" id="leaveOutHow">* is any text, ? is one character. Upper and lower case are the same.</p>
+        <div id="leaveOutSuggestions" role="group" aria-label="Suggestions"></div>
+        <p class="hint">For files and folders, on both sides and for all servers. The lists do not show them, and a folder is sent without them. What you pick yourself is always sent. Delete, Move and Permissions act on all that is in a folder.</p>
+      </div>
+      <footer class="modal-footer">
+        <button type="button" class="ghost-btn" data-close>Cancel</button>
+        <button type="submit" class="primary-btn">Save</button>
+      </footer>
+    </form>
+  </div>
+
   <!-- The question of the transfer queue: the name that a transfer writes to is taken. One
        file at a time, and the next one in the same dialog. Filled with text and <bdi> only
        (sftp.js sftpQuestionShow). One live region says when another file comes, the other one

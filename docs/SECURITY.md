@@ -572,8 +572,8 @@ program running as the user can write, so the listing treats every one as untrus
   [Replacing files](#replacing-files));
 - expected-size short copies fail;
 - recursive downloads and chmod skip symlinks, stop at depth 64 and at an entry cap (10,000 per
-  picked item for downloads, 200,000 for chmod), and collect warnings; recursive chmod never puts
-  setuid, setgid or sticky on files;
+  picked item for downloads, not counting the names that the user leaves out, 200,000 for chmod),
+  and collect warnings; recursive chmod never puts setuid, setgid or sticky on files;
 - queue jobs persist stable saved-server ids for reconnect/rebind;
 - staged edit names always have an inert extension, and `.pub` is not on the inert list (on
   Windows it can open Microsoft Publisher);

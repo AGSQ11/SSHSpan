@@ -18,6 +18,7 @@ use crate::config::SshConfigService;
 use crate::crypto::keys;
 use crate::crypto::keys::{KeyFormat, KeyType};
 use crate::db::{self, KeyRecord, SFTP_DIR_PREFIXES};
+use crate::sftp::leave_out::{self, LeaveOut};
 use crate::ssh::{
     DeployFiles, DeployHostFields, DeployKey, DeployPlan, DeployTarget, RecordedDeployment,
     SshService,
@@ -2009,6 +2010,7 @@ mod tests {
         let renderer = [
             "sftpShowOwnerCols",
             "sftpLayout",
+            "sftpLeaveOut",
             "sftpParallel",
             "sftpShowHidden",
             "sftpDualPane",
@@ -3007,6 +3009,13 @@ mod tests {
                 r#"{"size":{"local":41.5,"queue":220,"queueMost":31,"log":6},"closed":{"splitLog":false},"columns":{"local":{"order":[],"shown":{},"width":{},"rest":0},"remote":{"order":["name","size","owner"],"shown":{"type":false},"width":{"name":260,"size":90},"rest":-25}},"sort":{"local":{"key":"modified","desc":true}}}"#,
             ],
         ),
+        (
+            "sftpLeaveOut",
+            &[
+                r#"{"on":false,"names":[]}"#,
+                r#"{"on":true,"names":["node_modules",".git","*.swp","*~","a b"]}"#,
+            ],
+        ),
         ("sftpPreserveTs", &["1", "0"]),
         ("sftpDualPane", &["1", "0"]),
         // next || '' - empty turns the comparison off
@@ -3051,6 +3060,17 @@ mod tests {
         (
             "sftpLayout",
             &["", "[]", "null", "\"{}\"", "{", "{} {}", "{\"size\":}"],
+        ),
+        (
+            "sftpLeaveOut",
+            &[
+                "",
+                "[]",
+                "{}",
+                "1",
+                r#"{"on":true}"#,
+                r#"{"on":true,"names":["src/node_modules"]}"#,
+            ],
         ),
         ("sftpPreserveTs", &["", "false"]),
         ("sftpDualPane", &["", "yes"]),
@@ -3124,6 +3144,16 @@ mod tests {
             );
         }
         assert_eq!(db.get_config("setting.sftpLayout").unwrap(), Some(of(4096)));
+    }
+
+    /// The dialog shows this reason.
+    #[test]
+    fn settings_set_says_which_name_to_leave_out_is_none() {
+        let (db, vault) = (test_db(), unlocked_vault());
+        let value = r#"{"on":true,"names":["dist/"]}"#;
+        let refused = settings_set_in(&db, &vault, "sftpLeaveOut", value).unwrap_err();
+        let why = "\"dist/\" is not a name. Only names can be left out, not paths.";
+        assert_eq!(refused.0, why);
     }
 
     /// A fresh install has nothing stored; the UI must still be told the
@@ -7557,6 +7587,8 @@ const SETTINGS_KEYS: &[&str] = &[
     // The borders, the parts that are switched off, the columns and the sort orders of Files
     // and Split. The key above is only read, where this one has no columns yet.
     "sftpLayout",
+    // The names that are not shown, and not sent with a folder: a list and its switch.
+    leave_out::KEY,
     // FileZilla-parity transfer behavior (renderer mirror only works
     // in-session unless these load at startup).
     "sftpConflictUpload",
@@ -7621,6 +7653,8 @@ enum SettingDomain {
     /// A JSON object of bounded length. What is in it is checked by the page, which
     /// takes a value that it does not know as not set.
     Json,
+    /// What [`LeaveOut::read`] takes.
+    LeaveOut,
 }
 
 /// Each key's domain, taken from what the renderer writes for it - so nothing
@@ -7673,6 +7707,7 @@ fn setting_domain(key: &str) -> Option<SettingDomain> {
         "terminalHomeEnd" => OneOf(&["default", "rxvt"]),
         "terminalAppCursorKeys" | "terminalAppKeypad" => OneOf(&["default", "disabled"]),
         "sftpLayout" => Json,
+        leave_out::KEY => SettingDomain::LeaveOut,
         k if sftp_dir_server(k).is_some() => Dir,
         _ => return None,
     })
@@ -7697,6 +7732,8 @@ fn validate_setting_value(key: &str, value: &str) -> CmdResult<()> {
             value.len() <= MAX_LAYOUT_SETTING_BYTES
                 && serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(value).is_ok()
         }
+        // The user types these names, so the reason is a sentence for him.
+        Some(SettingDomain::LeaveOut) => return LeaveOut::read(value).map(drop).map_err(CmdError),
         None => false,
     };
     if valid {
@@ -7714,7 +7751,7 @@ fn validate_setting_value(key: &str, value: &str) -> CmdResult<()> {
         Some(SettingDomain::Json) => {
             format!("a JSON object of at most {MAX_LAYOUT_SETTING_BYTES} bytes")
         }
-        None => "a known setting".to_string(),
+        Some(SettingDomain::LeaveOut) | None => "a known setting".to_string(),
     };
     Err(format!("Invalid value for {key}: expected {expected}.").into())
 }

@@ -83,9 +83,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the present one, the recent folders of this tab, and Copy path; on the local side also the home
   folder. Down opens it from the keyboard. Escape puts the path back. Of a long path the end is in
   view, which tells two release folders apart.
-- **A status line under each list.** It says what is in the folder or selected, such as "48 files,
-  11 folders and 1 link. Total size: 2.76 GB", and how many entries the Hidden button or the filter
-  bar leaves out.
+- **A status line under each list.** It says what is in the folder or selected, such as "48 files, 11
+  folders and 1 link. Total size: 2.76 GB", and how many entries the Hidden button, the names to leave
+  out or the filter bar do not show.
 - **Queue and Filter buttons.** Queue closes the list of transfers and opens it again. Closed, its
   line with the tabs stays and still says how many failed, run and wait. Filter opens the filter bar
   of the list used last, whose title is blue. There is a Pause button too, which becomes Resume when
@@ -190,6 +190,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   counts them. Enter or the down arrow goes to the first match. Escape or the close button brings
   the full list back. The bar and its text stay when you open another folder. Selecting, deleting,
   renaming and sending act only on rows that are shown.
+- **Names to leave out**, such as `node_modules` and `.git`. The new button "Leave out", beside Filter,
+  opens a list of names with a switch: one name on each line, `*` for any text and `?` for one
+  character, without regard to case. Suggestions go in with a click. While it is on, the button is
+  pressed, files and folders with these names show in neither list nor tree, and a folder that you
+  upload, download, add to the queue or send to another server goes without them. A message and the
+  activity log say how many were left out. The list is for all servers and is off until you make one.
+  What you pick yourself is always sent. Delete, move, permissions, the folder size and the search act
+  on everything.
 - **More keys.** Ctrl+O compares the two lists (by size, by time, off), F3 opens the search bar, and
   Ctrl+P pauses all transfers, or resumes all when none runs or waits. They work in Files, and in
   Split when the focus is not in the terminal, but not in a text field. The menus and the tooltips
