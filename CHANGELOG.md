@@ -441,6 +441,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **What you type replaces the name that a dialog suggests**, as in New folder, New file and Bookmark.
   It was added to it, so a folder "photos" was made as "new-folderphotos". The ending of a file name
   stays.
+- **A long delete on the server says "Deleting ..." until it ends.** The message went after 4 seconds,
+  and nothing showed that the delete still ran.
 - **The end of an answer of the assistant no longer takes the keyboard** from where you type.
 - **Enter applies the permissions dialog.** It did nothing. Half a number, such as 64, is not applied
   any more: Apply took the boxes of before.

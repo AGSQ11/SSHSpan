@@ -2889,7 +2889,7 @@ function sftpRemoteDelete({ tabId, dir, sessionId, items }, byKey) {
     if (!sftpSameSession(tabId, tab, sessionId)) return;
     if (sftpDeleteInFlight) { toast('A delete is already in progress - one moment.', 'info'); return; }
     sftpDeleteInFlight = true;
-    toast(`Deleting ${one || `${items.length} items`}...`, 'info');
+    const slow = sftpSlowStatus(`Deleting ${one || `${items.length} items`}...`, sessionId);
     let ok = 0, fail = 0, lastErr = null;
     const gone = [];
     for (const { path, isDir } of items) {
@@ -2904,6 +2904,7 @@ function sftpRemoteDelete({ tabId, dir, sessionId, items }, byKey) {
       }
     }
     sftpDeleteInFlight = false;
+    slow.done();
     if (ok) sftpLog(tabId, `Deleted ${one ? sftpInText(items[0].path) : `${plural(ok, 'item')} in ${sftpInText(dir)}`}`, 'ok');
     if (fail) toast(`${ok} deleted, ${fail} failed.${lastErr ? ' ' + lastErr : ''}`, 'err');
     else toast(`Deleted ${one || `${ok} items`}.`, 'ok');

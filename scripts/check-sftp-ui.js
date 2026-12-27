@@ -648,6 +648,21 @@ async function scenarioLocalPane(browser, server) {
     check('so the second remote file went at once', (await app.calls('sftp_remove')).map((c) => c.args.path), ['/home/u/a.txt', '/home/u/b.txt']);
     check('no page errors', app.errors, []);
   });
+
+  await withFiles(browser, server, { remote, local: WIN_LOCAL, home: 'C:\\Users\\u' }, 'a remote delete that takes long', async (app) => {
+    const { page } = app;
+    await openFilesTab(page);
+    await hold(page, 'sftp_remove');
+    await rowEvent(page, 'contextmenu', 'a.txt');
+    await clickMenuItem(page, 'Delete');
+    await waitVisible(page, '#deleteModal');
+    await page.click('#deleteYesBtn');
+    await delay(5000); // longer than a message stays by itself
+    check('it says so until it ends', await toasts(page), [`Deleting "${inText('a.txt')}"...`]);
+    await letGo(page, 'sftp_remove');
+    await soon('then that it is done', () => toasts(page), [`Deleted "${inText('a.txt')}".`]);
+    check('no page errors', app.errors, []);
+  });
 }
 
 /// A3-20: the permissions dialog.
