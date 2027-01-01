@@ -9795,18 +9795,39 @@ async function scenarioToolbar(browser, server) {
     const { page } = app;
     await connect(page);
     const line = (what, labels) => soon(`${what}: one line, nothing cut, ${labels ? 'with' : 'without'} labels`, () => toolbarOf(page), { names: TOOLS, lines: 1, cut: [], labels: [labels] });
-    for (const [w, labels] of [[440, false], [880, false], [1100, false], [1359, false], [1360, true], [1600, true]]) {
+    /// The narrowest window where all labels have room, in the font of this system: the first
+    /// button to the last one, the same padding on both sides, and what is beside the toolbar.
+    const needed = async () => {
+      await resize(page, 2000, 720);
+      return page.evaluate(() => {
+        const bar = document.querySelector(`#sftpPanel-${state.activeTabId} .sftp-toolbar`);
+        const [box, first, last] = [bar, bar.querySelector('button'), [...bar.querySelectorAll('button')].pop()].map((n) => n.getBoundingClientRect());
+        return Math.round(last.right - box.left + (first.left - box.left) + innerWidth - box.width);
+      });
+    };
+    const least = await needed();
+    for (const [what, w, labels] of [['440 px', 440, false], ['880 px', 880, false], ['1100 px', 1100, false], ['a little less than the labels need', least - 2, false], ['as much as they need', least + 2, true], ['1600 px', 1600, true]]) {
       await resize(page, w, 720);
-      await line(`${w} px`, labels);
+      await line(what, labels);
     }
+    await resize(page, 1500, 720);
+    await line('1500 px', true);
     await page.click('#assistantToggleBtn');
     yes('(set-up) the assistant is open', await waitVisible(page, '#assistantPanel'));
-    await line('1600 px with the assistant beside the files', false);
+    await line('1500 px with the assistant beside the files', false);
     await page.click('#assistantCloseBtn');
+    await line('and without it again', true);
+    await resize(page, least + 2, 720);
+    await tellAll(page, FILE(1, 'paused'));
+    await soon('(set-up) Pause is Resume', () => page.textContent(tool('pause')), 'Resume');
+    check('a longer word takes the labels away when it has no room', [(await toolbarOf(page)).cut, (await toolbarOf(page)).labels], [[], [false]]);
+    await tellAnew(page);
     await page.addStyleTag({ content: '.sftp-toolbar * { letter-spacing: 1px !important; line-height: calc(1em + 8px) !important; }' });
-    for (const [w, labels] of [[880, false], [1360, true]]) {
+    const larger = await needed();
+    yes('(set-up) larger text needs more', larger > least + 50, [least, larger]);
+    for (const [what, w, labels] of [['880 px', 880, false], ['a little less than the labels need', larger - 2, false], ['as much as they need', larger + 2, true]]) {
       await resize(page, w, 720);
-      await line(`${w} px with larger text`, labels);
+      await line(`${what}, with larger text`, labels);
     }
   });
 
@@ -12473,16 +12494,19 @@ async function scenarioTransferCounts(browser, server) {
     }
     // What the summary has room for beside them.
     await tellAll(page, FILE(1, 'active', { size: 7e8, speed: 29255270 }), ...FILES(2, 4, 'active', { size: 17e6 }), ...FILES(5, 6, 'failed', { endedAt: 5 }), FILE(7, 'paused'), FILE(8, 'done', { startedAt: 1, endedAt: 6 }));
-    /// The parts at its end that are cut off. A wider font counts as if it were the one that
-    /// the panel was made for.
+    /// The parts at its end that are cut off. Another font counts as if it were the one that
+    /// the panel was made for (the whole summary is 393.8 px wide in it), here and in the words
+    /// beside the summary.
     const cut = () => page.evaluate(() => {
       const n = document.getElementById('sftpQueueSummary');
       const all = n.textContent.split(' \u00B7 ');
       const probe = n.parentElement.appendChild(document.createElement('span'));
       probe.style.cssText = 'position: absolute; font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums';
       const width = (text) => { probe.textContent = text; return probe.getBoundingClientRect().width; };
-      const wide = Math.max(1, width('988.8 KB/s, 1:02:58 left') / 137);
-      const room = n.clientWidth - parseFloat(getComputedStyle(n).paddingLeft) + 0.5;
+      const wide = width('2 failed \u00B7 4 active \u00B7 27.9 MB/s \u00B7 716.2 MB left \u00B7 under 1 min \u00B7 1 paused') / 393.8;
+      const range = document.createRange();
+      const beside = [...n.parentElement.querySelectorAll('.sftp-queuetab, .btn-label')].map((w) => { range.selectNodeContents(w); return w.getBoundingClientRect().width > 1 ? range.getBoundingClientRect().width : 0; }).reduce((a, b) => a + b);
+      const room = n.clientWidth - parseFloat(getComputedStyle(n).textIndent) + beside - beside / wide + 0.5;
       let whole = all.length;
       while (whole && width(all.slice(0, whole).join(' \u00B7 ')) / wide > room) whole--;
       probe.remove();

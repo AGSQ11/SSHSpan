@@ -906,7 +906,16 @@ function sftpMakeToolbar(tabId) {
     b.setAttribute('aria-haspopup', 'menu');
     b.setAttribute('aria-expanded', 'false');
   }
+  new ResizeObserver(() => sftpFitToolbar(bar)).observe(bar);
   return bar;
+}
+
+/// Labels where all of them have room. What they need depends on the font, and each
+/// system has another one.
+function sftpFitToolbar(bar) {
+  if (!bar.clientWidth) return; // behind another tab
+  bar.classList.remove('icons');
+  bar.classList.toggle('icons', bar.scrollWidth > bar.clientWidth);
 }
 
 /// Show on the toolbar of a tab what is on, and what can be done now. Whatever
@@ -952,6 +961,7 @@ function sftpPaintToolbar(tabId) {
   pause._resume = resume;
   pause.innerHTML = `${ico(resume ? 'play' : 'pause')}<span class="btn-label">${resume ? 'Resume' : 'Pause'}</span>`;
   sftpTitle(pause, resume ? 'Resume the paused transfers' : 'Pause all transfers', 'Ctrl+P');
+  sftpFitToolbar(bar);
 }
 
 /// The line that stands in for the server while a tab has no file connection, under

@@ -36,9 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   while sessions are live and the lock with its time. The session tabs and Shell, Files and Split
   share one line. Servers in the rail, Ctrl+2 or + open the server list as a drawer over the files,
   with the category tree beside it. The buttons are one line of icons in four groups, with labels
-  where there is room, and a pressed button means on. The activity log is above the lists. Rows are
-  lower, so the default window shows 17 of them on each side below the folder trees, and 21 without
-  them. Keys, Settings and Shell look as before.
+  as soon as all of them have room in the font of your system, and a pressed button means on. The
+  activity log is above the lists. Rows are lower, so the default window shows 17 of them on each
+  side below the folder trees, and 21 without them. Keys, Settings and Shell look as before.
 - **A folder tree above each list.** One click opens a folder, and the tree, the path box and the
   list always show the same place. The arrow expands a folder and leaves the list where it is; a
   double-click does both. On Windows the local tree begins with the drives. At first a tree has the
