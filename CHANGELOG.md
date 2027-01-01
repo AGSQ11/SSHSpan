@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.12.0] - 2027-01-01
+
 ### Added
 
 - **The terminal names the key exchange agreed at connect.** A dimmed line under "Connected to

@@ -32,6 +32,13 @@ minisign signature before they run and a missing or invalid signature refuses th
 
 ## What's new
 
+- **v1.12.0** - A new file browser: local and remote files side by side with folder trees, keyboard
+  control, compare and synchronized browsing, and one list of transfers with pause, resume and the
+  reason of each failure. Nothing replaces a file without your choice. Transfers go on after a lost
+  connection, and while the vault is locked. Distant servers are several times faster, and accounts
+  that allow only SFTP work. SSH gets a post-quantum key exchange with OpenSSH 8.5 to 9.8 too, and a
+  changed host key asks instead of refusing. Dependency security updates. Some things behave in
+  another way than before: see "Changed" in [every change](CHANGELOG.md#1120---2027-01-01).
 - **v1.11.1** - The Linux AppImage works again: it could not be run by an unprivileged user at
   all (the inner launcher shipped mode 0770 and its directories 0700, root-owned - the AppImage
   catalog's automated test caught this), and it required glibc 2.39 so Ubuntu 22.04 could not
@@ -1032,7 +1039,7 @@ Back up and protect the data directory, not a `~/.sshspan` folder.
 
 ### From a release (recommended)
 Grab the latest installer from [Releases](https://github.com/AGSQ11/SSHSpan/releases). The source
-manifests currently say **1.11.1**; asset names follow these patterns (substitute the release
+manifests currently say **1.12.0**; asset names follow these patterns (substitute the release
 you are downloading):
 
 | Platform | Files |
