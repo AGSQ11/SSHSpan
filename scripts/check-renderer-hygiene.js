@@ -20,6 +20,8 @@
  *    ? e.message : String(e)`, `'Failed: ' + e.message`): app.js's errText
  *    does it. Hand-made copies read `undefined.message` for a null rejection
  *    and "[object Object]" for an { error } object.
+ * 5. styles.css has no form that WebKit gets wrong and Chromium, which the
+ *    other checks run in, does not (STYLE_RULES).
  *
  * Every renderer file is read: the scripts' comments, the comments of
  * index.html and styles.css. It checks itself first: the comment reader must
@@ -38,7 +40,7 @@ const path = require('path');
 const ROOT = path.resolve(__dirname, '..');
 
 /// The renderer scripts whose comments are checked.
-const COMMENT_FILES = ['src/renderer/app.js', 'src/renderer/sftp.js', 'src/renderer/terminal.js', 'src/renderer/icons.js',
+const COMMENT_FILES = ['src/renderer/app.js', 'src/renderer/sftp-list.js', 'src/renderer/sftp.js', 'src/renderer/terminal.js', 'src/renderer/icons.js',
   'src/renderer/assistant.js', 'src/renderer/mcp.js'];
 /// The page and its style sheet: their comments.
 const MARKUP_FILES = ['src/renderer/index.html', 'src/renderer/styles.css'];
@@ -243,6 +245,12 @@ const CODE_RULES = [
     'an error message built into a sentence by hand - use errText(e) (app.js)'],
 ];
 
+/// What no line of styles.css may hold, and why.
+const STYLE_RULES = [
+  [/^\s*@container[^{]*\dpx/, 'a length of an @container rule in px - WebKitGTK compares it with the zoomed width; write it in rem (px / 16)'],
+  [/(?<!-webkit-user-select: none; )(?<![\w-])user-select/, 'user-select without "-webkit-user-select: none; " before it - WebKit knows it with the prefix only'],
+];
+
 function selfCheck() {
   const failed = [];
   const probe = [
@@ -292,6 +300,10 @@ function selfCheck() {
     "window.__bootErrors.push('wire() threw: ' + (e.stack || errText(e)));", 'if (r && r.error) warnings.push(errText(r.error));']) {
     if (ruleHits(fine)) failed.push(`not a hand-made error text: ${fine}`);
   }
+  for (const [line, bad] of [['@container pane (max-width: 300px) {', true], ['@container pane (max-width: 18.75rem) { p { height: 24px; } }', false],
+    ['p { user-select: none; }', true], ['p { -webkit-user-select: none; user-select: none; }', false]]) {
+    if (STYLE_RULES.some(([re]) => re.test(line)) !== bad) failed.push(`${bad ? 'not flagged' : 'flagged'}: ${line}`);
+  }
   return failed;
 }
 
@@ -322,6 +334,9 @@ function main() {
   for (const rel of MARKUP_FILES) {
     labelled(rel, markupComments(fs.readFileSync(path.join(ROOT, rel), 'utf8'), rel.endsWith('.html') ? 'html' : 'css'));
   }
+  fs.readFileSync(path.join(ROOT, 'src/renderer/styles.css'), 'utf8').split('\n').forEach((line, i) => {
+    for (const [re, what] of STYLE_RULES) if (re.test(line)) problems.push(`src/renderer/styles.css:${i + 1}  ${what}`);
+  });
   for (const [rel, re, what] of GONE) {
     const src = fs.readFileSync(path.join(ROOT, rel), 'utf8');
     const m = re.exec(src);

@@ -39,7 +39,7 @@ const path = require('path');
 const { execFileSync } = require('child_process');
 const {
   failures, check, yes, loadChromium, rendererDir, serve, part, firstLine, delay,
-  KEY, SERVER, CATEGORY, withApp, waitVisible, openLiveTab,
+  KEY, SERVER, CATEGORY, withApp, waitVisible, openLiveTab, centreOf, hitAt, contrast,
 } = require('./lib/renderer-harness');
 
 const ROOT = path.resolve(__dirname, '..');
@@ -80,21 +80,6 @@ const focusedDesc = (page) => page.evaluate(() => {
   if (!a || a === document.body) return 'body';
   return a.id ? '#' + a.id : a.tagName.toLowerCase() + '.' + String(a.className).split(' ')[0];
 });
-
-/// WCAG 2.x contrast ratio of two CSS colours ("#rrggbb" or "rgb(r, g, b)").
-function contrast(a, b) {
-  const rgb = (c) => {
-    c = String(c).trim();
-    if (c.startsWith('#')) return [1, 3, 5].map((i) => parseInt(c.slice(i, i + 2), 16));
-    return c.match(/[\d.]+/g).slice(0, 3).map(Number);
-  };
-  const lum = (v) => {
-    const [r, g, bl] = v.map((x) => { x /= 255; return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4); });
-    return 0.2126 * r + 0.7152 * g + 0.0722 * bl;
-  };
-  const [hi, lo] = [lum(rgb(a)), lum(rgb(b))].sort((x, y) => y - x);
-  return Math.round(((hi + 0.05) / (lo + 0.05)) * 100) / 100;
-}
 
 const KEYS4 = [KEY('k1', 'alpha'), KEY('k2', 'beta'), KEY('k3', 'gamma'), KEY('k4', 'delta')];
 const CATS = [CATEGORY, { id: 'c2', name: 'EU', parent_id: 'c1', scope: 'key', sort_index: 0, color: null }];
@@ -261,7 +246,8 @@ async function scenarioMenus(browser, server) {
     m = await menuState(page);
     check('A1-04 a server menu opened at the bottom-right corner stays on screen', m && m.inViewport, true);
     // "Test connection" joined the server menu in JU5 fix round 1 (item 12).
-    check('A2-50 it keeps its items and has the focus', m && [m.role, m.labels, m.focused], ['menu', ['Connect', 'Test connection', 'Edit', 'Delete'], 0]);
+    check('A2-50 it keeps its items and has the focus', m && [m.role, m.labels, m.focused], ['menu', ['Connect', 'Open files', 'Test connection', 'Edit', 'Delete'], 0]);
+    await page.keyboard.press('ArrowDown');
     await page.keyboard.press('ArrowDown');
     await page.keyboard.press('ArrowDown');
     await page.keyboard.press('Enter');
@@ -412,6 +398,77 @@ async function scenarioContrast(browser, server) {
       return out;
     });
     check('A1-14 the YOLO badge\'s label reaches 4.5:1', contrast(badge[0], badge[1]) >= 4.5, true);
+  });
+}
+
+/// The colours of an element as they are painted, [text, ground]: a see-through
+/// ground is laid over what is behind it. One that is not on screen is an error.
+const painted = (page, sel) => page.evaluate((s) => {
+  const rgba = (c) => { const v = c.match(/[\d.]+/g).map(Number); return v.length === 3 ? [...v, 1] : v; };
+  const over = (c, under) => [0, 1, 2].map((i) => c[i] * c[3] + under[i] * (1 - c[3]));
+  const n = document.querySelector(s);
+  if (!n || !n.getClientRects().length) throw new Error(`${s} is not on screen`);
+  const grounds = [];
+  for (let p = n; p && (grounds[0] || [])[3] !== 1; p = p.parentElement) {
+    const c = rgba(getComputedStyle(p).backgroundColor);
+    if (c[3]) grounds.unshift(c);
+  }
+  const ground = grounds.reduce((under, c) => over(c, under), [0, 0, 0]);
+  return [over(rgba(getComputedStyle(n).color), ground), ground].map((c) => `rgb(${c.map(Math.round).join(', ')})`);
+}, sel);
+
+/// The file lists and what is around them, in each state a row can have.
+async function scenarioFilesContrast(browser, server) {
+  const F = (name, size, more) => Object.assign({ name, isDir: false, isLink: false, size, modifiedMs: 1700000000000, permissions: 0o100644, uid: 0, gid: 0 }, more);
+  const entries = (n) => [F('docs', 0, { isDir: true }), F('a.txt', n), F('b.txt', n), F('new.txt', 1, { modifiedMs: 1700000000000 + n * 60000 }), F('old.txt', 1, { modifiedMs: 1700000000000 - n * 60000 })];
+  const replies = {
+    sftp_open: { ok: true, cwd: '/srv' }, sftp_list_dir: { ok: true, path: '/srv', entries: [...entries(10), F('d.txt', 1)] }, sftp_local_list: { ok: true, path: '/home/me', home: '/home/me', entries: entries(20) },
+    sftp_fs_info: { ok: true, supported: true, availBytes: 1e9, totalBytes: 2e9, readOnly: false },
+  };
+  await withApp(browser, server, { replies }, 'contrast of the file lists', async (app) => {
+    const { page } = app;
+    await openLiveTab(app);
+    await page.evaluate(() => setSessionMode('sftp'));
+    await page.waitForSelector('.sftp-local tr[data-name="a.txt"]');
+    await page.evaluate(() => sftpLog(state.activeTabId, 'Could not open x: gone', 'error'));
+    await page.waitForSelector('.sftp-log .log-error');
+    const row = (name) => `.sftp-remote tr[data-name="${name}"]`;
+    const reaches = async (what, sel, least = 4.5) => {
+      const [text, ground] = await painted(page, sel);
+      yes(`${what}: ${least}:1`, contrast(text, ground) >= least, JSON.stringify([text, ground, contrast(text, ground)]));
+    };
+    const cells = async (what, name) => {
+      await reaches(`the name ${what}`, row(name) + ' .sftp-name');
+      for (const [cell, n] of [['size', 2], ['type', 3], ['date', 4], ['permissions', 5], ['owner', 6]]) await reaches(`the ${cell} ${what}`, `${row(name)} td:nth-child(${n})`);
+      await reaches(`the icon ${what}`, row(name) + ' .sftp-eicon', 3);
+    };
+    await page.setViewportSize({ width: 1700, height: 900 }); // with room for every column
+    await page.mouse.move(700, 5);
+    await cells('of a file', 'a.txt');
+    await cells('of a folder', 'docs');
+    await page.hover(row('a.txt'));
+    const rest = await painted(page, row('b.txt'));
+    check('(set-up) a row under the mouse has another ground', (await painted(page, row('a.txt')))[1] !== rest[1], true);
+    await cells('under the mouse', 'a.txt');
+    await page.click(row('a.txt'));
+    check('(set-up) a selected row has one too', (await painted(page, row('a.txt')))[1] !== rest[1], true);
+    await cells('of a selected file', 'a.txt');
+    for (const [what, sel] of [['a column title', '.sftp-remote th[data-sort="size"]'], ['the title of the sorted column', '.sftp-remote th.sorted'], ['the status line', '.sftp-remote .sftp-status-text'], ['the free space', '.sftp-remote .sftp-fsinfo'],
+      ['the path', '.sftp-remote .sftp-path'], ['the title of the side used last', '.sftp-remote .sftp-panetitle'], ['the title of the other side', '.sftp-local .sftp-panetitle'], ['the activity log', '.sftp-log'],
+      ['its line of a success', '.sftp-log .log-ok'], ['its line of a failure', '.sftp-log .log-error'],
+      ['a button that is off', '.sftp-tb-compare'], ['a button that is on', '.sftp-tb-hidden']]) await reaches(what, sel);
+    // The remote side has the times +10 and -10, the local one +20 and -20, all in minutes.
+    for (const [by, files] of [['size', [['a.txt', 'diff'], ['b.txt', 'diff'], ['d.txt', 'only']]], ['time', [['new.txt', 'older'], ['old.txt', 'newer']]]]) {
+      await page.click('.sftp-tb-compare');
+      for (const [name, kind] of files) {
+        check(`(set-up) ${name} is compared by ${by}`, await page.evaluate((s) => document.querySelector(s).className.match(/sftp-cmp-(\w+)/)[1], row(name)), kind);
+        const what = `of a file that is ${{ diff: 'different', newer: 'newer', older: 'older', only: 'on one side only' }[kind]}${name === 'a.txt' ? ', selected' : ''}`;
+        await cells(what, name);
+        await reaches(`the sign ${what}`, row(name) + ' .sftp-mark');
+      }
+    }
+    for (const [kind, word] of [['newer', 'newer'], ['diff', 'different']]) await reaches(`the status line, of the files that are ${word}`, `.sftp-local .sftp-says-${kind}`);
+    check('no page errors', app.errors, []);
   });
 }
 
@@ -577,22 +634,6 @@ async function eventually(fn, ms = 1500) {
 
 /// Two animation frames: the page works out which toasts are see-through in one.
 const nextFrames = (page) => page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
-
-/// The centre of `sel`, in page coordinates.
-const centreOf = (page, sel) => page.evaluate((s) => {
-  const r = document.querySelector(s).getBoundingClientRect();
-  return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-}, sel);
-
-/// What the page hit-tests at `pt`: whether it is `sel` (or inside it), and
-/// what it is, for the failure note.
-const hitAt = (page, sel, pt) => page.evaluate(({ s, x, y }) => {
-  const want = document.querySelector(s);
-  const hit = document.elementFromPoint(x, y);
-  const name = !hit ? 'nothing' : hit.tagName.toLowerCase() + (hit.id ? '#' + hit.id : '')
-    + (String(hit.className || '').trim() ? '.' + String(hit.className).trim().split(/\s+/).join('.') : '');
-  return { ok: !!hit && (hit === want || want.contains(hit)), name: `${name} at ${Math.round(x)},${Math.round(y)}` };
-}, { s: sel, x: pt.x, y: pt.y });
 
 /// A point of control `sel` that a toast covers and no toast's × does - where
 /// a click on the control landed on the toast instead - in page coordinates
@@ -1565,6 +1606,7 @@ const SCENARIOS = [
   ['item 2: menus - shared helper, keyboard, Escape, on screen, icons', scenarioMenus],
   ['item 3: keyboard - focus ring, key rows, category rows, session tabs', scenarioKeyboard],
   ['item 4: contrast - faint text, selected segment, YOLO badge', scenarioContrast],
+  ['contrast of the file lists', scenarioFilesContrast],
   ['item 5: narrow window - category drawer, vault chip, New key', scenarioNarrow],
   ['item 6: dialogs - buttons stay on screen, Enter submits the key dialog', scenarioDialogs],
   ['toasts over a dialog - its buttons take clicks, a toast over the focus or under the pointer turns see-through', scenarioToastsOverDialogs],
@@ -1660,7 +1702,7 @@ const STATIC = [
       }
     };
     const globals = run('check-renderer-globals.js');
-    check('A8-17 the globals check reads all six renderer scripts', [globals.code, (globals.out.match(/Checked (\d+) renderer scripts/) || [])[1]], [0, '6']);
+    check('A8-17 the globals check reads all seven renderer scripts', [globals.code, (globals.out.match(/Checked (\d+) renderer scripts/) || [])[1]], [0, '7']);
     const globalsSrc = fs.readFileSync(path.join(ROOT, 'scripts', 'check-renderer-globals.js'), 'utf8');
     check('A8-17 and treats ai*, mcp* and assistant* names as the project\'s own',
       ['ai', 'mcp', 'assistant'].every((p) => new RegExp('OWNED = /\\^\\([^)]*\\b' + p + '\\b').test(globalsSrc)), true);

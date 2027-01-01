@@ -17,7 +17,8 @@ use uuid::Uuid;
 use crate::config::SshConfigService;
 use crate::crypto::keys;
 use crate::crypto::keys::{KeyFormat, KeyType};
-use crate::db::{self, KeyRecord};
+use crate::db::{self, KeyRecord, SFTP_DIR_PREFIXES};
+use crate::sftp::leave_out::{self, LeaveOut};
 use crate::ssh::{
     DeployFiles, DeployHostFields, DeployKey, DeployPlan, DeployTarget, RecordedDeployment,
     SshService,
@@ -444,8 +445,16 @@ pub fn vault_status(app: AppHandle) -> CmdResult<serde_json::Value> {
         .unwrap_or(false);
 
     let unlocked = app.state::<VaultPasswordStore>().is_set();
+    // All that a locked page gets to know of the transfers.
+    let queue = app.state::<crate::sftp::queue::TransferQueue>();
 
-    Ok(serde_json::json!({ "hasVault": has_vault, "unlocked": unlocked }))
+    Ok(serde_json::json!({
+        "hasVault": has_vault,
+        "unlocked": unlocked,
+        "filesLeft": queue.left(),
+        "filesWaiting": queue.waiting(),
+        "filesAsking": queue.asking(),
+    }))
 }
 
 /// Create a new vault. Stores an Argon2id verification hash and unlocks in one
@@ -580,35 +589,51 @@ pub fn vault_lock(app: AppHandle) -> CmdResult<serde_json::Value> {
     Ok(serde_json::json!({ "ok": true, "alreadyLocked": !was_unlocked }))
 }
 
-/// Shared teardown for manual lock and the backend idle watchdog: kill every
-/// live interactive SSH session BEFORE clearing the master password; sessions
-/// that survive into a locked vault would otherwise be using unsealed key
-/// material with no way to re-derive it. True when the vault was unlocked;
-/// only then is `vault.lock` audited.
+/// Shared teardown for manual lock and the backend idle watchdog: end every
+/// live interactive SSH session BEFORE clearing the master password. The
+/// files in the transfer queue go on over the connections that they have,
+/// unless the user has switched that off ([`runs_while_locked`]): such a
+/// connection needs no secret of the vault any more, it has no shell, and no
+/// command can reach it. True when the vault was unlocked; only then is
+/// `vault.lock` audited.
 pub(crate) fn lock_vault_internal(app: &AppHandle) -> bool {
+    lock_vault(app, false)
+}
+
+/// [`lock_vault_internal`] for the exit of the app: it ends the transfers in any
+/// case, also those that a lock has left running.
+pub(crate) fn end_for_exit(app: &AppHandle) {
+    lock_vault(app, true);
+}
+
+/// Whether transfers go on when the vault locks (`setting.sftpRunWhileLocked`):
+/// on unless it was switched off. When the database cannot be read they pause.
+fn runs_while_locked(db: &db::Database) -> bool {
+    db.get_config("setting.sftpRunWhileLocked")
+        .is_ok_and(|v| v.as_deref() != Some("false"))
+}
+
+/// The setting is read only after the password is gone. The database can keep a
+/// reader waiting for up to 30 seconds, and until then nothing would be locked.
+fn lock_vault(app: &AppHandle, exits: bool) -> bool {
+    let db = &app.state::<AppState>().db;
     lock_vault_with(
         app.state::<VaultGeneration>().inner(),
         app.state::<VaultPasswordStore>().inner(),
-        &app.state::<AppState>().db,
+        db,
         &|| {
-            app.state::<std::sync::Arc<crate::ssh_client::SessionRegistry>>()
-                .kill_all();
-            app.state::<crate::sftp::EditRegistry>().stop_all();
-            app.state::<crate::sftp::KeepaliveRegistry>().stop_all();
-            // SFTP runs on its own channel per session, so killing the shell
-            // registry does not close it. Without this the registry kept live
-            // handles and every sftp_* command carried on working against a
-            // "locked" vault - and the transfer queue carried on writing files.
-            app.state::<crate::sftp::SftpRegistry>().clear();
-            crate::sftp::queue::pause_all(app);
-            app.state::<crate::assistant::AssistantLevels>().clear();
-            // Quick connect's unsaved servers (and the passwords typed for
-            // them) and the proposals links handed to dialogs go with the
-            // vault; a link still waiting for an unlock stays.
-            app.state::<crate::quick_connect::EphemeralRegistry>()
-                .clear();
+            // The proposals that links handed to dialogs go with the vault; a
+            // link still waiting for an unlock stays.
             app.state::<crate::handoff::state::HandoffState>()
                 .clear_proposals();
+            crate::sftp::queue::end_sessions(app);
+            app.state::<crate::sftp::EditRegistry>().stop_all();
+            // SFTP runs on its own channel per session, so ending the shells
+            // does not close it. Without this the registry kept live handles
+            // and every sftp_* command carried on working against a "locked"
+            // vault.
+            app.state::<crate::sftp::SftpRegistry>().clear();
+            app.state::<crate::assistant::AssistantLevels>().clear();
             // MCP sessions die with the vault too: HTTP DELETE with
             // Mcp-Session-Id, carrying the static auth header (405 is valid
             // per spec - ignored; other refusals are audited, never
@@ -619,17 +644,29 @@ pub(crate) fn lock_vault_internal(app: &AppHandle) -> bool {
             // waits for an Argon2id derivation or a server.
             crate::assistant::mcp::teardown_all(app);
         },
+        &|| {
+            // Quick connect's unsaved servers, and the passwords typed for
+            // them, go with the vault. Before the transfers: a file that waits
+            // for such a server cannot go on. After the password: its paused
+            // files fail as long as that is there (`give_up`), and a failed
+            // file does not come back after an exit.
+            app.state::<crate::quick_connect::EphemeralRegistry>()
+                .clear();
+            crate::sftp::queue::vault_locked(app, !exits && runs_while_locked(db))
+        },
     )
 }
 
-/// [`lock_vault_internal`] without the `AppHandle`: `teardown` ends every
-/// live session, watch and transfer while the password is still in the
-/// store. True when the vault was unlocked.
+/// [`lock_vault`] without the `AppHandle`: `teardown` ends every live session
+/// and watch while the password is still in the store. After that `transfers`
+/// says what becomes of the files: the detail of the audit row. True when the
+/// vault was unlocked.
 fn lock_vault_with(
     generations: &VaultGeneration,
     store: &VaultPasswordStore,
     db: &db::Database,
     teardown: &dyn Fn(),
+    transfers: &dyn Fn() -> String,
 ) -> bool {
     // Bump the generation FIRST, before any teardown. An in-progress connect,
     // SFTP open, export, or sync that captured the old generation observes the
@@ -639,12 +676,13 @@ fn lock_vault_with(
     let was_unlocked = store.is_set();
     teardown();
     store.clear();
+    let detail = transfers();
     // One lock, one audit row: the tray's Lock locks, then the renderer asks
     // `vault_lock` again - that second request finds nothing to lock (it
     // still bumped the generation and ran the teardown, which are cheap and
     // make a lock request win over an unlock running at that moment).
     if was_unlocked {
-        audit_or_log(db, "vault.lock", None, "");
+        audit_or_log(db, "vault.lock", None, &detail);
     }
     was_unlocked
 }
@@ -1971,6 +2009,8 @@ mod tests {
     fn settings_allowlist_covers_every_renderer_written_key() {
         let renderer = [
             "sftpShowOwnerCols",
+            "sftpLayout",
+            "sftpLeaveOut",
             "sftpParallel",
             "sftpShowHidden",
             "sftpDualPane",
@@ -1978,9 +2018,9 @@ mod tests {
             "sftpConflictDownload",
             "sftpPreserveTs",
             "sftpCmpMode",
-            "sftpResumeDefault",
             "sftpMaxBps",
             "sftpVerifyTransfers",
+            "sftpRunWhileLocked",
             "autoLockMinutes",
             "autoUpdateCheck",
             "confirmDelete",
@@ -2001,19 +2041,57 @@ mod tests {
         }
     }
 
-    /// The per-server local-directory family is addressed by prefix, so it is
-    /// valid even though it is not in the fixed list - and a bare prefix with
-    /// no server id is not.
+    /// The folders of a server are addressed by prefix, so their keys are valid
+    /// even though they are not in the fixed list - and a bare prefix with no
+    /// server id is not. A Quick connect that was not saved leaves none.
     #[test]
-    fn settings_allowlist_accepts_prefixed_local_dir_family() {
-        let known = |key: &str| {
-            SETTINGS_KEYS.contains(&key)
-                || (key.starts_with(SFTP_LOCAL_DIR_PREFIX)
-                    && key.len() > SFTP_LOCAL_DIR_PREFIX.len())
-        };
-        assert!(known("sftpLocalDir:server-1"));
-        assert!(!known(SFTP_LOCAL_DIR_PREFIX));
-        assert!(!known("bwSync.masterPassword"));
+    fn settings_allowlist_accepts_the_folders_of_a_server() {
+        let db = test_db();
+        let set = |key: &str| settings_set_in(&db, &unlocked_vault(), key, "/srv").map_err(|e| e.0);
+        for prefix in SFTP_DIR_PREFIXES {
+            set(&format!("{prefix}server-1")).unwrap();
+            assert_eq!(
+                set(prefix).unwrap_err(),
+                format!("Unknown setting: {prefix}")
+            );
+            let quick = format!("{prefix}{}1", crate::quick_connect::EPHEMERAL_PREFIX);
+            assert_eq!(
+                set(&quick).unwrap_err(),
+                "Save this server to remember its folders."
+            );
+        }
+        assert_eq!(
+            collect_stored_settings(&db)
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["sftpLocalDir:server-1", "sftpRemoteDir:server-1"]
+        );
+    }
+
+    /// Both folders of a server are in a backup and come back with it.
+    #[test]
+    fn a_backup_keeps_the_folders_of_a_server() {
+        let pw = "backup-folders-pw";
+        let src = test_db();
+        for (key, dir) in [
+            ("sftpLocalDir:server-1", "C:\\Users\\me\\site"),
+            ("sftpRemoteDir:server-1", "/var/www/site"),
+        ] {
+            settings_set_in(&src, &unlocked_vault(), key, dir).unwrap();
+        }
+        let doc = build_backup_document(&src, pw).unwrap().document;
+        let dst = test_db();
+        match apply_restore(&dst, &doc, pw, None, &|| Ok(())).unwrap() {
+            RestoreOutcome::Restored(r) => assert_eq!(r["counts"]["settingsDropped"], 0),
+            other => panic!("expected a restore, got {other:?}"),
+        }
+        assert_eq!(
+            collect_stored_settings(&dst).unwrap(),
+            collect_stored_settings(&src).unwrap()
+        );
+        assert_eq!(collect_stored_settings(&dst).unwrap().len(), 2);
     }
 
     /// A backup taken by an older build can carry keys this build no longer
@@ -2025,15 +2103,19 @@ mod tests {
         let mut settings = serde_json::Map::new();
         settings.insert("sftpParallel".into(), serde_json::json!("4"));
         settings.insert("sftpLocalDir:server-1".into(), serde_json::json!("/tmp"));
-        // Removed in this change, and a key that was never a setting at all.
+        settings.insert("sftpRemoteDir:server-1".into(), serde_json::json!("/srv"));
+        // A bare prefix, a key that is gone, and one that was never a setting at all.
+        settings.insert("sftpRemoteDir:".into(), serde_json::json!("/srv"));
         settings.insert("theme".into(), serde_json::json!("dark"));
         settings.insert("bwSync.masterPassword".into(), serde_json::json!("secret"));
 
         let dropped = sanitize_backup_settings(&mut settings);
 
-        assert_eq!(dropped, 2);
+        assert_eq!(dropped, 3);
         assert!(settings.contains_key("sftpParallel"));
         assert!(settings.contains_key("sftpLocalDir:server-1"));
+        assert!(settings.contains_key("sftpRemoteDir:server-1"));
+        assert!(!settings.contains_key("sftpRemoteDir:"));
         assert!(!settings.contains_key("theme"));
         assert!(!settings.contains_key("bwSync.masterPassword"));
     }
@@ -2831,6 +2913,8 @@ mod tests {
             ("confirmDelete", "false"),
             ("autoUpdateCheck", "false"),
             ("confirmMultiLinePaste", "0"),
+            ("sftpRunWhileLocked", "false"),
+            ("sftpMaxBps", "1024"),
         ] {
             assert_refused_while_locked(settings_set_in(&db, &locked_vault(), key, value));
             assert_eq!(
@@ -2845,6 +2929,7 @@ mod tests {
             ("sftpShowHidden", "1"),
             ("terminalBell", "sound"),
             ("sftpLocalDir:server-1", "/tmp"),
+            ("sftpRemoteDir:server-1", "/srv"),
         ] {
             settings_set_in(&db, &locked_vault(), key, value)
                 .unwrap_or_else(|e| panic!("{key} must stay writable while locked: {}", e.0));
@@ -2854,8 +2939,8 @@ mod tests {
     // ── A7-11 / A2-14 / A5-32: settings defaults and value validation ──
 
     /// Every value the renderer writes through `settings_set` today, per key:
-    /// the app.js Settings rows and the sftp.js toggles, conflict dialog and
-    /// local-directory default. All of them must be accepted.
+    /// the app.js Settings rows and the sftp.js toggles and
+    /// folders last used. All of them must be accepted.
     const RENDERER_SETTING_VALUES: &[(&str, &[&str])] = &[
         // String(mins), mins = min(1440, parseInt of /^\d+$/)
         ("autoLockMinutes", &["0", "1", "15", "60", "1440"]),
@@ -2883,16 +2968,32 @@ mod tests {
             ],
         ),
         ("sftpVerifyTransfers", &["true", "false"]),
-        // Settings select ("ask") + the conflict dialog's CONFLICT_ACTIONS
+        ("sftpRunWhileLocked", &["true", "false"]),
+        // The words of `OnExists`
         (
             "sftpConflictUpload",
-            &["ask", "overwrite", "skip", "rename", "resume"],
+            &[
+                "ask",
+                "overwrite",
+                "newer",
+                "sizeDiffers",
+                "newerOrSize",
+                "skip",
+                "rename",
+            ],
         ),
         (
             "sftpConflictDownload",
-            &["ask", "overwrite", "skip", "rename", "resume"],
+            &[
+                "ask",
+                "overwrite",
+                "newer",
+                "sizeDiffers",
+                "newerOrSize",
+                "skip",
+                "rename",
+            ],
         ),
-        ("sftpResumeDefault", &["ask", "overwrite", "resume"]),
         // clamped to 1000..50000
         ("terminalScrollback", &["1000", "5000", "50000"]),
         ("terminalBell", &["visual", "sound", "silent"]),
@@ -2901,6 +3002,20 @@ mod tests {
         ("terminalAppCursorKeys", &["default", "disabled"]),
         ("terminalAppKeypad", &["default", "disabled"]),
         ("sftpShowOwnerCols", &["1", "0"]),
+        (
+            "sftpLayout",
+            &[
+                "{}",
+                r#"{"size":{"local":41.5,"queue":220,"queueMost":31,"log":6},"closed":{"splitLog":false},"columns":{"local":{"order":[],"shown":{},"width":{},"rest":0},"remote":{"order":["name","size","owner"],"shown":{"type":false},"width":{"name":260,"size":90},"rest":-25}},"sort":{"local":{"key":"modified","desc":true}}}"#,
+            ],
+        ),
+        (
+            "sftpLeaveOut",
+            &[
+                r#"{"on":false,"names":[]}"#,
+                r#"{"on":true,"names":["node_modules",".git","*.swp","*~","a b"]}"#,
+            ],
+        ),
         ("sftpPreserveTs", &["1", "0"]),
         ("sftpDualPane", &["1", "0"]),
         // next || '' - empty turns the comparison off
@@ -2909,11 +3024,12 @@ mod tests {
         ("quickConnectSave", &["1", "0"]),
         // Settings > Integrations: "Register sshspan:// links"
         ("deepLinkRegister", &["true", "false"]),
-        // the local pane's current directory
+        // the folder each side of a server's files went to last
         (
             "sftpLocalDir:server-1",
             &["/home/me/projects", "C:\\Users\\me\\Downloads"],
         ),
+        ("sftpRemoteDir:server-1", &["/", "/var/www/site"]),
     ];
 
     /// Values outside each key's domain - what the old allowlist-only check
@@ -2931,9 +3047,9 @@ mod tests {
         ("sftpShowHidden", &["true", "", "yes"]),
         ("sftpMaxBps", &["-1", "", "1e6", "1048576000001"]),
         ("sftpVerifyTransfers", &["1", "", "on"]),
-        ("sftpConflictUpload", &["", "replace", "ASK"]),
-        ("sftpConflictDownload", &["", "newer"]),
-        ("sftpResumeDefault", &["skip", "rename", ""]),
+        ("sftpRunWhileLocked", &["1", "0", "", "off"]),
+        ("sftpConflictUpload", &["", "replace", "ASK", "resume"]),
+        ("sftpConflictDownload", &["", "older", "Newer", "resume"]),
         ("terminalScrollback", &["999", "50001", "", "5k"]),
         ("terminalBell", &["", "beep"]),
         ("terminalBackspace", &["", "delete"]),
@@ -2941,10 +3057,26 @@ mod tests {
         ("terminalAppCursorKeys", &["", "enabled"]),
         ("terminalAppKeypad", &["", "enabled"]),
         ("sftpShowOwnerCols", &["", "true"]),
+        (
+            "sftpLayout",
+            &["", "[]", "null", "\"{}\"", "{", "{} {}", "{\"size\":}"],
+        ),
+        (
+            "sftpLeaveOut",
+            &[
+                "",
+                "[]",
+                "{}",
+                "1",
+                r#"{"on":true}"#,
+                r#"{"on":true,"names":["src/node_modules"]}"#,
+            ],
+        ),
         ("sftpPreserveTs", &["", "false"]),
         ("sftpDualPane", &["", "yes"]),
         ("sftpCmpMode", &["off", "SIZE", "hash"]),
         ("sftpLocalDir:server-1", &["", "bad\0path"]),
+        ("sftpRemoteDir:server-1", &["", "bad\0path"]),
         ("quickConnectSave", &["", "true", "yes"]),
         ("deepLinkRegister", &["", "1", "on"]),
     ];
@@ -2990,6 +3122,38 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The layout of Files is bounded, in bytes.
+    #[test]
+    fn settings_set_bounds_the_layout() {
+        let db = test_db();
+        let vault = unlocked_vault();
+        let of = |len: usize| format!("{{\"a\":\"{}\"}}", "x".repeat(len - 8));
+        assert_eq!(of(4096).len(), 4096);
+        settings_set_in(&db, &vault, "sftpLayout", &of(4096)).unwrap();
+        for long in [
+            of(4097),
+            of(5 * 1024),
+            format!("{{\"a\":\"{}\"}}", "\u{e9}".repeat(2045)),
+        ] {
+            let refused = settings_set_in(&db, &vault, "sftpLayout", &long).unwrap_err();
+            assert_eq!(
+                refused.0,
+                "Invalid value for sftpLayout: expected a JSON object of at most 4096 bytes."
+            );
+        }
+        assert_eq!(db.get_config("setting.sftpLayout").unwrap(), Some(of(4096)));
+    }
+
+    /// The dialog shows this reason.
+    #[test]
+    fn settings_set_says_which_name_to_leave_out_is_none() {
+        let (db, vault) = (test_db(), unlocked_vault());
+        let value = r#"{"on":true,"names":["dist/"]}"#;
+        let refused = settings_set_in(&db, &vault, "sftpLeaveOut", value).unwrap_err();
+        let why = "\"dist/\" is not a name. Only names can be left out, not paths.";
+        assert_eq!(refused.0, why);
     }
 
     /// A fresh install has nothing stored; the UI must still be told the
@@ -7393,14 +7557,17 @@ fn audit_clear_in(db: &db::Database, vault: &VaultPasswordStore) -> CmdResult<se
 //  SETTINGS commands
 // ═════════════════════════════════════════════════════════════════════════════
 
-/// Key prefix for the per-server default local directory (`sftpLocalDir:<id>`).
-/// Shared by `settings_get`'s prefix read and `settings_set`'s validation so
-/// the two can never disagree about what the family is called.
-const SFTP_LOCAL_DIR_PREFIX: &str = "sftpLocalDir:";
+/// The server id in a key of [`SFTP_DIR_PREFIXES`]; none for a bare prefix.
+fn sftp_dir_server(key: &str) -> Option<&str> {
+    SFTP_DIR_PREFIXES
+        .iter()
+        .find_map(|prefix| key.strip_prefix(prefix))
+        .filter(|id| !id.is_empty())
+}
 
 /// Every setting key the app reads. `settings_get` returns these (plus the
-/// `sftpLocalDir:` family) and `settings_set` accepts only these, so the two
-/// cannot drift and the renderer cannot write keys nothing will ever read.
+/// [`SFTP_DIR_PREFIXES`] families) and `settings_set` accepts only these, so the
+/// two cannot drift and the renderer cannot write keys nothing will ever read.
 ///
 /// A key belongs here only if something actually reads it back. Four keys used
 /// to sit in this list with no reader anywhere - `theme` and `sshKeysDir` /
@@ -7417,15 +7584,21 @@ const SETTINGS_KEYS: &[&str] = &[
     "sftpShowHidden",
     "sftpDualPane",
     "sftpShowOwnerCols",
+    // The borders, the parts that are switched off, the columns and the sort orders of Files
+    // and Split. The key above is only read, where this one has no columns yet.
+    "sftpLayout",
+    // The names that are not shown, and not sent with a folder: a list and its switch.
+    leave_out::KEY,
     // FileZilla-parity transfer behavior (renderer mirror only works
     // in-session unless these load at startup).
     "sftpConflictUpload",
     "sftpConflictDownload",
     "sftpPreserveTs",
     "sftpCmpMode",
-    "sftpResumeDefault",
     "sftpMaxBps",
     "sftpVerifyTransfers",
+    // "Keep transferring files when the vault locks" (default on).
+    "sftpRunWhileLocked",
     "uiScale",
     "terminalScrollback",
     "terminalBackspace",
@@ -7444,13 +7617,17 @@ const SETTINGS_KEYS: &[&str] = &[
 /// be changed while it is locked (A6-08): a script in a locked window could
 /// otherwise switch the idle lock off (`autoLockMinutes` = 0 disables both the
 /// renderer timer and the backend watchdog), drop the delete and multi-line
-/// paste confirmations, or the update check. Display, terminal and
-/// file-browser preferences stay writable on a locked vault.
+/// paste confirmations, or the update check. And what decides about transfers
+/// behind a lock: whether they go on, and the bandwidth limit, which could
+/// bring them to a stop. Display, terminal and other file-browser preferences
+/// stay writable on a locked vault.
 const SECURITY_SETTINGS: &[&str] = &[
     "autoLockMinutes",
     "confirmDelete",
     "autoUpdateCheck",
     "confirmMultiLinePaste",
+    "sftpRunWhileLocked",
+    "sftpMaxBps",
 ];
 
 /// `sftp::queue::parallel_limit`'s fallback when `sftpParallel` is not stored.
@@ -7459,8 +7636,11 @@ const SFTP_PARALLEL_DEFAULT: u64 = 4;
 /// Largest `sftpMaxBps` the Settings row can produce: 1,000,000 MB/s.
 const SFTP_MAX_BPS_LIMIT: u64 = 1_000_000 * 1_048_576;
 
-/// Longest value accepted for a `sftpLocalDir:<id>` directory.
-const MAX_LOCAL_DIR_SETTING_BYTES: usize = 32 * 1024;
+/// Longest directory accepted for a key of [`SFTP_DIR_PREFIXES`].
+const MAX_DIR_SETTING_BYTES: usize = 32 * 1024;
+
+/// Longest `sftpLayout`: the page writes some hundred bytes.
+const MAX_LAYOUT_SETTING_BYTES: usize = 4096;
 
 /// The values `settings_set` accepts for one key.
 enum SettingDomain {
@@ -7468,8 +7648,13 @@ enum SettingDomain {
     Whole { min: u64, max: u64 },
     /// Exactly one of these strings.
     OneOf(&'static [&'static str]),
-    /// A local directory: non-empty, no NUL, bounded length.
-    LocalDir,
+    /// A directory, local or remote: non-empty, no NUL, bounded length.
+    Dir,
+    /// A JSON object of bounded length. What is in it is checked by the page, which
+    /// takes a value that it does not know as not set.
+    Json,
+    /// What [`LeaveOut::read`] takes.
+    LeaveOut,
 }
 
 /// Each key's domain, taken from what the renderer writes for it - so nothing
@@ -7477,7 +7662,7 @@ enum SettingDomain {
 /// "true"/"false", others "1"/"0", and their readers compare against exactly
 /// that spelling, so each key accepts only its own.
 fn setting_domain(key: &str) -> Option<SettingDomain> {
-    use SettingDomain::{LocalDir, OneOf, Whole};
+    use SettingDomain::{Dir, Json, OneOf, Whole};
     const TRUE_FALSE: &[&str] = &["true", "false"];
     const ONE_ZERO: &[&str] = &["1", "0"];
     Some(match key {
@@ -7495,26 +7680,35 @@ fn setting_domain(key: &str) -> Option<SettingDomain> {
             min: 0,
             max: SFTP_MAX_BPS_LIMIT,
         },
-        "confirmDelete" | "autoUpdateCheck" | "sftpVerifyTransfers" | "deepLinkRegister" => {
-            OneOf(TRUE_FALSE)
-        }
+        "confirmDelete"
+        | "autoUpdateCheck"
+        | "sftpVerifyTransfers"
+        | "sftpRunWhileLocked"
+        | "deepLinkRegister" => OneOf(TRUE_FALSE),
         "quickConnectSave" => OneOf(ONE_ZERO),
         "confirmMultiLinePaste"
         | "sftpShowHidden"
         | "sftpShowOwnerCols"
         | "sftpPreserveTs"
         | "sftpDualPane" => OneOf(ONE_ZERO),
-        "sftpConflictUpload" | "sftpConflictDownload" => {
-            OneOf(&["ask", "overwrite", "skip", "rename", "resume"])
-        }
-        "sftpResumeDefault" => OneOf(&["ask", "overwrite", "resume"]),
+        "sftpConflictUpload" | "sftpConflictDownload" => OneOf(&[
+            "ask",
+            "overwrite",
+            "newer",
+            "sizeDiffers",
+            "newerOrSize",
+            "skip",
+            "rename",
+        ]),
         // "" is how the comparison toggle stores "off".
         "sftpCmpMode" => OneOf(&["", "size", "mtime"]),
         "terminalBell" => OneOf(&["visual", "sound", "silent"]),
         "terminalBackspace" => OneOf(&["default", "backspace"]),
         "terminalHomeEnd" => OneOf(&["default", "rxvt"]),
         "terminalAppCursorKeys" | "terminalAppKeypad" => OneOf(&["default", "disabled"]),
-        k if k.starts_with(SFTP_LOCAL_DIR_PREFIX) => LocalDir,
+        "sftpLayout" => Json,
+        leave_out::KEY => SettingDomain::LeaveOut,
+        k if sftp_dir_server(k).is_some() => Dir,
         _ => return None,
     })
 }
@@ -7531,9 +7725,15 @@ fn validate_setting_value(key: &str, value: &str) -> CmdResult<()> {
                 && value.parse::<u64>().is_ok_and(|n| (min..=max).contains(&n))
         }
         Some(SettingDomain::OneOf(allowed)) => allowed.contains(&value),
-        Some(SettingDomain::LocalDir) => {
-            !value.is_empty() && value.len() <= MAX_LOCAL_DIR_SETTING_BYTES && !value.contains('\0')
+        Some(SettingDomain::Dir) => {
+            !value.is_empty() && value.len() <= MAX_DIR_SETTING_BYTES && !value.contains('\0')
         }
+        Some(SettingDomain::Json) => {
+            value.len() <= MAX_LAYOUT_SETTING_BYTES
+                && serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(value).is_ok()
+        }
+        // The user types these names, so the reason is a sentence for him.
+        Some(SettingDomain::LeaveOut) => return LeaveOut::read(value).map(drop).map_err(CmdError),
         None => false,
     };
     if valid {
@@ -7547,8 +7747,11 @@ fn validate_setting_value(key: &str, value: &str) -> CmdResult<()> {
             let shown: Vec<String> = allowed.iter().map(|a| format!("\"{a}\"")).collect();
             format!("one of {}", shown.join(", "))
         }
-        Some(SettingDomain::LocalDir) => "a directory path".to_string(),
-        None => "a known setting".to_string(),
+        Some(SettingDomain::Dir) => "a directory path".to_string(),
+        Some(SettingDomain::Json) => {
+            format!("a JSON object of at most {MAX_LAYOUT_SETTING_BYTES} bytes")
+        }
+        Some(SettingDomain::LeaveOut) | None => "a known setting".to_string(),
     };
     Err(format!("Invalid value for {key}: expected {expected}.").into())
 }
@@ -7599,12 +7802,12 @@ fn collect_settings(
 }
 
 /// Read every persisted setting into one map: the `SETTINGS_KEYS` allowlist
-/// plus the `sftpLocalDir:` family (one key per server id, so it cannot live in
-/// the fixed list). Shared by `settings_get` and the vault backup so the two
-/// can never disagree about what "the settings" are - the backup used to carry
-/// a hand-written list of six keys, three of which nothing read, and restore
-/// dropped the whole map on the floor. The backup takes only what is stored
-/// (no defaults): restoring it must not pin today's defaults over settings
+/// plus the [`SFTP_DIR_PREFIXES`] families (one key per server id, so they
+/// cannot live in the fixed list). Shared by `settings_get` and the vault backup
+/// so the two can never disagree about what "the settings" are - the backup used
+/// to carry a hand-written list of six keys, three of which nothing read, and
+/// restore dropped the whole map on the floor. The backup takes only what is
+/// stored (no defaults): restoring it must not pin today's defaults over settings
 /// the user set on the target machine.
 fn collect_stored_settings(
     db: &crate::db::Database,
@@ -7618,12 +7821,14 @@ fn collect_stored_settings(
             settings.insert(key.to_string(), serde_json::Value::String(val));
         }
     }
-    for (key, val) in db
-        .list_config_prefix(&format!("setting.{SFTP_LOCAL_DIR_PREFIX}"))
-        .map_err(|e| e.to_string())?
-    {
-        if let Some(bare) = key.strip_prefix("setting.") {
-            settings.insert(bare.to_string(), serde_json::Value::String(val));
+    for prefix in SFTP_DIR_PREFIXES {
+        for (key, val) in db
+            .list_config_prefix(&format!("setting.{prefix}"))
+            .map_err(|e| e.to_string())?
+        {
+            if let Some(bare) = key.strip_prefix("setting.") {
+                settings.insert(bare.to_string(), serde_json::Value::String(val));
+            }
         }
     }
     Ok(settings)
@@ -7643,8 +7848,7 @@ fn collect_stored_settings(
 fn sanitize_backup_settings(settings: &mut serde_json::Map<String, serde_json::Value>) -> usize {
     let before = settings.len();
     settings.retain(|key, value| {
-        let known = SETTINGS_KEYS.contains(&key.as_str())
-            || (key.starts_with(SFTP_LOCAL_DIR_PREFIX) && key.len() > SFTP_LOCAL_DIR_PREFIX.len());
+        let known = SETTINGS_KEYS.contains(&key.as_str()) || sftp_dir_server(key).is_some();
         known
             && value
                 .as_str()
@@ -7681,21 +7885,17 @@ fn settings_set_in(
         return Err("Bitwarden sync settings must be changed via the sync settings dialog.".into());
     }
     // Allowlist, not a denylist: `settings_get` only ever reads the keys in
-    // SETTINGS_KEYS plus the sftpLocalDir: family, so anything else written
+    // SETTINGS_KEYS plus the SFTP_DIR_PREFIXES families, so anything else written
     // here is unreadable clutter at best. Accepting arbitrary keys let a
     // compromised renderer write unbounded rows into the same `config` table
     // that holds the Bitwarden secrets, which is worth refusing outright.
-    let known = SETTINGS_KEYS.contains(&key)
-        || (key.starts_with(SFTP_LOCAL_DIR_PREFIX) && key.len() > SFTP_LOCAL_DIR_PREFIX.len());
-    if !known {
+    let server = sftp_dir_server(key);
+    if !SETTINGS_KEYS.contains(&key) && server.is_none() {
         return Err(format!("Unknown setting: {key}").into());
     }
     // A Quick connect that was not saved leaves nothing in the database.
-    if key.starts_with(&format!(
-        "{SFTP_LOCAL_DIR_PREFIX}{}",
-        crate::quick_connect::EPHEMERAL_PREFIX
-    )) {
-        return Err("Save this server to remember a local folder for it.".into());
+    if server.is_some_and(crate::quick_connect::is_ephemeral_id) {
+        return Err("Save this server to remember its folders.".into());
     }
     if SECURITY_SETTINGS.contains(&key) {
         require_unlocked(vault)?;
@@ -8863,8 +9063,106 @@ mod rw_tests {
 
     // ── Locking a locked vault ────────────────────────────────────────
 
+    /// Not stored means on. When the answer cannot be read, the transfers pause.
+    #[test]
+    fn the_setting_decides_what_a_lock_does() {
+        let db = test_db();
+        assert!(runs_while_locked(&db));
+        for on in [false, true] {
+            settings_set_in(&db, &unlocked(), "sftpRunWhileLocked", &on.to_string()).unwrap();
+            assert_eq!(runs_while_locked(&db), on);
+        }
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(sqlx::query("DROP TABLE config").execute(&db.pool))
+            .unwrap();
+        assert!(!runs_while_locked(&db));
+    }
+
+    /// Every lock asks the setting, and an exit does not. The functions need the
+    /// app, so this looks at their text.
+    #[test]
+    fn a_lock_and_an_exit_say_what_becomes_of_the_transfers() {
+        let source = include_str!("mod.rs");
+        let body = |head: &str| {
+            let from = source.split(head).nth(1).expect(head);
+            from.split("\n}\n").next().unwrap()
+        };
+        assert!(body("fn lock_vault_internal(").contains("lock_vault(app, false)"));
+        assert!(body("fn end_for_exit(").contains("lock_vault(app, true);"));
+        let lock = body("fn lock_vault(");
+        let at = |text| lock.find(text).expect(text);
+        // Only the second part, after the password is gone, may wait for the database.
+        let (ends, transfers) = lock.split_once("mcp::teardown_all(app);").unwrap();
+        assert!(ends.contains("end_sessions(app)") && !ends.contains("(db)"));
+        assert!(transfers.contains("vault_locked(app, !exits && runs_while_locked(db))"));
+        // Paused files of an unsaved server are spared only when the password is gone before
+        // the server, and the others are given up only when the server is gone by then.
+        let forgets = at("quick_connect::EphemeralRegistry");
+        assert!(ends.len() < forgets && forgets < at("vault_locked(app, "));
+    }
+
+    /// The only thing that a locked page gets to know of the transfers.
+    #[test]
+    fn the_vault_status_says_how_many_files_are_left() {
+        let source = include_str!("mod.rs");
+        let status = source.split("pub fn vault_status(").nth(1).unwrap();
+        let status = status.split("\n}\n").next().unwrap();
+        assert!(status.contains("\"filesLeft\": queue.left(),"));
+        assert!(status.contains("\"filesWaiting\": queue.waiting(),"));
+        assert!(status.contains("\"filesAsking\": queue.asking(),"));
+    }
+
+    /// Transfers go on behind a lock. So no command that has to do with a
+    /// session, an open file or a transfer works there without asking whether
+    /// the vault is unlocked, except those that only end something and those
+    /// that look for a session with a shell, of which a lock leaves none.
+    #[test]
+    fn no_command_works_on_a_session_while_locked() {
+        const FREE: [&str; 5] = [
+            "terminal_resize",
+            "terminal_disconnect",
+            "sftp_close",
+            "sftp_close_edit",
+            "sftp_search_cancel",
+        ];
+        const CHECKS: [&str; 4] = [
+            "require_unlocked(&app)?;",
+            "sftp_from_session(&app, ",
+            "capture_vault_generation(&app)?",
+            "vault_password(&app)?.is_empty()",
+        ];
+        let mut looked_at = Vec::new();
+        for source in [
+            include_str!("mod.rs"),
+            include_str!("sftp.rs"),
+            include_str!("terminal.rs"),
+            include_str!("server.rs"),
+            include_str!("../assistant/mod.rs"),
+            include_str!("../assistant/mcp.rs"),
+        ] {
+            for command in source.split("\n#[tauri::command").skip(1) {
+                let command = command.split("\n}\n").next().unwrap();
+                let (head, body) = command.split_once("{\n").unwrap();
+                let name = head.split("fn ").nth(1).unwrap();
+                let name = name.split('(').next().unwrap();
+                let of_session = ["session_id:", "job_ids:", "edit_id:"];
+                if !name.starts_with("sftp_queue_") && !of_session.iter().any(|p| head.contains(p))
+                {
+                    continue;
+                }
+                looked_at.push(name);
+                let checked = CHECKS.iter().any(|check| body.contains(check));
+                assert_eq!(checked, !FREE.contains(&name), "{name}");
+            }
+        }
+        assert!(looked_at.len() > 30, "{looked_at:?}");
+        assert!(FREE.iter().all(|name| looked_at.contains(name)));
+    }
+
     /// The tray's Lock locks the vault, then the renderer asks `vault_lock`
-    /// again: a second `vault.lock` audit row for one lock.
+    /// again: a second `vault.lock` audit row for one lock. It says which
+    /// connections stay open.
     #[test]
     fn rw_a1_locking_a_locked_vault_writes_no_second_audit_row() {
         let db = test_db();
@@ -8874,12 +9172,17 @@ mod rw_tests {
         let teardown = || {
             teardowns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         };
+        let transfers = || {
+            assert!(!vault.is_set(), "this can take long");
+            let n = teardowns.load(std::sync::atomic::Ordering::SeqCst);
+            format!("detail {n}")
+        };
         assert!(
-            lock_vault_with(&generations, &vault, &db, &teardown),
+            lock_vault_with(&generations, &vault, &db, &teardown, &transfers),
             "it was unlocked"
         );
         assert!(
-            !lock_vault_with(&generations, &vault, &db, &teardown),
+            !lock_vault_with(&generations, &vault, &db, &teardown, &transfers),
             "already locked"
         );
         let rows = db
@@ -8887,8 +9190,9 @@ mod rw_tests {
             .unwrap()
             .into_iter()
             .filter(|r| r.action == "vault.lock")
-            .count();
-        assert_eq!(rows, 1, "one lock, one audit row");
+            .map(|r| r.details)
+            .collect::<Vec<_>>();
+        assert_eq!(rows, ["detail 1"], "one lock, one audit row");
         assert!(!vault.is_set());
         // A lock request still bumps the generation (an unlock running at
         // that moment must lose) and ends whatever could be left over.
@@ -10166,7 +10470,7 @@ mod fw_tests {
         }
         assert_eq!(
             (file_titles, message_titles),
-            (8, 5),
+            (8, 6),
             "the dialogs that take a title"
         );
     }

@@ -19,10 +19,11 @@
  * Without it the browser checks are skipped rather than failing, so a checkout
  * that has not set it up still runs every other check. The static checks
  * (check-ipc-args.js, check-mcp-contract.js, ...) need no browser and run on their own.
+ * SSHSPAN_RENDERER_DIR points the run at another copy of the renderer.
  */
 'use strict';
 
-const { failures, check, loadChromium, serve, openPage } = require('./lib/renderer-harness');
+const { failures, check, loadChromium, serve, rendererDir, openPage } = require('./lib/renderer-harness');
 
 // The static server, the Playwright lookup, check() and openPage() live in
 // scripts/lib/renderer-harness.js, shared with the other renderer suites.
@@ -65,7 +66,7 @@ async function checkKeyListGrouping(browser, server) {
       orphans: true, hostOrphans: false,
     },
     server_list: { servers: [] },
-    settings_get: {},
+    settings_get: { sftpDualPane: '0' },
   });
 
   const shape = await page.evaluate(() =>
@@ -121,7 +122,7 @@ async function checkConnectPicker(browser, server) {
       allKeyCategories: {}, orphans: true, hostOrphans: true,
     },
     server_list: { servers },
-    settings_get: {},
+    settings_get: { sftpDualPane: '0' },
   });
 
   // Nothing but switchView('connect') loads the server list, so this is the
@@ -209,7 +210,7 @@ async function checkConnectPicker(browser, server) {
   await page.close();
 }
 
-// ─── SFTP local pane: selection, context menu, column toggle ───────────────
+// ─── SFTP local pane: selection, context menu, columns ─────────────────────
 
 async function checkSftpLocalPane(browser, server) {
   console.log('sftp local pane');
@@ -218,7 +219,7 @@ async function checkSftpLocalPane(browser, server) {
     key_list: { keys: [KEY('k1', 'a-key', [])] },
     category_list: { categories: [], allKeyCategories: {}, orphans: false, hostOrphans: false },
     server_list: { servers: [] },
-    settings_get: {},
+    settings_get: { sftpDualPane: '0' },
     // Stub reply for the fake sftp_local_list IPC - a Windows-shaped path so
     // the separator handling gets exercised, with no real user in it.
     sftp_local_list: {
@@ -247,20 +248,12 @@ async function checkSftpLocalPane(browser, server) {
     // The SFTP shortcuts only act on a panel that is on screen, so show the
     // Servers view the panel lives in, as the app does.
     await switchView('connect');
-    // Pane-scoped shortcuts (Ctrl+A) resolve the active tab, so the harness has
-    // to name one - the same thing activateSessionTab does in the real app.
-    state.activeTabId = tabId;
     state.sessions.set(tabId, {
       tabId, sessionId: 'sess', serverId: 'srv', serverName: 'host',
       host: '10.0.0.1', port: 22, mode: 'sftp', sftpReady: true, sftpPath: '/', ended: false,
     });
-    const panel = buildSftpPanel(tabId);
-    document.getElementById('sftpBody').appendChild(panel);
-    panel.style.display = 'flex';
-    document.getElementById('sftpBody').classList.add('visible');
-    // buildSftpPanel wires the toolbar but does not fetch; the real app calls
-    // this on connect. Needed here so the remote side has rows for the
-    // pane-scoped Ctrl+A check.
+    activateSessionSurface(tabId);
+    // Rows on the remote side too, for the pane-scoped Ctrl+A check.
     await refreshSftpPanel(tabId);
     toggleDualPane(tabId);                       // open the local pane
     await new Promise(r => setTimeout(r, 300));
@@ -288,7 +281,7 @@ async function checkSftpLocalPane(browser, server) {
   // row, new-folder on empty space. It previously carried only Open/Upload/
   // Copy path because the backend had no local mutation commands at all.
   check('it opens the app menu for a folder', ctx.items,
-    ['Open', 'Upload folder', 'Copy path', 'Rename...', 'Delete', 'Open in file manager', 'Refresh']);
+    ['Open', 'Upload folder', 'Add to queue', 'New folder...', 'New folder and open it...', 'Refresh', 'Rename', 'Move to...', 'Delete', 'Copy path', 'Open in file manager']);
   check('and retargets the selection to the row under the pointer', ctx.selected, 1);
 
   const empty = await page.evaluate(async () => {
@@ -305,7 +298,7 @@ async function checkSftpLocalPane(browser, server) {
   });
   check('the empty space below the rows is covered too', empty.prevented, true);
   check('with a directory-level menu', empty.items,
-    ['Parent directory', 'Copy current path', 'Set as default local directory', 'New folder...', 'Refresh']);
+    ['Parent directory', 'Copy current path', 'New folder...', 'New folder and open it...', 'Filter...', 'Refresh']);
 
   const sel = await page.evaluate(async () => {
     closeKeyConnectMenu();
@@ -321,14 +314,14 @@ async function checkSftpLocalPane(browser, server) {
     return {
       after1, afterShift,
       items: menu ? Array.from(menu.querySelectorAll('.ctx-item')).map(b => b.textContent.trim()) : [],
-      status: (document.getElementById('sftpStatusLeft-t1') || {}).textContent || '',
+      status: ['Local', ''].map((side) => document.getElementById(`sftp${side}Tbody-t1`).closest('.sftp-pane').querySelector('.sftp-status-text').textContent),
     };
   });
   check('a plain click selects one row', sel.after1, 1);
   check('shift-click extends the range', sel.afterShift, 3);
   check('the menu acts on the whole selection', sel.items,
-    ['Upload 3 items', 'Copy 3 paths', 'Delete 3 items', 'Open containing folder', 'Refresh']);
-  check('the status bar counts the local selection', /local: 3 items, 3 selected/.test(sel.status), true);
+    ['Open', 'Upload 3 items', 'Add 3 items to queue', 'New folder...', 'New folder and open it...', 'Refresh', 'Rename', 'Move 3 items to...', 'Delete 3 items', 'Copy 3 paths', 'Open containing folder']);
+  check('the status line of each side counts its own', sel.status, ['1 file and 2 folders selected. Total size: 1.2 KB', '2 folders']);
 
   // Ctrl+A follows the pane last clicked: clicking a local row then pressing
   // Ctrl+A must select every local entry, not the remote listing. The handler
@@ -357,42 +350,48 @@ async function checkSftpLocalPane(browser, server) {
   check('Ctrl+A follows the pointer back to the remote pane',
     selectAll.afterRemoteClick > 0, true);
 
-  // The Columns button flips .show-owner-cols on the panel; nothing read it.
-  const cols = await page.evaluate(async () => {
-    closeKeyConnectMenu();
-    const panel = document.getElementById('sftpPanel-t1');
-    const btn = Array.from(panel.querySelectorAll('.sftp-toolbar .ghost-btn'))
-      .find(b => b.textContent.trim() === 'Columns');
-    const cell = panel.querySelector('.col-extra');
-    const before = getComputedStyle(cell).display;
-    btn.click();
-    await new Promise(r => setTimeout(r, 40));
-    const off = getComputedStyle(cell).display;
-    btn.click();
-    await new Promise(r => setTimeout(r, 40));
-    return { before, off, on: getComputedStyle(cell).display };
-  });
-  check('permissions/owner columns start visible', cols.before, 'table-cell');
-  check('the Columns button actually hides them', cols.off, 'none');
-  check('and brings them back', cols.on, 'table-cell');
+  // Type, Permissions and Owner: where the list is wide enough, unless the user
+  // chose otherwise in the menu of the columns.
+  await page.evaluate(() => closeKeyConnectMenu());
+  const columns = () => page.$$eval('#sftpPanel-t1 .sftp-remote th', (ths) => ths.filter((th) => th.getClientRects().length).map((th) => th.dataset.sort));
+  const choose = async (label) => {
+    await page.click('#sftpPanel-t1 .sftp-tb-more');
+    await page.locator('#keyConnectMenu .ctx-item', { hasText: 'Columns...' }).click();
+    await page.locator('#keyConnectMenu .ctx-item', { hasText: label }).click();
+    return columns();
+  };
+  const three = ['name', 'size', 'modified'];
+  check('permissions and owner show in a wide pane', await columns(), [...three, 'permissions', 'owner']);
+  check('without its tick a column goes', await choose('Owner'), [...three, 'permissions']);
+  check('and Default columns brings it back', await choose('Default columns'), [...three, 'permissions', 'owner']);
+  const resized = async (width, height) => {
+    await page.setViewportSize({ width, height });
+    await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))); // the columns go with the picture
+  };
+  await resized(1100, 720);
+  check('in a narrower pane the owner gives way', await columns(), [...three, 'permissions']);
+  await resized(880, 560);
+  check('and in the narrowest window the permissions too', await columns(), three);
   check('no page errors', errors, []);
   await page.close();
 }
 
-// ─── transfer queue: grouped by server, then by remote directory ───────────
+// ─── transfer queue: one flat table ─────────────────────────────────────────
 
-async function checkQueueGrouping(browser, server) {
-  console.log('transfer queue grouping');
+async function checkQueueTable(browser, server) {
+  console.log('transfer queue table');
   const { page, errors } = await openPage(browser, server, {
     vault_status: { hasVault: true, unlocked: true },
     key_list: { keys: [KEY('k1', 'a-key', [])] },
     category_list: { categories: [], allKeyCategories: {}, orphans: false, hostOrphans: false },
     server_list: { servers: [] },
-    settings_get: {},
+    settings_get: { sftpDualPane: '0' },
+    sftp_list_dir: { entries: [], path: '/' },
+    sftp_bookmarks_list: { bookmarks: [] },
     sftp_queue_list: { jobs: [] },
   });
 
-  // Oldest first, the order queueJobs itself holds.
+  // The order of the queue, which is the order in which they will run.
   const JOB = (id, server, remotePath, state, extra) => Object.assign({
     id, kind: 'upload', serverName: server, remotePath,
     localPath: '/tmp/' + id, size: 1000, bytesDone: 0, state,
@@ -401,83 +400,49 @@ async function checkQueueGrouping(browser, server) {
     JOB('1', 'us-slc', '/root/dump.sql', 'done', { kind: 'download', bytesDone: 1000 }),
     JOB('2', 'eu-da-mx', '/var/www/html/index.php', 'queued'),
     JOB('3', 'eu-da-mx', '/var/www/html/app.js', 'active', { bytesDone: 500 }),
-    JOB('4', 'eu-da-mx', '/var/www/html/css/site.css', 'queued'),
+    JOB('4', 'eu-da-mx', '/var/www/html/css/site.css', 'paused'),
     JOB('5', 'eu-da-mx', '/var/www/html/css/img/logo.png', 'queued'),
     JOB('6', 'eu-da-mx', '/var/www/README.md', 'queued'),
-    JOB('7', 'eu-da-mx', '/top-level.txt', 'queued'),
+    JOB('7', 'eu-da-mx', '/top-level.txt', 'active'),
   ];
 
-  const draw = () => page.evaluate(() =>
-    Array.from(document.getElementById('sftpQueueList').children).map((el) => {
-      const depth = Number(getComputedStyle(el).getPropertyValue('--q-depth')) || 0;
-      if (el.classList.contains('sftp-queuegroup')) {
-        return { depth, kind: el.classList.contains('q-group-server') ? 'server' : 'dir',
-                 label: el.querySelector('.q-grouplabel').textContent,
-                 count: Number(el.querySelector('.q-groupcount').textContent),
-                 collapsed: el.classList.contains('collapsed') };
-      }
-      return { depth, kind: 'job', label: el.querySelector('.q-name').textContent.trim() };
-    }));
-
-  await page.evaluate((jobs) => {
-    queueJobs.clear();
-    for (const j of jobs) queueJobs.set(j.id, j);
-    const panel = buildQueuePanel();
-    document.getElementById('sftpBody').appendChild(panel);
-    panel.style.display = 'flex';
-    document.getElementById('sftpBody').classList.add('visible');
-    queueTab = 'queued';
+  /// The rows of a tab, each with its remote path and its status.
+  const rows = (tab) => page.evaluate(async (t) => {
+    queueTab = t;
     renderQueuePanel();
+    await new Promise((r) => setTimeout(r, 40));
+    return [...document.querySelectorAll('#sftpQueueList tbody tr')].map((row) => ['.q-to', '.q-status'].map((s) => row.querySelector(s).textContent));
+  }, tab);
+
+  await page.evaluate(async (jobs) => {
+    state.sessions.set('t1', {
+      tabId: 't1', sessionId: 'sess', serverId: 'srv', serverName: 'host',
+      host: '10.0.0.1', port: 22, mode: 'sftp', sftpReady: true, sftpPath: '/', ended: false,
+    });
+    await switchView('connect');
+    activateSessionSurface('t1');
+    for (const j of jobs) queueJobs.set(j.id, j);
   }, jobs);
 
-  check('the queue nests server > folder > file', await draw(), [
-    { depth: 0, kind: 'server', label: 'eu-da-mx', count: 6, collapsed: false },
-    // A run of folders holding nothing but one subfolder collapses to one row.
-    { depth: 1, kind: 'dir', label: 'var/www', count: 5, collapsed: false },
-    { depth: 2, kind: 'dir', label: 'html', count: 4, collapsed: false },
-    { depth: 3, kind: 'dir', label: 'css', count: 2, collapsed: false },
-    { depth: 4, kind: 'dir', label: 'img', count: 1, collapsed: false },
-    { depth: 5, kind: 'job', label: 'logo.png' },
-    // Files sit beside the subfolders at their own level, not after all of them.
-    { depth: 4, kind: 'job', label: 'site.css' },
-    { depth: 3, kind: 'job', label: 'app.js' },
-    { depth: 3, kind: 'job', label: 'index.php' },
-    { depth: 2, kind: 'job', label: 'README.md' },
-    { depth: 1, kind: 'job', label: 'top-level.txt' },
+  check('the queue has one row per file: running, waiting, paused', await rows('queued'), [
+    ['/var/www/html/app.js', 'Starting'],
+    ['/top-level.txt', 'Starting'],
+    ['/var/www/html/index.php', 'Queued'],
+    ['/var/www/html/css/img/logo.png', 'Queued'],
+    ['/var/www/README.md', 'Queued'],
+    ['/var/www/html/css/site.css', 'Paused, not connected'],
   ]);
 
-  // Only the filename indents; the progress columns stay in one line.
-  check('indentation does not move the progress column', await page.evaluate(() => {
-    const lefts = Array.from(document.querySelectorAll('#sftpQueueList .sftp-queueitem .q-prog'))
-      .map(c => Math.round(c.getBoundingClientRect().left));
-    return new Set(lefts).size;
-  }), 1);
+  check('every column has one left edge, that of its title', await page.evaluate(() => {
+    const table = document.querySelector('#sftpQueueList table');
+    return [...table.querySelectorAll('th')].filter((th) => th.getClientRects().length).map((th) => {
+      const lefts = [th, ...table.querySelectorAll(`tbody td:nth-child(${th.cellIndex + 1})`)].map((n) => n.getBoundingClientRect().left);
+      return new Set(lefts).size;
+    });
+  }), [1, 1, 1, 1, 1, 1, 1]);
 
-  const collapsed = await page.evaluate(async () => {
-    Array.from(document.querySelectorAll('.sftp-queuegroup'))
-      .find(r => r.querySelector('.q-grouplabel').textContent === 'css').click();
-    await new Promise(r => setTimeout(r, 40));
-    return Array.from(document.getElementById('sftpQueueList').children).length;
-  });
-  check('collapsing a folder hides its whole branch', collapsed, 8); // 11 - css's 3 rows
-
-  check('the collapse survives a progress redraw', await page.evaluate(async () => {
-    renderQueuePanel();
-    await new Promise(r => setTimeout(r, 40));
-    return Array.from(document.querySelectorAll('.sftp-queuegroup.collapsed'))
-      .map(r => r.querySelector('.q-grouplabel').textContent);
-  }), ['css']);
-
-  // The Done tab is a different job set; the same grouping has to apply.
-  check('the other tabs group too', await page.evaluate(async () => {
-    queueTab = 'done';
-    renderQueuePanel();
-    await new Promise(r => setTimeout(r, 40));
-    return Array.from(document.getElementById('sftpQueueList').children).map(el =>
-      el.classList.contains('sftp-queuegroup')
-        ? el.querySelector('.q-grouplabel').textContent
-        : el.querySelector('.q-name').textContent.trim());
-  }), ['us-slc', 'root', 'dump.sql']);
+  check('the tab of the finished ones has the same table', await rows('done'), [['/root/dump.sql', '']]);
+  check('and that of the failed ones, which is empty', await rows('failed'), []);
 
   check('no page errors', errors, []);
   await page.close();
@@ -652,7 +617,7 @@ async function checkUxRefactor(browser, server) {
   await page.close();
 }
 
-// ─── session surface: split view and the remote path breadcrumb ────────────
+// ─── session surface: the remote path box and Split ───────────────────────
 
 async function checkSessionSurface(browser, server) {
   console.log('session surface');
@@ -661,7 +626,7 @@ async function checkSessionSurface(browser, server) {
     key_list: { keys: [UX_KEY('k1', 'a-key')] },
     category_list: { categories: [], allKeyCategories: {}, orphans: false, hostOrphans: false },
     server_list: { servers: [] },
-    settings_get: {},
+    settings_get: { sftpDualPane: '0' },
     sftp_list_dir: { entries: [], path: '/srv/api/releases' },
     sftp_bookmarks_list: { bookmarks: [] },
     sftp_queue_list: { jobs: [] },
@@ -674,69 +639,49 @@ async function checkSessionSurface(browser, server) {
       host: '10.0.0.1', port: 22, mode: 'sftp', sftpReady: true,
       sftpPath: '/srv/api/releases', ended: false,
     });
-    state.activeTabId = 't1';
-    const panel = buildSftpPanel('t1');
-    document.getElementById('sftpBody').appendChild(panel);
-    panel.style.display = 'flex';
-    document.getElementById('sftpBody').classList.add('visible');
-    renderRemoteCrumbs('t1');
-    await new Promise(r => setTimeout(r, 120));
-    return Array.from(document.querySelectorAll('#sftpCrumbs-t1 .sftp-crumb')).map(b => b.textContent);
+    window.tabSessionLive = () => true; // no shell is needed for the surfaces
+    await switchView('connect');
+    activateSessionSurface('t1');
+    await refreshSftpPanel('t1');
+    return document.getElementById('sftpPath-t1').value;
   });
-  // The path was a text field: going up two levels meant editing a string.
-  check('the remote path renders as clickable segments', built, ['/', 'srv', 'api', 'releases']);
-  check('the deepest segment is marked as where you are', await page.evaluate(() =>
-    document.querySelector('#sftpCrumbs-t1 .sftp-crumb.current').textContent), 'releases');
-
-  const edit = await page.evaluate(async () => {
-    editRemotePath('t1');
-    await new Promise(r => setTimeout(r, 40));
-    const typing = { box: !document.getElementById('sftpPath-t1').hidden, crumbs: document.getElementById('sftpCrumbs-t1').hidden };
-    showRemoteCrumbs('t1');
-    await new Promise(r => setTimeout(r, 40));
-    return { typing, back: { box: document.getElementById('sftpPath-t1').hidden, crumbs: !document.getElementById('sftpCrumbs-t1').hidden } };
-  });
-  check('clicking the path hands you the editable field', edit.typing, { box: true, crumbs: true });
-  check('and it returns to the breadcrumb afterwards', edit.back, { box: true, crumbs: true });
+  check('the remote path box shows the folder', built, '/srv/api/releases');
+  // Going up two levels must not mean editing a string.
+  await page.click('#sftpPanel-t1 .sftp-remote .sftp-pathmenu');
+  check('its drop-down has the folders above, nearest first', await page.$$eval('#keyConnectMenu .ctx-item', (bs) => bs.map((b) => b.textContent.trim())),
+    ['/srv/api', '/srv', '/', 'Copy path']);
+  await page.keyboard.press('Escape');
+  await page.fill('#sftpPath-t1', '/half');
+  await page.keyboard.press('Escape');
+  check('Escape puts the path back after an edit', await page.inputValue('#sftpPath-t1'), '/srv/api/releases');
 
   // Split is the point of the surface control: both at once, not either/or.
-  const split = await page.evaluate(async () => {
-    window.showSplitForTab('t1');
-    await new Promise(r => setTimeout(r, 60));
-    const surface = document.getElementById('sessionSurface');
+  const surface = () => page.evaluate(() => {
+    const at = (id) => { const n = document.getElementById(id); return n.getClientRects().length ? n.getBoundingClientRect() : null; };
+    const [all, files, splitter, term] = ['sessionSurface', 'sftpBody', 'surfaceSplitter', 'terminalBody'].map(at);
     return {
-      split: surface.classList.contains('split'),
-      row: getComputedStyle(surface).flexDirection,
-      termVisible: getComputedStyle(document.getElementById('terminalBody')).display !== 'none',
-      filesVisible: document.getElementById('sftpBody').classList.contains('visible'),
-      splitter: !document.getElementById('surfaceSplitter').hidden,
+      split: document.getElementById('sessionSurface').classList.contains('split'), files: !!files, term: !!term,
+      stacked: !!(files && splitter && term) && files.bottom <= splitter.top + 0.5 && splitter.bottom <= term.top + 0.5,
+      wide: !!(files && term) && files.width === all.width && term.width === all.width,
     };
   });
-  check('split shows the shell and the file browser together', split,
-    { split: true, row: 'row', termVisible: true, filesVisible: true, splitter: true });
-
-  const back = await page.evaluate(async () => {
-    window.showSshForTab('t1');
-    await new Promise(r => setTimeout(r, 60));
-    return {
-      split: document.getElementById('sessionSurface').classList.contains('split'),
-      filesVisible: document.getElementById('sftpBody').classList.contains('visible'),
-    };
-  });
-  check('leaving split restores the single surface', back, { split: false, filesVisible: false });
+  await page.evaluate(() => setSessionMode('split'));
+  check('Split shows the files above the shell, both at full width', await surface(), { split: true, files: true, term: true, stacked: true, wide: true });
+  await page.evaluate(() => setSessionMode('ssh'));
+  check('leaving Split restores the single surface', await surface(), { split: false, files: false, term: true, stacked: false, wide: false });
 
   check('no page errors', errors, []);
   await page.close();
 }
 
 (async () => {
-  const server = await serve();
+  const server = await serve(rendererDir());
   const browser = await chromium.launch();
   try {
     await checkKeyListGrouping(browser, server);
     await checkConnectPicker(browser, server);
     await checkSftpLocalPane(browser, server);
-    await checkQueueGrouping(browser, server);
+    await checkQueueTable(browser, server);
     await checkUxRefactor(browser, server);
     await checkSessionSurface(browser, server);
   } finally {

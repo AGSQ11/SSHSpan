@@ -28,7 +28,7 @@ const ROOT = path.resolve(__dirname, '..');
 // Every renderer script, including the two app.js loads last (assistant.js,
 // mcp.js): a same-named top-level declaration in either would replace app.js's
 // for every caller, and they were the ones not checked (A8-17).
-const FILES = ['src/renderer/app.js', 'src/renderer/sftp.js', 'src/renderer/terminal.js', 'src/renderer/icons.js',
+const FILES = ['src/renderer/app.js', 'src/renderer/sftp-list.js', 'src/renderer/sftp.js', 'src/renderer/terminal.js', 'src/renderer/icons.js',
   'src/renderer/assistant.js', 'src/renderer/mcp.js'];
 
 // Identifiers this project owns. A call to anything else (browser or library
@@ -132,7 +132,7 @@ const problems = [];
 
 // ---- Duplicate top-level names across files -------------------------------
 // The renderer's scripts are classic <script> tags sharing ONE global scope,
-// loaded app.js -> terminal.js -> sftp.js. Two files declaring the same
+// loaded app.js -> terminal.js -> sftp-list.js -> sftp.js. Two files declaring the same
 // top-level name is not a shadow, it is a REPLACEMENT: the later one wins for
 // every caller in every file, silently.
 //

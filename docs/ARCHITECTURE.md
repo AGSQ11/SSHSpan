@@ -4,7 +4,7 @@
 **Status:** describes v1.10.0, the PuTTY session import, Quick connect and the PMXSpan
 integration, none of which is released yet (Unreleased in the CHANGELOG). Quick connect and the
 PMXSpan integration - their lines in the system diagram, their rows in the module table, the IPC
-count (121) and its groups, the new event, the schema rows and the "Quick connect and PMXSpan
+count (123) and its groups, the new event, the schema rows and the "Quick connect and PMXSpan
 links" section - are described from the working tree that adds them. The import's passages - its line in the system diagram, its row in the module
 table, the IPC count at that commit (111, before Quick connect and the PMXSpan integration
 added theirs) and the Servers group, its mention where the renderer shows
@@ -30,7 +30,7 @@ names and numbers can be re-derived with the commands in the sections that quote
 │                                                                          │
 │ index.html + styles.css                                                  │
 │ app.js ─┬─ terminal.js ─ vendored xterm.js                              │
-│         ├─ sftp.js                                                       │
+│         ├─ sftp-list.js ─ sftp.js                                        │
 │         ├─ assistant.js ─ mcp.js                                         │
 │         └─ icons.js                                                      │
 │                                                                          │
@@ -67,18 +67,70 @@ can use normal development tooling.
 | Module | Purpose | Important dependencies |
 | --- | --- | --- |
 | `src/renderer/app.js` | boot, routing, vault gate and auto-lock, keys, categories, deploy sheet, servers and connect, Quick connect, the PMXSpan link dialogs and actions, settings (Integrations included), Bitwarden, backups, audit view, dialogs, menus, palette, updater | every renderer module; Tauri core/event APIs |
-| `src/renderer/sftp.js` | remote/local browser with its splitters and pointer drag and drop, names as shown, queue UI, overwrite and edit-conflict prompts, chmod, search, bookmarks | `app.js` (menus, dialogs, `beginPointerDrag`), SFTP commands/events |
+| `src/renderer/sftp.js` | remote/local browser with its toolbar, path boxes, folder trees, status lines, splitters and pointer drag and drop, the layout that is remembered, what it shows without a connection, the folders last used on each server, names as shown, the activity log, queue UI, the question about a file that exists, the edit-conflict prompt, chmod, search, bookmarks | `app.js` (menus, dialogs, `beginPointerDrag`, `tabKey`), SFTP commands/events |
+| `src/renderer/sftp-list.js` | the rows and the columns of a file list: their widths, order and menu, sorting, the filter bar, the selection, the current row, typing to a name, keys and clicks, selecting by dragging, scrolling at the edges under a drag, the ".." row, the input for a new name in a row, and the windowed drawing of long lists; `sftpListsBeside`, which lines up two lists that are compared and scrolls them as one; and `sftpTreeCreate`, the folder tree above a list. It calls no backend and knows no tab. Both panes and the results of a search use it, and the list of transfers uses two parts of it, the windowed drawing (`sftpRenderRows`) and what clicks and keys do to a selection (`sftpSelecting`); what opening, renaming or deleting an entry means, what a column shows and the Hidden switch are in `sftp.js` | loaded just before `sftp.js`, whose name cell and icons it uses |
 | `src/renderer/terminal.js` | xterm lifecycle, terminal input/output, links, paste, fit and tab records | vendored xterm/addons, terminal commands |
 | `src/renderer/assistant.js` | per-tab conversation, provider loop, built-in tools, approval cards | terminal state, assistant commands, `mcp.js` |
 | `src/renderer/mcp.js` | MCP server/settings/tool registry UI | MCP commands, assistant tool merge |
-| `src/renderer/icons.js` | local SVG icon table | `app.js` injection helpers |
+| `src/renderer/icons.js` | local SVG icon table: Lucide icons and a few of our own | `app.js` injection helpers |
 | `src/renderer/index.html` | three top-level views and all dialogs | all scripts |
 | `src/renderer/styles.css` | complete renderer stylesheet | CSS custom properties |
 | `src/renderer/vendor/` | pinned xterm 5.5.0, fit 0.10.0, web-links 0.11.0 | `VENDOR.md`, `check-vendor.js` |
 
 The top-level views are **Keys**, **Servers**, and **Settings**. Deploy is a Keys action (a sheet
-over the key list); Shell, Files, and Split are surfaces within a live server tab; the audit log is
-a Settings section.
+over the key list); Shell, Files, and Split are surfaces within a server tab, and Files and Split
+stay when its connection ends (`sftpPaintConnection()` in `sftp.js`); the audit log is a Settings
+section. Files and Split use the frame class `files-mode` on `#app`, set by
+`applyFilesFrame()` in `app.js` alone: the sidebar becomes a rail of icons, the top bar goes, and the
+servers open as a drawer.
+
+A batch of small files changes the page many times a second, so two things keep the layout cheap.
+The activity log (`sftpPaintLog()` in `sftp.js`) and the queue are drawn once per picture, however
+many events came. Of more than 100 transfers (`SFTP_QUEUE_DRAWN`) only the rows in view are drawn; a
+row that stays in view keeps its element, or a click on it would be lost. And neither `.sftp-body` nor
+`.sftp-panes` may be a size container: each text that changes in it, or each arrow key in a list,
+would then lay out all of it again. So `sftp.js` hides the folder trees where they have no room
+(`.low`), and no container query does.
+
+The folder trees read nothing by themselves. `show()` gives a tree each listing that its list shows,
+and only a folder that the user expands is asked for, on the server through the cache of listings
+(`sftpReadFolders()`). A folder is opened by `sftpGoTo()`, as by a typed path. What the user changes
+reaches the trees through `sftpAfterRemoteChange()` and `sftpAfterLocalChange()`, F5 through
+`sftpRefreshLists()`, and a folder that comes with a transfer through the timer that also lists the
+folder on screen again, in each tab of the server: after a lost connection a file goes on in any of
+them, and after a lock it goes on without a tab. A tab without a connection lists its local side
+then. After a change a tree reads only what is open in it on the screen, and marks the rest as not
+read. The folder of the list is left to the list, or read by the tree if the user opens another one
+before. An answer that is older than such a change is neither shown nor kept in the cache.
+`sftp_local_list` also answers the drives of a Windows computer, from their letters alone: a look
+into a network drive could begin a sign-in.
+
+The layout of Files and Split is one setting, `sftpLayout`: a JSON object with the borders (`size`),
+the parts that are switched on or off (`closed`; without a value the trees go by the window; `same`
+is about the identical files of compared lists), the columns of each list (`columns`) and its order
+(`sort`), without paths or server names.
+`sftpReadLayout()` in `sftp.js` checks each value by itself, and a value that is damaged or not
+known counts as never set; the next save leaves it out, also one of a newer version. Rust checks
+only that it is an object of at most 4096 bytes. `sftpPaintBorders()` writes the borders as CSS
+variables on `#sftpBody` for all tabs, and `styles.css` takes of them what fits in the window. The
+local side, hidden files, the comparison and "Keep file times" keep the settings of their own that
+they had (`sftpDualPane`, `sftpShowHidden`, `sftpCmpMode`, `sftpPreserveTs`). The older
+`sftpShowOwnerCols` is only read, as long as `sftpLayout` has no columns.
+
+The names to leave out are the setting `sftpLeaveOut`, `{ on, names }`. `sftp/leave_out.rs` checks it:
+at most 100 names in 4096 bytes, none with a slash, a backslash or a control character, and none that
+looks like several with commas between them. `sftp_queue_add` and `sftp_server_copy` read it once when
+they begin (`LeaveOut::in_settings`). Their walks look at a name before anything else, except at that
+of the item that the user picked. A folder that is left out is not read. The answer has the number
+(`leftOut`). The page asks for every entry that it lists (`sftpIsListed()` in `sftp.js`, for the lists
+and the trees), so it has the same few steps itself (`sftpFits()`); the tests of both sides run the
+cases in `sftp/leave_out_cases.json`.
+
+`sftp-list.js` decides which columns a list shows and how wide they are; `styles.css` has no rule
+for that. A column that the user ticked or unticked stays so. Type, Permissions and Owner otherwise
+show from a certain width of the list on, and at any width while the list is sorted by them. Only
+the columns that are shown are in the page, and there are no `<col>` elements: a hidden one breaks
+the widths. The table of transfers has columns of its own and does not use this.
 
 The renderer uses classic scripts in one global scope. `scripts/check-renderer-globals.js` checks
 all of them for undefined project calls and duplicate globals. Dynamic text goes through
@@ -99,7 +151,7 @@ liabilities; see [Large files and deferred splits](#large-files-and-deferred-spl
 | PMXSpan links | `handoff/mod.rs`, `handoff/state.rs`, `commands/handoff.rs` | `sshspan://connect` / `sshspan://import` parsing and validation, bundle reading, `pmxspan://` URL building; the waiting link and the proposals handed to dialogs; `receive`, `handoff_take_pending`, the import listing and `apply_proposal` |
 | PMXSpan discovery | `pmxspan/mod.rs`, `pmxspan/registry.rs` | the discovery list of INTEGRATION-SPEC section 1 (Uninstall registry entries on Windows), path validation, the `pmxspan://` handler check, the launch question and the detached start; the commands are in `commands/handoff.rs` |
 | PuTTY import | `putty_sessions/mod.rs`, `putty_sessions/registry.rs` | PuTTY's saved sessions as servers to save: the registry reader (Windows only) and the listing rules (every platform); the command, `putty_list_sessions`, is in `commands/server.rs`. Not the PPK parser, which is `crypto/putty.rs` |
-| SFTP | `commands/sftp.rs`, `sftp/mod.rs`, `sftp/queue.rs`, `sftp/testkit.rs` | SFTP IPC, edit sessions, local-path policy, bounded walks, persistent queue; the in-process test server |
+| SFTP | `commands/sftp.rs`, `sftp/mod.rs`, `sftp/queue.rs`, `sftp/session.rs`, `sftp/leave_out.rs`, `sftp/testkit.rs` | SFTP IPC, edit sessions, local-path policy, bounded walks, persistent queue; the SFTP session and its open files; the names to leave out; the in-process test server |
 | Crypto | `crypto/*.rs` | Argon2id/AES-GCM vault, SSH formats, PPK, PKCS#8, Bitwarden primitives |
 | Persistence | `db/mod.rs` | schema, migrations, queries, transactions and the backup restore transaction |
 | Deployment/config | `ssh/mod.rs`, `config/mod.rs` | secret files, deploy planning/apply/undeploy, managed SSH config, read-only parser of the user's config |
@@ -120,12 +172,13 @@ Tauri-managed state created in `lib.rs`:
   with, and the tracked teardown tasks);
 - `EphemeralRegistry` (Quick connect's unsaved servers) and `HandoffState` (the link waiting for
   an unlock, and the proposals handed to dialogs); both lose their servers and proposals on lock;
-- `SessionRegistry`, `SftpRegistry`, `EditRegistry`, `KeepaliveRegistry`;
+- `SessionRegistry`, `SftpRegistry` (each of its sessions has a keep-alive that ends with it),
+  `EditRegistry`;
 - persistent `TransferQueue`.
 
 ## IPC surface
 
-`tauri::generate_handler!` registers **121 commands**. Default Tauri parameter mapping uses
+`tauri::generate_handler!` registers **124 commands**. Default Tauri parameter mapping uses
 camelCase on the JavaScript wire. `mcp_save_server` and `mcp_set_tool_state` explicitly use snake_case;
 `scripts/check-ipc-args.js` is the enforced source of truth and also rejects renderer calls to
 commands absent from `generate_handler!`. A command that takes `Option<T>` silently reads a
@@ -141,7 +194,7 @@ misspelled key as `None`, which is why that check exists.
 | Servers (14) | `server_list`, `server_save`, `putty_list_sessions`, `server_delete`, `quick_connect_open`, `quick_connect_forget`, `handoff_take_pending`, `category_ensure_host_path`, `pmxspan_status`, `pmxspan_pick_path`, `pmxspan_clear_path`, `pmxspan_manage_server`, `pmxspan_add_key`, `deep_link_set_registered` |
 | Terminal/host keys (8) | `terminal_connect`, `terminal_send`, `terminal_resize`, `terminal_disconnect`, `terminal_list`, `server_test`, `known_hosts_list`, `known_hosts_forget` |
 | Activity (1) | `heartbeat` |
-| SFTP (37) | `sftp_open`, `sftp_list_dir`, `sftp_resolve_link`, `sftp_dir_size`, `sftp_mkdir`, `sftp_remove`, `sftp_rename`, `sftp_download`, `sftp_open_for_edit`, `sftp_close_edit`, `sftp_edit_resolve`, `sftp_chmod`, `sftp_get_permissions`, `sftp_touch`, `sftp_fs_info`, `sftp_keepalive_start`, `sftp_queue_add`, `sftp_queue_list`, `sftp_queue_cancel`, `sftp_queue_retry`, `sftp_queue_pause`, `sftp_queue_resume`, `sftp_queue_pause_all`, `sftp_queue_resume_all`, `sftp_queue_set_rate_limit`, `sftp_queue_clear_finished`, `sftp_server_copy`, `sftp_search`, `sftp_search_cancel`, `sftp_bookmarks_list`, `sftp_bookmarks_save`, `sftp_local_list`, `sftp_local_mkdir`, `sftp_local_rename`, `sftp_local_remove`, `sftp_local_open_folder`, `sftp_close` |
+| SFTP (40) | `sftp_open`, `sftp_list_dir`, `sftp_resolve_link`, `sftp_dir_size`, `sftp_mkdir`, `sftp_remove`, `sftp_remove_cancel`, `sftp_rename`, `sftp_download`, `sftp_open_for_edit`, `sftp_close_edit`, `sftp_edit_resolve`, `sftp_chmod`, `sftp_get_permissions`, `sftp_touch`, `sftp_fs_info`, `sftp_queue_add`, `sftp_queue_list`, `sftp_queue_cancel`, `sftp_queue_cancel_all`, `sftp_queue_remove`, `sftp_queue_retry`, `sftp_queue_answer`, `sftp_queue_pause`, `sftp_queue_resume`, `sftp_queue_pause_all`, `sftp_queue_resume_all`, `sftp_queue_set_rate_limit`, `sftp_queue_clear_finished`, `sftp_server_copy`, `sftp_search`, `sftp_search_cancel`, `sftp_bookmarks_list`, `sftp_bookmarks_save`, `sftp_local_list`, `sftp_local_mkdir`, `sftp_local_rename`, `sftp_local_remove`, `sftp_local_open_folder`, `sftp_close` |
 | Bitwarden (5) | `bitwarden_get_config`, `bitwarden_save_config`, `bitwarden_test_connection`, `bitwarden_sync`, `bitwarden_allow_sync` |
 | Assistant (8) | `assistant_get_config`, `assistant_save_config`, `assistant_test_connection`, `assistant_chat`, `assistant_set_level`, `assistant_get_level`, `assistant_exec`, `assistant_type_text` |
 | MCP (6) | `mcp_list_servers`, `mcp_save_server`, `mcp_remove_server`, `mcp_test_connection`, `mcp_set_tool_state`, `mcp_call_tool` |
@@ -298,7 +351,10 @@ What the newer commands do:
   `category_delete`, `key_set_categories`, `key_create_with_categories` and `bitwarden_save_config`
   return the same `warning` field (the change was made, its audit row was not written; for
   `bitwarden_save_config` it also carries the reasons above), and `vault_lock` returns `{ ok,
-  alreadyLocked }` (a lock of a locked vault writes no second audit row).
+  alreadyLocked }` (a lock of a locked vault writes no second audit row). `vault_status` returns `{
+  hasVault, unlocked, filesLeft, filesWaiting, filesAsking }`: the files that run or wait for their
+  turn, with one for each folder that is still being read, those that wait for a lost connection,
+  and those that ask the user. A locked page gets nothing else about the transfers.
 - `server_save` returns `{ ok, id, warning }`. `warning` is `null`, or - for a server that signs in
   with a key file (`publickey`, a `pemPath`, no vault key chosen) protected by a passphrase - the
   advice a connect to it would fail with: "This key file is protected by a passphrase, which
@@ -384,8 +440,9 @@ event. These events go to the renderer:
 
 | Event | Emitted by | Payload | Renderer reaction |
 | --- | --- | --- | --- |
-| `sftp-queue` | `sftp/queue.rs` | `{ jobs: [...] }` (one job, or the whole list) | patches queue rows in place |
+| `sftp-queue` | `sftp/queue.rs` | `{ seq, all, jobs: [...] }` (the jobs that changed, or the whole list: `all`; at most 500 at once) | patches queue rows in place, once per picture however many events came, and drops those that a whole list is without; ignores what is older than the state it has. Not sent while the vault is locked: the page asks with `sftp_queue_list` after the unlock |
 | `sftp-search` | `sftp_search` walk | one result or a final summary, each with a `searchId` | ignores events whose `searchId` is not the current one |
+| `sftp-delete` | `sftp_remove`, at most four times a second | `{ deleteId, deleted }`: how many entries are gone | the count in the line under the remote list; ignores another `deleteId` |
 | `sftp-edit-sync` | edit watcher, periodic check, `sftp_edit_resolve` | `{ sessionId, editId, remote }` plus `{ ok: true }`, `{ ok: false, error }`, a conflict, or `{ ok: true, reloaded: true }` | toast, or the conflict prompt |
 | `vault-locked-by-watchdog` | idle watchdog in `commands/mod.rs` | none | shows the locked state and disposes tabs |
 | `vault-lock-requested` | the tray's Lock Vault, after Rust has already locked | empty string | shows the locked state |
@@ -425,7 +482,7 @@ panics on a pooled connection whose schema is older. The principal tables are:
 | `bitwarden_config` | sync configuration as key/value rows; stored password is sealed; the `confirmed_destination` row holds the server and account the user allowed (a JSON array of the server URL and the trimmed, lower-cased email; empty or missing means none) |
 | `assistant_config` | provider/model configuration; API key is sealed |
 | `mcp_servers` | one JSON record per server, sealed auth secret, tool definitions/pins, confirmation state |
-| `transfer_queue` | persistent queue jobs, state/progress, source/target server ids |
+| `transfer_queue` | persistent queue jobs, state/progress, source/target server ids, the choice for an existing destination (`on_exists`; empty means that nobody chose), the number of the transfer that the file belongs to (`batch`; empty in rows of older versions) |
 | `proposed_host_keys` | host keys PMXSpan proposed per `host:port` (key, rotation time, source); deleted once the host's pin is settled; machine-local, not in backups |
 | `sync_category_marks` | per-row marks (kind, id, changed_at) of a category change waiting for the next Bitwarden sync; machine-local, not in backups |
 
@@ -479,10 +536,14 @@ the database path, refuses every command (`refuse_after_failed_startup`) and exi
 `UnlockThrottle` attempt lock for the whole attempt (parallel guesses meet the throttle), verifies
 the Argon2id PHC verifier (upgrading a legacy plaintext one), stores a zeroizing password, re-checks
 `VaultGeneration` and audits the unlock. A manual, tray, or watchdog lock first increments
-`VaultGeneration`, then kills SSH sessions, stops SFTP edit/keepalive state, clears SFTP handles,
-pauses the queue, clears backend assistant levels, drains MCP state and ends each MCP session at the
-endpoint it was set up with (one task per session; the secrets are unsealed on the blocking pool
-from one zeroizing copy of the password), clears the password, and audits the lock. The renderer
+`VaultGeneration`, then ends the SSH sessions (`end_sessions`), stops SFTP edits, clears SFTP handles
+and backend assistant levels, drains MCP state and ends each MCP session at the endpoint it was set
+up with (one task per session; the secrets are unsealed on the blocking pool from one zeroizing copy
+of the password), and clears the password. After that it forgets the unsaved Quick connect servers:
+with the password still there, their paused files would fail (`give_up`). Only then it uses the
+database, which can keep it waiting: it reads the setting `sftpRunWhileLocked` (`runs_while_locked`),
+which says what becomes of the transfers (`vault_locked`,
+see [SFTP](#sftp)), and audits the lock. The renderer
 then disposes tabs when it observes the locked state. The idle auto-lock is a renderer deadline
 (last real input plus the configured minutes, 15 by default, `0` is off) with a warning 60 seconds
 before; the backend watchdog is fed by a heartbeat that is sent only after activity.
@@ -491,10 +552,14 @@ before; the backend watchdog is fed by a heartbeat that is sent only after activ
 
 Closing the window hides it to the tray and emits `window-hidden-to-tray` once; without a tray
 (`create_tray` failed) closing quits. Quit comes from the tray, from `app_quit`, from the updater
-handing over to an installer, or from closing a tray-less window. Every exit passes
+handing over to an installer, or from closing a tray-less window. The page asks before its own Quit.
+The tray's asks in a native dialog when files are on their way (`quit_from_tray`): the window can be
+hidden and the vault locked. While that question is open, another click does nothing. Every exit passes
 `RunEvent::ExitRequested`, which runs `exit_teardown`: the same path as a lock (MCP sessions,
-SFTP and edit registries and their staged copies, queue pause, password store), run once. The
-exit then waits for the MCP session DELETEs that are still running, up to
+SFTP and edit registries and their staged copies, password store), run once, also when the vault is
+locked. As `end_for_exit` it always ends all sessions and pauses the queue. The exit then waits until
+the workers of the queue have stopped, up to `EXIT_TRANSFERS_BUDGET` (half a second;
+`finish_workers`), and for the MCP session DELETEs that are still running, up to
 `EXIT_TEARDOWN_BUDGET` (2 seconds), so a hung server cannot hold the app open.
 
 ### Master-password rotation
@@ -538,7 +603,26 @@ in a host-key dialog excluded, and a timed-out handshake shuts its socket down. 
 refused without a question and a declined dialog are distinct errors. Fingerprints are shown as
 `SHA256:` unpadded base64. Terminal bytes are
 decoded with a per-session UTF-8 carry so a character split across packets survives, and stream
-over the channel; input returns by `terminal_send`. The SSH library zeroizes the password it
+over the channel; input returns by `terminal_send`. `run_session` carries a session until it ends, and
+says whether the connection broke: the server did not close the shell, and this side did not end it.
+After the end of the output it waits two seconds for the exit status, and after the status for the rest
+of the output. A shell that ended is not a lost connection. When it was refused, or failed at once
+before anything was typed (`AT_ONCE`), a file channel is tried: many accounts give files but no shell.
+If that opens, or if files of the queue still need the connection (`queue::shell_gone`), the session
+stays in the registry without its shell (`has_shell`), and `run_session` goes on opening file channels
+until the page ends the session. `terminal_list` tells the page (`hasShell`), which looks there every
+1.2 seconds (`onShellGone`): the assistant is back at Read, and a tab in Shell goes to its files. Not
+when something was typed in it, because what is typed next would work on the files. At the end the shell
+gets a hangup before its channel is closed, because something else can hold the connection, and the
+shell would live on and run what was pasted into it. What waits for the server (typing, the
+window's size, a new SFTP channel) runs beside the reading of the output, because russh stops the whole
+connection when nobody takes that. The last line, `[connection lost]` or `[connection closed]`, tells
+the page which it was. russh gives up a silent connection after 120 seconds, but not while it waits to
+write: on Linux `give_up_after` sets the same limit for the socket (`TCP_USER_TIMEOUT`). When russh has
+ended, `TerminalHandler::disconnected` drops what the socket still had to send: the system would send it
+for minutes, also after the next connection has done its work. The page has a new session when it sends
+the size of the terminal (`SessionRegistry::take`): a cancelled connect can still end in a session, which
+nothing may use. The SSH library zeroizes the password it
 takes, but builds the authentication packets in a buffer it clears without wiping and frees
 keyboard-interactive answers unwiped (accepted limit, A6-11). A key file named by `pemPath` is read
 by `resolve_for_server` (Connect and Test connection share it); a key file protected by a passphrase
@@ -568,10 +652,11 @@ and registers a `ServerRecord` named `user@host` in `EphemeralRegistry` under a 
 `quick-<32 hex>` id - never in SQLite. `resolve_for_server` (`commands/terminal.rs`) looks an id up
 in the database first (never for a `quick-` id) and in the registry otherwise, so every tab action
 that calls `terminal_connect` or `server_test` works; the record's password, when one was typed,
-is used like a saved one for its own user name only. `sftp_bookmarks_save` and an
-`sftpLocalDir:quick-...` setting are refused. `connect.quick` replaces `connect.start` in the audit
-log. The renderer calls `quick_connect_forget` when the last tab of the id closes; the vault lock
-clears the registry.
+is used like a saved one for its own user name only. `sftp_bookmarks_save` and the settings
+`sftpLocalDir:quick-...` and `sftpRemoteDir:quick-...` are refused, and the menu of the bookmarks
+says so. `connect.quick` replaces
+`connect.start` in the audit log. The renderer calls `quick_connect_forget` when the last tab of the
+id closes; the vault lock clears the registry.
 
 A link reaches `commands::handoff::receive` from the first instance's arguments, the
 single-instance callback (a second start, registered before the deep-link plugin) or the
@@ -667,13 +752,279 @@ the dialog empties it.
 SFTP channels are derived from live SSH sessions. Queue jobs persist in SQLite, record the server id
 so a restored or paused job rebinds to a new session of the same server, and restore as paused after
 restart. A transfer that ends short of its expected size is an error. Folder downloads walk to depth
-64 and at most 10,000 entries per picked item (a recursive chmod to depth 64 and 200,000 entries),
-skip symlinks, and collect per-item warnings; `sftp_queue_add` returns one result per picked item. A
-server that reports no file type bits is handled without assuming entries are files (deletes try
-remove first and empty a folder only when it really is one). Downloads write `<name>.part`, sync to
-disk and rename, and resume a local `.part` only when its length is a strict prefix of the remote
-size; an upload's remote `.part` is checked with `FSTAT` and a read-back of its last 64 KiB before
-bytes are appended.
+64 and at most 10,000 entries per picked item, without the names to leave out (a recursive chmod to
+depth 64 and 200,000 entries), skip symlinks, and collect per-item warnings; `sftp_queue_add` returns
+one result per picked item. The queue has only files. A download creates its folders on this computer
+before it queues its files. An upload and "Send to" queue their files first; the jobs create the
+folders above them, and `create_folders` those without a file. It creates none while the files are on
+hold, because nothing happens on the server before Resume, and it looks at that and at Cancel all for
+each folder. The answer of all three names the folders that are new and get no file (`folders`), and
+`sftpSaySent()` in `sftp.js` says it in the same words. "Send to" skips the same entries as a download,
+with the same warnings, and ends its walk at 10,000 files and such folders with one more. A server that
+reports no file type bits is handled without assuming entries are files (deletes try remove first and
+empty a folder only when it really is one). Transfers write `<name>.sshspan-part`
+(`PART_SUFFIX`) and rename it when it is complete; downloads sync it to disk first. A job that has
+opened one goes on from it after a pause, a lost connection, an automatic retry and Retry
+(`continue_part`), but only when it is not longer than the source, the 64 KiB (`RESUME_CHECK_BYTES`)
+before the place where it goes on are the source's, and the source has the size and time that it had
+when the partial file was begun (`Version`; not saved, so not known after a restart).
+`open_upload_part` and `open_download_part` read both through the opened files (`continues_source`);
+otherwise the transfer starts over. If the server does not answer during this check, or not in time,
+the transfer fails like at any other moment and keeps its partial file. An upload goes on eight blocks
+of 255 KB before the end of the partial file (`UNCONFIRMED`): so much can be on its way at once, and
+when the server refused one write and took the next, the file has a hole that its length and its end
+do not show.
+Every write names its place and never appends: data of a lost connection can still arrive, and there
+it has the same bytes. With SHA-256 checking on, `finish_remote` and `finish_download` compare the
+partial file with its source before the rename.
+
+`sftp/session.rs` has the session and the open file that all SFTP code uses. The packets are the work
+of russh-sftp (`RawSftpSession`), but its own `SftpSession` waits for each block of a file before it
+asks for the next one, and does not know posix-rename. A file whose size is known is read ahead
+(`File::read_ahead`): at most eight READs of 255 KB are on their way, or 64 smaller ones, and none
+goes beyond the size, because some servers answer that with a failure. What has come is handed over in
+the order of the file, so a partial file is a true beginning of its source at every moment. After a
+short answer the rest of it is asked for first. READs and WRITEs keep the same pace: the first one
+goes alone, and one more goes out as long as the answers take at most twice as long as the quickest
+one, or 150 ms longer, else one less. So little waits on a slow line, and the shell on the same
+connection stays usable. Of the READs, only those of a file whose size is known count for this.
+A READ has 10 seconds from the moment when its block is the next one, and a WRITE has no limit. When
+the server ends the channel, everyone who waits hears of it (`Watched`), for an answer or for room in
+the window; russh-sftp and russh would go on waiting.
+
+A transfer that is done gives its channel back (`SftpSession::keep`), and so does one that ends with a
+question or leaves its file alone. The next one that asks for a channel gets it (`hand_out`). So there
+are never more channels than transfers have run at once: a server allows only so many. They live in
+the task of the session and end with it, and also when nobody has asked for one for 5 seconds. A
+channel is closed and not kept after an error, a pause or a cancel, while a file is open on it, and
+when an answer did not come in time (`doubtful`), because that one could still come. One that the
+server has closed is not handed out. An upload does not look at the folders above it: when the OPEN of
+its `.part` fails and nothing has that name, they are made (`ensure_remote_dir`) and the OPEN is sent
+once more. A download sends the STAT and the OPEN of its source together. A folder is read with two
+READDIRs at once (`read_dir`), because the last answer only says that there are no more names, and
+nobody waits for the answer to its CLOSE. The files of a folder that is deleted go in groups of 32
+(`remove_tree_below`, `remove_files`): one REALPATH says that the folder is still the same, then all
+REMOVEs of the group are sent at once. That is only where no other user can swap the folder
+(`out_of_reach`: the LSTATs of it, of all folders above and of the login folder, sent at once, one
+time for each delete); elsewhere a group is one file. Folders, and entries whose type the listing
+leaves out, go one by one. The first request without an answer ends a delete: nobody waits for
+another one, and `atLeast` in the answer of `sftp_remove` says that more can be gone than was
+counted. `sftp_remove_cancel` only notes which delete the user has stopped: `sftp_remove` looks at
+that before each group, so it also counts when it comes before the delete begins.
+
+Two jobs with one destination have one name for their `.part`. They never run at the same time
+(`next_jobs`), and when one has opened its `.part`, every other job in the list that had one there
+loses it and starts over (`part_opened`). The rows of those jobs are saved before the first byte is
+written. A row has bytes only when its job has a `.part`: `job_from_row` takes bytes for the sign of
+one, because rows of older versions do not say it. `written` says which files are one: the same
+saved server and the same path, without regard to case, "//" and "/./". Links are not resolved, but
+a download has the resolved path of its folder, also that of "Download as...".
+
+`rename_over` replaces a file in one step where the server offers posix-rename@openssh.com, so the
+file is there all the time (OpenSSH for Windows does it in one step from version 8.6). SFTP itself
+has no such request, so elsewhere, and after a refusal, the old file is removed first. A free name is
+always taken with RENAME, which replaces nothing.
+
+When the answer to one of these requests is late, the server can still carry it out, and would take
+or replace the file of the next attempt. So `over` asks the same channel until the server answers: it
+handles the requests for a file in their order. Without an answer for three minutes the transfer
+fails and is not tried again by itself. When the connection is lost, a server process that hangs can
+still have the request and carry it out after the file was sent again over a new connection. Nothing
+can prevent that. A REMOVE then leaves no file. A posix-rename, or a RENAME to a free name, gives the
+name to the `.part` that is being written: the file there is unfinished until that transfer is
+complete, and stays so if it is cancelled or fails. By its time such a file is newer than its source.
+So a job that would skip the file, but has opened a `.part` that is gone now, asks the user
+(`not_our_part`), and no rule and no answer for the rest then leaves the file as it is. A new job
+does not know that, and "If newer" leaves the file alone. An edited file has a new temporary name
+for each save, so there a posix-rename puts the older save over the newer one.
+
+A job whose session ends does not fail. `session_ended` pauses the running and waiting jobs of the
+session, and those that ask. When the connection was lost it also marks them (`waits`), and
+`dispatch` queues a marked job again as soon as its servers are connected (`go_on`). It runs when a
+session begins or ends and when a worker stops, so no event can be missed. Pause and every other end
+of a session take the mark away. It is not saved: a restart brings all jobs back as paused. The task
+of a session and `terminal_disconnect`, which the page also calls for a dead tab that is closed,
+both end a session through `session_ended`; only the lock empties the registry itself
+(`end_sessions`). A worker that fails while its connection is gone waits until its session is over,
+and then rests like the others (`connection_gone`). `run_job` stops a worker within 100 ms wherever
+it waits (`must_stop`), but not in its last step: on a server without posix-rename neither file
+would be there between the removal of the old one and the rename. A job that the user has paused and
+whose worker has yet to stop is `active` with `pausing: true` in its snapshot, and the page counts it
+as paused (`sftpQueueIsPaused`). Resume takes that pause back while the job's own sessions are live;
+if the worker has seen it already, the job starts again (`end_state`). If such a session is gone and
+its server has a new one, the worker still stops, and then the job goes on there, like one that has
+waited for its connection. When an attempt of an upload or a "Send to" has written its whole `.part`
+and did not hear that it is in its place (`placed`), the
+next one looks whether the file has arrived (`arrived`), before a rule judges what is there. Every
+attempt also looks when its own last step fails (`arrived_late`), because the late request of an
+earlier one can have put its `.part` in place meanwhile. Then the whole file is compared with its
+source, also with SHA-256 checking off: the `.part` can also be gone because another program sent
+another version of the file. One case is left: the late request is carried out after an attempt has
+looked at the name and before it opens its `.part`. The complete file then counts as another one:
+with a rule, or when the name was free before, the job asks. The queue may look at the session
+registry while the job list is locked, never the other way round.
+
+A lock of the vault ends all sessions (`end_sessions`), but lets the files go on: `SessionRegistry::lock`
+moves the connection of each session that a file needs to a second map, `files_only`, and drops the
+rest of the session. Only what the queue asks looks there, so no command can find such a session.
+`run_session` then ends the shell, goes on opening file channels, and asks the queue once a second
+whether a file still needs it (`still_needed`); after a no, which also takes it out of the map, it
+ends. Whatever ended the last file, nobody has to say it. A folder that is still being read for the
+queue counts as a file (`collecting`). A job that asks does not: its question needs no connection.
+When `sftpRunWhileLocked` is off or the app exits, `vault_locked` empties the map too and calls
+`pause_all`, which takes the marks away. A connection that is lost behind the lock ends through
+`session_ended` like any other. Files that wait for an unsaved Quick connect server that the lock
+has forgotten, or ask without a connection to it, fail (`give_up`). Its paused files fail too, but
+only while the vault is open: every exit locks it, and a failed job is not in the list after the next
+start. `quick_connect_forget` calls `dispatch`, so the files of a closed tab fail at once. After the
+lock the page closes its tabs with `terminal_disconnect`; `tab_closed` leaves the files alone then.
+After the unlock the page has no tab for such a connection, so the end of the last tab of its server
+ends it too (`left_behind`). A tab that has lost its own connection names its server for that when
+it is closed. In the page the answer of a file command that comes behind the lock waits for the
+unlock (`sftpCall`): what is said of it can have a path in it.
+
+`sftp-queue` events can reach the page in another order than they were made in: a thread can be held
+up between its look at the jobs and the send, and Tauri runs an event of the main thread at once but
+queues one of a worker. `TransferQueue::event` therefore numbers them (`seq`) while the job list is
+locked, and `queueEventJobs` in `app.js` skips a job whose newer state the page already has. A whole
+list says so (`all`): the page drops the rows that it is without ("Clear finished"), also when an
+older event brings one back. A job that starts or ends sends an event of its own, made with the
+change, and jobs that are added or that lose their `.part` send one about themselves. An event for
+more than 500 jobs reaches the page in parts with one number (`EVENT_JOBS`), because the page stands
+still while it reads one; only the last part of a whole list has `all`. `sftp_queue_clear_finished`
+empties one of the page's two lists of ended jobs (`EndedList`): `failed`, with the cancelled ones,
+or `done`.
+
+In the table `transfer_queue` no older state replaces a newer one either: a save does not get rows,
+but reads the jobs itself (`TransferQueue::save`), one save at a time, and removes the rows of jobs
+that have left the list. Only the first row of a new job is written directly, before the job is in the
+list (`TransferQueue::add`). Many rows are one transaction (`Database::save_queue_jobs`).
+
+The commands for cancel, remove, retry, pause and resume take a list of job ids and run on a worker
+thread. `change_jobs` makes the change for all of them under one lock, then sends one event and saves
+once, in this order: the page shows the change at once, and the exit waits for a save that runs
+(`exit_teardown`). `sftp_queue_cancel` takes jobs that are not over. They are listed as cancelled, or
+with `remove` they leave the list; `sftp_queue_remove` takes those that are over. A running job stops
+soon after that. Until then its snapshot has `stopping: true` and its row says cancelled. A removed
+one leaves with its end (`remove_stopped`); its snapshots have `removed: true`, so the activity log
+has no line for that end, but one for all that the user removed. `sftp_queue_cancel_all` also raises a
+counter.
+`sftp_queue_add` and `sftp_server_copy` read folders before or while they queue their files, and add
+files only while that counter is what it was at the start and their sessions are open
+(`enqueue_more`); otherwise they end with an error that says so. What one of these commands reads is
+a `Collection`, and its files are added as paused while that is on `hold`. "Add to queue" begins with
+it (`sftp_queue_add` with `paused: true`), `pause_all` sets it on all that is being read, and
+`resume_all` takes it away. Both do that before they change the list, and `add` reads it with the
+list locked, so no file slips through in between. The answer of `sftp_queue_add` has `paused` for the
+message. The page knows such a command by its answer that is still to come (`sftpLook` in `sftp.js`):
+until then Pause, Resume and Cancel all can be used, and after 150 ms the line under the list says
+that files are looked for. A job that was only added is an ordinary paused one: it needs no
+connection, does not count at the exit, and only the user resumes it. The page tells it from the
+others by its lack of a start time and of bytes ("Paused, not started"). Retry and Resume look for live sessions while the job
+list is locked (`run_again`). A lock of the vault needs the list too, so it finds the jobs that they
+have queued, or they find no session.
+
+#### Existing destinations
+
+`OnExists` in `sftp/queue.rs` is the choice for a destination that already exists: `ask` (the
+default, replaces nothing), `overwrite`, `skip`, `rename` (keep both files) or one of three rules:
+`newer`, `sizeDiffers` and `newerOrSize`. A new job has the word of a setting, `sftpConflictUpload`
+(also for "Send to") or `sftpConflictDownload`, read when its files are queued
+(`choice_in_settings`). A word that is not known, like the `resume` of older versions, means `ask`.
+The page sends no choice with the files, and looks at no destination itself.
+
+`OnExists::judge` applies a rule to the size and the time (whole UTC seconds, `SizeTime`) of the
+source and of the existing file, read when the job looks at its destination. The source is the
+opened local file or what STAT says on the server that is read from; "Send to" asks for it before it
+copies anything. `judge` answers replace, leave alone, or cannot tell, and then the user is asked. A
+file that is left alone ends the job as done, with a note that starts with "Skipped - ". If the job
+has opened a partial file before (its `resume` is set), that file is removed; otherwise one that is
+there belongs to another transfer and stays. "Keep file times" on an upload sets the time that was
+judged, so a file saved during its upload is still newer than the copy.
+
+`remote_target` and `local_target` check the destination before the first byte moves;
+`put_remote_in_place` and `put_local_in_place` check it again before the rename. What is there is an
+`Existing`: its size and time, and for a link where it leads and whether it is followed.
+`Target::choose` applies the choice, and `Target::still_covers` is the second check. A rule, and an
+answer for this one file, cover no file with another size or time there. In between `check_answer`
+compares the file with the one that the user was asked about. An `overwrite` after a question that
+was `changed` already is not compared any more, or a file that changes all the time would ask for
+ever. If the name is free, `check_answer` sets an `overwrite` or a rule back to `ask`, so a file that
+turns up later is asked about.
+
+A name that is taken by a file that the choice does not decide about ends the attempt with
+`Stop::Taken`, and `handle_job_failure` puts the job in the state `asking`. It has no worker then,
+takes no place of the 1 to 4 running ones and needs no connection. Its row has the `question`: `{
+id, sourceSize, sourceModifiedMs, size, modifiedMs, linkTo, replaceable, changed }`, with null for
+what is not known. Pause, Cancel and the end of the session drop the question, and a job that goes
+on after that looks again. An asking job is saved as `paused`. An answer that replaces this one file
+is saved as `ask`, because after a restart nothing would tell whether it is still that file.
+
+`sftp_queue_answer({ questionId, onExists, newName, rest })` settles the question while the job list
+is locked (`settle_question`). It names the question and not the job, and does nothing when that one
+is settled already. Its error is a sentence for the dialog, and the question stays open. One event
+has the rows that it changed.
+
+- "Overwrite" for a link becomes `OverwriteLink`, which replaces the file that the link leads to. It
+  is no word of the page or of the table.
+- `newName` comes with `rename` and replaces the last part of the path. Null is for the name that the
+  dialog has offered: the job takes the first free number (see below). It is a transfer of its own
+  from then on, so that no answer for the rest covers a file that has the new name.
+- `rest` gives the choice to the other files of the transfer too. These are the jobs with the same
+  `batch`: the id of the first job that one `sftp_queue_add` or `sftp_server_copy` has queued. A
+  folder that "Send to" still reads gets it as well (`Collection`). A job that is over, that has an
+  answer of its own (`answered` in its row), or whose question the choice does not decide
+  (`settles`) is left out. For a job that has found its name free (`was_free`) an `overwrite` or a
+  rule becomes `ask`. After a restart a number counts only among rows with the same direction and
+  servers (`part_transfers`), because an older version can write another job into such a row and
+  leaves the number.
+
+"Download as..." (`sftp_download`, `download_as`) adds one job with `ask`, whatever the settings say.
+The save dialog has asked about a file that is there. So when the target has the grant of that dialog,
+the job begins as it is after "Overwrite" for this one file: with that file as it was then
+(`QueuedItem::agreed`) in its `question`, and never `changed`. `check_answer` compares it at the turn
+of the job, a link is not agreed to, and the row in the table says `ask`.
+
+`rename` as a setting, for the rest or without a name takes the first free "name (n)" when the turn
+of the file comes (`free_name`), while the job list is locked (`move_job`), so two jobs never take
+one name. The folders of a transfer are merged with those that exist. When one command has two files
+for one path, the second one gets a `batch` of its own and asks, unless its choice is `skip` or
+`rename`. `next_jobs` never starts two jobs that write the same path or each other's partial file,
+whatever the case of their names; of a link that is followed it is the file behind it. It cannot see
+that two saved servers are one machine, so `put_remote_in_place` also refuses a partial file whose
+size is not what the job wrote.
+
+The page asks about one file at a time, in the order of the queue (`sftpQuestionTurn` in `sftp.js`,
+`#conflictModal`). It looks after every event of the queue and once a second, and opens the dialog
+only when the files are on screen and nothing is in the way: no other dialog, menu or drag, no
+pressed mouse button, no text field with the focus, and no name that is edited in its row (`editing`
+in `sftp-list.js`: also while the server has yet to answer, and after an edit that has ended by
+itself until the typing stops). Elsewhere it shows one message. "Ask later" puts off the transfers
+that ask now, and a lock forgets that. A new question takes no answer for 750 ms. In a dialog that
+has just come each key starts that time again, for the next file only a letter, which was for the
+name before. The rules and their limits are in [SECURITY.md](SECURITY.md#replacing-files).
+
+#### Dragging in the file lists
+
+`beginPointerDrag` in `app.js` looks at a drag with each move and every 100 ms, because lists change
+and scroll while the pointer rests. A move without a pressed button ends the drag: the page is not
+always told of the release. `sftpDropTargetAt` in `sftp.js` is the one answer to where a drag would
+go. The mark, the text at the pointer and the drop all use it. On its own side a drag moves
+(`sftpMove`): with `sftp_rename`, or with `sftp_local_rename` and its argument `moves`. On the
+transfers it adds paused jobs. Selecting across the rows and `sftpScrollAtEdge` are in
+`sftp-list.js`.
+
+Files from the desktop (`wireSftpDrop`) go through the same functions. They have a timer of their
+own, because no event is promised while the pointer rests, and it uses the place of the newest event.
+On Windows that place is in pixels of the screen (`/ devicePixelRatio`). On Linux and macOS it is in
+pixels of the window, whatever the scale of the screen, so only the interface scale is taken out.
+
+What came under the pointer by itself is not what the user aimed at. So before each look, the place
+where the pointer was last is looked at again (`sftpDragLook`). If another target is there now, or
+if the drag itself has scrolled one under a pointer that rests, a release within 500 ms does
+nothing, and a message says so. Files from the desktop wait in the same way for a tab that has just
+come to the front, and for a server that has just become ready. This does not see a row that comes
+in between the pointer and the folder it is on its way to while the pointer is still above that row.
 
 #### Local-path policy
 
@@ -971,7 +1322,7 @@ because a mechanical split in the same change as the fixes would have made the f
 | `src-tauri/src/bitwarden/sync.rs` | 5,277 | the test module (under half the file) to `bitwarden/sync/tests.rs`; then the pure planning (`plan_key_row_marked`, `plan_server_row_marked`) to `bitwarden/sync/plan.rs`, the pending lists and the approval (`approval_token`, `clean_item_text`) to `bitwarden/sync/approval.rs`, and the server helpers (`SyncIndex`, `server_changes`, `push_local_server`, `pull_remote_server`) to `bitwarden/sync/servers.rs` |
 | `src-tauri/src/sftp/queue.rs` | 3,853 | no seam proposed yet |
 | `src/renderer/app.js` | 8,448 | along its own section banners: category tree and the pointer drag helper that `sftp.js` shares (`beginPointerDrag`), vault gate and auto-lock, keys view and new-key modal, deploy sheet, Bitwarden sync settings, settings and backup, palette, audit view, servers (connect, server modal, host picker) and the update check |
-| `src/renderer/sftp.js` | 5,439 | along its section banners: per-tab state and mode switching, the Split splitter, panel construction, names as shown, listing cache and windowed rendering, row interaction and context menu, chmod, search and bookmarks, local pane, downloads and uploads, overwrite conflicts, edit conflicts, queue panel, drag and drop (OS drops and pointer drags), compare and synchronized browsing |
+| `src/renderer/sftp.js` | 5,439 | along its section banners: per-tab state and mode switching, the Split splitter, toolbar and panel construction, names as shown, path boxes, status lines, listing cache, the file lists (cells, columns, what their rows do) and context menu, chmod, search and bookmarks, local pane, downloads and uploads, edit conflicts, queue panel, the question of the queue, drag and drop (OS drops and pointer drags), compare and synchronized browsing |
 | `src/renderer/styles.css` | 3,102 | no seam proposed yet |
 
 Also past 800 lines (counts at `6c19b1b`): in `src-tauri/src`, `assistant/mod.rs` (3,267),

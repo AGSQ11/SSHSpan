@@ -191,6 +191,12 @@ pub struct QueueJobRow {
     pub server_id: Option<String>,
     /// ServerCopy only: saved-server id of the TARGET session.
     pub target_server_id: Option<String>,
+    /// What the user chose for a destination that already exists. `None` for
+    /// rows written before the column existed: nothing was chosen.
+    pub on_exists: Option<String>,
+    /// The same for all files of one command of the user. `None` for rows written before
+    /// the column existed.
+    pub batch: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -874,7 +880,9 @@ impl Database {
                     verify              INTEGER,
                     updated_at          TEXT NOT NULL,
                     server_id           TEXT,
-                    target_server_id    TEXT
+                    target_server_id    TEXT,
+                    on_exists           TEXT,
+                    batch               INTEGER
                 )
                 "#,
             )
@@ -884,8 +892,15 @@ impl Database {
             // job's sessions belonged to, which - unlike the per-run session
             // ids - are what a reconnected session can be matched on. Added in
             // place for databases created before they existed; jobs already in
-            // such a table simply have NULL and stay un-rebindable.
-            for column in ["server_id", "target_server_id"] {
+            // such a table simply have NULL and stay un-rebindable. NULL in
+            // `on_exists` means that the user chose nothing for an existing
+            // destination, so such a job replaces nothing.
+            for (column, kind) in [
+                ("server_id", "TEXT"),
+                ("target_server_id", "TEXT"),
+                ("on_exists", "TEXT"),
+                ("batch", "INTEGER"),
+            ] {
                 let has_column: i64 = sqlx::query_scalar(
                     "SELECT COUNT(*) FROM pragma_table_info('transfer_queue') WHERE name = ?",
                 )
@@ -895,7 +910,7 @@ impl Database {
                 .unwrap_or(0);
                 if has_column == 0 {
                     sqlx::query(&format!(
-                        "ALTER TABLE transfer_queue ADD COLUMN {column} TEXT"
+                        "ALTER TABLE transfer_queue ADD COLUMN {column} {kind}"
                     ))
                     .execute(&self.pool)
                     .await?;
@@ -2617,12 +2632,22 @@ impl Database {
         Ok(())
     }
 
+    /// Delete a server, and with it the folders last used on it
+    /// ([`SFTP_DIR_PREFIXES`]): they are stored without the user asking for it.
     pub fn delete_server(&self, id: &str) -> Result<()> {
         block(async {
+            let mut tx = self.pool.begin().await?;
             sqlx::query("DELETE FROM servers WHERE id = ?")
                 .bind(id)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await?;
+            for prefix in SFTP_DIR_PREFIXES {
+                sqlx::query("DELETE FROM config WHERE key = ?")
+                    .bind(format!("setting.{prefix}{id}"))
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await?;
             Ok(())
         })
     }
@@ -3168,80 +3193,110 @@ impl Database {
     // transfer) - this table is a resiliency feature, not the source of
     // truth for a running app.
 
-    /// Insert or fully overwrite one job's persisted row.
-    pub fn upsert_queue_job(&self, row: &QueueJobRow) -> Result<()> {
+    /// Save the rows of some jobs, each one new or in place of what was there, and
+    /// delete those of `gone`, all in one transaction: 5,000 rows on their own take
+    /// seconds, because each one waits for the disk.
+    pub fn save_queue_jobs(&self, rows: &[QueueJobRow], gone: &[u64]) -> Result<()> {
         block(async {
-            sqlx::query(
-                r#"
-                INSERT INTO transfer_queue (
-                    id, kind, session_id, server_name, local_path, remote_path,
-                    size, bytes_done, state, error, resume, preserve_ts,
-                    target_session_id, target_server_name, target_remote_path,
-                    attempts, verify, updated_at, server_id, target_server_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    kind = excluded.kind,
-                    session_id = excluded.session_id,
-                    server_name = excluded.server_name,
-                    local_path = excluded.local_path,
-                    remote_path = excluded.remote_path,
-                    size = excluded.size,
-                    bytes_done = excluded.bytes_done,
-                    state = excluded.state,
-                    error = excluded.error,
-                    resume = excluded.resume,
-                    preserve_ts = excluded.preserve_ts,
-                    target_session_id = excluded.target_session_id,
-                    target_server_name = excluded.target_server_name,
-                    target_remote_path = excluded.target_remote_path,
-                    attempts = excluded.attempts,
-                    verify = excluded.verify,
-                    updated_at = excluded.updated_at,
-                    server_id = excluded.server_id,
-                    target_server_id = excluded.target_server_id
-                "#,
-            )
-            .bind(row.id)
-            .bind(&row.kind)
-            .bind(&row.session_id)
-            .bind(&row.server_name)
-            .bind(&row.local_path)
-            .bind(&row.remote_path)
-            .bind(row.size)
-            .bind(row.bytes_done)
-            .bind(&row.state)
-            .bind(&row.error)
-            .bind(&row.resume)
-            .bind(row.preserve_ts.map(|b| b as i64))
-            .bind(&row.target_session_id)
-            .bind(&row.target_server_name)
-            .bind(&row.target_remote_path)
-            .bind(row.attempts)
-            .bind(row.verify.map(|b| b as i64))
-            .bind(Utc::now().to_rfc3339())
-            .bind(&row.server_id)
-            .bind(&row.target_server_id)
-            .execute(&self.pool)
-            .await?;
+            let mut tx = self.pool.begin().await?;
+            for row in rows {
+                sqlx::query(
+                    r#"
+                    INSERT INTO transfer_queue (
+                        id, kind, session_id, server_name, local_path, remote_path,
+                        size, bytes_done, state, error, resume, preserve_ts,
+                        target_session_id, target_server_name, target_remote_path,
+                        attempts, verify, updated_at, server_id, target_server_id, on_exists,
+                        batch
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        kind = excluded.kind,
+                        session_id = excluded.session_id,
+                        server_name = excluded.server_name,
+                        local_path = excluded.local_path,
+                        remote_path = excluded.remote_path,
+                        size = excluded.size,
+                        bytes_done = excluded.bytes_done,
+                        state = excluded.state,
+                        error = excluded.error,
+                        resume = excluded.resume,
+                        preserve_ts = excluded.preserve_ts,
+                        target_session_id = excluded.target_session_id,
+                        target_server_name = excluded.target_server_name,
+                        target_remote_path = excluded.target_remote_path,
+                        attempts = excluded.attempts,
+                        verify = excluded.verify,
+                        updated_at = excluded.updated_at,
+                        server_id = excluded.server_id,
+                        target_server_id = excluded.target_server_id,
+                        on_exists = excluded.on_exists,
+                        batch = excluded.batch
+                    "#,
+                )
+                .bind(row.id)
+                .bind(&row.kind)
+                .bind(&row.session_id)
+                .bind(&row.server_name)
+                .bind(&row.local_path)
+                .bind(&row.remote_path)
+                .bind(row.size)
+                .bind(row.bytes_done)
+                .bind(&row.state)
+                .bind(&row.error)
+                .bind(&row.resume)
+                .bind(row.preserve_ts.map(|b| b as i64))
+                .bind(&row.target_session_id)
+                .bind(&row.target_server_name)
+                .bind(&row.target_remote_path)
+                .bind(row.attempts)
+                .bind(row.verify.map(|b| b as i64))
+                .bind(Utc::now().to_rfc3339())
+                .bind(&row.server_id)
+                .bind(&row.target_server_id)
+                .bind(&row.on_exists)
+                .bind(row.batch)
+                .execute(&mut *tx)
+                .await?;
+            }
+            for id in gone {
+                sqlx::query("DELETE FROM transfer_queue WHERE id = ?")
+                    .bind(*id as i64)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await?;
             Ok(())
         })
     }
 
-    /// Delete every Done/Failed/Cancelled row (mirrors `clear_finished`'s
-    /// in-memory retain).
-    pub fn delete_finished_queue_jobs(&self) -> Result<()> {
+    /// Delete the rows in one of `states` (`clear_finished` in `sftp::queue`).
+    pub fn delete_queue_jobs_in(&self, states: &[&str]) -> Result<()> {
         block(async {
-            sqlx::query(
-                "DELETE FROM transfer_queue WHERE state IN ('done', 'failed', 'cancelled')",
-            )
-            .execute(&self.pool)
-            .await?;
+            for state in states {
+                sqlx::query("DELETE FROM transfer_queue WHERE state = ?")
+                    .bind(*state)
+                    .execute(&self.pool)
+                    .await?;
+            }
             Ok(())
         })
+    }
+
+    /// How many saved transfers have this state.
+    #[cfg(test)]
+    pub(crate) fn count_queue_jobs_in(&self, state: &str) -> i64 {
+        block(
+            sqlx::query("SELECT COUNT(*) AS n FROM transfer_queue WHERE state = ?")
+                .bind(state)
+                .fetch_one(&self.pool),
+        )
+        .expect("count")
+        .get("n")
     }
 
     /// Jobs left `Queued`/`Active`/`Paused` by a previous run - what
-    /// `sftp::queue::restore_pending` reloads at startup.
+    /// `sftp::queue::restore_pending` reloads at startup. An earlier build saved 'held' for a
+    /// job that found its name taken.
     ///
     /// The columns are NAMED rather than `SELECT *`: a pooled connection that
     /// loaded the schema before `migrate()` added the `server_id` columns would
@@ -3255,8 +3310,8 @@ impl Database {
                 "SELECT id, kind, session_id, server_name, local_path, remote_path, size, \
                  bytes_done, state, error, resume, preserve_ts, target_session_id, \
                  target_server_name, target_remote_path, attempts, verify, server_id, \
-                 target_server_id \
-                 FROM transfer_queue WHERE state IN ('queued', 'active', 'paused') \
+                 target_server_id, on_exists, batch \
+                 FROM transfer_queue WHERE state IN ('queued', 'active', 'paused', 'held') \
                  ORDER BY id ASC",
             )
             .fetch_all(&self.pool)
@@ -3286,6 +3341,8 @@ impl Database {
             verify: row.get::<Option<i64>, _>("verify").map(|v| v != 0),
             server_id: row.get("server_id"),
             target_server_id: row.get("target_server_id"),
+            on_exists: row.get("on_exists"),
+            batch: row.get("batch"),
         }
     }
 
@@ -3671,6 +3728,10 @@ impl Database {
 /// Config-key prefix of the per-server SFTP bookmark lists (one row per
 /// server id), as `sftp_bookmarks_list` / `sftp_bookmarks_save` spell it.
 pub const SFTP_BOOKMARKS_PREFIX: &str = "sftp.bookmarks.";
+
+/// Prefixes of the settings with the folder in which each side of a server's
+/// files opens, one key per server id: `sftpLocalDir:<id>`, `sftpRemoteDir:<id>`.
+pub const SFTP_DIR_PREFIXES: &[&str] = &["sftpLocalDir:", "sftpRemoteDir:"];
 
 /// The `config` row that records that sync settings stored before
 /// destinations had to be allowed were migrated as allowed
@@ -4259,21 +4320,23 @@ mod tests {
             verify: Some(false),
             server_id: Some("srv-1".to_string()),
             target_server_id: None,
+            on_exists: Some("overwrite".to_string()),
+            batch: Some(id),
         }
     }
 
-    /// `upsert_queue_job` must both insert a new row and, on a repeat call
+    /// `save_queue_jobs` must both insert a new row and, on a repeat call
     /// with the same id, overwrite it in place rather than duplicating it -
     /// `sftp::queue` relies on this for its throttled progress persistence
     /// (many upserts of the same job over its lifetime).
     #[test]
-    fn upsert_queue_job_inserts_then_overwrites_by_id() {
+    fn save_queue_jobs_inserts_then_overwrites_by_id() {
         let db = test_db();
-        db.upsert_queue_job(&sample_row(1, "active"))
+        db.save_queue_jobs(&[sample_row(1, "active")], &[])
             .expect("insert");
         let mut updated = sample_row(1, "done");
         updated.bytes_done = 1000;
-        db.upsert_queue_job(&updated).expect("overwrite");
+        db.save_queue_jobs(&[updated], &[]).expect("overwrite");
 
         let pending = db.list_pending_queue_jobs().expect("list pending");
         // "done" is not a pending state, so the row shouldn't show up here -
@@ -4282,8 +4345,8 @@ mod tests {
         assert!(pending.is_empty());
     }
 
-    /// `list_pending_queue_jobs` returns exactly the Queued/Active/Paused
-    /// rows - the set `restore_pending` reloads at startup - and none of the
+    /// `list_pending_queue_jobs` returns exactly the Queued/Active/Paused and
+    /// the held-back rows - the set `restore_pending` reloads at startup - and none of the
     /// terminal ones.
     #[test]
     fn list_pending_queue_jobs_filters_by_state() {
@@ -4295,8 +4358,9 @@ mod tests {
             (4, "done"),
             (5, "failed"),
             (6, "cancelled"),
+            (7, "held"),
         ] {
-            db.upsert_queue_job(&sample_row(id, state)).unwrap();
+            db.save_queue_jobs(&[sample_row(id, state)], &[]).unwrap();
         }
         let mut pending_ids: Vec<i64> = db
             .list_pending_queue_jobs()
@@ -4305,27 +4369,23 @@ mod tests {
             .map(|r| r.id)
             .collect();
         pending_ids.sort();
-        assert_eq!(pending_ids, vec![1, 2, 3]);
+        assert_eq!(pending_ids, vec![1, 2, 3, 7]);
     }
 
-    /// `delete_finished_queue_jobs` removes only Done/Failed/Cancelled rows -
-    /// what `clear_finished` calls so a restart's `restore_pending` never
-    /// resurrects a job the user already cleared.
+    /// `delete_queue_jobs_in` removes the rows of the states it is given and no other.
     #[test]
-    fn delete_finished_queue_jobs_only_removes_terminal_states() {
+    fn delete_queue_jobs_in_removes_only_those_states() {
         let db = test_db();
-        for (id, state) in [(1, "queued"), (2, "done"), (3, "failed"), (4, "cancelled")] {
-            db.upsert_queue_job(&sample_row(id, state)).unwrap();
+        let states = ["queued", "done", "failed", "cancelled", "held"];
+        for (id, state) in (1..).zip(states) {
+            db.save_queue_jobs(&[sample_row(id, state)], &[]).unwrap();
         }
-        db.delete_finished_queue_jobs().expect("delete finished");
-
-        let remaining_ids: Vec<i64> = db
-            .list_pending_queue_jobs()
-            .expect("list pending")
-            .into_iter()
-            .map(|r| r.id)
-            .collect();
-        assert_eq!(remaining_ids, vec![1]);
+        let left = || states.map(|state| db.count_queue_jobs_in(state));
+        db.delete_queue_jobs_in(&["done"]).expect("delete done");
+        assert_eq!(left(), [1, 0, 1, 1, 1]);
+        db.delete_queue_jobs_in(&["failed", "held", "cancelled"])
+            .expect("delete failed");
+        assert_eq!(left(), [1, 0, 0, 0, 0]);
     }
 
     /// A round trip through the DB must preserve every field a restored job
@@ -4339,7 +4399,7 @@ mod tests {
         row.target_server_name = Some("target-server".to_string());
         row.target_remote_path = Some("/remote/dest".to_string());
         row.target_server_id = Some("srv-2".to_string());
-        db.upsert_queue_job(&row).expect("insert");
+        db.save_queue_jobs(&[row], &[]).expect("insert");
 
         let pending = db.list_pending_queue_jobs().expect("list pending");
         assert_eq!(pending.len(), 1);
@@ -4364,6 +4424,7 @@ mod tests {
         // reconnected session of the same server.
         assert_eq!(got.server_id.as_deref(), Some("srv-1"));
         assert_eq!(got.target_server_id.as_deref(), Some("srv-2"));
+        assert_eq!(got.on_exists.as_deref(), Some("overwrite"));
     }
 
     /// A database from before `server_id` existed must open (the columns are
@@ -4420,10 +4481,13 @@ mod tests {
         assert_eq!(pending[0].id, 7);
         assert_eq!(pending[0].server_id, None);
         assert_eq!(pending[0].target_server_id, None);
+        assert_eq!(pending[0].on_exists, None, "nothing was chosen");
+        assert_eq!(pending[0].batch, None, "its transfer is not known");
         // ...and the migrated table accepts the new fields.
         let mut row = sample_row(8, "paused");
         row.target_server_id = Some("srv-9".into());
-        db.upsert_queue_job(&row).expect("upsert after migrate");
+        db.save_queue_jobs(&[row], &[])
+            .expect("upsert after migrate");
         let got = db
             .list_pending_queue_jobs()
             .unwrap()
@@ -4432,6 +4496,8 @@ mod tests {
             .unwrap();
         assert_eq!(got.server_id.as_deref(), Some("srv-1"));
         assert_eq!(got.target_server_id.as_deref(), Some("srv-9"));
+        assert_eq!(got.on_exists.as_deref(), Some("overwrite"));
+        assert_eq!(got.batch, Some(8));
     }
 
     // ── Atomic vault rotation ─────────────────────────────────────────
@@ -4829,6 +4895,31 @@ mod tests {
         let links = db.all_key_categories().unwrap();
         assert_eq!(links.get("k1"), None, "the deleted key's links remain");
         assert_eq!(links.get("k2"), Some(&vec!["c1".to_string()]));
+    }
+
+    /// A deleted server takes the two folders last used on it along, and no
+    /// other server's: an id can begin like another one.
+    #[test]
+    fn delete_server_removes_the_folders_last_used_on_it() {
+        let db = test_db();
+        for id in ["s1", "s10"] {
+            db.insert_server(&server_in(id, None)).unwrap();
+            for prefix in SFTP_DIR_PREFIXES {
+                db.set_config(&format!("setting.{prefix}{id}"), "/srv")
+                    .unwrap();
+            }
+        }
+
+        db.delete_server("s1").unwrap();
+
+        assert!(db.get_server("s1").unwrap().is_none());
+        for prefix in SFTP_DIR_PREFIXES {
+            let left = db.list_config_prefix(&format!("setting.{prefix}")).unwrap();
+            assert_eq!(
+                left,
+                vec![(format!("setting.{prefix}s10"), "/srv".to_string())]
+            );
+        }
     }
 
     /// Deleting a host category moves its servers to the deleted node's

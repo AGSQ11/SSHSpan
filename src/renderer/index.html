@@ -29,7 +29,7 @@
            longer places you navigate to as a peer of your keys. -->
       <nav class="nav">
         <button data-view="keys" class="nav-item active" title="Keys (Ctrl+1)" aria-label="Keys"><span data-nav-ico="key-round"></span><span class="nav-label">Keys</span><span class="nav-count" id="navKeyCount" hidden></span></button>
-        <button data-view="connect" class="nav-item" title="Servers (Ctrl+2)" aria-label="Servers" data-requires-unlock><span data-nav-ico="monitor-smartphone"></span><span class="nav-label">Servers</span><span class="nav-count live" id="navSessionCount" hidden></span></button>
+        <button data-view="connect" class="nav-item" title="Servers (Ctrl+2)" aria-label="Servers" aria-controls="serverCol" data-requires-unlock><span data-nav-ico="monitor-smartphone"></span><span class="nav-label">Servers</span><span class="nav-count live" id="navSessionCount" hidden></span></button>
         <button data-view="settings" class="nav-item" title="Settings (Ctrl+,)" aria-label="Settings"><span data-nav-ico="settings"></span><span class="nav-label">Settings</span></button>
       </nav>
       <div class="cat-panel" id="catPanel" hidden>
@@ -196,7 +196,7 @@
 
       <div class="view" id="view-connect" hidden>
         <div class="connect-layout">
-          <aside class="server-col">
+          <aside class="server-col" id="serverCol">
             <div class="server-list-head">
               <div class="search-wrap">
                 <span class="search-ico" data-ico="search"></span>
@@ -236,7 +236,7 @@
                 <div class="seg mode-seg" id="termModeSeg" hidden role="tablist" aria-label="Session surface">
                   <button type="button" class="seg-btn active" data-mode="ssh" role="tab" aria-selected="true" aria-controls="sessionSurface" tabindex="0" title="Terminal only (Ctrl+Shift+1)"><span data-ico="terminal"></span><span class="btn-label">Shell</span></button>
                   <button type="button" class="seg-btn" data-mode="sftp" role="tab" aria-selected="false" aria-controls="sessionSurface" tabindex="-1" title="File browser only (Ctrl+Shift+2)"><span data-ico="folder-tree"></span><span class="btn-label">Files</span></button>
-                  <button type="button" class="seg-btn" data-mode="split" role="tab" aria-selected="false" aria-controls="sessionSurface" tabindex="-1" title="Both, side by side (Ctrl+Shift+3)"><span data-ico="columns-2"></span><span class="btn-label">Split</span></button>
+                  <button type="button" class="seg-btn" data-mode="split" role="tab" aria-selected="false" aria-controls="sessionSurface" tabindex="-1" title="Files above, terminal below (Ctrl+Shift+3)"><span data-ico="columns-2"></span><span class="btn-label">Split</span></button>
                 </div>
                 <button id="termTestBtn" class="ghost-btn" title="Test the connection to this server" hidden><span data-ico="plug-zap"></span><span class="btn-label">Test</span></button>
                 <button id="assistantToggleBtn" class="ghost-btn" title="AI assistant (Ctrl+Shift+A)" aria-pressed="false" aria-controls="assistantPanel"><span data-ico="message-square"></span><span class="btn-label">Assistant</span></button>
@@ -254,12 +254,12 @@
             <div class="term-tabs" id="termTabs">
               <button type="button" class="term-tab-add" id="termTabAdd" title="New connection - pick a server from the list" aria-label="New session - pick a server from the list"><span data-ico="plus"></span></button>
             </div>
-            <!-- Wrapper so the two surfaces can sit side by side in split mode;
-                 the column itself stacks, so they could only ever swap before. -->
+            <!-- The two surfaces, both in Split: the files above, the terminal
+                 below. -->
             <div class="session-surface" id="sessionSurface">
-              <div class="terminal-body" id="terminalBody"></div>
-              <div class="surface-splitter" id="surfaceSplitter" hidden></div>
               <div class="sftp-body" id="sftpBody"></div>
+              <div class="surface-splitter" id="surfaceSplitter" hidden></div>
+              <div class="terminal-body" id="terminalBody"></div>
               <aside class="assistant-panel" id="assistantPanel" aria-label="AI assistant" hidden>
                 <header class="ai-head">
                   <span class="ai-title"><span data-ico="message-square"></span>AI assistant</span>
@@ -735,6 +735,7 @@
       </header>
       <div class="modal-body">
         <p id="vaultModalText">Set a master password to encrypt your private keys at rest.</p>
+        <p id="vaultFiles" class="hint" hidden></p>
         <!-- Document order is the tab order and the reading order. The current
              password only shows when changing the master password, and there it
              comes FIRST (new, then confirm); create and unlock never show it. -->
@@ -1169,6 +1170,7 @@
       </div>
       <footer class="modal-footer">
         <button id="confirmCancelBtn" class="ghost-btn">Cancel</button>
+        <button id="confirmOtherBtn" class="ghost-btn" hidden></button>
         <button id="confirmOkBtn" class="danger-btn">Confirm</button>
       </footer>
     </div>
@@ -1249,33 +1251,112 @@
     </div>
   </div>
 
-  <!-- SFTP transfer overwrite-conflict modal (FileZilla "file already exists") -->
-  <div class="modal-backdrop" id="conflictModal" hidden>
-    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="conflictTitle">
+  <!-- The names that the file browser does not show, and does not send with a folder (sftp.js
+       sftpOpenLeaveOut) -->
+  <div class="modal-backdrop" id="leaveOutModal" hidden>
+    <form class="modal modal-sm" role="dialog" aria-modal="true" aria-labelledby="leaveOutTitle" novalidate>
       <header class="modal-header">
         <div class="modal-title">
-          <span class="modal-title-ico" data-ico="file-text"></span>
-          <h2 id="conflictTitle">Target file already exists</h2>
+          <span class="modal-title-ico" data-ico="leave-out"></span>
+          <h2 id="leaveOutTitle">Names to leave out</h2>
         </div>
-        <!-- The shared X (A1-28c): it rendered empty and was named only by
-             its tooltip. -->
-        <button class="icon-btn" id="conflictCloseBtn" title="Close" aria-label="Close" data-ico-x=""></button>
+        <button type="button" class="icon-btn" data-close title="Close" aria-label="Close" data-ico-x=""></button>
       </header>
       <div class="modal-body">
-        <p id="conflictSummary" class="hint"></p>
-        <div class="conflict-list" id="conflictList"></div>
-        <label class="toggle-chip">
-          <input type="checkbox" id="conflictAlways" />
-          <span class="toggle-box"></span>
-          <span id="conflictAlwaysLabel">Always use this action for this direction</span>
+        <label class="toggle-chip"><input type="checkbox" id="leaveOutOn" /><span class="toggle-box"></span>Leave these names out</label>
+        <label>One name on each line
+          <textarea class="mono" id="leaveOutNames" rows="6" spellcheck="false" autocomplete="off" aria-describedby="leaveOutHow"></textarea>
+        </label>
+        <p class="hint" id="leaveOutHow">* is any text, ? is one character. Upper and lower case are the same.</p>
+        <div id="leaveOutSuggestions" role="group" aria-label="Suggestions"></div>
+        <p class="hint">For files and folders, on both sides and for all servers. The lists do not show them, and a folder is sent without them. What you pick yourself is always sent. Delete, Move and Permissions act on all that is in a folder.</p>
+      </div>
+      <footer class="modal-footer">
+        <button type="button" class="ghost-btn" data-close>Cancel</button>
+        <button type="submit" class="primary-btn">Save</button>
+      </footer>
+    </form>
+  </div>
+
+  <!-- The bookmarks of one server (sftp.js sftpEditBookmarks). -->
+  <div class="modal-backdrop" id="bookmarksModal" hidden>
+    <form class="modal modal-sm" role="dialog" aria-modal="true" aria-labelledby="bookmarksTitle" novalidate>
+      <header class="modal-header">
+        <div class="modal-title">
+          <span class="modal-title-ico" data-ico="star"></span>
+          <h2 id="bookmarksTitle">Edit bookmarks</h2>
+        </div>
+        <button type="button" class="icon-btn" data-close title="Close" aria-label="Close" data-ico-x=""></button>
+      </header>
+      <div class="modal-body">
+        <div class="bookmarks-pick">
+          <select id="bookmarksList" size="7" aria-label="Bookmarks" aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown Delete"></select>
+          <div class="bookmarks-do">
+            <button type="button" class="ghost-btn" id="bookmarkUpBtn" title="Move up (Alt+Up)"><span data-ico="arrow-up"></span>Up</button>
+            <button type="button" class="ghost-btn" id="bookmarkDownBtn" title="Move down (Alt+Down)"><span data-ico="arrow-down"></span>Down</button>
+            <button type="button" class="ghost-btn" id="bookmarkRemoveBtn" title="Remove (Del)"><span data-ico="trash-2"></span>Remove</button>
+          </div>
+        </div>
+        <label>Name
+          <input type="text" id="bookmarkName" spellcheck="false" autocomplete="off" />
+        </label>
+        <label>Remote folder
+          <input type="text" class="mono" id="bookmarkRemote" spellcheck="false" autocomplete="off" />
+        </label>
+        <label>Local folder
+          <input type="text" class="mono" id="bookmarkLocal" spellcheck="false" autocomplete="off" placeholder="None: the local side stays where it is" />
         </label>
       </div>
       <footer class="modal-footer">
-        <span class="hint" id="conflictHint">Skip removes a file from this batch.</span>
-        <button id="conflictCancelBtn" class="ghost-btn">Cancel</button>
-        <button id="conflictApplyBtn" class="primary-btn">Continue</button>
+        <button type="button" class="ghost-btn" data-close>Cancel</button>
+        <button type="submit" class="primary-btn">Save</button>
       </footer>
-    </div>
+    </form>
+  </div>
+
+  <!-- The question of the transfer queue: the name that a transfer writes to is taken. One
+       file at a time, and the next one in the same dialog. Filled with text and <bdi> only
+       (sftp.js sftpQuestionShow). One live region says when another file comes, the other one
+       that files wait while the dialog cannot open. -->
+  <p id="conflictWaits" class="sftp-live" role="status"></p>
+  <div class="modal-backdrop" id="conflictModal" hidden>
+    <form class="modal" role="dialog" aria-modal="true" aria-labelledby="conflictTitle" aria-describedby="conflictSource conflictTarget conflictWhy" novalidate>
+      <header class="modal-header">
+        <div class="modal-title">
+          <span class="modal-title-ico" data-ico="file-text"></span>
+          <h2 id="conflictTitle">File already exists</h2>
+        </div>
+        <button type="button" class="icon-btn" id="conflictCloseBtn" title="Ask later" aria-label="Ask later" data-ico-x=""></button>
+      </header>
+      <div class="modal-body">
+        <div class="conflict-files">
+          <section id="conflictSource"></section>
+          <section id="conflictTarget"></section>
+        </div>
+        <fieldset>
+          <legend>Action</legend>
+          <label><input type="radio" name="choice" value="overwrite" />Overwrite</label>
+          <label><input type="radio" name="choice" value="newer" />Overwrite if newer</label>
+          <label><input type="radio" name="choice" value="sizeDiffers" />Overwrite if size differs</label>
+          <label><input type="radio" name="choice" value="newerOrSize" />Overwrite if newer or size differs</label>
+          <label><input type="radio" name="choice" value="rename" />Rename</label>
+          <input type="text" name="newName" aria-label="New name" spellcheck="false" autocomplete="off" />
+          <label><input type="radio" name="choice" value="skip" />Skip</label>
+        </fieldset>
+        <div id="conflictRest">
+          <label class="toggle-chip"><input type="checkbox" name="rest" /><span class="toggle-box"></span><span id="conflictRestText"></span></label>
+          <span class="hint" id="conflictNumbers">With a number: "name (1)".</span>
+        </div>
+        <p class="field-error" id="conflictError" role="alert" hidden></p>
+        <p class="hint" id="conflictWhy"></p>
+        <p id="conflictLive" class="sftp-live" role="status" aria-live="polite"></p>
+      </div>
+      <footer class="modal-footer">
+        <span class="hint" id="conflictLaterText"></span>
+        <button type="button" id="conflictLaterBtn" class="ghost-btn">Ask later</button>
+        <button type="submit" class="primary-btn">Continue</button>
+      </footer>
+    </form>
   </div>
 
   <!-- SFTP edit conflict (A7-19): a file open in an external editor changed,

@@ -4,7 +4,8 @@
 //! `ResolvedConnection`, hands it to the russh glue, and returns immediately;
 //! terminal bytes stream back through `on_data: tauri::ipc::Channel<String>`.
 //! `terminal_send`/`terminal_resize`/`terminal_disconnect` address an in-memory
-//! `SessionRegistry`; `vault_lock` clears every active session.
+//! `SessionRegistry`; `vault_lock` clears every active session. A connection that it keeps
+//! for the files in the queue is out of their reach.
 
 use std::sync::Arc;
 use tauri::ipc::Channel;
@@ -396,28 +397,37 @@ pub fn terminal_resize(
 ) -> CmdResult<serde_json::Value> {
     let registry = app.state::<Arc<SessionRegistry>>().inner().clone();
     ssh_client::session_resize(&registry, &session_id, cols, rows).map_err(anyhow_cmd)?;
+    // The page sends the size as soon as it has a new session, and only then. This runs on
+    // the main thread, in the order of the sizes, and a start of transfers can wait there
+    // for a save.
+    if registry.take(&session_id) {
+        tauri::async_runtime::spawn(async move { crate::sftp::queue::dispatch(&app) });
+    }
     Ok(serde_json::json!({ "ok": true }))
 }
 
-#[tauri::command]
-pub fn terminal_disconnect(app: AppHandle, session_id: String) -> CmdResult<serde_json::Value> {
+#[tauri::command(async)]
+pub fn terminal_disconnect(
+    app: AppHandle,
+    session_id: String,
+    server_id: Option<String>,
+) -> CmdResult<serde_json::Value> {
     let registry = app.state::<Arc<SessionRegistry>>().inner().clone();
     let server_name = registry
         .list()
         .into_iter()
         .find(|(id, _, _, _, _)| id == &session_id)
-        .map(|(_, name, _, _, _)| name)
-        .unwrap_or_default();
-    ssh_client::session_disconnect(&registry, &session_id);
+        .map(|(_, name, _, _, _)| name);
+    // A tab whose connection was lost comes here too when it is closed: its files do not
+    // go on by themselves any more. After a lock they do.
+    crate::sftp::queue::tab_closed(&app, &session_id, server_id.as_deref());
     app.state::<crate::sftp::EditRegistry>()
         .stop_all_for_session(&session_id);
-    app.state::<crate::sftp::KeepaliveRegistry>()
-        .stop(&session_id);
     app.state::<crate::sftp::SftpRegistry>().remove(&session_id);
-    let _ = app
-        .state::<AppState>()
-        .db
-        .add_audit("connect.stop", None, &server_name);
+    if let Some(name) = server_name {
+        let db = &app.state::<AppState>().db;
+        let _ = db.add_audit("connect.stop", None, &name);
+    }
     Ok(serde_json::json!({ "ok": true }))
 }
 
@@ -431,6 +441,7 @@ pub fn terminal_list(app: AppHandle) -> CmdResult<serde_json::Value> {
             serde_json::json!({
                 "sessionId": id, "serverName": name,
                 "host": host, "port": port, "sinceMs": since,
+                "hasShell": !registry.is_without_shell(&id),
             })
         })
         .collect();

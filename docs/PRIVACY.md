@@ -188,7 +188,9 @@ separate settings file. The project manifests support Windows and Linux only.
 - The master password is not stored; only an Argon2id verifier is persisted.
 - Public keys, fingerprints, key names/comments, categories, server names/hosts/usernames,
   known-host pins, host keys proposed by PMXSpan, where a server lives in PMXSpan (its origin), the
-  PMXSpan program path you set or approved, settings, SFTP bookmarks, transfer queue metadata and local/remote paths,
+  PMXSpan program path you set or approved, settings (the layout of the file browser among them),
+  the local and the remote folder last used on each saved server (kept without being asked for, and
+  deleted with the server), SFTP bookmarks, transfer queue metadata and local/remote paths,
   Bitwarden non-secret configuration (including the allowed sync destination: the server URL and
   account email you allowed), the AI provider, base URL and model, MCP server URLs/tool
   definitions with their header and variable names, and audit rows are readable to anyone who can
@@ -205,25 +207,29 @@ Private-key exports and backups are refused in system folders, in the places who
 login or when a program starts, in the folder settings (`user-dirs.dirs`, `user-dirs.locale`) and
 in SSHSpan's own folders (`~/.ssh` stays allowed for them; see
 [SECURITY.md](SECURITY.md)). A backup contains sealed keys, saved-server records (with their
-PMXSpan origin), MCP server records, known-host pins, categories, links, stored settings, and
-SFTP bookmarks. Host keys proposed by PMXSpan and the PMXSpan program path stay on the computer. It excludes
-Bitwarden sync configuration, the AI-provider configuration/API key, the audit log, and the
-transfer queue.
+PMXSpan origin), MCP server records, known-host pins, categories, links, stored settings (with the
+folders last used on each server), and SFTP bookmarks. Host keys proposed by PMXSpan and the
+PMXSpan program path stay on the computer. It excludes Bitwarden sync configuration, the
+AI-provider configuration/API key, the audit log, and the transfer queue.
 Restored MCP servers are inert until reconfirmed. Exported/backup files are as sensitive as the
 secrets inside them.
 
 ## Memory, clipboard, and lock behavior
 
 While unlocked, the master password and decrypted material needed by active operations exist in
-process memory. Locking clears the password store, kills SSH/SFTP sessions, pauses transfers,
-stops edit watches and deletes their staged local copies on a best-effort basis, clears backend AI
-levels, and ends MCP sessions. The renderer then removes terminal tabs, assistant conversations
-and secret-field contents. Every exit - the tray's Quit, the Quit command, `Ctrl+Q`, an update
-handing over to its installer - runs the same teardown.
+process memory. Locking clears the password store, ends the shells and the file browser, stops edit
+watches and deletes their staged local copies on a best-effort basis, clears backend AI levels, and
+ends MCP sessions. The renderer then removes terminal tabs, assistant conversations and secret-field
+contents. Files in the transfer queue go on over the connection that they have, until the last one is
+done. "Keep transferring files when the vault locks" in Settings switches that off; then a lock pauses
+them ([SECURITY.md](SECURITY.md#transfers-behind-a-lock)). Every exit - the tray's Quit, the Quit
+command, `Ctrl+Q`, an update handing over to its installer - runs the same teardown and always pauses
+the transfers.
 
 The default idle lock is 15 minutes (`0` disables it) and is driven by real input, not remote
 output. A warning shows 60 seconds before it, and a lock or quit started in the window asks first
-while sessions or transfers are live (the tray's Lock and Quit and the idle lock do not).
+when it ends live sessions or pauses transfers. The tray's Quit asks only while files are being
+transferred; the tray's Lock and the idle lock do not ask.
 
 SSHSpan copies public keys, configuration text, paths, and URLs to the clipboard when the user asks,
 and copies a terminal selection when text is selected (PuTTY-style). It does not intentionally place

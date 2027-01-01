@@ -414,6 +414,9 @@ function arrayOrEmpty(value) { return Array.isArray(value) ? value : []; }
 /// "1 transfer", "2 transfers".
 function plural(n, word) { return n + ' ' + word + (n === 1 ? '' : 's'); }
 
+/// Of the files in the transfer queue whose name is taken.
+const filesAskText = (n) => `${plural(n, 'file')} ${n === 1 ? 'waits' : 'wait'} for your answer`;
+
 /// Field-level messages share the same safe rendering and clearing rule.
 function showFieldMessage(id, message) {
   const node = el(id);
@@ -636,6 +639,7 @@ function modalDidClose(node) {
   const top = modalStack[modalStack.length - 1];
   if (top && top.node.contains(document.activeElement)) return;
   if (entry.opener && document.contains(entry.opener)) entry.opener.focus();
+  focusFilesIfLost(); // the opener can be on a side whose connection ended meanwhile
 }
 
 function initModalFocusManagement() {
@@ -1192,6 +1196,81 @@ function onCatDrawerOutside(ev) {
   setCatDrawer(false);
 }
 
+/// The Files frame (styles.css): in Files and Split the file lists get the
+/// window. One class, set from the active tab and the view, wherever one of
+/// them changes: activateSessionSurface, switchView, updateTerminalHead.
+function applyFilesFrame() {
+  const tab = state.sessions.get(state.activeTabId);
+  const on = state.view === 'connect' && !!tab && tab.mode !== 'ssh';
+  if (on === el('app').classList.contains('files-mode')) return;
+  setServerDrawer(false);
+  setCatDrawer(false); // by key, with nothing clicked, it would stay open
+  el('app').classList.toggle('files-mode', on);
+  const nav = document.querySelector('.nav-item[data-view="connect"]');
+  if (on) nav.setAttribute('aria-expanded', 'false'); // it opens the drawer now
+  else nav.removeAttribute('aria-expanded');
+  // Which category the servers are filtered by goes along with their list.
+  document.querySelector(on ? '.server-list-head' : '.topbar-head').append(el('breadcrumb'));
+  ignoreSecondClick();
+}
+
+/// A click on Shell, Files or a tab moves the page under the mouse, and so does a
+/// connection that ends or comes back. The second click of a double-click would land
+/// on what is there now, such as the search button of the top bar, a column title or
+/// another file. It does nothing; the next single click ends the watch.
+const FRAME_CLICKS = ['mousedown', 'mouseup', 'click', 'dblclick'];
+function ignoreSecondClick() {
+  for (const type of FRAME_CLICKS) window.addEventListener(type, onFrameSecondClick, true);
+}
+function onFrameSecondClick(ev) {
+  if (ev.detail > 1) {
+    ev.preventDefault();
+    ev.stopPropagation();
+  } else if (ev.type === 'mousedown') {
+    for (const type of FRAME_CLICKS) window.removeEventListener(type, onFrameSecondClick, true);
+  }
+}
+
+/// In the Files frame the list of servers is a drawer over the files. It opens
+/// from the Servers button, Ctrl+2 and "+", and closes with a choice, Escape, or
+/// a click or the focus outside it.
+let serverDrawerOpener = null; // what had the focus before it opened
+function serverDrawerOpen() { return el('app').classList.contains('servers-open'); }
+function setServerDrawer(open, o) {
+  if (open === serverDrawerOpen()) return;
+  // Not behind a question that came up while the servers were read.
+  if (open && (!el('app').classList.contains('files-mode') || modalStack.length)) return;
+  if (open && el('app').classList.contains('term-max')) toggleTermMax(); // it opens beside the rail
+  closeKeyConnectMenu(); // that of a server's row
+  el('app').classList.toggle('servers-open', open);
+  document.querySelector('.nav-item[data-view="connect"]').setAttribute('aria-expanded', open ? 'true' : 'false');
+  for (const type of ['mousedown', 'focusin']) document[open ? 'addEventListener' : 'removeEventListener'](type, onServerDrawerOutside, true);
+  if (open) {
+    serverDrawerOpener = document.activeElement;
+    el('serverSearch').select(); // the text of the last time, which typing replaces
+    return;
+  }
+  setCatDrawer(false);
+  const back = serverDrawerOpener;
+  serverDrawerOpener = null;
+  if (!o || !o.restoreFocus) return;
+  if (back && document.contains(back)) back.focus();
+  focusFilesIfLost(); // as after a dialog
+}
+
+function onServerDrawerOutside(ev) {
+  const t = ev.target;
+  if (!t.closest || t.closest('#serverCol, #catPanel, .nav-item[data-view="connect"], .ctx-menu, .modal-backdrop, #toast')) return;
+  setServerDrawer(false);
+}
+
+/// The Servers button and Ctrl+2: a drawer in the Files frame, else the Servers
+/// view.
+function toggleServers() {
+  if (el('app').classList.contains('files-mode')) setServerDrawer(!serverDrawerOpen(), { restoreFocus: true });
+  else switchView('connect');
+}
+
 function toggleCatExpanded(id) {
   if (state.expandedCatIds.has(id)) state.expandedCatIds.delete(id);
   else state.expandedCatIds.add(id);
@@ -1339,7 +1418,11 @@ async function addCategoryPrompt(parentId) {
 /// The open menu's bookkeeping: { anchor, opener, onClose, cleanup }, or null.
 let activeMenu = null;
 
-/// items: { label, icon, sub, danger, disabled, onSelect } or 'sep'.
+/// items: { label, icon, sub, title, danger, disabled, checked, key, onSelect } or 'sep'.
+/// title: the tooltip, for a label that is cut. checked: true or false for an item that
+/// is ticked or not; the tick takes the place of the icon. key: the key that does the same
+/// without the menu ("Ctrl+F", "Alt+Down", "Del"), drawn at the item's right end
+/// (styles.css).
 /// at: the anchor element (the menu opens below it; above with opts.above,
 /// right-aligned with opts.alignRight) or a { x, y } point.
 /// opts.label names the menu for assistive tech; opts.onClose runs once when
@@ -1367,10 +1450,12 @@ function openMenu(at, items, opts) {
     const b = document.createElement('button');
     b.type = 'button';
     b.className = 'ctx-item' + (it.danger ? ' danger' : '');
-    b.setAttribute('role', 'menuitem');
+    b.setAttribute('role', it.checked === undefined ? 'menuitem' : 'menuitemcheckbox');
+    if (it.checked !== undefined) b.setAttribute('aria-checked', String(it.checked));
     b.tabIndex = -1;
     b.disabled = !!it.disabled;
-    b.innerHTML = ico(it.icon);
+    if (it.title) b.title = it.title;
+    b.innerHTML = ico(it.checked === undefined ? it.icon : it.checked ? 'check' : 'blank');
     const text = document.createElement('span');
     text.textContent = it.label;
     if (it.sub) {
@@ -1379,6 +1464,10 @@ function openMenu(at, items, opts) {
       text.append(' ', small);
     }
     b.appendChild(text);
+    if (it.key) {
+      b.dataset.key = it.key;
+      b.setAttribute('aria-keyshortcuts', it.key.replace('Ctrl', 'Control').replace('Del', 'Delete').replace('Down', 'ArrowDown'));
+    }
     b.addEventListener('click', () => {
       // Closed first, with the focus back where it was, so an action that
       // opens a dialog hands the focus on from there (and gets it back).
@@ -1489,7 +1578,7 @@ async function catReadBack() {
   if (state.categoryScope === 'host') renderServerList(); else renderKeyList();
 }
 
-// ─── pointer drag and drop (the sidebar tree; sftp.js uses it too) ────────
+// ─── pointer drag and drop (the sidebar tree, the tabs; sftp.js uses it too) ─
 //
 // In-page drags run on pointer events, not HTML5 drag and drop (A3-23). On
 // Windows the webview's drop handling belongs to Tauri while
@@ -1501,53 +1590,76 @@ async function catReadBack() {
 // follows the pointer, the target under it is lit, Escape cancels, and only
 // the release acts. Whatever is dragged can also be done without dragging
 // (WCAG 2.2 SC 2.5.7): the category menu's Move to..., Move up and Move down
-// (Alt+ArrowUp / Alt+ArrowDown on a focused row), and Move to... / Download /
-// Upload in the SFTP menus.
+// (Alt+ArrowUp / Alt+ArrowDown on a focused row), Ctrl+Shift+PageUp / PageDown
+// for a tab, and Move to... / Download / Upload in the SFTP menus.
 
 const POINTER_DRAG_THRESHOLD_PX = 5;
+/// So often a drag looks again at what is under the pointer, which can change while the
+/// pointer rests, and a list that is dragged to its edge scrolls.
+const DRAG_BEAT_MS = 100;
 /// The press or drag being watched, or null: one at a time.
 let pointerDrag = null;
 
 /// Watch a press (`ev`, a pointerdown) that may become a drag.
-///   o.label        what the ghost says;
-///   o.over(x, y)   lights the target under the pointer, true when there is one
-///                  (the ghost dims over anything else);
+///   o.label        what the ghost says; without it there is none;
+///   o.begins(x, y) whether the press is a drag now, in place of the threshold;
+///   o.over(x, y, beat)   lights the target under the pointer, true when there is one
+///                  (the ghost dims over anything else), or { ok, says }: with a line for
+///                  the ghost. `beat`: called by the clock, not by a move;
 ///   o.drop(x, y)   the release of a drag that was not cancelled;
-///   o.cleanup()    takes the lights down - once, however the gesture ends;
+///   o.cleanup(cancelled)   takes the lights down - once, however the gesture ends;
+///                  `cancelled`: by Escape;
 ///   o.onStart()    the press became a drag.
 /// Returns false (and watches nothing) while another gesture is under way.
 function beginPointerDrag(ev, o) {
   if (pointerDrag) return false;
-  const g = { id: ev.pointerId, x: ev.clientX, y: ev.clientY, started: false, cancelled: false, cleaned: false, ghost: null };
+  const g = { id: ev.pointerId, x: ev.clientX, y: ev.clientY, started: false, cancelled: false, cleaned: false, ghost: null, timer: 0, stop: onCancel };
   pointerDrag = g;
   const tidy = () => {
+    clearInterval(g.timer);
     if (g.ghost) { g.ghost.remove(); g.ghost = null; }
     document.body.classList.remove('pointer-dragging');
     if (g.started && !g.cleaned) {
       g.cleaned = true;
-      if (typeof o.cleanup === 'function') o.cleanup();
+      if (typeof o.cleanup === 'function') o.cleanup(g.cancelled);
     }
   };
+  const look = (beat) => {
+    const to = o.over(g.x, g.y, beat);
+    if (!g.ghost) return;
+    g.ghost.lastChild.textContent = (to && to.says) || '';
+    g.ghost.classList.toggle('no-drop', !(to === true || (to && to.ok)));
+    // Beside the pointer, and where the window ends before it on the other side of it.
+    const { offsetWidth: w, offsetHeight: h } = g.ghost;
+    g.ghost.style.left = Math.min(g.x + 14, window.innerWidth - w - 4) + 'px';
+    g.ghost.style.top = (g.y + 12 + h > window.innerHeight ? g.y - h - 8 : g.y + 12) + 'px';
+  };
   const onMove = (e) => {
-    if (e.pointerId !== g.id || g.cancelled) return;
+    if (e.pointerId !== g.id) return;
+    if (!(e.buttons & 1)) { onCancel(e); return; } // let go, and the page was not told
+    if (g.cancelled) return;
     if (!g.started) {
-      if (Math.hypot(e.clientX - g.x, e.clientY - g.y) < POINTER_DRAG_THRESHOLD_PX) return;
+      if (o.begins ? !o.begins(e.clientX, e.clientY)
+        : Math.hypot(e.clientX - g.x, e.clientY - g.y) < POINTER_DRAG_THRESHOLD_PX) return;
       g.started = true;
-      g.ghost = document.createElement('div');
-      g.ghost.className = 'drag-ghost';
-      g.ghost.setAttribute('aria-hidden', 'true');
-      g.ghost.textContent = o.label;
-      document.body.appendChild(g.ghost);
-      document.body.classList.add('pointer-dragging');
+      if (o.label !== undefined) {
+        g.ghost = document.createElement('div');
+        g.ghost.className = 'drag-ghost';
+        g.ghost.setAttribute('aria-hidden', 'true');
+        g.ghost.append(document.createElement('div'), document.createElement('div'));
+        g.ghost.firstChild.textContent = o.label;
+        document.body.appendChild(g.ghost);
+        document.body.classList.add('pointer-dragging');
+      }
+      g.timer = setInterval(look, DRAG_BEAT_MS, true);
       if (typeof o.onStart === 'function') o.onStart();
     }
-    g.ghost.style.left = (e.clientX + 14) + 'px';
-    g.ghost.style.top = (e.clientY + 12) + 'px';
-    g.ghost.classList.toggle('no-drop', !o.over(e.clientX, e.clientY));
+    [g.x, g.y] = [e.clientX, e.clientY];
+    look(false);
   };
   const onKey = (e) => {
     if (e.key !== 'Escape' || !g.started || g.cancelled) return;
-    // Only the drag hears this Escape - not a quick-find, not a dialog.
+    // Only the drag hears this Escape - not a filter bar, not a dialog.
     e.preventDefault();
     e.stopImmediatePropagation();
     g.cancelled = true;
@@ -1573,9 +1685,10 @@ function beginPointerDrag(ev, o) {
     if (g.started) swallowNextClick();
     if (drop) o.drop(e.clientX, e.clientY);
   }
-  // The window lost the pointer (blur) or the system took the gesture
-  // (pointercancel): the drag ends here. Its release, if it still comes, is
-  // not a click either; a new press means it never will.
+  // The window lost the pointer (blur), the system took the gesture
+  // (pointercancel) or the vault locked (stop): the drag ends here. Its
+  // release, if it still comes, is not a click either; a new press means it
+  // never will.
   function onCancel(e) {
     if (e && e.pointerId !== undefined && e.pointerId !== g.id) return;
     const started = g.started;
@@ -1958,6 +2071,12 @@ function treeHasMatchingDescendant(catId, lower) {
 /// masked, the value is handed over exactly as typed - edge whitespace is part
 /// of a password, so it is not trimmed - and the field is emptied and put back
 /// to plain text whenever the prompt closes, however it closes.
+///
+/// opts.exact marks it as the name of a file that exists, whose spaces are part
+/// of it: it is handed over as typed too, and as `initial` when the field was
+/// not changed. The field itself may show another text: it drops line breaks.
+///
+/// What is typed replaces `initial`; opts.file: but not the ending of that file name.
 function promptModal(title, message, initial, onOk, opts) {
   const secret = !!(opts && opts.secret);
   const input = el('promptInput');
@@ -1971,10 +2090,15 @@ function promptModal(title, message, initial, onOk, opts) {
   const reveal = revealButtonFor(input);
   if (reveal) { reveal.hidden = !secret; paintRevealButton(reveal, false); }
   input.value = initial || '';
+  state.promptExact = opts && opts.exact ? { initial, shown: input.value } : null;
   state.promptCallback = onOk;
   state.promptSecret = secret;
   el('promptModal').hidden = false;
-  setTimeout(() => input.focus(), 0);
+  setTimeout(() => {
+    input.focus();
+    if (opts?.file) sftpSelectStem(input);
+    else input.select();
+  }, 0);
 }
 function closePrompt() {
   const input = el('promptInput');
@@ -1985,6 +2109,7 @@ function closePrompt() {
   if (reveal) { reveal.hidden = true; paintRevealButton(reveal, false); }
   state.promptCallback = null;
   state.promptSecret = false;
+  state.promptExact = null;
   el('promptModal').hidden = true;
 }
 
@@ -2017,7 +2142,8 @@ let confirmPending = null;
 ///   - Cancel, Escape, a backdrop click and a vault lock all answer "no", and
 ///     the answer is given exactly once.
 /// opts.danger: false for a confirmation that is not destructive (the button is
-/// then the primary colour instead of red).
+/// then the primary colour instead of red). opts.other: a second yes, the text of a
+/// button of its own, whose answer is 'other'.
 function confirmModal(title, message, okLabel, opts) {
   if (confirmPending) {
     if (!el('confirmModal').hidden) return Promise.resolve(false);
@@ -2029,6 +2155,9 @@ function confirmModal(title, message, okLabel, opts) {
     const modal = el('confirmModal');
     const okBtn = el('confirmOkBtn');
     const cancelBtn = el('confirmCancelBtn');
+    const otherBtn = el('confirmOtherBtn');
+    otherBtn.textContent = (opts && opts.other) || '';
+    otherBtn.hidden = !otherBtn.textContent;
     el('confirmTitle').textContent = title;
     el('confirmMessage').textContent = message || '';
     okBtn.textContent = okLabel || 'Confirm';
@@ -2041,6 +2170,7 @@ function confirmModal(title, message, okLabel, opts) {
       unregisterModalCloser(modal);
       modal.hidden = true;
       okBtn.removeEventListener('click', onOk);
+      otherBtn.removeEventListener('click', onOther);
       cancelBtn.removeEventListener('click', onCancel);
       modal.removeEventListener('click', onBackdrop);
       resolve(answer);
@@ -2048,12 +2178,20 @@ function confirmModal(title, message, okLabel, opts) {
     // The second click of a double-click is no answer (detail > 1): a
     // question can open under the pointer within milliseconds of the click
     // that asked it (a menu item under OK), and the double-click's second half
-    // then landed on OK and said yes. A single click (detail 1) and the
-    // keyboard (detail 0) answer as always. No timing guard: none is needed.
+    // then landed on OK and said yes, or beside the question and said no. A
+    // single click (detail 1) and the keyboard (detail 0) answer as always. No
+    // timing guard: none is needed.
     const onOk = (ev) => { if (ev && ev.detail > 1) return; settle(true); };
+    const onOther = (ev) => { if (ev.detail > 1) return; settle('other'); };
     const onCancel = () => settle(false);
-    const onBackdrop = (ev) => { if (ev.target === modal) settle(false); };
+    const focusSafe = () => (opts && opts.focusOk ? okBtn : cancelBtn).focus();
+    const onBackdrop = (ev) => {
+      if (ev.target !== modal) return;
+      if (ev.detail > 1) focusSafe(); // the press took it away
+      else settle(false);
+    };
     okBtn.addEventListener('click', onOk);
+    otherBtn.addEventListener('click', onOther);
     cancelBtn.addEventListener('click', onCancel);
     modal.addEventListener('click', onBackdrop);
     confirmPending = settle;
@@ -2062,7 +2200,7 @@ function confirmModal(title, message, okLabel, opts) {
     modal.hidden = false;
     // After the modal manager has noted what had the focus (it is the control
     // focus returns to), then onto the safe button.
-    setTimeout(() => { if (!settled) (opts && opts.focusOk ? okBtn : cancelBtn).focus(); }, 0);
+    setTimeout(() => { if (!settled) focusSafe(); }, 0);
   });
 }
 
@@ -2156,6 +2294,7 @@ const state = window.state = {
   // prompt
   promptCallback: null,
   promptSecret: false,
+  promptExact: null,
   // connect / saved servers
   servers: [],
   // Quick connect's unsaved servers, by id (the backend holds the real
@@ -2319,6 +2458,9 @@ async function refreshVaultStatus(silent) {
   const prevGate = state.vaultGate;
   state.hasVault = s.hasVault;
   state.unlocked = s.unlocked;
+  state.filesLeft = s.filesLeft || 0;
+  state.filesWaiting = s.filesWaiting || 0;
+  state.filesAsking = s.filesAsking || 0;
 
   const status = el('vaultStatus');
   const info = vaultStatusHTML(s.unlocked, s.hasVault);
@@ -2357,6 +2499,10 @@ async function refreshVaultStatus(silent) {
   state.vaultGate = gate;
   if (wasUnlocked && !s.unlocked) onVaultLocked();
   if (gate !== prevGate) state.vaultDismissed = false;
+  paintVaultFiles();
+  // The answer is an event with the whole list (onQueueEvent).
+  if (transfersMissed && !wasUnlocked && s.unlocked) call('sftp_queue_list').catch(() => {});
+  if (s.unlocked) for (const go of unlockWaits.splice(0)) go();
 
   if (gate === 'create') {
     clearKeysUI(); // the Keys view says there is no vault yet (and the tree goes)
@@ -2438,8 +2584,8 @@ function applyNavLockState() {
 
 /// Controls whose command the backend refuses while the vault is locked, with
 /// a bare "Vault is locked." (A6-08): clearing the audit log, forgetting a
-/// pinned host key, every category change, and the four security settings
-/// (autoLockMinutes, confirmDelete, autoUpdateCheck, confirmMultiLinePaste).
+/// pinned host key, every category change, and the settings of
+/// SECURITY_SETTINGS (commands/mod.rs), such as autoLockMinutes.
 /// Settings and the known hosts stay on screen while locked; the category
 /// tree is cleared. These controls are disabled then, with a tooltip that
 /// says why, instead of offering a click that can only fail.
@@ -2517,11 +2663,6 @@ function clearConnectView() {
   if (typeof window.terminalResetActive === 'function') window.terminalResetActive();
   const list = el('serverList'); if (list) list.innerHTML = '';
   const empty = el('serverEmpty'); if (empty) empty.hidden = true;
-  el('termTitle').textContent = 'No connection';
-  el('termBadge').hidden = true;
-  el('termTestBtn').hidden = true;
-  el('termReconnectBtn').hidden = true;
-  el('termDisconnectBtn').hidden = true;
   el('termStrip').textContent = state.unlocked ? 'Ready.' : 'Unlock the vault to connect.';
   state._pendingConnectServer = null;
   // Close every session tab.
@@ -2549,6 +2690,8 @@ function clearConnectView() {
   }
   const tbody = document.getElementById('terminalBody');
   if (tbody) tbody.style.display = 'flex';
+  window.clearSplit?.();
+  updateTerminalHead();
   renderTermTabs();
 }
 
@@ -2704,7 +2847,7 @@ function openTerminalContextMenu(x, y, tabId) {
     { label: 'New session', icon: 'plus', onSelect: () => { const srv = server(); if (srv) openSessionTab(srv, tab.connectOpts || {}); } },
     // Not while the tab connects (A3-14); on a live session it asks (A3-13).
     { label: 'Restart session', icon: 'refresh-cw', disabled: !!tab.connecting, onSelect: () => reconnectActiveTab() },
-    { label: mode.label, icon: mode.icon, disabled: !window.tabSessionLive(tabId),
+    { label: mode.label, icon: mode.icon, disabled: !hasSurfaces(tab),
       onSelect: () => { if (typeof window.setSessionMode === 'function') window.setSessionMode(mode.to); } },
     // A Quick connect tab that was not saved: save it now, and the tab is
     // bound to the saved server.
@@ -3146,7 +3289,10 @@ function closeKeyConnectMenu(o) {
   if (m && m.parentNode) m.parentNode.removeChild(m);
   if (menuState) {
     const back = menuState.anchor || menuState.opener;
-    if (o && o.restoreFocus && back && document.contains(back)) back.focus();
+    if (o && o.restoreFocus) {
+      if (back && document.contains(back)) back.focus();
+      focusFilesIfLost(); // as after a dialog
+    }
     if (typeof menuState.onClose === 'function') menuState.onClose();
   }
   // Host-picker flyouts are body-level elements rather than children of the
@@ -3661,6 +3807,7 @@ async function openPalette() {
   const modal = el('paletteModal');
   if (!modal.hidden) return;
   modal.hidden = false;
+  await null; // what had the focus is noted first (modalDidOpen), and gets it back
   el('paletteInput').value = '';
   if (state.unlocked && state.servers.length === 0) {
     try { await loadServers(); } catch (e) { /* palette still works without them */ }
@@ -3716,7 +3863,13 @@ function paletteCandidates() {
       sub: c.scope === 'host' ? 'host category' : 'key category',
       hint: 'Filter',
       terms: [c.name],
-      run: () => { switchView(c.scope === 'host' ? 'connect' : 'keys'); setActiveCategory(c.id); },
+      run: async () => {
+        const shown = switchView(c.scope === 'host' ? 'connect' : 'keys');
+        setActiveCategory(c.id);
+        // The list it filters; after the palette gave the focus back, which would close it.
+        await shown;
+        if (c.scope === 'host') setServerDrawer(true);
+      },
     });
   }
   const n = state.deploySelected.size;
@@ -5660,7 +5813,7 @@ async function loadSettings() {
   /// the deploy options one screen away used styled toggles, so the same control
   /// had two appearances depending on where you found it.
   ///
-  /// opts.lockGated marks the four settings the backend refuses to change
+  /// opts.lockGated marks the settings the backend refuses to change
   /// while the vault is locked (A6-08): the control is disabled then and the
   /// row says why, until the vault is unlocked (applyLockGates).
   ///
@@ -5728,7 +5881,7 @@ async function loadSettings() {
 
   /// Save one setting for a control that has already changed on screen. When
   /// the backend refuses it - a value outside that key's domain, a locked
-  /// vault for the four security settings, a write error - `revert` puts the
+  /// vault for the security settings, a write error - `revert` puts the
   /// control back to the value still in effect (state.settings changes only
   /// after a save that went through) and the backend's own message is shown.
   /// The rows used to stay flipped on a failure, so the screen and the setting
@@ -5747,14 +5900,17 @@ async function loadSettings() {
 
   /// A toggle for one setting. `isOn` reads the stored value the way that
   /// setting's consumer does; `on`/`off` are the exact spellings the key
-  /// accepts (settings_set validates them per key).
-  const toggleFor = (key, isOn, on, off) => {
+  /// accepts (settings_set validates them per key). `onSaved` runs once a
+  /// change is saved.
+  const toggleFor = (key, isOn, on, off, onSaved) => {
     const box = document.createElement('input');
     box.type = 'checkbox';
     const shown = () => { box.checked = isOn(state.settings[key]); };
     shown();
     box.addEventListener('change', async () => {
-      if (await save(key, box.checked ? on : off, shown)) toast('Saved.', 'ok');
+      if (!(await save(key, box.checked ? on : off, shown))) return;
+      if (onSaved) onSaved();
+      toast('Saved.', 'ok');
     });
     return box;
   };
@@ -5799,7 +5955,12 @@ async function loadSettings() {
     toast('Auto-lock updated.', 'ok');
   });
   mkRow('Lock the vault when idle', autoLock,
-    'Minutes without keyboard or mouse input before the vault locks. Locking closes open SSH sessions and pauses file transfers. Typing in a terminal counts as activity; output from a server does not. 0 turns auto-lock off.',
+    'Minutes without keyboard or mouse input before the vault locks. Locking closes open SSH sessions. Typing in a terminal counts as activity; output from a server does not. 0 turns auto-lock off.',
+    { lockGated: true });
+
+  const goOnLocked = toggleFor('sftpRunWhileLocked', (v) => v !== 'false', 'true', 'false');
+  mkRow('Keep transferring files when the vault locks', goOnLocked,
+    'Files in the queue go on, and their connection closes after the last one. When this is off, a lock pauses them.',
     { lockGated: true });
 
   // Interface scale. The stylesheet is written in px throughout, so a root
@@ -5873,9 +6034,12 @@ async function loadSettings() {
   mkRow('Parallel file transfers', sftpParallel,
     'More streams help on fast links and hurt on congested ones. 1 to 4.');
 
-  const sftpHidden = toggleFor('sftpShowHidden', (v) => v === '1', '1', '0');
+  // The file browser's Hidden button is the same setting (sftp.js).
+  const sftpHidden = toggleFor('sftpShowHidden', (v) => v !== '0', '1', '0', () => {
+    if (typeof window.sftpApplyHidden === 'function') window.sftpApplyHidden();
+  });
   mkRow('Show hidden files in the file browser', sftpHidden,
-    'Dotfiles are hidden by default; you can always toggle this per session.');
+    'Names that begin with a dot, in both lists of every tab. The Hidden button in the file browser changes this too.');
 
   // sftpMaxBps and sftpVerifyTransfers are in settings_get's (Rust) key
   // allowlist, so the persisted value comes back through `state.settings` like
@@ -5888,7 +6052,7 @@ async function loadSettings() {
   // Bandwidth throttle (Task 3): stored as whole bytes/sec (sftpMaxBps), but
   // shown as a magnitude + KB/s-or-MB/s unit with an explicit Unlimited
   // toggle - nobody thinks in raw bytes/sec.
-  const bpsWrap = document.createElement('span');
+  const bpsWrap = document.createElement('fieldset'); // the lock disables all of it
   bpsWrap.className = 'settings-combo';
   const bpsUnlimited = document.createElement('input');
   bpsUnlimited.type = 'checkbox';
@@ -5958,7 +6122,7 @@ async function loadSettings() {
   // The caption names the number field (a click on it focuses the number,
   // and does nothing while Unlimited has the field disabled).
   mkRow('Bandwidth limit', bpsWrap,
-    'Shared across every transfer, not per file.', { labelFor: bpsNum });
+    'Shared across every transfer, not per file.', { labelFor: bpsNum, lockGated: true });
 
   // Verify toggle (Task 4): off by default - the label states the actual
   // cost up front rather than burying it in a tooltip, since re-reading
@@ -5967,46 +6131,34 @@ async function loadSettings() {
   mkRow('Verify transfers with SHA-256', sftpVerify,
     'Re-reads both sides to compare hashes - roughly doubles the traffic a transfer uses.');
 
-  // Conflict default actions (the "Always use this action" checkbox in the
-  // transfer conflict dialog writes the same keys). Values are mirrored
-  // into window.sftpConflictDefaults so sftp.js sees them without a reload.
+  // For a file that exists. The backend reads it when files are queued.
   const conflictOptions = '<option value="ask">Ask every time</option>' +
     '<option value="overwrite">Overwrite</option>' +
+    '<option value="newer">Overwrite if newer</option>' +
+    '<option value="sizeDiffers">Overwrite if size differs</option>' +
+    '<option value="newerOrSize">Overwrite if newer or size differs</option>' +
     '<option value="skip">Skip</option>' +
-    '<option value="rename">Rename (auto)</option>' +
-    '<option value="resume">Resume</option>';
+    '<option value="rename">Rename (auto)</option>';
   const mkConflictRow = (labelText, key, description) => {
     const sel = document.createElement('select');
     sel.innerHTML = conflictOptions;
     const shown = () => {
-      sel.value = (state.settings && state.settings[key]) ||
-        (window.sftpConflictDefaults && window.sftpConflictDefaults[key]) || 'ask';
+      sel.value = (state.settings && state.settings[key]) || 'ask';
+      // A stored value that is no longer offered ("resume") reads as "ask".
+      if (sel.selectedIndex < 0) sel.value = 'ask';
     };
     shown();
     sel.addEventListener('change', async () => {
       const value = sel.value;
       if (!(await save(key, value, shown))) return;
-      if (window.sftpConflictDefaults) window.sftpConflictDefaults[key] = value;
       toast('Saved.', 'ok');
     });
     mkRow(labelText, sel, description);
   };
   mkConflictRow('When an upload would overwrite a file', 'sftpConflictUpload',
-    'The conflict dialog writes this same setting when you tick "always use this action".');
+    'Also used by "Send to" and for the files inside a folder. "Ask every time" asks when SSHSpan gets to the file. Overwrite and the "if" choices still ask about a link, and the "if" choices when a date or size is not known. Rename keeps both files.');
   mkConflictRow('When a download would overwrite a file', 'sftpConflictDownload',
-    'Resume continues a part-finished transfer; rename keeps both copies.');
-
-  // Fallback for transfers that never reach the conflict dialog (a batch whose
-  // destinations are all new, and the Send-to path). The backend has always
-  // read this key - `resolve_resume_mode` in commands/sftp.rs - but nothing in
-  // the UI could set it, so it sat at "ask" forever.
-  const resumeDefault = selectFor('sftpResumeDefault',
-    '<option value="ask">Ask every time</option>' +
-    '<option value="overwrite">Overwrite</option>' +
-    '<option value="resume">Resume</option>',
-    'ask', 'Saved.');
-  mkRow('Default transfer mode when no conflict is detected', resumeDefault,
-    'Applies when a transfer never reaches the conflict dialog. Resume continues a part-finished transfer.');
+    'Also used for the files inside a folder. The choices work as for uploads.');
 
   const termScrollback = document.createElement('input');
   termScrollback.type = 'number';
@@ -6209,14 +6361,16 @@ async function reloadAfterRestore() {
 
 /// Put stored settings into effect: the SFTP dual-pane default, the interface
 /// scale, the idle timer (measured from the last real input, so this never
-/// extends it) and the open terminals. Boot and a restore both do this, here,
-/// so the two cannot drift apart.
+/// extends it), the open terminals and the file lists. Boot and a restore both
+/// do this, here, so the two cannot drift apart.
 function applyStoredSettings(stored) {
   state.settings = stored || {};
-  state.sftpDualPane = state.settings.sftpDualPane === '1';
+  state.sftpDualPane = state.settings.sftpDualPane !== '0'; // both panes unless switched off
   applyUiScale(currentUiScale());
   armAutoLockTimer();
   if (typeof window.terminalApplySettings === 'function') window.terminalApplySettings();
+  if (typeof window.sftpApplyHidden === 'function') window.sftpApplyHidden();
+  if (typeof window.sftpApplyLayout === 'function') window.sftpApplyLayout();
 }
 
 // ─── known hosts (Settings panel) ──────────────────────────────────────────
@@ -6494,6 +6648,7 @@ async function switchView(view) {
   remaskSecrets(document); // a password shown in Settings is not left shown (A5-35)
   const cameFrom = state.view;
   state.view = view;
+  applyFilesFrame();
   state.categoryScope = currentCategoryScope();
   // Terminal-maximized is a state of the Connect surface, not of the app:
   // under term-max every .view is overflow:hidden (the terminal must not
@@ -6548,6 +6703,36 @@ async function switchView(view) {
 
 // ─── wiring ────────────────────────────────────────────────────────────────
 
+/// The letter of a chord, in lower case: what the key types, or the key itself
+/// where the layout types no Latin letter there (Ctrl+R on a Cyrillic one).
+function chordLetter(ev) {
+  return (/^[a-z]$/i.test(ev.key) ? ev.key : ev.code.replace(/^Key/, '')).toLowerCase();
+}
+
+/// The keys for the tabs, wherever the focus is: Ctrl+Tab and Ctrl+Shift+Tab go to the next and
+/// the previous one, Ctrl+Shift+PageDown and Ctrl+Shift+PageUp move the active one. On a Mac it is
+/// Ctrl too: Cmd+Tab is the system's. { go } or { move }, by how many places, or null. The code of
+/// Tab too, because WebKitGTK calls the key "Unidentified" with Ctrl and Shift.
+function tabKey(ev) {
+  if (!ev.ctrlKey || ev.altKey || ev.metaKey) return null;
+  if (ev.key === 'Tab' || ev.code === 'Tab') return { go: ev.shiftKey ? -1 : 1 };
+  const move = ev.shiftKey && { PageUp: -1, PageDown: 1 }[ev.key];
+  return move ? { move } : null;
+}
+
+/// A key the webview acts on itself: reload (F5, Ctrl+R, the refresh key some
+/// keyboards have), find (Ctrl+F, F3, Ctrl+G), print (Ctrl+P), open (Ctrl+O),
+/// downloads (Ctrl+J), caret browsing (F7) and back and forward (Alt+Left,
+/// Alt+Right), with the Shift, Ctrl and Cmd forms of each. Alt with Ctrl is
+/// AltGr, which types characters, and on a Mac Alt with an arrow key moves by
+/// a word in a text field.
+function isWebviewKey(ev) {
+  if (['F3', 'F5', 'F7', 'BrowserRefresh'].includes(ev.key)) return true;
+  const ctrl = ev.ctrlKey || ev.metaKey;
+  if (ev.altKey) return !ctrl && ['ArrowLeft', 'ArrowRight'].includes(ev.key) && !/^Mac/.test(navigator.platform);
+  return ctrl && (ev.shiftKey ? /^[gpr]$/ : /^[fgjopr]$/).test(chordLetter(ev));
+}
+
 function wire() {
   // The webview's own context menu (Back / Refresh / Save as / Print) is
   // browser chrome leaking into a desktop app - suppress it everywhere. Text
@@ -6564,6 +6749,12 @@ function wire() {
               && !/^(checkbox|radio|button|submit|reset|range|color|file|hidden)$/i.test(t.type)));
     if (!editable) ev.preventDefault();
   }, true);
+  // The webview's own keys are browser chrome too, and a reload drops every
+  // open tab. Capture phase for the same reason: no view, dialog or handler
+  // lets one through. preventDefault() stops the webview only, so a focused
+  // terminal still sends the key to the shell and F5 still lists the folders
+  // of the file browser again (sftp.js).
+  window.addEventListener('keydown', (ev) => { if (isWebviewKey(ev)) ev.preventDefault(); }, true);
 
   // How each dialog is dismissed, so Escape (topmost layer only) and a vault
   // lock can settle it without knowing what it holds. The dialogs that exist
@@ -6581,7 +6772,7 @@ function wire() {
 
   // nav
   for (const b of document.querySelectorAll('.nav-item')) {
-    b.addEventListener('click', () => switchView(b.dataset.view));
+    b.addEventListener('click', () => (b.dataset.view === 'connect' ? toggleServers() : switchView(b.dataset.view)));
   }
   el('terminalBody').addEventListener('contextmenu', (ev) => {
     if (!state.activeTabId) return;
@@ -6906,7 +7097,8 @@ function wire() {
   el('promptOkBtn').addEventListener('click', () => {
     // A secret (the backup password) is handed over exactly as typed.
     const raw = el('promptInput').value;
-    const v = state.promptSecret ? raw : raw.trim();
+    const exact = state.promptExact;
+    const v = exact ? (raw === exact.shown ? exact.initial : raw) : state.promptSecret ? raw : raw.trim();
     const cb = state.promptCallback;
     closePrompt();
     if (cb) cb(v);
@@ -6924,8 +7116,9 @@ function wire() {
   // is open on top of it.
   document.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape') {
-      if (modalStack.length) return;
+      if (modalStack.length || ev.isComposing) return;
       if (catDrawerOpen()) { setCatDrawer(false, { focusButton: true }); return; }
+      if (serverDrawerOpen()) { setServerDrawer(false, { restoreFocus: true }); return; }
       if (el('app').classList.contains('term-max')) toggleTermMax();
       return;
     }
@@ -6934,6 +7127,14 @@ function wire() {
     // password, Ctrl+2 switched views under it, Ctrl+K stacked a palette over
     // it. Only Ctrl+L stays live (locking closes every dialog anyway).
     const dialogOpen = modalStack.length > 0;
+    const onTabs = tabKey(ev);
+    if (onTabs) {
+      // Not where no tab is on the screen, nor while something is dragged from the one in front.
+      if (dialogOpen || pointerDrag || state.view !== 'connect') return;
+      ev.preventDefault();
+      if (!ev.repeat) (onTabs.go ? stepSessionTab : shiftSessionTab)(onTabs.go || onTabs.move);
+      return;
+    }
     // Ctrl+Shift+1/2/3 switch the session surface (Shell/Files/Split) - the
     // mode buttons' tooltips advertise these. Must be handled BEFORE the
     // Ctrl+Shift-rejecting branch below, and only when a session surface is
@@ -6985,7 +7186,7 @@ function wire() {
     if (k === 'q') { ev.preventDefault(); quitApp(); return; }
     if (dialogOpen) return;
     if (k === '1') { switchView('keys'); ev.preventDefault(); }
-    else if (k === '2') { switchView('connect'); ev.preventDefault(); }
+    else if (k === '2') { toggleServers(); ev.preventDefault(); }
     else if (k === '3') { switchView('settings'); ev.preventDefault(); }
     else if (k === ',') { switchView('settings'); ev.preventDefault(); }
     else if (k === 'k') { ev.preventDefault(); openPalette(); }
@@ -7032,6 +7233,11 @@ function wire() {
     if (wasUnlocked && !state.unlocked) toast('Vault auto-locked after inactivity.', 'info');
   });
 
+  // The tab strip has no scroll bar in Files and Split: the wheel moves it
+  // sideways.
+  el('termTabs').addEventListener('wheel', (ev) => { if (!ev.deltaX) el('termTabs').scrollLeft += ev.deltaY; }, { passive: true });
+  new ResizeObserver(showActiveTab).observe(el('termTabs'));
+
   // The "+" tab-strip chip: show the server list so the user can pick (or
   // add) the host for a new session. It previously had no handler at all -
   // hover styles and a title promising an action, doing nothing.
@@ -7042,7 +7248,8 @@ function wire() {
   if (termAddBtn) termAddBtn.addEventListener('click', async () => {
     if (el('app').classList.contains('term-max')) toggleTermMax();
     await switchView('connect');
-    el('serverSearch').focus();
+    setServerDrawer(true);
+    if (!modalStack.length) el('serverSearch').focus();
   });
 
   // ─── Connect view wiring ────────────────────────────────────────────────
@@ -7127,6 +7334,13 @@ function wire() {
     if (ev.target === el('puttyImportModal')) closePuttyImport();
   });
   el('serverSearch').addEventListener('input', renderServerList);
+  el('serverSearch').addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Escape' || !ev.target.value) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    ev.target.value = '';
+    renderServerList();
+  });
   el('termDisconnectBtn').addEventListener('click', disconnectActiveTab);
   const termMaxBtn = el('termMaxBtn');
   if (termMaxBtn) termMaxBtn.addEventListener('click', toggleTermMax);
@@ -7242,27 +7456,68 @@ function wire() {
 /// and this does not trust that alone).
 let trayNoticeShown = false;
 
+/// The number of the last sftp-queue event that was used, by job id, and of the
+/// newest one with the whole list.
+const queueEventSeqs = new Map();
+let queueListSeq = 0;
+
+/// The jobs of an sftp-queue event, without those a newer event has told of. An
+/// older one can arrive last (QueueEvent in sftp/queue.rs), and its state would
+/// then stay. Drop the jobs that are gone after it (queueJobGone).
+function queueEventJobs(ev) {
+  const { seq = 0, all, jobs } = (ev && ev.payload) || {};
+  if (all) queueListSeq = Math.max(queueListSeq, seq);
+  return arrayOrEmpty(jobs).filter((j) => {
+    if (!j || seq < queueEventSeqs.get(j.id)) return false;
+    queueEventSeqs.set(j.id, seq);
+    return true;
+  });
+}
+
+/// Whether a job was cleared: the newest whole list is without it.
+function queueJobGone(id) {
+  return queueEventSeqs.get(id) < queueListSeq;
+}
+
 /// Transfer states as the queue reports them, by job id (sftp-queue events
-/// carry every job or just one), for the lock and quit questions. sftp.js
+/// carry every job or some), for the lock and quit questions. sftp.js
 /// keeps its own copy for its panel, which exists only once a file browser
-/// was opened.
+/// was opened. 'waits': paused until its lost connection is back. 'asking': it waits for the
+/// user's answer.
 const transferStates = new Map();
 
 function onQueueEvent(ev) {
-  for (const j of arrayOrEmpty(ev && ev.payload && ev.payload.jobs)) {
-    if (j && j.id !== undefined) transferStates.set(j.id, j.state);
+  for (const j of queueEventJobs(ev)) {
+    if (j.id !== undefined) transferStates.set(j.id, j.waits ? 'waits' : j.state);
   }
+  for (const id of transferStates.keys()) if (queueJobGone(id)) transferStates.delete(id);
+  if (transfersMissed && state.unlocked && ev.payload.all) sayTransfersAfterLock();
 }
 
-/// What a lock, a quit or an update would end, in words - "closes 2 live SSH
-/// sessions and pauses 1 transfer" - or '' when nothing is running.
-function liveWorkText() {
+/// How many transfers are in one of these states.
+const transfersIn = (...states) => [...transferStates.values()].filter((s) => states.includes(s)).length;
+
+/// Whether transfers go on when the vault locks: a setting, on unless it was switched off.
+const transfersGoOnLocked = () => state.settings?.sftpRunWhileLocked !== 'false';
+
+/// How many transfers a lock would pause.
+const pausedByLock = () => (transfersGoOnLocked() ? 0 : transfersIn('active', 'queued', 'waits', 'asking'));
+
+/// "3 file transfers go on", or '' when none would run behind a lock.
+function goOnText() {
+  const n = transfersGoOnLocked() ? transfersIn('active', 'queued') : 0;
+  return n ? plural(n, 'file transfer') + (n === 1 ? ' goes on' : ' go on') : '';
+}
+
+/// What a quit or an update would end, or a lock (`locking`), in words - "closes 2 live
+/// SSH sessions and pauses 1 transfer" - or '' when nothing is running.
+function liveWorkText(locking) {
   let sessions = 0;
   for (const tabId of state.sessions.keys()) {
     if (window.tabSessionLive && window.tabSessionLive(tabId)) sessions += 1;
   }
-  let transfers = 0;
-  for (const s of transferStates.values()) if (s === 'active' || s === 'queued') transfers += 1;
+  const transfers = locking ? pausedByLock()
+    : state.unlocked ? transfersIn('active', 'queued', 'waits', 'asking') : state.filesLeft + state.filesWaiting + state.filesAsking;
   const parts = [];
   if (sessions) parts.push('closes ' + plural(sessions, 'live SSH session'));
   if (transfers) parts.push('pauses ' + plural(transfers, 'transfer'));
@@ -7297,11 +7552,10 @@ function confirmLiveWork(kind, title, message, okLabel) {
 }
 
 /// A lock the user asked for in this window - the vault menu, Ctrl+L, the
-/// palette, Settings. With sessions live or transfers running it asks first,
-/// naming them (A5-09, R2): a lock ends every session and pauses every
-/// transfer, and Ctrl+L outside a terminal took them all without a word. The
-/// tray's lock and the idle timer do not ask (the window may be hidden; the
-/// idle lock warns a minute ahead).
+/// palette, Settings. When it would end sessions, or pause transfers, it asks
+/// first, naming them (A5-09, R2): Ctrl+L outside a terminal took them all
+/// without a word. The tray's lock and the idle timer do not ask (the window
+/// may be hidden; the idle lock warns a minute ahead).
 function lockFromUser() {
   return lockNow({ ask: true });
 }
@@ -7329,9 +7583,10 @@ async function quitApp() {
 async function lockNow(opts) {
   if (!state.unlocked) return;
   if (opts && opts.ask) {
-    const work = liveWorkText();
+    const work = liveWorkText(true);
     if (work) {
-      const ok = await confirmLiveWork('lock', 'Lock the vault?', 'Locking ' + work + '.\n\nPress Ctrl+L again to lock.', 'Lock');
+      const files = goOnText();
+      const ok = await confirmLiveWork('lock', 'Lock the vault?', 'Locking ' + work + '.' + (files && ` ${files}.`) + '\n\nPress Ctrl+L again to lock.', 'Lock');
       if (!ok) return; // no, or null: a second Ctrl+L answered the first question
     }
     // Locked meanwhile (the tray, the watchdog): nothing left to do.
@@ -7355,8 +7610,40 @@ async function lockNow(opts) {
 /// watchdog): settle and close every dialog, blank every secret field, stop
 /// the idle timer.
 function onVaultLocked() {
+  transfersMissed = true;
   closeDialogsForLock();
+  window.sftpQuestionForget?.();
   cancelAutoLockTimer();
+}
+
+/// The vault was locked, and the whole list of transfers has not come since. The queue
+/// sends no event then, because its events carry paths: only how many files are left, wait
+/// for a lost connection or ask the user comes, with vault_status.
+let transfersMissed = false;
+
+/// Until the next unlock. What a command of the file browser says behind the lock can have a
+/// path in it, and it is not lost either: it is looked at then (sftpCall).
+const unlockWaits = [];
+const nextUnlock = () => new Promise((go) => unlockWaits.push(go));
+
+/// These numbers in the unlock dialog.
+function paintVaultFiles() {
+  const line = el('vaultFiles');
+  line.textContent = state.unlocked ? '' : [
+    state.filesLeft && `Still transferring ${plural(state.filesLeft, 'file')}.`,
+    state.filesWaiting && `Connection lost: ${plural(state.filesWaiting, 'file')} not transferred yet.`,
+    state.filesAsking && `${filesAskText(state.filesAsking)}.`,
+  ].filter(Boolean).join(' ');
+  line.hidden = !line.textContent;
+}
+
+/// The first list after the unlock: say what cannot be seen, because the lock has closed
+/// the tabs, and the list of transfers is in them.
+function sayTransfersAfterLock() {
+  transfersMissed = false;
+  const [going, waiting] = [transfersIn('active', 'queued'), transfersIn('waits')];
+  if (going) toast(`Still transferring ${plural(going, 'file')}. Open the files of any server for the list.`, 'info');
+  if (waiting) toast(`Connection lost: ${plural(waiting, 'file')} not transferred yet. Connect to the server again to go on.`, 'warn', { sticky: true });
 }
 
 /// Close every open dialog through its own closer - its lock closer, where it
@@ -7367,8 +7654,10 @@ function onVaultLocked() {
 /// dismissed: the unlock gate that follows must show.
 function closeDialogsForLock() {
   // An open menu goes too: a category's Rename / Delete or a key's Connect,
-  // over a tree and a list the lock empties.
+  // over a tree and a list the lock empties. So does a drag, whose label can
+  // be the name of a file.
   closeKeyConnectMenu();
+  if (pointerDrag) pointerDrag.stop();
   // An import from PuTTY still saving stops too, its dialog open or already
   // closed: the loop below reaches open dialogs only.
   stopPuttyImportForLock();
@@ -7573,14 +7862,14 @@ function noteUserActivity() {
 window.noteUserActivity = noteUserActivity;
 
 /// A minute before an idle lock the user is told (A5-09, R2): the lock ends
-/// every SSH session and pauses every transfer, and it used to come without a
-/// word. Any input takes the warning away and moves the deadline; while it is
-/// up, moving the mouse counts too, as it says. With an auto-lock of two
-/// minutes or less it comes half-way instead, so it is never up from the start.
-/// It gives the time really left when it appears (a shorter auto-lock set
-/// meanwhile can leave less than the usual minute - it said "60 s" whatever),
-/// it is pinned so newer toasts cannot push it off the screen, and it comes
-/// back if anything removed it.
+/// every SSH session, and it used to come without a word. The warning also says
+/// whether the transfers go on or pause. Any input takes it away and moves the
+/// deadline; while it is up, moving the mouse counts too, as it says. With an
+/// auto-lock of two minutes or less it comes half-way instead, so it is never up
+/// from the start. It gives the time really left when it appears (a shorter
+/// auto-lock set meanwhile can leave less than the usual minute - it said "60 s"
+/// whatever), it is pinned so newer toasts cannot push it off the screen, and it
+/// comes back if anything removed it.
 const AUTO_LOCK_WARN_MS = 60 * 1000;
 let autoLockWarning = null;
 
@@ -7598,7 +7887,9 @@ function paintAutoLockWarning() {
   if (!due) { dismissAutoLockWarning(); return; }
   if (autoLockWarning && autoLockWarning.isConnected && !autoLockWarning._done) return;
   const secs = Math.ceil(left / 1000);
-  autoLockWarning = toast(`Locking in ${secs} s - move the mouse or press a key to stay unlocked`, 'warn', { sticky: true, pinned: true });
+  const pausing = pausedByLock();
+  const files = goOnText() || (pausing ? `this pauses ${plural(pausing, 'file transfer')}` : '');
+  autoLockWarning = toast(`Locking in ${secs} s - ${files ? files + '. M' : 'm'}ove the mouse or press a key to stay unlocked`, 'warn', { sticky: true, pinned: true });
   // Once only, however often the warning is raised (the same listener again
   // is not added twice).
   window.addEventListener('mousemove', onWarningMouseMove, { capture: true, passive: true });
@@ -7636,14 +7927,19 @@ function onHumanInput(ev) {
 function renderVaultCountdown() {
   const sub = el('vaultSub');
   if (!sub) return;
-  if (!state.unlocked) { sub.hidden = true; sub.textContent = ''; }
-  else if (!autoLockDeadline) { sub.hidden = false; sub.textContent = 'auto-lock off'; }
+  if (!state.unlocked) {
+    const { filesLeft: left } = state; // see transfersMissed
+    const wait = state.filesWaiting + state.filesAsking;
+    sub.textContent = left ? `${plural(left, 'file')} left` : wait ? `${plural(wait, 'file')} ${wait === 1 ? 'waits' : 'wait'}` : '';
+    sub.hidden = !sub.textContent;
+  }
+  else if (!autoLockDeadline) { sub.hidden = false; sub.innerHTML = '<span class="vault-sub-word">auto-lock </span>off'; }
   else {
     const left = Math.max(0, autoLockDeadline - Date.now());
     const m = Math.floor(left / 60000);
     const s = Math.floor((left % 60000) / 1000);
     sub.hidden = false;
-    sub.textContent = 'locks in ' + m + ':' + String(s).padStart(2, '0');
+    sub.innerHTML = '<span class="vault-sub-word">locks in </span>' + m + ':' + String(s).padStart(2, '0');
   }
   paintVaultChipName();
   paintAutoLockWarning();
@@ -7920,8 +8216,8 @@ function renderServerList() {
     /// Whether a session is open was only visible in the tab strip; the list
     /// you pick from said nothing, so you would reconnect to a host you were
     /// already on. The dot is the same state the tab chip shows.
-    const openTab = [...state.sessions.values()].find(t => t.serverId === s.id);
-    const isLive = !!(openTab && window.tabSessionLive(openTab.tabId));
+    const openTab = [...state.sessions.values()].find(t => t.serverId === s.id && window.tabSessionLive(t.tabId));
+    const isLive = !!openTab;
     const dot = document.createElement('span');
     dot.className = 'server-dot' + (isLive ? ' live' : '');
     dot.title = isLive ? 'Session open' : 'Not connected';
@@ -8033,6 +8329,7 @@ function serverMenuItems(srv) {
     ? [pmxMenuItem('Manage in PMXSpan', () => manageInPmxspan(srv))] : [];
   return [
     { label: 'Connect', icon: 'plug-zap', onSelect: () => openSessionTab(srv) },
+    { label: 'Open files', icon: 'folder-tree', onSelect: () => openServerFiles(srv) },
     ...pmx,
     { label: 'Test connection', icon: 'server-cog', onSelect: () => testSelectedServer(srv) },
     { label: 'Edit', icon: 'pencil', onSelect: () => openServerModal({ id: srv.id }) },
@@ -8647,7 +8944,20 @@ function connectOptsFrom(opts) {
   return o;
 }
 
+/// Open files, of a server's menu: in its open session if there is one, as the
+/// button of its row does, or in the one that connects, else in a new one. Of several
+/// the one in front stays there: another can be in another folder.
+function openServerFiles(srv) {
+  const tabs = [...state.sessions.values()].filter((t) => t.serverId === srv.id && (t.connecting || window.tabSessionLive(t.tabId)));
+  const open = tabs.find((t) => t.tabId === state.activeTabId) || tabs.find((t) => t.mode !== 'ssh') || tabs[0];
+  if (!open) { openSessionTab(srv, { files: true }); return; }
+  if (open.connecting && open.mode === 'ssh') open.mode = 'sftp'; // connectTab opens them
+  activateSessionTab(open.tabId);
+  if (open.mode === 'ssh') window.setSessionMode('sftp');
+}
+
 /// Open a NEW session tab for a server (always a new tab - never replaces).
+/// `opts.files`: on its files. They are on screen while it connects.
 async function openSessionTab(srv, opts = {}) {
   if (typeof window.terminalConnectInTab !== 'function') {
     toast('terminal.js is missing - Connect cannot run.', 'err');
@@ -8655,6 +8965,8 @@ async function openSessionTab(srv, opts = {}) {
   }
   switchView('connect');
   const tabId = newTabId();
+  // The local side of its files begins where that of the tab in front is.
+  const localFrom = window.sftpLocalStart?.(state.sessions.get(state.activeTabId));
   const tab = {
     tabId,
     sessionId: null,
@@ -8662,13 +8974,13 @@ async function openSessionTab(srv, opts = {}) {
     serverName: srv.name || srv.host,
     host: srv.host,
     port: srv.port || 22,
-    mode: 'ssh',
+    mode: opts.files ? 'sftp' : 'ssh',
     sftpReady: false,
-    sftpPath: '/',
     ended: false,
     connecting: false,
     connectOpts: connectOptsFrom(opts),
     status: '',
+    localFrom,
   };
   state.sessions.set(tabId, tab);
   window.createTabTerminal(tabId);
@@ -8702,7 +9014,9 @@ async function connectTab(tab, srv, { fresh, beforeConnect, oncePassword, skipPr
       } else if (window.tabSessionLive(tab.tabId)) {
         // A restart given up at the prompt: the session it would have
         // replaced is still there, and still the tab's.
-        setTabStatus(tab.tabId, `Restart cancelled - still connected to ${target}.`);
+        const kept = `Restart cancelled - still connected to ${target}.`;
+        setTabStatus(tab.tabId, kept);
+        if (tab.mode !== 'ssh') toast(kept, 'info'); // Files and Split have no status line
       } else {
         setTabStatus(tab.tabId, 'Reconnect cancelled.');
       }
@@ -8711,8 +9025,11 @@ async function connectTab(tab, srv, { fresh, beforeConnect, oncePassword, skipPr
   }
   if (beforeConnect) beforeConnect();
   tab.connecting = true;
-  tab.ended = false;
+  tab.offReason = '';
+  Object.assign(tab, { host: srv.host, port: srv.port || 22 }); // the server can have been edited
+  tab.ended = tab.leaving = false;
   setTabStatus(tab.tabId, `Connecting to ${target}…`);
+  window.sftpLog?.(tab.tabId, `Connecting to ${target}...`);
   renderTermTabs();
   updateTerminalHead();
   try {
@@ -8721,6 +9038,9 @@ async function connectTab(tab, srv, { fresh, beforeConnect, oncePassword, skipPr
     tab.connecting = false;
     tab.sessionId = sessionId;
     setTabStatus(tab.tabId, `Connected to ${target}`);
+    window.sftpLog?.(tab.tabId, `Connected to ${target}`, 'ok');
+    // Files or Split, asked for or left by the last session, open on this one.
+    if (tab.mode !== 'ssh') window.setSessionMode(tab.mode, tab);
   } catch (e) {
     if (!ours()) return;
     tab.connecting = false;
@@ -8728,8 +9048,9 @@ async function connectTab(tab, srv, { fresh, beforeConnect, oncePassword, skipPr
     // The backend's words, spelled out (they can quote the host): a
     // host-key mismatch, a declined key, a timeout - "Failed: " in front of
     // them added nothing.
-    const msg = errSpelled(e);
+    const msg = tab.offReason = errSpelled(e); // the line of Files and Split shows it (sftpPaintConnection)
     setTabStatus(tab.tabId, msg);
+    window.sftpLog?.(tab.tabId, `Could not connect to ${target}: ${msg}`, 'error');
     toast(msg, 'err');
     // PMXSpan reported other host keys: the usual first-use check is offered
     // as a separate, explicit step.
@@ -8737,6 +9058,8 @@ async function connectTab(tab, srv, { fresh, beforeConnect, oncePassword, skipPr
   }
   renderTermTabs();
   updateTerminalHead();
+  focusFilesIfLost(); // Reconnect is there again after a failure
+  window.renderQueuePanel(); // paused transfers of this server can go on now
 }
 
 /// Cancel, in the header while the active tab connects (A5-10): the tab is
@@ -8751,10 +9074,12 @@ function cancelActiveConnect() {
   tab.connecting = false;
   tab.ended = true;
   setTabStatus(tab.tabId, 'Connection cancelled.');
+  window.sftpLog?.(tab.tabId, 'Connecting was cancelled');
   renderTermTabs();
   updateTerminalHead();
   // The button pressed is gone; the focus goes to the one that took its place.
-  if (hadFocus) el('termReconnectBtn').focus();
+  if (tab.mode !== 'ssh') focusFilesIfLost();
+  else if (hadFocus) el('termReconnectBtn').focus();
 }
 
 /// The session terminal.js holds open for a tab - the one a disconnect must
@@ -8768,17 +9093,24 @@ function liveSessionId(tabId) {
 }
 
 /// Disconnect the active tab's live session (tab stays with [connection closed]).
+/// It asks first in Files and Split, whose toolbar has the button: the shell of
+/// the tab ends too, and Files does not show it. In Shell it asks while transfers
+/// or files open for editing would be cut off.
 async function disconnectActiveTab() {
   const tab = state.sessions.get(state.activeTabId);
   const sessionId = tab ? liveSessionId(tab.tabId) : null;
   if (!sessionId) return;
-  try { await call('terminal_disconnect', { sessionId }); } catch (e) {}
+  const lost = [tab.mode !== 'ssh' && window.tabRecord(tab.tabId).hasShell && 'The shell of this tab ends too', window.sftpCutOff && window.sftpCutOff(tab)].filter(Boolean);
+  if (lost.length && !(await confirmModal('Disconnect', `Disconnect from ${serverInText(tab.serverName)}? ${lost.join('. ')}.`, 'Disconnect'))) return;
+  tab.leaving = true;
+  try { await call('terminal_disconnect', { sessionId }); } catch (e) { tab.leaving = false; }
   // The close-detection poll fires onSessionClosed, which finalizes tab state.
 }
 
 /// Toggle the terminal between the normal Connect layout and a full-app
 /// "maximized" mode: sidebar/topbar/server-list hidden, terminal fills the
-/// window, and a thin taskbar strip (status + restore button) remains.
+/// window, and a thin taskbar strip (status + restore button) remains. In the
+/// Files frame only the rail is left to hide.
 function toggleTermMax() {
   const app = el('app');
   const btn = el('termMaxBtn');
@@ -8786,7 +9118,9 @@ function toggleTermMax() {
   // What had the focus: the refit-and-focus below runs later and must not
   // take the keyboard from wherever the user has moved by then.
   const origin = document.activeElement;
+  setServerDrawer(false, { restoreFocus: true });
   const max = app.classList.toggle('term-max');
+  focusFilesIfLost(); // the assistant is hidden, or the button that was clicked
   btn.innerHTML = ico(max ? 'minimize-2' : 'maximize-2');
   // The way back that works (A5-44): the hint said Escape, which a focused
   // terminal sends to the shell. Ctrl+Shift+M reaches the app from there.
@@ -8797,11 +9131,12 @@ function toggleTermMax() {
   if (max) setStripText('Terminal maximized - Ctrl+Shift+M or the restore button brings the normal layout back.');
   else showActiveTabStatus();
   // Let the layout settle, then refit + push the new PTY size. Focus after
-  // maximize is wanted (the terminal is the whole view); fitActiveTerminal
-  // alone does not focus, so a window resize never steals keystrokes from a
-  // modal or input.
-  setTimeout(() => { if (typeof window.fitActiveTerminalAndFocus === 'function') window.fitActiveTerminalAndFocus(origin); }, 80);
-  setTimeout(() => { if (typeof window.fitActiveTerminalAndFocus === 'function') window.fitActiveTerminalAndFocus(origin); }, 250);
+  // maximize is wanted (the terminal is the whole view), but not taken from the
+  // files, which Split shows above it: what is typed for them would go to the
+  // shell. fitActiveTerminal alone does not focus, so a window resize never
+  // steals keystrokes from a modal or input.
+  const refit = origin.closest('#sftpBody') ? window.fitActiveTerminal : window.fitActiveTerminalAndFocus;
+  for (const ms of [80, 250]) setTimeout(() => refit?.(origin), ms);
 }
 
 /// Reconnect the active tab: a new session in the SAME tab, opened the way
@@ -8815,20 +9150,22 @@ async function reconnectActiveTab() {
   if (!srv) { toast('Server no longer exists.', 'err'); return; }
   let beforeConnect;
   if (window.tabSessionLive(tab.tabId)) {
+    const lost = window.sftpCutOff?.(tab);
     const ok = await confirmModal('Restart session?',
-      `Restart the session to ${serverInText(tab.serverName)}? Its shell ends - anything running in it stops - and a new one starts in this tab.`,
+      `Restart the session to ${serverInText(tab.serverName)}?${window.tabRecord(tab.tabId).hasShell ? ' Its shell ends - anything running in it stops - and a new one starts in this tab.' : ''}${lost ? ` ${lost}.` : ''}`,
       'Restart session');
     if (!ok) return;
     // Asked, not frozen: the tab can have closed, ended or started connecting.
     if (state.sessions.get(tab.tabId) !== tab || tab.connecting) return;
-    // What the end of a session does - SFTP closed, the file browser's state
-    // dropped, back to the shell, the assistant back at Read - before the new
-    // session: a restart left the tab's SFTP pointing at the dead session, so
-    // every file action failed (A3-13). But only once the password is in hand
-    // (connectTab runs this right before the connect): ended before the
-    // prompt, a restart cancelled there left the session open with the tab
-    // calling it gone, and Disconnect sent no id.
+    // What the end of a session does - SFTP closed, the remote side's state
+    // dropped, the assistant back at Read - before the new session: a restart
+    // left the tab's SFTP pointing at the dead session, so every file action
+    // failed (A3-13). But only once the password is in hand (connectTab runs
+    // this right before the connect): ended before the prompt, a restart
+    // cancelled there left the session open with the tab calling it gone, and
+    // Disconnect sent no id.
     beforeConnect = () => {
+      tab.leaving = true;
       if (window.tabSessionLive(tab.tabId) && typeof window.onSessionClosed === 'function') window.onSessionClosed(tab.tabId);
     };
   }
@@ -8842,6 +9179,8 @@ function activateSessionSurface(tabId) {
   window.__activeSessionSurface = tabId;
   tab.bell = false;
   state.activeTabId = tabId;
+  setServerDrawer(false);
+  applyFilesFrame(); // before a surface is shown: Split measures the room it has
   if (typeof window.assistantOnTabSwitch === 'function') window.assistantOnTabSwitch(tabId);
   if (tab.mode === 'split') {
     if (typeof window.showSplitForTab !== 'function') return;
@@ -8854,10 +9193,26 @@ function activateSessionSurface(tabId) {
     else if (typeof window.showTabTerminal === 'function') window.showTabTerminal(tabId);
     else return;
   }
-  renderTermTabs();
   updateTerminalHead();
+  renderTermTabs(); // after the head, whose width leaves the strip its own
   // The status line follows the tab shown (A3-27).
   setStripText(tab.status || '');
+  focusFilesIfLost();
+}
+
+/// Whether the terminal of a tab takes what is typed.
+const tabHasShell = (tabId) => window.tabSessionLive(tabId) && !!window.tabRecord(tabId)?.hasShell;
+
+/// Files shows no terminal to take the keyboard, and that of Split is dead without
+/// a session or its shell: when what had it cannot have it any more, the files get it.
+/// With `chosen` they get it anyway: the user has just chosen Split.
+/// Not from under a dialog or the drawer with the servers, which would close.
+function focusFilesIfLost(chosen) {
+  const tab = state.sessions.get(state.activeTabId);
+  if (!tab || modalStack.length || serverDrawerOpen()) return;
+  if (tab.mode === 'ssh' || (tab.mode === 'split' && tabHasShell(tab.tabId))) return;
+  const had = document.activeElement;
+  if (chosen || !had || had === document.body || had.disabled || had.closest('[inert]') || !had.getClientRects().length) window.sftpFocusList(tab.tabId);
 }
 
 /// Close a tab: disconnect if live, dispose terminal, forget the session.
@@ -8868,15 +9223,17 @@ async function closeSessionTab(tabId, { skipConfirm = false } = {}) {
   // Only a live shell is worth asking about. With nothing to ask (or skipConfirm)
   // nothing is awaited, so the whole close still runs synchronously, as before.
   if (live && !skipConfirm) {
-    const ok = await confirmModal('Close session', `Close the session to ${serverInText(tab.serverName)}?`, 'Close session');
+    const lost = window.sftpCutOff?.(tab);
+    const ok = await confirmModal('Close session', `Close the session to ${serverInText(tab.serverName)}?${lost ? ` ${lost}.` : ''}`, 'Close session');
     if (!ok) return;
     // The dialog is modal, not frozen: the session can end, or the vault lock
     // and tear every tab down, while it is open. Act on what is true now.
     if (state.sessions.get(tabId) !== tab) return;
     live = window.tabSessionLive(tabId);
   }
-  const sessionId = live ? liveSessionId(tabId) : null;
-  if (sessionId) call('terminal_disconnect', { sessionId }).catch(() => {});
+  // Of a dead tab too: its files that wait for the connection are paused then.
+  const sessionId = live ? liveSessionId(tabId) : tab.lastSessionId;
+  if (sessionId) call('terminal_disconnect', { sessionId, serverId: tab.serverId }).catch(() => {});
   if (tab.sftpReady) call('sftp_close', { sessionId: tab.sessionId || '' }).catch(() => {});
   window.destroyTabTerminal(tabId);
   const panel = document.getElementById('sftpPanel-' + tabId);
@@ -8892,6 +9249,7 @@ async function closeSessionTab(tabId, { skipConfirm = false } = {}) {
     if (nextId) activateSessionSurface(nextId);
     else {
       state.activeTabId = null;
+      window.clearSplit?.();
       const sbody = document.getElementById('sftpBody');
       if (sbody) {
         sbody.classList.remove('visible');
@@ -8905,12 +9263,87 @@ async function closeSessionTab(tabId, { skipConfirm = false } = {}) {
   } else {
     renderTermTabs();
     updateTerminalHead();
+    window.renderQueuePanel(); // paused transfers of this server cannot go on now
   }
 }
 
 /// Activate a tab (click on its chip).
 function activateSessionTab(tabId) {
   activateSessionSurface(tabId);
+}
+
+/// Go to the next tab (1) or the previous one (-1), and round at the end. The keyboard goes along,
+/// to the shell or the files, and does not stay on the tab that was in front.
+function stepSessionTab(by) {
+  const ids = [...state.sessions.keys()];
+  const to = ids[(ids.indexOf(state.activeTabId) + by + ids.length) % ids.length];
+  if (!to || to === state.activeTabId) return;
+  if (el('termTabs').contains(document.activeElement)) document.activeElement.blur();
+  activateSessionTab(to);
+}
+
+/// Give a tab the place `to` among the others. The order is that of `state.sessions`, and is about
+/// nothing but the strip.
+function placeSessionTab(tabId, to) {
+  const all = [...state.sessions];
+  const [tab] = all.splice(all.findIndex(([id]) => id === tabId), 1);
+  all.splice(to, 0, tab);
+  state.sessions.clear();
+  for (const [id, t] of all) state.sessions.set(id, t);
+  renderTermTabs();
+}
+
+/// Move the active tab one place, by the keyboard.
+function shiftSessionTab(by) {
+  const ids = [...state.sessions.keys()];
+  const at = ids.indexOf(state.activeTabId);
+  if (at < 0 || !ids[at + by]) return;
+  placeSessionTab(state.activeTabId, at + by);
+  showActiveTab();
+}
+
+/// How near to an end of the strip a drag scrolls it, and how far at each beat, in px.
+const TAB_EDGE_PX = 24;
+const TAB_SCROLL_PX = 40;
+
+/// A press on a tab may become a drag along the strip. A line shows where the tab goes.
+function dragSessionTab(ev, tabId) {
+  const strip = el('termTabs');
+  const had = document.activeElement; // the press gives the focus to the tab
+  const others = () => [...strip.querySelectorAll('.term-tab')].filter((c) => c.dataset.tabId !== tabId);
+  const placeAt = (x) => others().filter((c) => { const r = c.getBoundingClientRect(); return (r.left + r.right) / 2 < x; }).length;
+  const isNear = (y) => { const r = strip.getBoundingClientRect(); return y > r.top - r.height && y < r.bottom + r.height; };
+  const unmark = () => { for (const c of others()) c.classList.remove('drop-before', 'drop-after'); };
+  beginPointerDrag(ev, {
+    label: spellOut(state.sessions.get(tabId).serverName),
+    over: (x, y, beat) => {
+      unmark();
+      if (!isNear(y)) return false;
+      const r = strip.getBoundingClientRect();
+      if (beat) strip.scrollLeft += x < r.left + TAB_EDGE_PX ? -TAB_SCROLL_PX : x > r.right - TAB_EDGE_PX ? TAB_SCROLL_PX : 0;
+      const at = placeAt(x);
+      if (others()[at]) others()[at].classList.add('drop-before');
+      else others().at(-1)?.classList.add('drop-after');
+      return true;
+    },
+    drop: (x, y) => {
+      if (!isNear(y) || !state.sessions.has(tabId)) return; // closed meanwhile, by a lock
+      const to = placeAt(x);
+      if (to !== [...state.sessions.keys()].indexOf(tabId)) { placeSessionTab(tabId, to); return; }
+      // In its own place: a click with a hand that moved. The keyboard goes along, as with a click.
+      document.activeElement.blur();
+      activateSessionTab(tabId);
+    },
+    cleanup: () => {
+      unmark();
+      if (strip.contains(document.activeElement)) had.focus(); // what is typed next goes where it went before
+    },
+  });
+}
+
+/// Scroll the strip of tabs to the active one.
+function showActiveTab() {
+  el('termTabs').querySelector('.term-tab.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }
 
 /// Tab strip: chips for each session + the persistent "+" button.
@@ -8921,6 +9354,7 @@ function renderTermTabs() {
   // back on its replacement (A1-26).
   const had = strip.contains(document.activeElement) ? document.activeElement.closest('.term-tab') : null;
   const refocus = had && { id: had.dataset.tabId, close: document.activeElement.classList.contains('term-tab-close') };
+  const at = strip.scrollLeft;
   strip.querySelectorAll('.term-tab').forEach(n => n.remove());
   const addBtn = el('termTabAdd');
   for (const [tabId, tab] of state.sessions) {
@@ -8942,7 +9376,8 @@ function renderTermTabs() {
     const name = document.createElement('span');
     name.className = 'term-tab-name';
     name.textContent = spellOut(tab.serverName);
-    name.title = `${serverInText(tab.serverName)} (${serverInText(tab.host)}:${tab.port})`;
+    name.title = `${serverInText(tab.serverName)} (${serverInText(tab.host)}:${tab.port})
+Next tab: Ctrl+Tab. Close: middle click. Move: drag, or Ctrl+Shift+PageUp and PageDown.`;
     const close = document.createElement('button');
     close.type = 'button';
     close.className = 'term-tab-close';
@@ -8953,7 +9388,17 @@ function renderTermTabs() {
     chip.appendChild(dot);
     chip.appendChild(name);
     chip.appendChild(close);
-    chip.addEventListener('click', () => activateSessionTab(tabId));
+    // An older WebKit has a click for the middle button too.
+    chip.addEventListener('click', (ev) => { if (!ev.button) activateSessionTab(tabId); });
+    // The middle button, pressed and let go on the same tab. Windows would scroll the strip.
+    chip.addEventListener('mousedown', (ev) => {
+      strip._middle = ev.button === 1 && tabId;
+      if (strip._middle) ev.preventDefault();
+    });
+    chip.addEventListener('mouseup', (ev) => { if (ev.button === 1 && strip._middle === tabId) closeSessionTab(tabId); });
+    chip.addEventListener('pointerdown', (ev) => {
+      if (!ev.button && ev.pointerType !== 'touch' && ev.target !== close) dragSessionTab(ev, tabId); // a finger scrolls the strip
+    });
     chip.addEventListener('contextmenu', (ev) => {
       ev.preventDefault();
       activateSessionTab(tabId);
@@ -8961,6 +9406,13 @@ function renderTermTabs() {
     });
     strip.insertBefore(chip, addBtn);
   }
+  // The active tab comes into view when it became the active one or the frame
+  // changed, and when the strip gets another width (wire); else the strip stays
+  // where the user scrolled it.
+  strip.scrollLeft = at;
+  const shows = state.activeTabId + ' ' + el('app').classList.contains('files-mode');
+  if (strip._shows !== shows) showActiveTab();
+  strip._shows = shows;
   if (refocus) {
     const chip = [...strip.querySelectorAll('.term-tab')].find((c) => c.dataset.tabId === refocus.id);
     if (chip) (refocus.close ? chip.querySelector('.term-tab-close') : chip).focus();
@@ -8985,15 +9437,18 @@ function updateTerminalHead() {
   if (tab) {
     el('termTitle').textContent = spellOut(tab.serverName);
     el('termBadge').replaceChildren(bdiOf(spellOut(tab.host)), ':' + tab.port);
+    el('termBadge').title = `${serverInText(tab.host)}:${tab.port}`; // whole, where the badge is cut
     el('termBadge').hidden = false;
     const live = window.tabSessionLive(tab.tabId);
     el('termDisconnectBtn').hidden = !live;
     el('termReconnectBtn').hidden = live || !!tab.connecting;
     setReconnectLabel('Reconnect');
-    setModeSeg(live, tab.mode);
+    setModeSeg(hasSurfaces(tab), tab.mode);
+    window.sftpPaintConnection?.(tab.tabId);
   } else if (srv) {
     el('termTitle').textContent = spellOut(srv.name);
     el('termBadge').replaceChildren(bdiOf(spellOut(srv.host)), ':' + srv.port);
+    el('termBadge').title = `${serverInText(srv.host)}:${srv.port}`;
     el('termBadge').hidden = false;
     el('termDisconnectBtn').hidden = true;
     el('termReconnectBtn').hidden = false;
@@ -9006,6 +9461,8 @@ function updateTerminalHead() {
     el('termReconnectBtn').hidden = true;
     setModeSeg(false);
   }
+  el('termBadge').classList.toggle('dim', !tab || !window.tabSessionLive(tab.tabId)); // else green: connected
+  applyFilesFrame();
   updateNavCounts();
 }
 
@@ -9016,6 +9473,12 @@ function setReconnectLabel(text) {
   b.dataset.label = text;
   b.title = text === 'Connect' ? 'Connect to the selected server' : 'Reconnect this tab';
   b.innerHTML = `${ico(text === 'Connect' ? 'plug-zap' : 'refresh-cw')}<span class="btn-label">${text}</span>`;
+}
+
+/// Whether a tab has surfaces to choose from: a session, or a file browser that it
+/// left. So no surface without a session is a dead end.
+function hasSurfaces(tab) {
+  return window.tabSessionLive(tab.tabId) || !!tab._remoteList;
 }
 
 /// The surface control shows which of the three you are LOOKING AT. The button
@@ -9034,6 +9497,22 @@ function setModeSeg(visible, mode) {
   }
 }
 
+/// Called by terminal.js, once, when a session goes on without its shell: the account has none, or
+/// the shell ended while files were on their way. A tab in Shell goes to its files, but not after
+/// something was typed: more can come, and in the files a letter chooses a row and Enter sends it.
+function onShellGone(tabId) {
+  const tab = state.sessions.get(tabId);
+  if (!tab) return;
+  const text = 'No shell: the connection stays open for files until you disconnect';
+  setTabStatus(tabId, text);
+  window.sftpLog?.(tabId, text);
+  window.assistantSessionEnded?.(tabId);
+  if (tab.mode !== 'ssh' || window.tabRecord(tabId).typed) return;
+  toast(`${serverInText(tab.serverName)}: ${text}.`, 'info');
+  window.setSessionMode('sftp', tab);
+}
+window.onShellGone = onShellGone;
+
 /// Called by terminal.js when a tab's SSH session ends (server side or drop).
 function onSessionClosed(tabId) {
   const tab = state.sessions.get(tabId);
@@ -9043,16 +9522,25 @@ function onSessionClosed(tabId) {
     call('sftp_close', { sessionId: tab.sessionId || '' }).catch(() => {});
     tab.sftpReady = false;
   }
-  // Any non-shell mode falls back to the shell. Resetting only 'sftp' left a
-  // split tab stranded: split re-activated the dead SFTP surface (every
-  // navigation then toasted a list error) while setModeSeg(false) hid the
-  // Shell/Files/Split control, so there was no visible way out.
-  if (tab.mode !== 'ssh') tab.mode = 'ssh';
+  // The tab keeps its surface: in Files and Split the local side goes on working,
+  // and a line with Reconnect takes the place of the server (sftpPaintConnection).
+  tab.lastSessionId = tab.sessionId; // its transfers can still fail (sftpTabThatHad), or wait (closeSessionTab)
+  tab.endedSeq = tab.connectSeq; // until the next attempt (sftpFocusList)
   tab.sessionId = null;
-  setTabStatus(tabId, 'Connection closed.');
-  if (tabId === state.activeTabId) activateSessionSurface(tabId);
+  // Why: the user ended it (tab.leaving), the shell did, or the connection broke. A
+  // shell that a signal ended has no status. The backend's last line tells it from a
+  // lost connection, unless that never came.
+  const { exitStatus: exit, endedBy } = window.tabRecord?.(tabId) || {};
+  tab.dropped = !tab.leaving && endedBy === 'lost';
+  tab.offReason = tab.leaving ? '' : exit != null ? `the shell ended with status ${exit}`
+    : { lost: 'the connection was lost', closed: 'the session ended' }[endedBy] || 'the session ended, or the connection was lost';
+  const why = tab.offReason && ': ' + tab.offReason;
+  setTabStatus(tabId, `Disconnected${why}`);
+  window.sftpLog?.(tabId, `Disconnected from ${serverInText(tab.host)}:${tab.port}${why}`, why && exit == null ? 'error' : '');
+  if (tab.dropped) window.sftpSayDropped?.(tab);
   renderTermTabs();
   updateTerminalHead();
+  focusFilesIfLost();
 }
 window.onSessionClosed = onSessionClosed;
 window.activateSessionSurface = activateSessionSurface;
@@ -9685,6 +10173,9 @@ async function loadAppInfo() {
   // Persistent boot-error log - readable via CDP even after the toast fades.
   window.__bootErrors = window.__bootErrors || [];
   window.addEventListener('error', (ev) => {
+    // No fault: an observer changed a size that is observed too, and the webview tells it so
+    // with the next picture. A narrower file list does that when its scroll bar goes.
+    if (/^ResizeObserver loop/.test(ev.message)) return;
     const msg = 'JS error: ' + (ev.message || 'unknown');
     window.__bootErrors.push(msg + (ev.filename ? ' @ ' + ev.filename + ':' + ev.lineno : ''));
     toast(msg, 'err');
@@ -9727,7 +10218,7 @@ async function loadAppInfo() {
     document.head.appendChild(s);
   });
   const results = [];
-  for (const src of ['vendor/xterm.js', 'vendor/addon-fit.js', 'vendor/addon-web-links.js', 'terminal.js', 'sftp.js', 'assistant.js', 'mcp.js']) {
+  for (const src of ['vendor/xterm.js', 'vendor/addon-fit.js', 'vendor/addon-web-links.js', 'terminal.js', 'sftp-list.js', 'sftp.js', 'assistant.js', 'mcp.js']) {
     const r = await loadScript(src);
     results.push(r);
     if (!r.ok) toast('Failed to load ' + src + ' - Connect will not work.', 'err');

@@ -212,12 +212,18 @@ libc = "0.2"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Globalization",
+    "Win32_Storage_FileSystem",
     "Win32_System_Registry",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
 [dev-dependencies]
+# An app without a window, for the tests that run the transfer queue as it is.
+tauri = { version = "2", features = ["test"] }
+# A clock that stands still, for tests that count what is on its way: on Windows a wait of 3 ms
+# can take 16.
+tokio = { version = "1", features = ["test-util"] }
 # Unit-test support for the Bitwarden HTTP hardening: building synthetic
 # reqwest Response values from http::Response (version already in the
 # dependency tree via reqwest/hyper).

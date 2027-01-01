@@ -148,6 +148,7 @@ function stubInit(cfg) {
     hasVault: cfg.hasVault, unlocked: cfg.unlocked,
     settings: Object.assign({}, cfg.settings),
     sessions: [], channels: [],
+    filesLeft: 0, filesWaiting: 0, filesAsking: 0, // transfers behind a lock
   };
   const clone = (v) => {
     try { return JSON.parse(JSON.stringify(v === undefined ? null : v)); } catch (e) { return String(v); }
@@ -171,7 +172,7 @@ function stubInit(cfg) {
   };
 
   const H = {
-    vault_status: () => ({ hasVault: backend.hasVault, unlocked: backend.unlocked }),
+    vault_status: () => ({ hasVault: backend.hasVault, unlocked: backend.unlocked, filesLeft: backend.filesLeft, filesWaiting: backend.filesWaiting, filesAsking: backend.filesAsking }),
     vault_lock: () => { backend.unlocked = false; return { ok: true }; },
     vault_unlock: (a) => {
       if (a.password !== cfg.password) throw 'Incorrect master password.';
@@ -203,8 +204,14 @@ function stubInit(cfg) {
     sftp_list_dir: () => ({ entries: [], path: '/' }),
   };
 
+  // While the vault is locked the backend refuses these (SECURITY_SETTINGS in
+  // commands/mod.rs, and every command of the queue) and sends no queue event.
+  const SECURITY = ['autoLockMinutes', 'confirmDelete', 'autoUpdateCheck', 'confirmMultiLinePaste', 'sftpRunWhileLocked', 'sftpMaxBps'];
+  const refused = (cmd, args) => !backend.unlocked && (/^sftp_queue_/.test(cmd) || (cmd === 'settings_set' && SECURITY.includes(args.key)));
+
   async function invoke(cmd, args) {
     calls.push({ cmd, args: clone(args) });
+    if (refused(cmd, args)) throw 'Vault is locked.';
     const gate = window.__gates[cmd];
     if (gate) await gate.promise;
     const r = window.__replies[cmd];
@@ -227,7 +234,7 @@ function stubInit(cfg) {
       },
     },
   };
-  window.__emit = (name, payload) => { for (const cb of (listeners[name] || [])) cb({ payload }); };
+  window.__emit = (name, payload) => { if (name !== 'sftp-queue' || backend.unlocked) for (const cb of (listeners[name] || [])) cb({ payload }); };
 
   // Opt-in: the window API's OS file drop (Tauri's onDragDropEvent). The
   // handler the renderer registers is kept as window.__dragDrop, so a test can
@@ -274,6 +281,9 @@ const CATEGORY = { id: 'c1', name: 'Prod', parent_id: null, scope: 'key', sort_i
 /// How long the app may take to load and boot (openApp) - not a step's wait.
 const BOOT_TIMEOUT_MS = 20000;
 
+/// The pages whose clock is paused (pauseClockAhead).
+const clockStands = new WeakSet();
+
 /// Pause the fake clock `lead` ms ahead of the page's own time. Installed, the
 /// clock runs at real speed until it is paused, so on a loaded machine the
 /// page's time can pass the target between reading it and pausing there:
@@ -282,6 +292,7 @@ const BOOT_TIMEOUT_MS = 20000;
 /// first, then fast-forwards), so the next try, from the page's now frozen
 /// time, lands - the clock still stops `lead` ms past where the page is.
 async function pauseClockAhead(page, lead) {
+  clockStands.add(page);
   for (let tries = 1; ; tries++) {
     const now = await page.evaluate(() => Date.now());
     try {
@@ -291,6 +302,13 @@ async function pauseClockAhead(page, lead) {
       if (tries >= 3 || !/fast-forward to the past/i.test(String((e && e.message) || e))) throw e;
     }
   }
+}
+
+/// Wait until the page has drawn what changed before its next picture. With a paused
+/// clock that picture only comes when the clock goes on, for one of them.
+async function nextPicture(page) {
+  if (clockStands.has(page)) await page.clock.runFor(17);
+  else await page.evaluate(() => new Promise((done) => requestAnimationFrame(done)));
 }
 
 /// Open the real app against the stub. `clock: true` installs Playwright's fake
@@ -438,7 +456,8 @@ const emulateWindowsDragDrop = (page) => page.evaluate(() => {
 async function mouseDrag(page, from, to, o = {}) {
   const point = async (target, frac, dx) => {
     if (typeof target !== 'string') return target;
-    const box = await page.locator(target).first().boundingBox();
+    const name = page.locator(target + ' .sftp-name').first(); // a row of a file list is dragged by its name
+    const box = await (target === from && await name.count() ? name : page.locator(target).first()).boundingBox();
     if (!box) throw new Error(`mouseDrag: ${target} is not on screen`);
     return { x: box.x + (dx == null ? box.width / 2 : dx), y: box.y + box.height * (frac == null ? 0.5 : frac) };
   };
@@ -452,6 +471,53 @@ async function mouseDrag(page, from, to, o = {}) {
   if (o.escape) await page.keyboard.press('Escape');
   await page.mouse.up();
   return seen;
+}
+
+/// The centre of `sel`, in page coordinates.
+const centreOf = (page, sel) => page.evaluate((s) => {
+  const r = document.querySelector(s).getBoundingClientRect();
+  return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+}, sel);
+
+/// What the page hit-tests at `pt`: whether it is `sel` (or inside it), and
+/// what it is, for the failure note.
+const hitAt = (page, sel, pt) => page.evaluate(({ s, x, y }) => {
+  const want = document.querySelector(s);
+  const hit = document.elementFromPoint(x, y);
+  const name = !hit ? 'nothing' : hit.tagName.toLowerCase() + (hit.id ? '#' + hit.id : '')
+    + (String(hit.className || '').trim() ? '.' + String(hit.className).trim().split(/\s+/).join('.') : '');
+  return { ok: !!hit && (hit === want || want.contains(hit)), name: `${name} at ${Math.round(x)},${Math.round(y)}` };
+}, { s: sel, x: pt.x, y: pt.y });
+
+/// The name and description the browser computes for one element (its
+/// accessibility tree node, through the DevTools protocol).
+async function axOf(page, sel) {
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    const { root } = await cdp.send('DOM.getDocument', { depth: 0 });
+    const { nodeId } = await cdp.send('DOM.querySelector', { nodeId: root.nodeId, selector: sel });
+    if (!nodeId) return null;
+    const { nodes } = await cdp.send('Accessibility.getPartialAXTree', { nodeId, fetchRelatives: false });
+    const n = nodes && nodes[0];
+    return n ? { name: (n.name && n.name.value) || '', description: (n.description && n.description.value) || '' } : null;
+  } finally {
+    await cdp.detach().catch(() => {});
+  }
+}
+
+/// WCAG 2.x contrast ratio of two CSS colours ("#rrggbb" or "rgb(r, g, b)").
+function contrast(a, b) {
+  const rgb = (c) => {
+    c = String(c).trim();
+    if (c.startsWith('#')) return [1, 3, 5].map((i) => parseInt(c.slice(i, i + 2), 16));
+    return c.match(/[\d.]+/g).slice(0, 3).map(Number);
+  };
+  const lum = (v) => {
+    const [r, g, bl] = v.map((x) => { x /= 255; return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4); });
+    return 0.2126 * r + 0.7152 * g + 0.0722 * bl;
+  };
+  const [hi, lo] = [lum(rgb(a)), lum(rgb(b))].sort((x, y) => y - x);
+  return Math.round(((hi + 0.05) / (lo + 0.05)) * 100) / 100;
 }
 
 const bytesOf = (c) => String.fromCharCode(...(c.args.bytes || []));
@@ -478,7 +544,7 @@ module.exports = {
   DEFAULT_RENDERER_DIR, rendererDir, serve,
   delay, firstLine, part,
   openPage,
-  stubInit, PASSWORD, T0, KEY, SERVER, CATEGORY, pauseClockAhead,
+  stubInit, PASSWORD, T0, KEY, SERVER, CATEGORY, pauseClockAhead, nextPicture,
   openApp, withApp, settled, waitVisible, focusIs, answerConfirm, openLiveTab, afterScheduledTimers, bytesOf, sends,
-  toasts, hold, letGo, emulateWindowsDragDrop, mouseDrag,
+  toasts, hold, letGo, emulateWindowsDragDrop, mouseDrag, centreOf, hitAt, axOf, contrast,
 };

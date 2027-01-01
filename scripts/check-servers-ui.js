@@ -23,9 +23,10 @@
  *      every paste path brackets, app chords work while xterm has focus,
  *      developer traces only behind a setting, OSC 8 links, layout, the menu,
  *      resize chatter, one "[connection closed]", focus that never takes the
- *      user's control;
+ *      user's control; the tabs: a middle click, Ctrl+Tab, their order;
  *   4. Quit, the tray notice and the real version;
- *   5. the lock: a manual lock with live work asks, an idle lock warns;
+ *   5. the lock: a manual lock with live work asks, an idle lock warns, both say
+ *      whether the transfers go on, and the locked page says how many are left;
  *   6. the updater dialog; 7. Bitwarden sync honesty; 8. the Upload picker;
  *   9. approval cards show invisible characters;
  *   plus the leftovers: busy buttons, dead code, copy, stylesheet hygiene;
@@ -44,7 +45,7 @@ const fs = require('fs');
 const path = require('path');
 const {
   failures, check, yes, loadChromium, rendererDir, serve, part,
-  KEY, SERVER, CATEGORY: CATEGORY_KEY, withApp, settled, waitVisible, focusIs, answerConfirm, openLiveTab, sends, toasts, hold, letGo,
+  KEY, SERVER, CATEGORY: CATEGORY_KEY, withApp, settled, waitVisible, focusIs, answerConfirm, openLiveTab, sends, toasts, hold, letGo, mouseDrag, axOf,
 } = require('./lib/renderer-harness');
 
 const ROOT = path.resolve(__dirname, '..');
@@ -61,6 +62,11 @@ const UAC = 'Update cancelled - Windows did not get permission to run the instal
 const TRAY = 'SSHSpan keeps running in the tray - Quit from the tray or Ctrl+Q';
 const WARN60 = 'Locking in 60 s - move the mouse or press a key to stay unlocked';
 const WARN30 = 'Locking in 30 s - move the mouse or press a key to stay unlocked';
+/// The setting with which a lock pauses the transfers. Not stored, they go on.
+const LOCK_PAUSES = { sftpRunWhileLocked: 'false' };
+/// Transfers as an event of the queue has them; WAITING: its connection was lost.
+const MOVING = (id, state = 'active', more) => ({ id, state, waits: false, localPath: `/home/me/plan-${id}.pdf`, remotePath: `/srv/plan-${id}.pdf`, serverName: 'shop', ...more });
+const WAITING = (id) => MOVING(id, 'paused', { waits: true });
 const CLOSED_BANNER = '\r\n\x1b[1;33m[connection closed]\x1b[0m\r\n';
 
 const PW_SERVER = (id, name) => SERVER(id, name, 'password');
@@ -81,11 +87,17 @@ const BW_CONFIG = {
 
 // ─── helpers ────────────────────────────────────────────────────────────────
 
-const strip = (page) => page.evaluate(() => document.getElementById('termStrip').textContent);
+/// The text of the status line, or null while it is not on screen.
+const strip = (page) => page.evaluate(() => {
+  const n = document.getElementById('termStrip');
+  return n.getClientRects().length ? n.textContent : null;
+});
 const visible = (page, sel) => page.evaluate((s) => {
   const n = document.querySelector(s);
   return !!n && !n.closest('[hidden]') && n.getClientRects().length > 0;
 }, sel);
+/// A value kept to itself in a sentence of plain text.
+const kept = (s) => '\u2068' + s + '\u2069';
 const exists = (page, sel) => page.evaluate((s) => !!document.querySelector(s), sel);
 const lastArgs = async (app, cmd) => { const c = await app.calls(cmd); return c.length ? c[c.length - 1].args : null; };
 const menuLabels = (page) => page.evaluate(() =>
@@ -121,6 +133,7 @@ const termText = (page, tabId) => page.evaluate((t) => {
 const writeTerm = (page, tabId, text) => page.evaluate(({ t, s }) =>
   new Promise((r) => window.tabRecord(t).term.write(s, r)), { t: tabId, s: text });
 const focusTerm = (page, tabId) => page.evaluate((t) => window.tabRecord(t).term.focus(), tabId);
+const tellTransfers = (page, jobs) => page.evaluate((j) => window.__emit('sftp-queue', { all: true, jobs: j }), jobs);
 const inTerminal = (page) => page.evaluate(() =>
   !!document.activeElement && document.activeElement.classList.contains('xterm-helper-textarea'));
 const count = (text, needle) => (String(text || '').split(needle).length - 1);
@@ -165,28 +178,12 @@ async function serversView(page) {
 /// An SFTP tab record with a built panel, no shell (the Files surface alone).
 async function sftpTab(page, tabId) {
   await page.evaluate((t) => {
-    state.sessions.set(t, { tabId: t, sessionId: 'sess-sftp', serverId: 's1', serverName: 'files', host: '10.0.0.1', port: 22, mode: 'sftp', sftpReady: true, sftpPath: '/srv', ended: false });
+    state.sessions.set(t, { tabId: t, sessionId: 'sess-sftp', serverId: 's1', serverName: 'files', host: '10.0.0.1', port: 22, mode: 'sftp', sftpReady: true, sftpPath: '/srv', _startPath: '/srv', ended: false });
     const panel = buildSftpPanel(t);
     document.getElementById('sftpBody').appendChild(panel);
     panel.style.display = 'flex';
     document.getElementById('sftpBody').classList.add('visible');
   }, tabId);
-}
-
-/// The name and description the browser computes for one element (its
-/// accessibility tree node, through the DevTools protocol).
-async function axOf(page, sel) {
-  const cdp = await page.context().newCDPSession(page);
-  try {
-    const { root } = await cdp.send('DOM.getDocument', { depth: 0 });
-    const { nodeId } = await cdp.send('DOM.querySelector', { nodeId: root.nodeId, selector: sel });
-    if (!nodeId) return null;
-    const { nodes } = await cdp.send('Accessibility.getPartialAXTree', { nodeId, fetchRelatives: false });
-    const n = nodes && nodes[0];
-    return n ? { name: (n.name && n.name.value) || '', description: (n.description && n.description.value) || '' } : null;
-  } finally {
-    await cdp.detach().catch(() => {});
-  }
 }
 
 /// Answer the connect password prompt (null: Cancel); says whether it showed.
@@ -200,13 +197,12 @@ async function answerPassword(page, value) {
   return true;
 }
 
-/// Click the file browser's Upload button (tab "tu"); false when it is missing.
-const clickUpload = (page) => page.evaluate(() => {
-  const b = [...document.querySelectorAll('#sftpPanel-tu .sftp-toolbar button')].find((x) => /^upload/i.test(x.textContent.trim()));
-  if (!b) return false;
-  b.click();
-  return true;
-});
+/// Choose "Upload files..." in More of the file browser (tab "tu"); false when it
+/// is missing.
+const clickUpload = async (page) => {
+  await page.evaluate(() => document.querySelector('#sftpPanel-tu .sftp-tb-more').click());
+  return clickMenuItem(page, /^Upload files\.\.\.$/);
+};
 
 // ─── static checks ──────────────────────────────────────────────────────────
 
@@ -311,7 +307,7 @@ const PLACEHOLDER = (text) => text === '—' || text === '\\u2014';
 const STATIC = [
   ['A8-25 shown text uses " - ", never an em dash', () => {
     const found = [];
-    for (const f of ['app.js', 'terminal.js', 'sftp.js', 'assistant.js', 'mcp.js']) {
+    for (const f of ['app.js', 'terminal.js', 'sftp-list.js', 'sftp.js', 'assistant.js', 'mcp.js']) {
       for (const s of jsStringLiterals(read(f))) {
         if (EM_DASH.test(s.text) && !PLACEHOLDER(s.text)) found.push(`${f}:${s.line}`);
       }
@@ -703,7 +699,7 @@ async function scenarioRows(browser, server) {
       await page.focus(more);
       await page.keyboard.press('Enter');
       await page.waitForTimeout(80);
-      check('A5-28 it opens the server menu', await menuLabels(page), ['Connect', 'Test connection', 'Edit', 'Delete']);
+      check('A5-28 it opens the server menu', await menuLabels(page), ['Connect', 'Open files', 'Test connection', 'Edit', 'Delete']);
       check('A5-28 and says it is open', await page.getAttribute(more, 'aria-expanded'), 'true');
       check('A5-28 Enter on it opened the menu only (no connect)', await app.count('terminal_connect'), 0);
       await page.keyboard.press('Escape');
@@ -797,8 +793,6 @@ async function scenarioSpelledNames(browser, server) {
   const RLO_HOST_SHOWN = '<U+202E>moc.elpmaxe.bd';
   const ZW_NAME_SHOWN = 'web<U+200B>-1';
   const ZW_USER_SHOWN = 'ro<U+200B>ot';
-  /// A value kept to itself in a sentence of plain text.
-  const kept = (s) => '\u2068' + s + '\u2069';
   /// Direction, isolate and zero-width characters.
   const HIDDEN_CHARS = /[\u200B-\u200F\u202A-\u202E\u2060-\u2064\u2066-\u2069\uFEFF]/;
   const TIMED_OUT = `Timed out connecting to ${RLO_HOST}:22.`;
@@ -909,7 +903,7 @@ async function scenarioSpelledNames(browser, server) {
     check('the tab names its server spelled out; the tooltip keeps the name and the host each to itself', await page.evaluate((t) => {
       const chip = document.querySelector(`#termTabs .term-tab[data-tab-id="${t}"]`);
       const name = chip.querySelector('.term-tab-name');
-      return { name: name.textContent, title: name.title, close: chip.querySelector('.term-tab-close').getAttribute('aria-label') };
+      return { name: name.textContent, title: name.title.split('\n')[0], close: chip.querySelector('.term-tab-close').getAttribute('aria-label') };
     }, tab), { name: RLO_NAME_SHOWN, title: `${kept(RLO_NAME_SHOWN)} (${kept(RLO_HOST_SHOWN)}:22)`, close: 'Close the session to ' + RLO_NAME_SHOWN });
     check('the status line says where the tab is connected, the host kept to itself', await strip(page), `Connected to ${kept(RLO_HOST_SHOWN)}:22`);
     check('the header follows the tab', await page.evaluate(() => [el('termTitle').textContent, el('termBadge').textContent]),
@@ -1007,31 +1001,32 @@ async function scenarioSpelledNames(browser, server) {
       state.sessions.set('tx', { tabId: 'tx', sessionId: 'sess-x', serverId: 's1', serverName: n, host: '10.0.0.1', port: 22, mode: 'sftp', sftpReady: true, sftpPath: '/srv', ended: false });
     }, RLO_NAME);
     await page.evaluate(() => sftpSendTo('none', '/srv/notes.txt', state.sessions.get('tx')));
-    check('"Send to" names the target server spelled out and kept to itself', await strip(page),
-      `Queued ${kept('notes.txt')} for sending to ${kept(RLO_NAME_SHOWN)}.`);
-    yes('and so does its toast', (await liveToasts(page)).includes(`Queued ${kept('notes.txt')} for sending to ${kept(RLO_NAME_SHOWN)} - see Transfers.`),
+    yes('"Send to" names the target server spelled out and kept to itself', (await liveToasts(page)).includes(`Queued ${kept('notes.txt')} for sending to ${kept(RLO_NAME_SHOWN)} - see Transfers.`),
       JSON.stringify(await liveToasts(page)));
     check('the transfer queue names the servers spelled out, each in a <bdi>, the tooltips keeping each to itself', await page.evaluate(({ a, b }) => {
-      const route = sftpQueueBuildRow({ id: 'j1', kind: 'serverCopy', serverName: a, targetServerName: b, remotePath: '/srv/notes.txt', state: 'queued', size: 10, bytesDone: 0 })
-        .querySelector('.q-route');
-      const group = sftpQueueGroupEl('server', a, 'group-key', 0, 1).querySelector('.q-grouplabel');
-      const [resume] = sftpQueueActionButtons({ id: 'j2', kind: 'download', serverName: a, remotePath: '/srv/notes.txt', state: 'paused' }, null);
-      return { route: route.textContent, bdi: [...route.querySelectorAll('bdi')].map((x) => x.textContent), title: route.title, group: group.textContent, resume: resume.title };
+      const copy = sftpQueueBuildRow({ id: 'j1', kind: 'serverCopy', serverName: a, targetServerName: b, remotePath: '/srv/notes.txt', targetRemotePath: '/data/notes.txt', state: 'queued', size: 10, bytesDone: 0 });
+      const download = sftpQueueBuildRow({ id: 'j2', kind: 'download', serverName: a, localPath: '/tmp/notes.txt', remotePath: '/srv/notes.txt', state: 'paused' });
+      const [resume] = sftpQueueActionButtons({ id: 'j2', kind: 'download', serverName: a, remotePath: '/srv/notes.txt', state: 'paused' });
+      const bdi = (row, sel) => row.querySelector(sel + ' > bdi').textContent;
+      return {
+        copy: ['.q-from .q-on', '.q-to .q-on', '.q-server'].map((s) => bdi(copy, s)), copyTitles: ['.q-from', '.q-to'].map((s) => copy.querySelector(s).title),
+        download: bdi(download, '.q-server'), downloadTitle: download.querySelector('.q-to').title, resume: resume.title,
+      };
     }, { a: RLO_NAME, b: ZW_NAME }), {
-      route: `${RLO_NAME_SHOWN} → ${ZW_NAME_SHOWN}`, bdi: [RLO_NAME_SHOWN, ZW_NAME_SHOWN], title: `${kept(RLO_NAME_SHOWN)} → ${kept(ZW_NAME_SHOWN)}`,
-      group: RLO_NAME_SHOWN, resume: `Reconnect to "${kept(RLO_NAME_SHOWN)}" to resume`,
+      copy: [`${RLO_NAME_SHOWN}:`, `${ZW_NAME_SHOWN}:`, ZW_NAME_SHOWN], copyTitles: [`/srv/notes.txt on ${kept(RLO_NAME_SHOWN)}`, `/data/notes.txt on ${kept(ZW_NAME_SHOWN)}`],
+      download: RLO_NAME_SHOWN, downloadTitle: `/srv/notes.txt on ${kept(RLO_NAME_SHOWN)}`, resume: `Reconnect to "${kept(RLO_NAME_SHOWN)}" to resume`,
     });
     // The note the backend gives a job restored after a restart quotes the
     // server's name (src-tauri/src/sftp/queue.rs).
-    check('a queued job\'s note that quotes the server is spelled out, in its cell and its tooltip', await page.evaluate((a) => {
+    check('a paused job\'s note that quotes the server is spelled out, in the tooltip of its status', await page.evaluate((a) => {
       const j = { id: 'j3', kind: 'download', serverName: a, remotePath: '/srv/notes.txt', state: 'paused', size: 10, bytesDone: 2,
         error: `Session closed before restart - reconnect to "${a}" and resume.` };
       const row = sftpQueueBuildRow(j);
-      sftpQueueFillRow(row, j, 0);
-      const cell = row.querySelector('.q-err');
+      sftpQueueFillRow(row, j, sftpQueuePlace(j));
+      const cell = row.querySelector('.q-status');
       return [cell.textContent, cell.title];
     }, RLO_NAME), [
-      `Session closed before restart - reconnect to "${RLO_NAME_SHOWN}" and resume.`,
+      'Paused, not connected',
       `Session closed before restart - reconnect to "${RLO_NAME_SHOWN}" and resume.`,
     ]);
     await page.evaluate(() => sftpShowEditConflict({
@@ -1191,8 +1186,9 @@ async function scenarioRestart(browser, server) {
     await page.waitForTimeout(100);
     check('A3-13 OK ends the old session', (await app.calls('terminal_disconnect')).map((c) => c.args.sessionId), ['conn-1']);
     check('A3-13 and closes its file browser', (await app.calls('sftp_close')).map((c) => c.args.sessionId), ['conn-1']);
-    check('A3-13 the tab starts over in the shell; SFTP opens again when asked',
-      await page.evaluate((t) => { const s = state.sessions.get(t); return [s.mode, !!s.sftpReady, s.sessionId]; }, tab), ['ssh', false, 'conn-2']);
+    check('A3-13 the tab is in Split again, with SFTP open on the new session',
+      await page.evaluate((t) => { const s = state.sessions.get(t); return [s.mode, !!s.sftpReady, s.sessionId]; }, tab), ['split', true, 'conn-2']);
+    check('A3-13 opened once for each session', (await app.calls('sftp_open')).map((c) => c.args.sessionId), ['conn-1', 'conn-2']);
     check('no page errors', app.errors, []);
   });
 
@@ -1391,6 +1387,128 @@ async function scenarioChords(browser, server) {
     await page.waitForTimeout(250);
     check('A2-53 Ctrl+Shift+2 switches to Files while the terminal has the focus', await page.evaluate((t) => state.sessions.get(t).mode, tab), 'sftp');
     check('A2-53 and no ^@ (NUL) reached the shell', (await sends(app)).slice(n).filter((s) => s.includes('\x00')), []);
+    check('no page errors', app.errors, []);
+  });
+}
+
+/// The keys a webview acts on itself (reload, find, print, open, downloads,
+/// caret browsing, back and forward), and what a focused terminal sends for each.
+const BROWSER_KEYS = {
+  F5: '\x1b[15~', 'Control+F5': '\x1b[15;5~', 'Shift+F5': '\x1b[15;2~',
+  'Control+r': '\x12', 'Control+Shift+R': '', 'Meta+r': '', 'Meta+Shift+R': '',
+  'Control+f': '\x06', 'Meta+f': '', F3: '\x1bOR', 'Shift+F3': '\x1b[1;2R',
+  'Control+g': '\x07', 'Meta+g': '', 'Control+Shift+G': '',
+  'Control+p': '\x10', 'Meta+p': '', 'Control+Shift+P': '', 'Control+j': '\n', 'Meta+j': '', F7: '\x1b[18~',
+  'Control+o': '\x0f', 'Meta+o': '', 'Alt+ArrowLeft': '\x1b[1;5D', 'Alt+ArrowRight': '\x1b[1;5C',
+};
+
+/// Record each key press after every handler has run: [key, was it stopped].
+const recordKeys = (page) => page.evaluate(() => {
+  window.__pressed = [];
+  window.addEventListener('keydown', (e) => {
+    if (['Control', 'Shift', 'Meta', 'Alt'].includes(e.key)) return;
+    setTimeout(() => window.__pressed.push([e.key, e.defaultPrevented]), 0);
+  }, true);
+});
+/// Was the key press that `press` makes stopped? The records so far are taken
+/// first, in a timer of their own, so none of an earlier press is left to come.
+async function stopped(page, press) {
+  const seen = await page.evaluate(() => new Promise((r) => setTimeout(() => r(window.__pressed.length), 0)));
+  await press();
+  await page.waitForFunction((n) => window.__pressed.length > n, seen, { polling: 5 });
+  return page.evaluate((n) => window.__pressed[n][1], seen);
+}
+/// Press `keys`; those the page left to the webview.
+async function leftToWebview(page, keys) {
+  const left = [];
+  for (const key of keys) if (!(await stopped(page, () => page.keyboard.press(key)))) left.push(key);
+  return left;
+}
+
+async function scenarioBrowserKeys(browser, server) {
+  const keys = Object.keys(BROWSER_KEYS);
+  await withApp(browser, server, { replies: { sftp_open: { cwd: '/srv' } } }, 'the webview\'s own keys in a focused terminal', async (app) => {
+    const { page } = app;
+    const tab = await openLiveTab(app);
+    await page.waitForTimeout(200);
+    await recordKeys(page);
+    await focusTerm(page, tab);
+    const got = {};
+    for (const key of keys) got[key] = (await pressSends(app, key)).join('');
+    check('a focused terminal sends each of them to the shell, Ctrl+R and F5 among them', got, BROWSER_KEYS);
+    await focusTerm(page, tab);
+    check('and none is left to the webview', await leftToWebview(page, keys), []);
+    // Split: the file browser with the terminal below it.
+    await page.evaluate(() => setSessionMode('split'));
+    await page.waitForTimeout(250);
+    await focusTerm(page, tab);
+    let lists = await app.count('sftp_list_dir');
+    check('F5 in the terminal of Split goes to the shell', await pressSends(app, 'F5'), ['\x1b[15~']);
+    check('and lists no folder', (await app.count('sftp_list_dir')) - lists, 0);
+    await page.focus('#termModeSeg .seg-btn[data-mode="split"]');
+    lists = await app.count('sftp_list_dir');
+    check('F5 outside the terminal sends the shell nothing', await pressSends(app, 'F5'), []);
+    check('and lists the folder once', (await app.count('sftp_list_dir')) - lists, 1);
+    yes('the tab is still open', await page.evaluate((t) => window.tabSessionLive(t), tab));
+    check('no page errors', app.errors, []);
+  });
+
+  await withApp(browser, server, {}, 'the webview\'s own keys everywhere else', async (app) => {
+    const { page } = app;
+    await recordKeys(page);
+    const blur = () => page.evaluate(() => document.activeElement && document.activeElement.blur());
+    for (const view of ['keys', 'connect', 'settings']) {
+      await page.evaluate((v) => switchView(v), view);
+      await blur();
+      check(`none is left to the webview in ${view}`, await leftToWebview(page, keys), []);
+    }
+    await page.evaluate(() => switchView('connect'));
+    await page.focus('#serverSearch');
+    check('nor in a text field', await leftToWebview(page, keys), []);
+    await page.evaluate(() => { openServerModal({}); });
+    await waitVisible(page, '#serverModal');
+    check('nor with a dialog open', await leftToWebview(page, keys), []);
+    await page.keyboard.press('Escape');
+    await page.evaluate(() => openPalette());
+    await waitVisible(page, '#paletteModal');
+    check('nor in the command palette', await leftToWebview(page, keys), []);
+    await page.keyboard.press('Escape');
+    // A layout that types no Latin letter on the R key reloads with it too.
+    const cdp = await page.context().newCDPSession(page);
+    const ctrl = (key, code) => stopped(page, async () => {
+      for (const type of ['keyDown', 'keyUp']) await cdp.send('Input.dispatchKeyEvent', { type, key, code, modifiers: 2 });
+    });
+    check('Ctrl+R on a Cyrillic layout is stopped too', await ctrl('\u043A', 'KeyR'), true);
+    check('Ctrl+A on a layout with A on the F key is not', await ctrl('a', 'KeyF'), false);
+    const refreshKey = (modifiers) => stopped(page, async () => {
+      for (const type of ['rawKeyDown', 'keyUp']) await cdp.send('Input.dispatchKeyEvent', { type, key: 'BrowserRefresh', code: 'BrowserRefresh', windowsVirtualKeyCode: 0xA8, modifiers });
+    });
+    check('the refresh key of some keyboards is stopped, also with Ctrl or Shift', [await refreshKey(0), await refreshKey(2), await refreshKey(8)], [true, true, true]);
+    check('nor is AltGr, which types characters', await stopped(page, () => page.keyboard.press('Control+Alt+r')), false);
+    check('no page errors', app.errors, []);
+  });
+
+  await withApp(browser, server, {}, 'text fields keep their editing keys', async (app) => {
+    const { page } = app;
+    await recordKeys(page);
+    await page.evaluate(() => switchView('connect'));
+    const value = () => page.inputValue('#serverSearch');
+    await page.click('#serverSearch');
+    await page.keyboard.type('prefer jpg');
+    check('the letters of those chords are typed as ever', await value(), 'prefer jpg');
+    const editing = ['Control+a', 'Control+c', 'Control+x', 'Control+v', 'Control+z', 'Control+Shift+Z', 'Control+y', 'Home', 'Shift+End',
+      'Control+ArrowLeft', 'Backspace', 'Delete'];
+    check('no editing key is stopped', await leftToWebview(page, editing), editing);
+    await page.fill('#serverSearch', '');
+    await page.keyboard.type('web');
+    await page.keyboard.press('Control+a');
+    await page.keyboard.press('Control+x');
+    check('Ctrl+A and Ctrl+X cut the text', await value(), '');
+    await page.keyboard.press('Control+v');
+    await page.keyboard.press('Control+v');
+    check('Ctrl+V pastes it', await value(), 'webweb');
+    await page.keyboard.press('Control+z');
+    check('Ctrl+Z takes the last paste back', await value(), 'web');
     check('no page errors', app.errors, []);
   });
 }
@@ -1623,6 +1741,172 @@ async function scenarioFocus(browser, server) {
   });
 }
 
+// ─── the tabs: middle click, keys, order ─────────────────────────────────────
+
+const tabChip = (id) => `#termTabs .term-tab[data-tab-id="${id}"]`;
+/// Three sessions, the last one in front; `names()` is the bar, with the active tab in [].
+async function threeTabs(app) {
+  const { page } = app;
+  await uniqueSessions(page);
+  const ids = [];
+  for (const n of ['one', 'two', 'three']) ids.push(await openTab(app, SERVER('s-' + n, n)));
+  await page.waitForTimeout(200);
+  const names = () => page.evaluate(() => [...document.querySelectorAll('#termTabs .term-tab')].map((c) => {
+    const n = c.querySelector('.term-tab-name').textContent;
+    return c.classList.contains('active') ? `[${n}]` : n;
+  }).join(' '));
+  return { ids, names, inShell: (id) => page.evaluate((t) => document.activeElement === window.tabRecord(t).term.textarea, id) };
+}
+
+async function scenarioTabClose(browser, server) {
+  await withApp(browser, server, {}, 'a middle click on a tab', async (app) => {
+    const { page } = app;
+    const { ids: [one, two, three], names } = await threeTabs(app);
+    await page.click(tabChip(one), { button: 'middle' });
+    check('it asks, as the close button does', [await app.open('confirmModal'), await page.textContent('#confirmTitle'), await names()], [true, 'Close session', 'one two [three]']);
+    check('about that tab', (await page.textContent('#confirmMessage')).includes('one'), true);
+    await answerConfirm(page, 'cancel');
+    await page.waitForTimeout(100);
+    check('no: the tab stays, and is not gone to', await names(), 'one two [three]');
+    await page.click(tabChip(one), { button: 'middle' });
+    await answerConfirm(page, 'ok');
+    await page.waitForTimeout(100);
+    check('yes: it is closed, and its session ends', [await names(), (await app.calls('terminal_disconnect')).map((c) => c.args.sessionId)], ['two [three]', ['conn-1']]);
+    await endSession(app, two);
+    await page.click(tabChip(two), { button: 'middle' });
+    await page.waitForTimeout(100);
+    check('a tab without a session is closed at once', [await names(), await app.open('confirmModal')], ['[three]', false]);
+    await openTab(app, SERVER('s-four', 'four'));
+    const [a, b] = await page.evaluate(() => [...document.querySelectorAll('#termTabs .term-tab-name')].map((n) => { const r = n.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }));
+    await page.mouse.move(...a);
+    await page.mouse.down({ button: 'middle' });
+    await page.mouse.move(...b);
+    await page.mouse.up({ button: 'middle' });
+    check('pressed on one tab and let go on another one it closes none', [await names(), await app.open('confirmModal')], ['three [four]', false]);
+    await page.click(tabChip(three) + ' .term-tab-close', { button: 'middle' });
+    await page.waitForTimeout(100);
+    check('on the close button too', await names(), '[four]');
+    check('no page errors', app.errors, []);
+  });
+}
+
+async function scenarioTabKeys(browser, server) {
+  await withApp(browser, server, {}, 'Ctrl+Tab', async (app) => {
+    const { page } = app;
+    const { ids: [one, two, three], names, inShell } = await threeTabs(app);
+    const go = async (key) => { await page.keyboard.press(key); await page.waitForTimeout(150); return names(); };
+    await focusTerm(page, three);
+    const n = (await sends(app)).length;
+    check('from the terminal, round at the end', [await go('Control+Tab'), await inShell(one)], ['[one] two three', true]);
+    check('to the next one', [await go('Control+Tab'), await inShell(two)], ['one [two] three', true]);
+    check('Ctrl+Shift+Tab goes back, and round', [await go('Control+Shift+Tab'), await go('Control+Shift+Tab'), await inShell(three)], ['[one] two three', 'one two [three]', true]);
+    check('the terminals got nothing', (await sends(app)).slice(n), []);
+    await page.keyboard.type('x');
+    check('what is typed then goes to the shell in front', (await app.calls('terminal_send')).slice(-1).map((c) => c.args.sessionId), ['conn-3']);
+    await page.focus(tabChip(three));
+    check('from the tab itself the keyboard goes to the shell', [await go('Control+Tab'), await inShell(one)], ['[one] two three', true]);
+    await page.focus('#serverSearch');
+    check('a text field keeps it', [await go('Control+Tab'), await page.evaluate(() => document.activeElement.id)], ['one [two] three', 'serverSearch']);
+    await page.evaluate(() => { const o = { key: 'Tab', code: 'Tab', ctrlKey: true, repeat: true, bubbles: true, cancelable: true }; for (let i = 0; i < 4; i++) document.body.dispatchEvent(new KeyboardEvent('keydown', o)); });
+    check('held, it counts once', await names(), 'one [two] three');
+    // As WebKitGTK sends Ctrl+Shift+Tab.
+    const back = () => page.evaluate(() => { document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Unidentified', code: 'Tab', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true })); });
+    await focusTerm(page, two);
+    const m = (await sends(app)).length;
+    await back();
+    await page.waitForTimeout(150);
+    check('Ctrl+Shift+Tab as WebKitGTK names it', [await names(), (await sends(app)).slice(m)], ['[one] two three', []]);
+    await go('Control+Tab');
+
+    await page.evaluate(() => { confirmModal('A question', 'Yes?', 'Yes'); });
+    await focusIs(page, 'confirmCancelBtn');
+    check('not behind a dialog', [await go('Control+Tab'), await go('Control+Shift+PageUp'), await app.open('confirmModal')], ['one [two] three', 'one [two] three', true]);
+    await page.keyboard.press('Escape');
+    for (const view of ['keys', 'settings']) {
+      await page.evaluate((v) => switchView(v), view);
+      check(`there are no tabs on the screen in ${view}: nothing happens`, [await go('Control+Tab'), await page.evaluate(() => state.view)], ['one [two] three', view]);
+    }
+    await page.evaluate(() => switchView('connect'));
+    await page.waitForTimeout(150);
+    await page.evaluate((t) => openTerminalContextMenu(300, 300, t), two);
+    await page.waitForTimeout(60);
+    check('an open menu closes', [await go('Control+Tab'), await page.evaluate(() => !!document.querySelector('.ctx-menu'))], ['one two [three]', false]);
+    for (const key of ['Tab', 'Alt+Control+Tab', 'Meta+Tab']) { await focusTerm(page, three); await go(key); }
+    check('other keys with Tab are not taken', await names(), 'one two [three]');
+    check('no page errors', app.errors, []);
+  });
+}
+
+async function scenarioTabOrder(browser, server) {
+  await withApp(browser, server, {}, 'moving a tab', async (app) => {
+    const { page } = app;
+    const { ids: [one, two, three], names, inShell } = await threeTabs(app);
+    await focusTerm(page, three);
+    const n = (await sends(app)).length;
+    const move = async (key) => { await page.keyboard.press(key); await page.waitForTimeout(60); return names(); };
+    check('Ctrl+Shift+PageUp moves the active tab, up to the start', [await move('Control+Shift+PageUp'), await move('Control+Shift+PageUp'), await move('Control+Shift+PageUp')], ['one [three] two', '[three] one two', '[three] one two']);
+    check('Ctrl+Shift+PageDown the other way', await move('Control+Shift+PageDown'), 'one [three] two');
+    check('the terminal got nothing, and keeps the keyboard', [(await sends(app)).slice(n), await inShell(three)], [[], true]);
+    check('Ctrl+Tab goes by the new order', await move('Control+Tab'), 'one three [two]');
+
+    const lines = () => page.evaluate(() => [...document.querySelectorAll('#termTabs .drop-before, #termTabs .drop-after')].map((c) => [c.classList.contains('drop-before') ? 'before' : 'after', c.querySelector('.term-tab-name').textContent]));
+    const drag = (id, to, o = {}) => mouseDrag(page, tabChip(id) + ' .term-tab-name', tabChip(to), { during: async () => [await lines(), await page.evaluate(() => document.querySelector('.drag-ghost').firstChild.textContent)], ...o });
+    check('dragged to the left half of a tab it goes before that one, and a line shows where', [await drag(two, one, { toX: 4 }), await names()], [[[['before', 'one']], 'two'], '[two] one three']);
+    check('beyond the last one it goes to the end', [await drag(one, three, { toX: 60 }), await names()], [[[['after', 'three']], 'one'], '[two] three one']);
+    check('a tab that is dragged does not come to the front, and no line is left', [await lines(), await names()], [[], '[two] three one']);
+    check('Escape leaves it where it was', [(await drag(one, two, { toX: 4, escape: true }))[0], await names()], [[['before', 'two']], '[two] three one']);
+    const bar = await page.locator('#termTabs').boundingBox();
+    await mouseDrag(page, tabChip(one) + ' .term-tab-name', { x: bar.x + 10, y: bar.y + bar.height * 3 });
+    check('so does a drop away from the bar', await names(), '[two] three one');
+    await page.mouse.move(0, 0);
+    await page.click(tabChip(three) + ' .term-tab-name');
+    check('a click still goes to a tab', await names(), 'two [three] one');
+    /// A click in which the hand moves by 7 px.
+    const roughClick = async (id) => {
+      const r = await page.locator(tabChip(id) + ' .term-tab-name').boundingBox();
+      await page.mouse.move(r.x + 5, r.y + 5);
+      await page.mouse.down();
+      await page.mouse.move(r.x + 12, r.y + 5, { steps: 3 });
+      await page.mouse.up();
+      await page.waitForTimeout(150);
+      return [await names(), await inShell(id)];
+    };
+    check('also one with a hand that moved', await roughClick(one), ['two three [one]', true]);
+    await page.focus('#serverSearch');
+    check('from a text field too', await roughClick(two), ['[two] three one', true]);
+    const typed = async () => { await page.keyboard.type('x'); return [await inShell(two), (await app.calls('terminal_send')).at(-1)?.args.sessionId]; };
+    const m = (await sends(app)).length;
+    await drag(two, one, { toX: 60 });
+    check('after a drag the keyboard is in the shell, as before it', [await names(), ...await typed()], ['three one [two]', true, 'conn-2']);
+    await drag(three, two, { toX: 60, escape: true });
+    check('and after one that Escape ended', [await names(), ...await typed()], ['three one [two]', true, 'conn-2']);
+    check('the shell got nothing else', (await sends(app)).slice(m), ['x', 'x']);
+    check('no session was touched, and nothing is saved', [await app.count('terminal_disconnect'), await app.count('terminal_connect'), (await app.calls('settings_set')).length], [0, 3, 0]);
+    check('no page errors', app.errors, []);
+  });
+
+  await withApp(browser, server, {}, 'a bar that is too long', async (app) => {
+    const { page } = app;
+    await uniqueSessions(page);
+    const ids = [];
+    for (let i = 0; i < 12; i++) ids.push(await openTab(app, SERVER('s-' + i, 'a-server-with-a-name-' + i)));
+    const at = () => page.evaluate(() => document.getElementById('termTabs').scrollLeft);
+    const bar = await page.locator('#termTabs').boundingBox();
+    const chip = await page.locator(tabChip(ids[11]) + ' .term-tab-name').boundingBox();
+    const was = await at();
+    yes('(set-up) it is scrolled', was > 200, String(was));
+    await page.mouse.move(chip.x + 10, chip.y + 5);
+    await page.mouse.down();
+    await page.mouse.move(chip.x - 20, chip.y + 5, { steps: 3 });
+    await page.mouse.move(bar.x + 5, chip.y + 5, { steps: 3 });
+    await page.waitForFunction(() => document.getElementById('termTabs').scrollLeft === 0, null, { timeout: 8000, polling: 100 });
+    await page.mouse.move(bar.x + 12, chip.y + 5);
+    await page.mouse.up();
+    check('a drag at its end scrolls it, to the first place', await page.evaluate(() => [...state.sessions.values()].slice(0, 2).map((t) => t.serverName)), ['a-server-with-a-name-11', 'a-server-with-a-name-0']);
+    check('no page errors', app.errors, []);
+  });
+}
+
 // ─── item 4: quit, the tray notice, the version ─────────────────────────────
 
 const blur = (page) => page.evaluate(() => { if (document.activeElement) document.activeElement.blur(); });
@@ -1755,20 +2039,51 @@ async function scenarioManualLock(browser, server) {
     check('no page errors', app.errors, []);
   });
 
-  await withApp(browser, server, {}, 'A5-09 running transfers count too', async (app) => {
+  await withApp(browser, server, { settings: LOCK_PAUSES }, 'A5-09 running transfers count too', async (app) => {
     const { page } = app;
     await page.evaluate(() => window.__emit('sftp-queue', { jobs: [{ id: 1, state: 'active' }, { id: 2, state: 'queued' }, { id: 3, state: 'done' }, { id: 4, state: 'paused' }] }));
     await page.evaluate(() => window.__emit('sftp-queue', { jobs: [{ id: 2, state: 'active' }] }));
+    // A finished one is not counted again when an older event arrives after its last.
+    await page.evaluate(() => {
+      window.__emit('sftp-queue', { seq: 9, jobs: [{ id: 5, state: 'done' }] });
+      window.__emit('sftp-queue', { seq: 8, jobs: [{ id: 5, state: 'active' }] });
+    });
     await page.keyboard.press('Control+l');
     const asked = await waitVisible(page, '#confirmModal', 800);
     yes('A5-09 a lock with transfers running asks', asked);
     if (asked) {
       const c = await confirmText(page);
-      yes('A5-09 naming the transfers it pauses', /2 transfers/.test(c.message), c.message);
+      check('A5-09 naming the transfers it pauses', c.message, 'Locking pauses 2 transfers.\n\nPress Ctrl+L again to lock.');
       await answerConfirm(page, 'ok');
     }
     await page.waitForTimeout(200);
     check('A5-09 and locks on OK', await app.count('vault_lock'), 1);
+    check('no page errors', app.errors, []);
+  });
+
+  for (const [settings, transfers, text] of [
+    [{}, [MOVING(1), MOVING(2, 'queued')], 'Locking closes 1 live SSH session. 2 file transfers go on.'],
+    [{}, [MOVING(1), MOVING(2, 'paused'), WAITING(3), MOVING(4, 'done')], 'Locking closes 1 live SSH session. 1 file transfer goes on.'],
+    [{}, [MOVING(1, 'paused'), WAITING(2)], 'Locking closes 1 live SSH session.'],
+    [LOCK_PAUSES, [MOVING(1), WAITING(2)], 'Locking closes 1 live SSH session and pauses 2 transfers.'],
+  ]) {
+    await withApp(browser, server, { settings }, 'a lock with a live session and transfers', async (app) => {
+      const { page } = app;
+      await openLiveTab(app);
+      await tellTransfers(page, transfers);
+      await page.evaluate(() => { lockFromUser(); }); // Ctrl+L is for the shell while the terminal has the focus
+      await waitVisible(page, '#confirmModal', 800);
+      check(`the question: ${text}`, (await confirmText(page)).message, text + '\n\nPress Ctrl+L again to lock.');
+      check('no page errors', app.errors, []);
+    });
+  }
+
+  await withApp(browser, server, {}, 'a lock with transfers, but no session', async (app) => {
+    const { page } = app;
+    await tellTransfers(page, [MOVING(1), WAITING(2)]);
+    await page.keyboard.press('Control+l');
+    await page.waitForTimeout(200);
+    check('it ends nothing, so it does not ask', [await app.open('confirmModal'), await app.count('vault_lock')], [false, 1]);
     check('no page errors', app.errors, []);
   });
 
@@ -1824,6 +2139,60 @@ async function scenarioManualLock(browser, server) {
   });
 }
 
+/// The numbers of vault_status are all that the locked page says of the transfers.
+async function scenarioLockedFiles(browser, server) {
+  await withApp(browser, server, { replies: { app_quit: { ok: true } } }, 'how many files are left behind the lock', async (app) => {
+    const { page } = app;
+    /// The line in the unlock dialog, the one under "Locked", and the name of that box.
+    const said = async (filesLeft, filesWaiting, filesAsking = 0) => {
+      await page.evaluate((now) => { Object.assign(window.__backend, now); return refreshVaultStatus(true); }, { filesLeft, filesWaiting, filesAsking });
+      return page.evaluate(() => [...['vaultFiles', 'vaultSub'].map((id) => { const n = document.getElementById(id); return n.hidden ? null : n.textContent; }),
+        document.getElementById('vaultStatus').getAttribute('aria-label')]);
+    };
+    await openLiveTab(app);
+    await tellTransfers(page, [MOVING(1), MOVING(2, 'queued'), MOVING(3, 'queued'), WAITING(4)]);
+    yes('unlocked, nothing is said of them', (await said(3, 0)).every((t, i) => (i ? !/file/.test(t) : t === null)));
+    await page.evaluate(() => lockNow());
+    await waitVisible(page, '#vaultModal');
+    for (const [left, waiting, dialog, box, asking] of [
+      [3, 0, 'Still transferring 3 files.', '3 files left'],
+      [1, 0, 'Still transferring 1 file.', '1 file left'],
+      [3, 12, 'Still transferring 3 files. Connection lost: 12 files not transferred yet.', '3 files left'],
+      [0, 12, 'Connection lost: 12 files not transferred yet.', '12 files wait'],
+      [0, 1, 'Connection lost: 1 file not transferred yet.', '1 file waits'],
+      [0, 0, '2 files wait for your answer.', '2 files wait', 2],
+      [0, 0, '1 file waits for your answer.', '1 file waits', 1],
+      [3, 12, 'Still transferring 3 files. Connection lost: 12 files not transferred yet. 2 files wait for your answer.', '3 files left', 2],
+      [0, 12, 'Connection lost: 12 files not transferred yet. 2 files wait for your answer.', '14 files wait', 2],
+      [0, 0, null, null],
+      [10000, 0, 'Still transferring 10000 files.', '10000 files left'],
+    ]) {
+      check(`${left} left, ${waiting} wait, ${asking || 0} ask`, await said(left, waiting, asking), [dialog, box, 'Vault: locked' + (box ? ' - ' + box : '')]);
+      check('and it fits, in one line under "Locked"', await page.evaluate(() => ['vaultFiles', 'vaultSub', 'vaultStatus'].filter((id) => {
+        const n = document.getElementById(id);
+        return n.scrollWidth > n.clientWidth || (id === 'vaultSub' && n.offsetHeight > 20);
+      })), []);
+    }
+    check('no path and no server on the locked page', await page.evaluate(() => /plan|srv|shop/.test(document.body.innerText + [...document.querySelectorAll('[title], [aria-label]')].map((n) => n.title + n.ariaLabel).join())), false);
+
+    await page.click('#vaultCancelBtn');
+    await said(3, 12, 2);
+    for (const how of ['cancel', 'ok']) {
+      await page.keyboard.press('Control+q');
+      yes('Quit asks behind the lock too', await waitVisible(page, '#confirmModal', 800));
+      check('it counts what goes on, what waits and what asks', (await confirmText(page)).message, 'Quitting pauses 17 transfers.\n\nPress Ctrl+Q again to quit.');
+      await answerConfirm(page, how);
+      await page.waitForTimeout(100);
+      check(`${how}: quit or not`, await app.count('app_quit'), how === 'ok' ? 1 : 0);
+    }
+    await said(0, 0);
+    await page.keyboard.press('Control+q');
+    await page.waitForTimeout(100);
+    check('with no file left it does not ask', [await app.open('confirmModal'), await app.count('app_quit')], [false, 2]);
+    check('no page errors', app.errors, []);
+  });
+}
+
 async function scenarioIdleWarning(browser, server) {
   await withApp(browser, server, { clock: true, settings: { autoLockMinutes: '2' } }, 'A5-09 a warning before an idle lock', async (app) => {
     const { page } = app;
@@ -1856,6 +2225,21 @@ async function scenarioIdleWarning(browser, server) {
     check('A5-09 the warning comes half-way, saying how long is left', await warnings(), [WARN30]);
     check('no page errors', app.errors, []);
   });
+  const STAY = 'Move the mouse or press a key to stay unlocked';
+  for (const [settings, transfers, text] of [
+    [{}, [MOVING(1), MOVING(2, 'queued'), MOVING(3, 'queued'), WAITING(4)], `Locking in 60 s - 3 file transfers go on. ${STAY}`],
+    [{ sftpRunWhileLocked: 'true' }, [MOVING(1)], `Locking in 60 s - 1 file transfer goes on. ${STAY}`],
+    [{}, [WAITING(1), MOVING(2, 'paused')], WARN60],
+    [LOCK_PAUSES, [MOVING(1), MOVING(2, 'queued'), WAITING(3)], `Locking in 60 s - this pauses 3 file transfers. ${STAY}`],
+    [LOCK_PAUSES, [MOVING(1), MOVING(2, 'done')], `Locking in 60 s - this pauses 1 file transfer. ${STAY}`],
+  ]) {
+    await withApp(browser, server, { clock: true, settings: { autoLockMinutes: '2', ...settings } }, 'the warning with transfers', async (app) => {
+      await tellTransfers(app.page, transfers);
+      await app.tick(61 * 1000);
+      check(text, (await liveToasts(app.page)).filter((t) => /^Locking in/.test(t)), [text]);
+      check('no page errors', app.errors, []);
+    });
+  }
 }
 
 // ─── item 6: the updater ────────────────────────────────────────────────────
@@ -2854,7 +3238,7 @@ async function scenarioUpload(browser, server) {
   await withApp(browser, server, { replies }, 'A5-40 Upload picks files from this computer', async (app) => {
     const { page } = app;
     await sftpTab(page, 'tu');
-    yes('the file browser has an Upload button', await clickUpload(page));
+    yes('More of the file browser has Upload', await clickUpload(page));
     await page.waitForTimeout(400);
     check('A5-40 Upload opens the native picker for several files', await lastArgs(app, 'system_pick_files'), { title: 'Upload to /srv', multiple: true });
     const adds = await app.calls('sftp_queue_add');
@@ -2863,8 +3247,9 @@ async function scenarioUpload(browser, server) {
       [['/home/me/a.txt', '/srv/a.txt'], ['C:\\Users\\me\\b.log', '/srv/b.log']]);
     const t = await liveToasts(page);
     yes('A5-40 the result says what was queued and what was not', t.some((x) => /1 of 2/.test(x) && x.includes('could not be read')), JSON.stringify(t));
-    const log = await page.evaluate(() => state.sessions.get('tu').log.join('\n'));
-    yes('A5-40 the activity log has a line per picked file', log.includes('/home/me/a.txt') && log.includes('C:\\Users\\me\\b.log'), log);
+    const log = await page.evaluate(() => state.sessions.get('tu').log.map((l) => l.textContent).join('\n'));
+    yes('A5-40 the activity log names the file that was not queued, and why; the other one has no line until it starts',
+      log.includes('Not queued: C:\\Users\\me\\b.log: could not be read (gone).') && !log.includes('/home/me/a.txt'), log);
     check('no page errors', app.errors, []);
   });
   await withApp(browser, server, { replies: { ...replies, system_pick_files: { canceled: true, paths: [] } } }, 'A5-40 a cancelled pick', async (app) => {
@@ -2940,8 +3325,9 @@ async function scenarioRestartCancel(browser, server) {
     check('fix1 #1 nothing was disconnected', await app.count('terminal_disconnect'), 0);
     check('fix1 #1 its file browser stays open', [await app.count('sftp_close'), await page.evaluate((t) => [state.sessions.get(t).mode, !!state.sessions.get(t).sftpReady], tab)], [0, ['split', true]]);
     check('fix1 #1 the assistant is not sent back to Read', (await app.calls('assistant_set_level')).filter((c) => c.args.level === 'read').length, 0);
-    yes('fix1 #1 the status line says the restart was cancelled', /cancel/i.test(await strip(page)), await strip(page));
-    await page.click('#termDisconnectBtn');
+    check('fix1 #1 a message says the restart was cancelled: Split has no status line', [await strip(page), await liveToasts(page)], [null, [`Restart cancelled - still connected to ${kept('10.0.0.1')}:22.`]]);
+    await page.click(`#sftpPanel-${tab} .sftp-tb-disconnect`);
+    yes('fix1 #1 Disconnect asks there: the shell ends too', await answerConfirm(page, 'ok'));
     await page.waitForTimeout(150);
     check('fix1 #1 Disconnect then ends the real session', (await app.calls('terminal_disconnect')).map((c) => c.args.sessionId), ['conn-1']);
     check('no page errors', app.errors, []);
@@ -2986,33 +3372,39 @@ async function scenarioHeadFits(browser, server) {
   await withApp(browser, server, {}, 'fix1 #2 every terminal header control is on screen', async (app) => {
     const { page } = app;
     await openLiveTab(app);
-    for (const [w, h, max] of [[880, 560, false], [1100, 720, false], [1400, 900, false], [880, 560, true]]) {
-      if (max) await page.evaluate(() => toggleTermMax());
-      await page.setViewportSize({ width: w, height: h });
-      await page.waitForTimeout(350);
-      const bad = await page.evaluate(() => {
-        const col = document.querySelector('.terminal-col').getBoundingClientRect();
-        const out = [];
-        let shown = 0;
-        for (const b of document.querySelectorAll('.terminal-head button')) {
-          if (b.closest('[hidden]') || !b.getClientRects().length) continue;
-          shown += 1;
-          const r = b.getBoundingClientRect();
-          const inside = r.left >= col.left - 0.5 && r.right <= col.right + 0.5 && r.top >= col.top - 0.5 && r.bottom <= col.bottom + 0.5;
-          const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-          const clickable = !!hit && (hit === b || b.contains(hit));
-          const uncut = b.scrollWidth <= b.clientWidth + 1;
-          const target = r.width >= 24 && r.height >= 24;
-          const named = !!(b.getAttribute('aria-label') || b.textContent).trim();
-          if (!inside || !clickable || !uncut || !target || !named) {
-            out.push({ id: b.id || b.dataset.mode, inside, clickable, uncut, target, named, left: Math.round(r.left), right: Math.round(r.right), colRight: Math.round(col.right) });
+    // Files and Split have fewer: the three modes and the assistant, and the way
+    // back while maximized.
+    for (const [mode, name, least] of [['ssh', 'fix1 #2 ', 6], ['sftp', 'Files: ', 4], ['split', 'Split: ', 4]]) {
+      await page.evaluate((m) => setSessionMode(m), mode);
+      for (const [w, h, max] of [[880, 560, false], [1100, 720, false], [1400, 900, false], [880, 560, true]]) {
+        if (max) await page.evaluate(() => toggleTermMax());
+        await page.setViewportSize({ width: w, height: h });
+        await page.waitForTimeout(350);
+        const bad = await page.evaluate((min) => {
+          const col = document.querySelector('.terminal-col').getBoundingClientRect();
+          const out = [];
+          let shown = 0;
+          for (const b of document.querySelectorAll('.terminal-head button')) {
+            if (b.closest('[hidden]') || !b.getClientRects().length) continue;
+            shown += 1;
+            const r = b.getBoundingClientRect();
+            const inside = r.left >= col.left - 0.5 && r.right <= col.right + 0.5 && r.top >= col.top - 0.5 && r.bottom <= col.bottom + 0.5;
+            const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+            const clickable = !!hit && (hit === b || b.contains(hit));
+            const uncut = b.scrollWidth <= b.clientWidth + 1;
+            const target = r.width >= 24 && r.height >= 24;
+            const named = !!(b.getAttribute('aria-label') || b.textContent).trim();
+            if (!inside || !clickable || !uncut || !target || !named) {
+              out.push({ id: b.id || b.dataset.mode, inside, clickable, uncut, target, named, left: Math.round(r.left), right: Math.round(r.right), colRight: Math.round(col.right) });
+            }
           }
-        }
-        return shown >= 6 ? out : ['only ' + shown + ' controls shown'];
-      });
-      check(`fix1 #2 ${max ? 'maximized ' : ''}${w}x${h}: every header control is inside the column, uncut, 24 px and clickable`, bad, []);
-      const tall = await page.evaluate(() => Math.round(document.querySelector('.terminal-head').getBoundingClientRect().height));
-      yes(`fix1 #2 ${max ? 'maximized ' : ''}${w}x${h}: and the header stays one row (icons only when narrow), not a stack of wrapped rows`, tall <= 64, tall + ' px');
+          return shown >= min ? out : ['only ' + shown + ' controls shown'];
+        }, least + (max && mode !== 'ssh' ? 1 : 0));
+        check(`${name}${max ? 'maximized ' : ''}${w}x${h}: every header control is inside the column, uncut, 24 px and clickable`, bad, []);
+        const tall = await page.evaluate(() => Math.round(document.querySelector('.terminal-head').getBoundingClientRect().height));
+        yes(`${name}${max ? 'maximized ' : ''}${w}x${h}: and the header stays one row (icons only when narrow), not a stack of wrapped rows`, tall > 20 && tall <= (mode === 'ssh' ? 64 : 34), tall + ' px');
+      }
+      await page.evaluate(() => toggleTermMax());
     }
     check('no page errors', app.errors, []);
   });
@@ -3283,8 +3675,8 @@ async function scenarioUploadSkipped(browser, server) {
     const t = await liveToasts(page);
     yes('fix1 #11 a pick answered "queued" with nothing added counts as not queued', t.some((x) => /1 of 2/.test(x) && x.includes('/home/me/fifo: it is not a regular file')), JSON.stringify(t));
     yes('fix1 #11 no toast claims both were queued', !t.some((x) => /^2 files queued/.test(x)), JSON.stringify(t));
-    const log = await page.evaluate(() => state.sessions.get('tu').log.join('\n'));
-    yes('fix1 #11 the activity log says the skipped one was not queued, and why', /not queued[^\n]*\/home\/me\/fifo: it is not a regular file/.test(log), log);
+    const log = await page.evaluate(() => state.sessions.get('tu').log.map((l) => l.textContent).join('\n'));
+    yes('fix1 #11 the activity log says the skipped one was not queued, and why', /Not queued: skipped \/home\/me\/fifo: it is not a regular file/.test(log), log);
     yes('fix1 #11 and keeps what was left out of the queued folder, under it', log.includes('/home/me/proj/.ssh/id_ed25519: a private key is never uploaded'), log);
     check('no page errors', app.errors, []);
   });
@@ -3311,7 +3703,7 @@ async function scenarioRowTest(browser, server) {
     const more = (id) => `#serverList .server-row[data-id="${id}"] .server-row-more`;
     await page.click(more('s1'));
     await page.waitForTimeout(60);
-    check('fix1 #12 the row menu offers Test connection', await menuLabels(page), ['Connect', 'Test connection', 'Edit', 'Delete']);
+    check('fix1 #12 the row menu offers Test connection', await menuLabels(page), ['Connect', 'Open files', 'Test connection', 'Edit', 'Delete']);
     await clickMenuItem(page, /^Test connection$/);
     await page.waitForTimeout(150);
     check('fix1 #12 it tests that server', await lastArgs(app, 'server_test'), { serverId: 's1' });
@@ -4557,6 +4949,7 @@ const SCENARIOS = [
   ['item 3: chords in the terminal (A5-44 A2-53)', scenarioChords],
   ['item 3: developer traces (A5-11)', scenarioTraces],
   ['item 3: OSC 8 links (A6-12)', scenarioOscLinks],
+  ['the webview\'s own keys: reload, find, print, downloads', scenarioBrowserKeys],
   ['item 3: padding and the maximize button (A1-38)', scenarioLayout],
   ['item 3: terminal menu (A3-31 A5-33)', scenarioTermMenu],
   ['item 3: resize chatter (A3-34 #4)', scenarioResize],
@@ -4567,6 +4960,7 @@ const SCENARIOS = [
   ['item 4: version (R12 A2-24 A8-26)', scenarioVersion],
   ['item 5: manual lock (A5-09)', scenarioManualLock],
   ['item 5: idle-lock warning (A5-09)', scenarioIdleWarning],
+  ['item 5: the transfers behind a lock', scenarioLockedFiles],
   ['item 6: updater (A5-22 A2-41)', scenarioUpdater],
   ['item 7: Bitwarden form (A5-35 A8-25)', scenarioBwForm],
   ['item 7: Bitwarden test and save (A2-52 A2-18)', scenarioBwTest],
@@ -4588,6 +4982,9 @@ const SCENARIOS = [
   ['fix1 #17: header names', scenarioHeadNames],
   ['fix1 #19: RU6b warnings and errors', scenarioRu6bWarnings],
   ['fix2 #1: held lock and quit chords', scenarioHeldChords],
+  ['tabs: a middle click closes', scenarioTabClose],
+  ['tabs: Ctrl+Tab', scenarioTabKeys],
+  ['tabs: their order', scenarioTabOrder],
   ['fix2 #2: one connection test at a time', scenarioOneTest],
   ['fix2 #3: a server filter with no matches', scenarioServerNoMatch],
   ['JU6b item 10: Bitwarden approval names (JU5 F6)', scenarioBwPendingNames],

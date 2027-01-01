@@ -210,16 +210,29 @@ watchdog and every exit:
 
 1. increment `VaultGeneration` so pending connect/SFTP/export/sync operations abort at their next
    commit point;
-2. kill interactive SSH sessions;
-3. stop SFTP edit watches and best-effort delete their staged local copies;
-4. stop SFTP keepalives, clear SFTP handles, and pause queued/active transfers;
-5. clear backend AI access levels, the registry of unsaved Quick connect servers (the passwords
-   typed for them go with it) and the proposals that links handed to dialogs;
+2. clear the proposals that links handed to dialogs;
+3. end every interactive SSH session. Its shell gets a hangup and then its channel is closed: with
+   the close alone a server would first give the shell all that was typed or pasted, and the shell
+   would run it. One that goes on [without its shell](#a-connection-without-a-shell) ends within a
+   second. A connection that files in the queue need stays open for them (see
+   [Transfers behind a lock](#transfers-behind-a-lock));
+4. stop SFTP edit watches and best-effort delete their staged local copies;
+5. clear SFTP handles and backend AI access levels;
 6. drain MCP session/status state and end every MCP session at the endpoint it was set up with, one
    background task per session (each unseals its own credential on the blocking pool from one
    zeroizing copy of the password taken before the store clears);
 7. clear the zeroizing master-password store;
-8. append `vault.lock` best-effort.
+8. clear the registry of unsaved Quick connect servers (the passwords typed for them go with it);
+9. read "Keep transferring files when the vault locks" (on by default), only now, because the database
+   can keep a reader waiting. When it is off, or cannot be read, the connections that step 3 has left
+   end within about a second (with a file in its last step, when the server has answered), and every
+   transfer pauses, also those that wait for a lost connection or for the user's answer, and those of
+   a folder that is still being read, so none goes on by itself after the unlock;
+10. append `vault.lock` best-effort, with the number of connections that stay open and of their files.
+
+A command of the file browser that already runs, such as the delete of a folder, goes to its end
+over its connection, whatever the setting says. No new one can start. The Stop of a delete goes with
+its tab.
 
 After the renderer observes the lock, it closes dialogs, wipes password and import fields,
 destroys terminal tabs (discarding terminal scrollback), and clears each tab's assistant
@@ -228,10 +241,13 @@ next save (a save already sent finishes), and what it reports afterwards is coun
 session name, host, user name or key path.
 
 Every exit - the tray's Quit, `app_quit`, the updater handing over to an installer, closing a
-tray-less window - passes `RunEvent::ExitRequested`, which runs the same lock path once (while the
-vault is unlocked) and then waits for the MCP session DELETEs still running, 2 seconds at most, so
-a hung server cannot hold the exit and a server that answers sees its session ended (A6-09,
-A7-47). The window close button otherwise hides to the tray and is not a lock or exit boundary.
+tray-less window - passes `RunEvent::ExitRequested`, which runs the same lock path once, also when
+the vault is locked, because a lock can have left transfers running. An exit always ends them,
+whatever the setting says, and waits for them, half a second at most, so that the copies that "Send
+to" has in the temp folder are deleted. Then it waits for the MCP session DELETEs still running, 2
+seconds at most, so a hung server cannot hold the exit and a server that answers sees its session
+ended (A6-09, A7-47). The window close button otherwise hides to the tray and is not a lock or exit
+boundary.
 
 Locked state protects integrity as well as secret reads, but only where security-relevant:
 
@@ -242,8 +258,11 @@ Locked state protects integrity as well as secret reads, but only where security
   (`ssh_config_list_hosts`) and PuTTY's saved sessions (`putty_list_sessions`). Each checks the
   lock before the file or the registry is read: `require_unlocked` is the first step of
   `ssh_config_hosts_in` and of `putty_sessions_in`;
-- `autoLockMinutes`, `confirmDelete`, `autoUpdateCheck`, and `confirmMultiLinePaste` cannot change
-  while locked;
+- every command of the transfer queue refuses while locked (list, add, answer, pause, resume, retry,
+  cancel, remove, clear and the bandwidth limit), because files can go on there;
+- `autoLockMinutes`, `confirmDelete`, `autoUpdateCheck`, `confirmMultiLinePaste`,
+  `sftpRunWhileLocked` and `sftpMaxBps` cannot change while locked. The last one is the bandwidth
+  limit: a very low one would bring a transfer behind the lock to a stop;
 - harmless display, terminal, and file-browser preferences remain editable while locked. This is
   intentional and should not be documented as "all settings are read-only."
 
@@ -251,10 +270,73 @@ The default auto-lock is 15 minutes; `0` disables it. The deadline is the last r
 keyboard, pointer, touch, wheel, or terminal input event) plus the configured minutes; the renderer
 heartbeat is sent only after such activity, and remote output and periodic polls do not count. A
 warning shows 60 seconds before an idle lock, and a lock or quit started in the window asks first
-while sessions or transfers are live (a second real keypress answers yes; a held key never does);
-the tray's Lock and Quit and the idle lock do not ask. The backend watchdog provides a second lock
-path if the webview timer cannot run. Tauri v2's desktop run loop exposes no OS suspend or lock
-event, so an OS suspend does not lock the vault.
+when it ends live sessions or pauses transfers (a second real keypress answers yes; a held key never
+does). The warning and the question say whether transfers go on or pause. The tray's Quit asks only
+while files are being transferred, in a native dialog that needs no unlocked vault; it names their
+number, and a second click on Quit is no answer to it. The tray's Lock and the idle lock do not ask.
+The backend watchdog provides a second lock path if the webview timer cannot run. Tauri v2's desktop
+run loop exposes no OS suspend or lock event, so an OS suspend does not lock the vault.
+
+### Transfers behind a lock
+
+With "Keep transferring files when the vault locks" on, files that run or wait for their turn go on
+over the connection that is open at the lock, and so do files that are still being collected for the
+queue. The login is complete, so this needs no secret of the vault: the master password is cleared as
+at every lock.
+
+The connection leaves the registry that commands look at, and its shell ends. No terminal, listing,
+search, edit or assistant command can reach it, and nobody can start a new transfer. Only the queue
+opens file channels on it. It ends within about a second after its last file: done, failed, paused,
+cancelled or waiting for an answer. File channels that wait for the next file are closed with the
+connection and do not keep it open.
+
+A server can refuse the hangup: OpenSSH does so for a login with a forced command. Its shell then gets
+what was pasted before the lock, and can run it until the connection ends.
+
+A lost connection is not opened again, because that needs the vault. Its files wait until the vault is
+unlocked and the user has connected to the server again. Files of a Quick connect server that was not
+saved fail, because the lock has forgotten the server. Its paused files, and those that were only
+added to the queue, fail with the next connection after the unlock.
+
+A file whose name is taken waits for the user's answer also behind the lock. The page shows the
+question after the unlock, and no command answers it before. The question needs no connection and
+keeps none open. A file that is answered without one waits for the server like the others. With a
+Quick connect server that was not saved, the file fails when its connection has ended.
+
+Of the queue the locked page gets only how many files are left, how many wait for a connection and
+how many wait for an answer. No queue event, which would carry paths, is sent to it. The answer of a
+file command that was running at the lock still reaches the page, but nothing of it is shown before
+the unlock. The page also has in memory, but not on screen, the list of transfers from before the
+lock, and a message that is on screen at the lock stays until it goes by itself or is closed. The
+audit log, which can be read while locked, gets one row with the server's name when a connection
+ends that step 3 had left open, but not when the app quits.
+
+"Send to" keeps a copy of the file that it sends in the private temp folder until the file is sent,
+also behind the lock.
+
+There is no time limit: a server that hangs, or that is slow on purpose, holds its own connection
+until its files are paused or cancelled, which needs the unlock, or until the app quits. Someone at
+the locked window can quit the app, change the number of parallel transfers (1 to 4) and, for files
+that are queued later, the SHA-256 check and the fixed answer about files that exist.
+
+### A connection without a shell
+
+A connection ends with its shell, as after `exit`, but for two cases in which it stays open for files:
+
+- The account gives files but no shell. The server refuses the shell, or runs a program in its place
+  that fails at once ("This service allows sftp connections only."). SSHSpan then asks once for SFTP,
+  and the connection stays when it gets that.
+- Files of the queue run or wait for their turn on the connection when the shell ends.
+
+The tab shows that it is connected, and Shell and the activity log say that there is no shell.
+Nothing can be typed: `terminal_send` and the commands of the assistant are refused, and the assistant
+goes back to Read, as at the end of a session. The connection ends with Disconnect, with the tab, with
+the lock of the vault and with the app, but not because its last file is done.
+
+By itself SSHSpan asks for SFTP only within ten seconds after it asked for the shell, when nothing was
+typed and the shell did not end with status 0. A server with a forced command runs that also for SFTP,
+so with Connect a forced command that fails at once runs twice. "Open files" asks for SFTP in any case,
+which is one more run.
 
 ## Key import and deployment
 
@@ -464,7 +546,7 @@ program running as the user can write, so the listing treats every one as untrus
 - **Unsaved servers stay in memory.** Quick connect without saving registers its server in the
   backend's `EphemeralRegistry` under a random `quick-` id; nothing is written to SQLite. A
   password typed for it is held there in `Zeroizing` memory for as long as a tab uses it and is
-  never sealed; the vault lock clears the registry before the master password, and the tab's
+  never sealed; the vault lock clears the registry right after the master password, and the tab's
   close forgets the record. Host-key pinning, the connect and sign-in deadlines, the vault gate
   and the audit log (`connect.quick`) are the saved-server paths unchanged.
 - **Links are untrusted input, validated in Rust.** `handoff::parse_link` enforces the version
@@ -500,21 +582,120 @@ program running as the user can write, so the listing treats every one as untrus
 
 - remote names are sanitized before local use and every local path built from one is confined to
   the folder the user chose;
-- transfer files are created without following symlinks, and a fresh `.part` is created
-  exclusively;
-- downloads use `.part` staging, sync to disk and rename only after success, and a resumed local
-  `.part` is continued only when its length is a strict prefix of the remote size; an upload's
-  remote `.part` is checked by size and by reading back its last 64 KiB before more bytes are
-  appended;
+- transfer files are created without following symlinks, and a fresh partial file is created
+  exclusively. It is named `<name>.sshspan-part`, so a file of the user's own, such as
+  `<name>.part`, is never read, renamed or deleted;
+- downloads are written to a partial file, synced to disk and renamed only after success. A partial
+  file, local or remote, is continued only when it is not longer than the source and 64 KiB before
+  the place where the transfer goes on are the source's. They are read through the handle that is
+  written to;
+- no upload, download or "Send to" replaces a file without the user's choice (see
+  [Replacing files](#replacing-files));
 - expected-size short copies fail;
 - recursive downloads and chmod skip symlinks, stop at depth 64 and at an entry cap (10,000 per
-  picked item for downloads, 200,000 for chmod), and collect warnings; recursive chmod never puts
-  setuid, setgid or sticky on files;
+  picked item for downloads, not counting the names that the user leaves out, 200,000 for chmod),
+  and collect warnings; recursive chmod never puts setuid, setgid or sticky on files;
 - queue jobs persist stable saved-server ids for reconnect/rebind;
 - staged edit names always have an inert extension, and `.pub` is not on the inert list (on
   Windows it can open Microsoft Publisher);
 - on servers that report no file types, an entry is not assumed to be a file: a delete tries remove
   first, only empties a folder that really is one, and never walks into a link's target.
+
+### Replacing files
+
+Each queued transfer has a choice for a destination that already exists: what the settings said when
+the file was queued, or the user's answer. Without a choice nothing is replaced, so a missed check
+can make a transfer ask or fail but cannot destroy a file.
+
+- **The question.** When the turn of a file comes, its name is taken and its choice does not say
+  what becomes of the file there, it waits in the queue for the user. Skip is selected in the
+  dialog, and a new question takes no answer for 750 ms, in a dialog that has just come not before
+  the keyboard is quiet, so a key that was meant for something else replaces nothing. Closing the
+  dialog answers nothing. After a restart the file is paused. It looks again when it is resumed.
+- **Two checks.** The destination is checked before the first byte moves and again before the final
+  rename. Only the answer "no such file" counts as free; a check that fails is an error. About a
+  file that turns up after the transfer found the name free, during the transfer or while it is
+  paused, the user is asked, also when the settings or an answer for the rest say "Overwrite". Only
+  Skip and Rename, which replace nothing, count for it. An upload can lose its connection before it
+  hears that its file is in place. The next attempt then takes the file at that name for its own
+  only when the one before had written all of its partial file, that is gone, and the size and the
+  last 64 KiB (with SHA-256 checking on, all of it) are those of the source; it writes nothing. The
+  same is asked once when the last step fails, because a server that hung can have put the partial
+  file in its place meanwhile. Then all of the file must be the source, also with SHA-256 checking
+  off. A transfer that was paused while it still waited in the queue has not looked yet: "Overwrite"
+  in the settings or for the rest covers what it finds when it starts. After a restart an answer for
+  the rest takes every paused transfer for one that has not looked.
+- **Rules.** "Overwrite if newer", "if size differs" and "if newer or size differs" replace a
+  regular file only when its source is later by at least one whole second (UTC), has another size,
+  or one of the two. The queue reads both files for this at the first check, at every attempt, and
+  never uses an old listing. If a time or size it needs is unknown, the user is asked, and the
+  dialog says what is missing. A time from a server counts as unknown when it is 0, before 1970 or
+  after January 2038. For the third rule one "yes" is enough. A rule covers the file it judged:
+  about one with another size or time at the final check the user is asked (a same-size change in
+  the same second is not noticed). When a later attempt would leave the file alone, but the partial
+  file of the transfer is gone, the user is asked: a server that hung can have put the partial file
+  there unfinished, or in the place of the file that a link leads to. Then only "Skip" for the file
+  that the dialog has shown, or "Rename" for this very file, leaves it as it is. An "if" choice that
+  would do so is refused. A server gives its own times and sizes, so a hostile one can decide which
+  of the chosen files are replaced.
+- **Taking a free name.** On the server this is SFTP v3's RENAME, which refuses an existing name;
+  on this computer the name is first claimed with an exclusive create. posix-rename, which replaces
+  what is there, is sent only when the user chose to replace the file and the second check found no
+  link and no folder in its place. For the save of an edited file the check before the upload decides.
+- **Rename, move and new file.** They replace nothing on either side, and there is no question that
+  allows it. Both sides look at the new name first, also at a link that leads nowhere, and a check
+  that fails is an error. A new file on the server is also opened with an exclusive create. A server
+  whose RENAME replaces, unlike OpenSSH's, can still lose a file that turns up between the check and
+  the rename, and so can this computer when another program puts it there.
+- **What an answer covers.** An answer for one file covers the file that the dialog has shown. The
+  transfer looks again when its turn comes. If the file has another size or time then, or the link
+  leads elsewhere, nothing is replaced before the user is asked again, and the dialog says that the
+  file has changed. The final check looks at size and time once more. "Overwrite" as the answer to a
+  question that says so covers the file with whatever size and time it has by then: one that changes
+  all the time, such as a log, could never be replaced otherwise. A change that keeps both is not
+  noticed, nor is a change of one that the server does not tell. In that case the dialog says so. An
+  answer for the rest covers the other files that the same command has queued, and those that it
+  still finds, with whatever file has their name when their turn comes, also when that one has
+  changed since they have asked. It does not cover those that are over, that have an answer of their
+  own or got another name, or whose question it does not decide. An unknown action word is refused.
+  Transfers saved by an older version have no choice and ask. Two queued transfers to one path run
+  one after the other. When one command has two files for one path, the second one asks also with
+  "Overwrite" in the settings; names that differ only in case count as one path. But if the first
+  one is paused, or waits for an answer, until the second one is done, "Overwrite" in the settings
+  or for the rest then replaces that one. SSHSpan cannot see that two saved servers are one machine,
+  so a partial file on a server is not renamed when its size is not what was sent.
+- **Another name.** What the user types is one name and no path. On this computer it follows the
+  rules for names that come from a server, and the write deny-list applies. A name that another file
+  in the list is to get is refused, and if it is taken, the user is asked about the file there.
+  "Rename" in the settings, for the rest, or with the name that the dialog offers takes the first
+  free "name (1)", and no two files in the list get the same one.
+- **Links.** These rules are about a link at the file's own name. It is followed only when the
+  question said that this file is a link, and the answer for this file was "Overwrite". The
+  settings, a rule and an answer for the rest do not cover links, except with Skip or Rename: the
+  user is asked about each one, and the question says where it leads. A link that is followed stays,
+  and the file it leads to is replaced. A link on this computer is followed only to a file inside
+  the link's own folder, and the write deny-list applies to that file. A link that is not followed
+  cannot be overwritten. Links to folders on the server, inside or above the destination, are
+  followed, and the question does not mention them. In a folder that others can write to, such a
+  link can make an upload or "Send to" replace or add files elsewhere.
+- **Permissions and owner.** The new file gets the permissions, owner and group of the file it
+  replaces. They are set before any data is written, so a private file's new content is private from
+  the start, and through the open file handle, so a link swapped in for the partial file cannot pass
+  them on to another file. Setuid, setgid and sticky are not restored. When the server refuses only
+  the owner and group, the new group gets no more access than everyone had. A refusal does not fail
+  the transfer; the finished row says what was not kept. A download keeps only the permission bits,
+  and not on Windows; a refusal there is logged, not shown. ACLs and hard links are not kept.
+- **SHA-256 checking**, when it is on, compares the partial file with its source before the rename.
+  A mismatch deletes only the partial file.
+- **"Download as..."** follows the same rules, and never the settings. The save dialog's question is
+  the answer for the file that was there then (its size and time). If that file has changed by the
+  turn of the download, if one turned up, or if it is a link, the queue asks. After a restart it
+  asks about any file there. A target that the page names without the save dialog replaces nothing
+  by itself.
+
+The page sends the answer, and names the question by its own number, so an answer that comes late
+counts for no other question. The backend enforces it but cannot tell whether a person gave it, so a
+compromised page can still ask for a replacement.
 
 ### SFTP local-path boundary
 
@@ -528,13 +709,17 @@ refuses:
 - for reads (an upload source): also SSHSpan's managed config directory and everything under
   `~/.ssh` except `*.pub`, and every private-key export and vault backup SSHSpan wrote (remembered by
   path and file identity, wherever it was saved; the audit rows do not name the location);
-- for writes, renames and deletes (download targets, new folders, the local pane): also SSHSpan's
-  managed config directory, `~/.ssh`, startup folders and entries (the per-user and all-users
+- for writes, renames, moves and deletes (download targets, new folders, the local pane): also
+  SSHSpan's managed config directory, `~/.ssh`, startup folders and entries (the per-user and all-users
   Windows Startup folders, autostart entries, systemd user units, launch agents), shell startup
   files and folders (bash, zsh, sh, ksh, csh, fish, nushell, PowerShell profiles), folders on the
   user's `PATH` under the home folder, and settings files that run commands (git, PAM, editor
   startup files, Office startup folders, WindowsApps, Windows Terminal settings);
 - deleting or moving a folder that holds a protected location (the home folder holds `~/.ssh`).
+
+A local rename stays in its folder. `sftp_local_rename` goes to another one only with `moves`, which a
+drag and "Move to..." set and a typed name never does. Then the name has to stay the same. Both ends
+obey the rules above, and a name that is taken is refused, also when a folder has it.
 
 Recursive uploads apply the protected-source test to descendants and symlink targets. A
 single-file `sftp_download` consumes a one-use native save-dialog grant when present, and its
@@ -549,7 +734,8 @@ from them stay allowed. A path picked in a save dialog - for "Download as..." an
 exports (a public key, the audit log's CSV) - is held to the same write deny-list as a typed path:
 a dialog pick exempts nothing from the list. The text exports also need the pick
 (`system_write_text_file` writes only to a path chosen in a save dialog this session, once), while
-a "Download as..." target without one is accepted under the same list.
+a "Download as..." target without one is accepted under the same list, but if a file is there, the
+user is asked about it.
 `~/.config/user-dirs.dirs` and `user-dirs.locale` are on the deny-list too, for typed and picked
 paths alike: a download over `user-dirs.dirs` could point the Downloads folder, where every save
 dialog opens, at a folder of the attacker's choosing. So are the file-type handler files the opener
@@ -712,7 +898,7 @@ folder), with a "!" and says why on hover; single-character emoji, symbols and p
 visible content and are not flagged (an emoji written with a variation selector or a zero-width
 joiner is spelled out and flagged). Inside a sentence a name is kept in its own text-direction
 isolate. A text field that edits a name or a path (Rename's, the remote path bar's while it is typed
-in, the local pane's path field, Move to...'s and a new bookmark's) holds it as it is, since that is
+in, the local pane's path field, Move to...'s and those of a bookmark) holds it as it is, since that is
 what is renamed, opened or saved. A file
 dropped onto a remote folder with a flagged name, from the OS or from the local pane, asks first,
 and a move says which folder it goes into and which folder that is in. So a hostile name cannot pass
@@ -1047,6 +1233,17 @@ Each is a known, deliberate state, with the reason it was left.
   connections](#ssh-host-keys-and-connections)).
 - **Memory.** While the vault is unlocked, the master password and any key material an operation
   needs are in process memory; a debugger, memory dump, or kernel-level attacker can read them.
+- **Transfers go on behind a lock. This takes back a part of an older security fix, on purpose.** An
+  early version left two things working on a locked vault: every file command, and the transfer queue,
+  which went on writing files. The fix (`acab37c`) stopped both. The first stays stopped, and no
+  command can reach the connection any more. The second is back, by default: the queue goes on reading
+  and writing files, here and on the servers, until the files that it had at the lock are done. It is
+  accepted because a long transfer should not need someone at the keyboard, and because it needs no
+  secret of the vault. Until such a connection has ended, its session keys stay in memory, and so
+  does the copy of the password or of a keyboard-interactive answer that the SSH library may hold (see
+  the next entry). The master password does not, and the private key is dropped after the login. To
+  switch it off, use "Keep transferring files when the vault locks" in Settings: then every lock pauses
+  all transfers and ends their connections. See [Transfers behind a lock](#transfers-behind-a-lock).
 - **The SSH library keeps a password copy (A6-11, Accepted).** `russh` zeroizes the password
   `String` it takes, but builds the `USERAUTH_REQUEST` and `USERAUTH_INFO_RESPONSE` packets in a
   cleartext buffer it clears without wiping, and frees keyboard-interactive answers unwiped; SSHSpan
@@ -1077,16 +1274,35 @@ Each is a known, deliberate state, with the reason it was left.
   conditional write, and the comparison uses size and modification time in whole seconds, so a
   same-size change in the same second is not noticed. It needs write permission on the folder and
   replaces the file, so ownership, ACLs and hard links are not kept.
-- **A resumed `.part` keeps a deterministic name** (resuming across restarts needs it). On a
-  shared, writable remote folder a file planted there whose size and tail match what was already
-  sent passes the resume check, and a hard link cannot be told from a file over SFTP v3. Replacing
-  an existing remote file needs a remove and a rename (OpenSSH refuses a rename onto an existing
-  file), so a swap in that one round trip is not prevented.
+- **A resumed partial file keeps a deterministic name** (resuming across restarts needs it). On a
+  shared, writable remote folder a file planted there passes the resume check when it is not longer
+  than the source and matches it in the 64 KiB before the place where the upload goes on. What is
+  before those is not compared. A hard link cannot be told from a file over SFTP v3. The check for
+  a link or a folder comes one round trip before the step that replaces a file, so a swap in between
+  is not prevented. Where the server offers posix-rename, as OpenSSH does, that is one step. Other
+  servers need a remove and a rename: a connection that breaks between the two leaves the new content
+  in the partial file only, and a retry then creates the file with the server's default permissions.
 - **Recursive remote delete and chmod.** Each folder is re-checked with REALPATH before it is listed
   and before every change in it, so a folder (or ancestor) another user swaps for a link stops the
   walk there. SFTP v3 has no calls relative to an open folder, so one round trip stays open between
-  the check and the change, and chmod's SETSTAT follows a link swapped in at the last moment. It
-  needs write permission inside the folder being deleted or changed.
+  the check and the change. A folder swapped in this time can cost its new target one file with the
+  same name, and chmod's SETSTAT follows a link swapped in at the last moment. It needs write
+  permission in a folder above the one that is swapped.
+
+  A delete sends up to 32 files and links at once after one check, but only in a folder that no other
+  user can swap. Every folder above it, on its REALPATH and up to `/`, belongs to root or to the user
+  who is logged in, and its mode gives no write permission to group or others. The mode and the owner
+  of the folder itself do not matter: who can write in it can only change its entries, and REMOVE
+  takes an entry and never follows it. The requests use the REALPATH, so a link on the way to the
+  folder can be swapped without effect. Everywhere else, and when the server tells no owner or mode or
+  gives an error, files go one by one, each after a check of its own, and the one round trip stays
+  open there. Three things are taken on trust: what the server says of owners and modes; that the
+  owner of the login folder is the user who is logged in (when he is not known, only root counts); and
+  that the mode tells all. Access lists that it does not show (NFSv4, ZFS) are not seen.
+
+  What a listing calls a file or a link is deleted without another look at it, because
+  REMOVE does not follow a link and does not delete a folder. What it calls a folder is looked at
+  first, so a link is unlinked whatever the listing says.
 - **Servers that report no file types.** An entry is accepted as "not a link" when `READLINK` says
   it is not one or `REALPATH` resolves it to itself, and a size match (with the bytes just written)
   decides only when the folder probe is inconclusive; fooling that takes a server that answers those

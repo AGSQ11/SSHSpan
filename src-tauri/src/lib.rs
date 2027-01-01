@@ -28,7 +28,7 @@ use commands::terminal::*;
 use commands::updater::*;
 use commands::*;
 use db::Database;
-use sftp::{EditRegistry, KeepaliveRegistry, SftpRegistry};
+use sftp::{EditRegistry, SftpRegistry};
 use ssh_client::SessionRegistry;
 
 /// Application state shared across commands
@@ -112,11 +112,11 @@ pub fn run() {
             // proposals handed to dialogs (cleared on lock)
             app.manage(handoff::state::HandoffState::new());
 
-            // Live SSH terminal sessions; cleared on vault lock
+            // Live SSH terminal sessions; cleared on vault lock, which leaves
+            // only the connections that files in the queue need
             app.manage(std::sync::Arc::new(SessionRegistry::new()));
             app.manage(SftpRegistry::new());
             app.manage(EditRegistry::new());
-            app.manage(KeepaliveRegistry::new());
             app.manage(crate::sftp::queue::TransferQueue::new());
 
             // Bring back transfers a previous run left unfinished. They come
@@ -126,7 +126,7 @@ pub fn run() {
             // the DB state and the queue are managed.
             let restored = crate::sftp::queue::restore_pending(app.handle());
             if restored > 0 {
-                log::info!("[sshspan-sftp] restored {restored} unfinished transfer(s) as paused");
+                log::info!("[sshspan-sftp] restored {restored} unfinished transfer(s)");
             }
 
             // Backend-enforced idle auto-lock: covers the case where the
@@ -254,6 +254,7 @@ pub fn run() {
             sftp_dir_size,
             sftp_mkdir,
             sftp_remove,
+            sftp_remove_cancel,
             sftp_rename,
             sftp_download,
             sftp_open_for_edit,
@@ -263,11 +264,13 @@ pub fn run() {
             sftp_get_permissions,
             sftp_touch,
             sftp_fs_info,
-            sftp_keepalive_start,
             sftp_queue_add,
             sftp_queue_list,
             sftp_queue_cancel,
+            sftp_queue_cancel_all,
+            sftp_queue_remove,
             sftp_queue_retry,
+            sftp_queue_answer,
             sftp_queue_pause,
             sftp_queue_resume,
             sftp_queue_pause_all,
@@ -352,7 +355,7 @@ pub fn run() {
         .expect("error while building tauri application")
         // Lifecycle teardown: every exit - the tray's Quit, `app_quit`, the
         // updater handing over to an installer, closing a tray-less window -
-        // runs the vault lock path (`lock_vault_internal`): live sessions
+        // runs the vault lock path (`end_for_exit`): live sessions
         // killed, SFTP and edit registries cleared (staged copies of remote
         // files deleted), the transfer queue paused, MCP sessions torn down,
         // the master password cleared and `vault.lock` audited (A6-09 / A7-47
@@ -445,6 +448,60 @@ fn request_quit(app: &tauri::AppHandle) {
     app.exit(0);
 }
 
+/// Set while the question of the tray's Quit is open.
+static QUIT_QUESTION_OPEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// What a click on Quit in the tray does.
+#[derive(Debug, PartialEq)]
+enum TrayQuit {
+    Quit,
+    Ask(String),
+    Nothing,
+}
+
+/// With files on their way it asks first: the tray does not show them, and the vault can
+/// be locked. The question can lie behind another window, so a second click is no answer to
+/// it (`open` says that it is there).
+fn tray_quit(files: usize, open: &std::sync::atomic::AtomicBool) -> TrayQuit {
+    let (transfers, them) = match files {
+        0 => return TrayQuit::Quit,
+        1 => ("1 file transfer".to_string(), "it"),
+        n => (format!("{n} file transfers"), "them"),
+    };
+    if !first_time(open) {
+        return TrayQuit::Nothing;
+    }
+    TrayQuit::Ask(format!(
+        "Quitting pauses {transfers}. You can resume {them} after the next start."
+    ))
+}
+
+/// The tray's Quit. Non-blocking `show`: the menu runs on the main thread.
+fn quit_from_tray(app: &tauri::AppHandle) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+    let files = app.state::<sftp::queue::TransferQueue>().left();
+    let question = match tray_quit(files, &QUIT_QUESTION_OPEN) {
+        TrayQuit::Quit => return request_quit(app),
+        TrayQuit::Nothing => return,
+        TrayQuit::Ask(question) => question,
+    };
+    let handle = app.clone();
+    app.dialog()
+        .message(question)
+        .title("Quit SSHSpan?")
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Quit".into(),
+            "Cancel".into(),
+        ))
+        .show(move |quit| {
+            QUIT_QUESTION_OPEN.store(false, std::sync::atomic::Ordering::SeqCst);
+            if quit {
+                request_quit(&handle);
+            }
+        });
+}
+
 /// Quit from the window (ruling R11: Ctrl+Q, the palette, the vault menu) -
 /// the same path as the tray's Quit. Closing the window only hides it, and on
 /// desktops without a visible tray there was no way to exit at all (A7-37).
@@ -459,21 +516,26 @@ fn app_quit(app: tauri::AppHandle) -> Result<serde_json::Value, commands::CmdErr
 /// holds the exit.
 const EXIT_TEARDOWN_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// The teardown for an exit: the vault lock path, once, and only when there
-/// is something to tear down - after a completed setup (a failed one manages
-/// no state) and while the vault is unlocked (a lock already tore everything
-/// down). Then the MCP session teardowns that lock started - and any still
-/// running from an earlier lock or a server edit - are waited for,
-/// [`EXIT_TEARDOWN_BUDGET`] at most, the unsealing of their credentials
-/// included (the lock path no longer does it before returning): they used
-/// to be started and forgotten, so the exit could cut them off and leave the
-/// sessions open on the servers.
+/// How long an exit waits at most for the transfers to stop. They look every
+/// 100 ms whether they have to.
+const EXIT_TRANSFERS_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The teardown for an exit: the vault lock path, once, and only after a
+/// completed setup (a failed one manages no state). Also when the vault is
+/// locked: a lock can have left transfers running. These end here, and are
+/// waited for, [`EXIT_TRANSFERS_BUDGET`] at most. Then the MCP session
+/// teardowns that lock started - and any still running from an earlier lock or
+/// a server edit - are waited for, [`EXIT_TEARDOWN_BUDGET`] at most, the
+/// unsealing of their credentials included (the lock path no longer does it
+/// before returning): they used to be started and forgotten, so the exit could
+/// cut them off and leave the sessions open on the servers.
 fn exit_teardown(app: &tauri::AppHandle) {
-    let unlocked = app
-        .try_state::<commands::VaultPasswordStore>()
-        .is_some_and(|store| store.is_set());
-    if unlocked && first_time(&EXIT_TEARDOWN_DONE) {
-        commands::lock_vault_internal(app);
+    if let Some(queue) = app.try_state::<sftp::queue::TransferQueue>() {
+        if first_time(&EXIT_TEARDOWN_DONE) {
+            commands::end_for_exit(app);
+            queue.finish_workers(EXIT_TRANSFERS_BUDGET);
+        }
+        queue.finish_save();
     }
     if let Some(mcp) = app.try_state::<assistant::mcp::McpState>() {
         finish_mcp_teardowns(&mcp, EXIT_TEARDOWN_BUDGET);
@@ -573,14 +635,14 @@ fn create_tray(app: &tauri::AppHandle) -> anyhow::Result<()> {
                     // Enforce the lock in the BACKEND, not by asking the
                     // renderer: a hung or compromised webview could otherwise
                     // ignore `vault-lock-requested` and leave the vault
-                    // unsealed. `lock_vault_internal` kills sessions, stops
+                    // unsealed. `lock_vault_internal` ends sessions, stops
                     // watches, clears the in-memory password and bumps the
                     // vault generation; the emit afterwards is only so a
                     // healthy renderer updates its UI.
                     crate::commands::lock_vault_internal(app);
                     let _ = window.emit("vault-lock-requested", "");
                 }
-                "quit" => request_quit(app),
+                "quit" => quit_from_tray(app),
                 _ => {}
             }
         })
@@ -720,6 +782,52 @@ mod tests {
             "{waited:?}"
         );
         assert!(mcp.take_teardowns().is_empty(), "each is waited for once");
+    }
+
+    /// Quit in the tray asks once when files are on their way. A second click does nothing
+    /// while the question is open.
+    #[test]
+    fn the_tray_asks_once_before_it_ends_transfers() {
+        let open = std::sync::atomic::AtomicBool::new(false);
+        let ask = |text: &str| TrayQuit::Ask(text.into());
+        assert_eq!(tray_quit(0, &open), TrayQuit::Quit);
+        assert_eq!(
+            tray_quit(1, &open),
+            ask("Quitting pauses 1 file transfer. You can resume it after the next start.")
+        );
+        assert_eq!(tray_quit(3, &open), TrayQuit::Nothing);
+        assert_eq!(
+            tray_quit(0, &open),
+            TrayQuit::Quit,
+            "they are done meanwhile"
+        );
+        open.store(false, std::sync::atomic::Ordering::SeqCst); // Cancel
+        assert_eq!(
+            tray_quit(3, &open),
+            ask("Quitting pauses 3 file transfers. You can resume them after the next start.")
+        );
+        let code = include_str!("lib.rs")
+            .split("\nmod tests {")
+            .next()
+            .unwrap();
+        assert!(code.contains("\"quit\" => quit_from_tray(app),"));
+    }
+
+    /// An exit ends the transfers whether the vault is locked or not, waits for their
+    /// workers, and then for the last save.
+    #[test]
+    fn an_exit_ends_files_behind_a_lock() {
+        let code = include_str!("lib.rs");
+        let exit = code.split("fn exit_teardown(").nth(1).unwrap();
+        let exit = exit.split("\n}\n").next().unwrap();
+        let steps = [
+            "commands::end_for_exit(app);",
+            "queue.finish_workers(EXIT_TRANSFERS_BUDGET);",
+            "queue.finish_save();",
+        ];
+        let at = steps.map(|step| exit.find(step).expect(step));
+        assert!(at.is_sorted());
+        assert!(!exit.contains("VaultPasswordStore") && !exit.contains("is_set"));
     }
 
     #[test]

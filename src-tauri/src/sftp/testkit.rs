@@ -10,32 +10,81 @@
 //! The server behaves like OpenSSH's sftp-server where it matters to this
 //! app: READDIR/LSTAT report the entry itself (a symlink is a symlink),
 //! STAT follows links, `mkdir` is single-level and fails on an existing
-//! directory, and RENAME refuses to replace an existing file (the SFTP v3
-//! rule that forces the "remove, then rename" retry in the queue).
+//! directory, RENAME refuses to replace an existing file (the SFTP v3
+//! rule that forces the "remove, then rename" retry in the queue), and
+//! posix-rename replaces it.
 
 use std::collections::HashMap;
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use russh_sftp::client::SftpSession;
+use crate::sftp::session::SftpSession;
+use russh_sftp::extensions::HardlinkExtension;
 use russh_sftp::protocol::{
-    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode,
+    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Packet, Status, StatusCode, Version,
 };
+
+pub type OnRemoved = Box<dyn FnMut(&str) + Send>;
 
 /// Fault injection and accounting, shared between a test and its server.
 #[derive(Default)]
 pub struct Knobs {
     /// Refuse RENAME onto an existing file, like OpenSSH's sftp-server.
     pub rename_refuses_existing: bool,
+    /// Answer every RENAME with this status (a server that allows no renames).
+    pub rename_status: Option<StatusCode>,
+    /// Offer posix-rename, as OpenSSH does. Taken back later, a client asks for it all the
+    /// same, and hears that it is not supported.
+    pub posix_rename: bool,
+    /// Answer every posix-rename with this status.
+    pub posix_rename_status: Option<StatusCode>,
     /// Pretend regular files end at this offset: a read at or past it gets
     /// EOF (a file truncated or rotated while it was being downloaded).
     pub read_eof_at: Option<u64>,
     /// Answer a read at or past this offset with a failure status (the
     /// transfer dying part-way through).
     pub read_fail_at: Option<u64>,
+    /// Refuse every FSETSTAT ("permission denied").
+    pub fsetstat_refused: bool,
+    /// Refuse every FSETSTAT of an owner and group ("permission denied"), as a
+    /// server does for a user who is not root.
+    pub fchown_refused: bool,
+    /// Once: a file with these bytes turns up at the new name just before the
+    /// next RENAME is served - someone else's upload.
+    pub appears_before_rename: Option<Vec<u8>>,
+    /// Once: answer the next READ only after this time.
+    pub read_delay: Option<std::time::Duration>,
     /// Fail a WRITE at or past this offset.
     pub write_fail_at: Option<u64>,
+    /// Once: fail the next WRITE at or past this offset, and take those after it (a
+    /// disk that was full for a moment).
+    pub write_refused_once_at: Option<u64>,
+    /// Answer no WRITE while this is set (a line that went silent).
+    pub writes_stall: bool,
+    /// Nothing of the server reaches its clients while this is set.
+    pub silent: bool,
+    /// Once: set `silent` when a request of this name comes, at or past this offset ("read"
+    /// or "write"), when that many of it came ("realpath"), or when it was carried out ("mkdir",
+    /// "remove", "rename" or "posix-rename").
+    pub silent_from: Option<(&'static str, u64)>,
+    /// Once for each: carry out the next request of this name ("lstat", "mkdir", "remove",
+    /// "rename" or "posix-rename") only after this time. "answer to lstat <path>": only the
+    /// answer.
+    pub late: Vec<(&'static str, std::time::Duration)>,
+    /// What is `late` is carried out now: a process that hung wakes up.
+    pub hurry: bool,
+    /// How long the next clients wait for an answer, in seconds.
+    pub patience: Option<u64>,
+    /// For the clients that come next: how many requests are answered. With one more the server
+    /// ends.
+    pub answers: std::collections::VecDeque<usize>,
+    /// Answer every REMOVE only after this time.
+    pub remove_delay: Option<std::time::Duration>,
+    /// Once: refuse to OPEN this server path ("permission denied").
+    pub open_refused_once: Option<String>,
+    /// Answer only so many more OPENDIRs, until this is set to another number.
+    pub listings_left: Option<usize>,
     /// Server paths (spelled as the client sends them) whose OPENDIR is refused
     /// with "permission denied" - a folder the user may not list.
     pub unlistable: Vec<String>,
@@ -46,8 +95,8 @@ pub struct Knobs {
     /// already-downloaded prefix again.
     pub bytes_read: u64,
     /// Every mutating request in arrival order (`open <path> <flags>`,
-    /// `rename <from> <to>`, `remove <path>`, `mkdir <path>`,
-    /// `setstat <path>`), so a test can assert HOW a file was replaced.
+    /// `rename <from> <to>`, `posix-rename <from> <to>`, `remove <path>`, `mkdir <path>`,
+    /// `setstat <path>`, `fsetstat <path>`), so a test can assert HOW a file was replaced.
     pub ops: Vec<String>,
     /// Report permission bits WITHOUT the file-type bits in every attribute
     /// set (READDIR, STAT, LSTAT, FSTAT) - a server that does not say what an
@@ -74,6 +123,14 @@ pub struct Knobs {
     pub realpath_override: Vec<(String, String)>,
     /// REALPATH calls answered so far.
     pub realpath_calls: u64,
+    /// `(path, uid)`: who LSTAT says owns it, in the place of who does. `None`: nobody is named.
+    pub owners: Vec<(String, Option<u32>)>,
+    /// LSTAT calls so far.
+    pub lstat_calls: u64,
+    /// Called with the path of each file that was just deleted. It must not lock the knobs.
+    pub on_removed: Option<OnRemoved>,
+    /// `(path, type bits)`: what READDIR says that an entry is, in the place of what it is.
+    pub listed_as: Vec<(String, u32)>,
     /// Refuse this many STATs ("permission denied"), then answer them.
     pub stat_refusals_left: usize,
     /// Report attributes WITHOUT size and modification time (a server that
@@ -102,9 +159,18 @@ pub struct Fixture {
     /// The directory the server treats as `/`.
     pub root: PathBuf,
     pub knobs: Arc<Mutex<Knobs>>,
+    line: Arc<tokio::sync::Notify>,
+    /// How many clients it has had, and how many it has now.
+    pub clients: Arc<Mutex<(usize, usize)>>,
 }
 
 impl Fixture {
+    /// Cut the lines of all clients, as a relay between them and the server does it.
+    /// Later ones get through.
+    pub fn cut(&self) {
+        self.line.notify_waiters();
+    }
+
     /// The real path behind a server path such as `/a/b.txt`.
     pub fn path(&self, virt: &str) -> PathBuf {
         self.root.join(virt.trim_start_matches('/'))
@@ -159,23 +225,85 @@ pub async fn serve() -> (SftpSession, Fixture) {
     let root = std::fs::canonicalize(&root).unwrap();
     let knobs = Arc::new(Mutex::new(Knobs {
         rename_refuses_existing: true,
+        posix_rename: true,
         ..Knobs::default()
     }));
-    let (client_io, server_io) = tokio::io::duplex(1 << 20);
-    russh_sftp::server::run(
-        server_io,
-        FsHandler {
-            root: root.clone(),
-            knobs: knobs.clone(),
-            handles: HashMap::new(),
-            next: 1,
-        },
-    )
-    .await;
+    let fx = Fixture {
+        root,
+        knobs,
+        line: Arc::default(),
+        clients: Arc::default(),
+    };
+    (connect(&fx).await, fx)
+}
+
+/// Another client of the same server: each transfer has its own.
+pub async fn connect(fx: &Fixture) -> SftpSession {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (client_io, near) = tokio::io::duplex(1 << 20);
+    let (far, server_io) = tokio::io::duplex(1 << 20);
+    let (line, knobs) = (fx.line.clone(), fx.knobs.clone());
+    let clients = fx.clients.clone();
+    let answers = fx.knobs.lock().unwrap().answers.pop_front();
+    {
+        let mut clients = clients.lock().unwrap();
+        *clients = (clients.0 + 1, clients.1 + 1);
+    }
+    tokio::spawn(async move {
+        let (mut from_client, mut to_client) = tokio::io::split(near);
+        let (mut from_server, mut to_server) = tokio::io::split(far);
+        let up = async {
+            if let Some(answers) = answers {
+                for _ in 0..answers {
+                    let len = from_client.read_u32().await.unwrap_or(0);
+                    let _ = to_server.write_u32(len).await;
+                    let mut request = (&mut from_client).take(len.into());
+                    let _ = tokio::io::copy(&mut request, &mut to_server).await;
+                }
+                let _ = from_client.read_u32().await;
+            } else {
+                let _ = tokio::io::copy(&mut from_client, &mut to_server).await;
+            }
+            let _ = to_server.shutdown().await;
+        };
+        let down = async {
+            let mut buf = vec![0; 1 << 16];
+            while let Ok(n @ 1..) = from_server.read(&mut buf).await {
+                let silent = knobs.lock().unwrap().silent;
+                if !silent && to_client.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+            let _ = to_client.shutdown().await;
+        };
+        tokio::select! {
+            _ = async { tokio::join!(up, down) } => {}
+            () = line.notified() => {}
+        }
+        clients.lock().unwrap().1 -= 1;
+    });
+    answer(fx, server_io).await;
     let sftp = SftpSession::new(client_io)
         .await
         .expect("sftp handshake with the test server");
-    (sftp, Fixture { root, knobs })
+    if let Some(secs) = fx.knobs.lock().unwrap().patience {
+        sftp.set_timeout(secs);
+    }
+    sftp
+}
+
+/// The server at its end of a stream.
+pub async fn answer<S>(fx: &Fixture, stream: S)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let handler = FsHandler {
+        root: fx.root.clone(),
+        knobs: fx.knobs.clone(),
+        handles: HashMap::new(),
+        next: 1,
+    };
+    russh_sftp::server::run(stream, handler).await;
 }
 
 enum Open {
@@ -216,6 +344,30 @@ impl FsHandler {
         self.knobs.lock().unwrap().ops.push(op);
     }
 
+    /// See `Knobs::silent_from`.
+    fn fall_silent(&self, request: &str, offset: u64) {
+        let mut knobs = self.knobs.lock().unwrap();
+        let here = |(name, at): &mut (&str, u64)| *name == request && offset >= *at;
+        if knobs.silent_from.take_if(here).is_some() {
+            knobs.silent = true;
+        }
+    }
+
+    /// See `Knobs::late`.
+    async fn wait_if_late(&self, request: &str) {
+        let late = {
+            let mut knobs = self.knobs.lock().unwrap();
+            let at = knobs.late.iter().position(|(name, _)| *name == request);
+            at.map(|at| knobs.late.remove(at).1)
+        };
+        if let Some(late) = late {
+            let start = std::time::Instant::now();
+            while start.elapsed() < late && !self.knobs.lock().unwrap().hurry {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+    }
+
     fn entry(&self, path: &Path, name: &str) -> Option<File> {
         // lstat: the entry itself, never a link's target.
         let md = std::fs::symlink_metadata(path).ok()?;
@@ -247,14 +399,34 @@ impl russh_sftp::server::Handler for FsHandler {
         StatusCode::OpUnsupported
     }
 
+    /// Offers hard links too, as OpenSSH does, which the app must not make.
+    async fn init(
+        &mut self,
+        _version: u32,
+        _extensions: HashMap<String, String>,
+    ) -> Result<Version, Self::Error> {
+        let mut offers = Version::new();
+        let mut offer = |name: &str| offers.extensions.insert(name.into(), "1".into());
+        offer("hardlink@openssh.com");
+        if self.knobs.lock().unwrap().posix_rename {
+            offer("posix-rename@openssh.com");
+        }
+        Ok(offers)
+    }
+
     async fn open(
         &mut self,
         id: u32,
         filename: String,
         pflags: OpenFlags,
-        _attrs: FileAttributes,
+        attrs: FileAttributes,
     ) -> Result<Handle, Self::Error> {
         self.log(format!("open {filename} {pflags:?}"));
+        let mine = |path: &mut String| *path == filename;
+        let refused = self.knobs.lock().unwrap().open_refused_once.take_if(mine);
+        if refused.is_some() {
+            return Err(StatusCode::PermissionDenied);
+        }
         let path = self.real(&filename);
         let swap = {
             let mut knobs = self.knobs.lock().unwrap();
@@ -282,6 +454,11 @@ impl russh_sftp::server::Handler for FsHandler {
             opts.create(pflags.contains(OpenFlags::CREATE));
         }
         opts.truncate(pflags.contains(OpenFlags::TRUNCATE));
+        // The mode a file is created with, as sftp-server passes it to open(2).
+        if let Some(mode) = attrs.permissions {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(mode);
+        }
         let file = opts.open(&path).map_err(|e| io_status(&e))?;
         let handle = format!("h{}", self.next);
         self.next += 1;
@@ -331,10 +508,14 @@ impl russh_sftp::server::Handler for FsHandler {
         offset: u64,
         len: u32,
     ) -> Result<Data, Self::Error> {
-        let (eof_at, fail_at) = {
-            let k = self.knobs.lock().unwrap();
-            (k.read_eof_at, k.read_fail_at)
+        let (eof_at, fail_at, delay) = {
+            let mut k = self.knobs.lock().unwrap();
+            (k.read_eof_at, k.read_fail_at, k.read_delay.take())
         };
+        self.fall_silent("read", offset);
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         if fail_at.is_some_and(|at| offset >= at) {
             return Err(StatusCode::Failure);
         }
@@ -374,6 +555,20 @@ impl russh_sftp::server::Handler for FsHandler {
         {
             return Err(StatusCode::Failure);
         }
+        while self.knobs.lock().unwrap().writes_stall {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        self.fall_silent("write", offset);
+        let here = |at: &mut u64| offset >= *at;
+        let refused = self
+            .knobs
+            .lock()
+            .unwrap()
+            .write_refused_once_at
+            .take_if(here);
+        if refused.is_some() {
+            return Err(StatusCode::Failure);
+        }
         let Some(Open::File { file, .. }) = self.handles.get(&handle) else {
             return Err(StatusCode::Failure);
         };
@@ -383,14 +578,20 @@ impl russh_sftp::server::Handler for FsHandler {
     }
 
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+        self.wait_if_late("lstat").await;
+        self.knobs.lock().unwrap().lstat_calls += 1;
         if self.knobs.lock().unwrap().lstat_refused.contains(&path) {
             return Err(StatusCode::PermissionDenied);
         }
-        let md = std::fs::symlink_metadata(self.real(&path)).map_err(|e| io_status(&e))?;
-        Ok(Attrs {
-            id,
-            attrs: self.attrs(&md),
-        })
+        let md = std::fs::symlink_metadata(self.real(&path)).map_err(|e| io_status(&e));
+        self.wait_if_late(&format!("answer to lstat {path}")).await;
+        let mut attrs = self.attrs(&md?);
+        let knobs = self.knobs.lock().unwrap();
+        if let Some((_, uid)) = knobs.owners.iter().rfind(|(at, _)| *at == path) {
+            attrs.uid = *uid;
+            attrs.gid = *uid;
+        }
+        Ok(Attrs { id, attrs })
     }
 
     async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
@@ -442,9 +643,45 @@ impl russh_sftp::server::Handler for FsHandler {
         Ok(status(id))
     }
 
+    async fn fsetstat(
+        &mut self,
+        id: u32,
+        handle: String,
+        attrs: FileAttributes,
+    ) -> Result<Status, Self::Error> {
+        let Some(Open::File { file, path }) = self.handles.get(&handle) else {
+            return Err(StatusCode::Failure);
+        };
+        self.log(format!("fsetstat {path}"));
+        let (refused, fchown_refused) = {
+            let knobs = self.knobs.lock().unwrap();
+            (knobs.fsetstat_refused, knobs.fchown_refused)
+        };
+        if refused {
+            return Err(StatusCode::PermissionDenied);
+        }
+        if let (Some(uid), Some(gid)) = (attrs.uid, attrs.gid) {
+            if fchown_refused {
+                return Err(StatusCode::PermissionDenied);
+            }
+            std::os::unix::fs::fchown(file, Some(uid), Some(gid)).map_err(|e| io_status(&e))?;
+        }
+        if let Some(mode) = attrs.permissions {
+            file.set_permissions(std::fs::Permissions::from_mode(mode & 0o7777))
+                .map_err(|e| io_status(&e))?;
+        }
+        Ok(status(id))
+    }
+
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
         if self.knobs.lock().unwrap().unlistable.contains(&path) {
             return Err(StatusCode::PermissionDenied);
+        }
+        while self.knobs.lock().unwrap().listings_left == Some(0) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        if let Some(left) = &mut self.knobs.lock().unwrap().listings_left {
+            *left -= 1;
         }
         let swap = {
             let mut knobs = self.knobs.lock().unwrap();
@@ -473,7 +710,12 @@ impl russh_sftp::server::Handler for FsHandler {
             .map_err(|e| io_status(&e))?
             .flatten()
         {
-            if let Some(f) = self.entry(&e.path(), &e.file_name().to_string_lossy()) {
+            if let Some(mut f) = self.entry(&e.path(), &e.file_name().to_string_lossy()) {
+                let at = format!("{path}/{}", f.filename);
+                let knobs = self.knobs.lock().unwrap();
+                if let Some((_, kind)) = knobs.listed_as.iter().find(|(path, _)| *path == at) {
+                    f.attrs.permissions = f.attrs.permissions.map(|mode| mode & 0o7777 | kind);
+                }
                 entries.push(f);
             }
         }
@@ -520,15 +762,15 @@ impl russh_sftp::server::Handler for FsHandler {
     }
 
     async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
-        let answer = {
+        let (calls, answer) = {
             let mut knobs = self.knobs.lock().unwrap();
             knobs.realpath_calls += 1;
-            knobs
-                .realpath_override
-                .iter()
-                .find(|(at, _)| at == &path)
-                .map(|(_, answer)| answer.clone())
+            let answers = &mut knobs.realpath_override.iter();
+            let answer = answers.find(|(at, _)| at == &path);
+            let answer = answer.map(|(_, answer)| answer.clone());
+            (knobs.realpath_calls, answer)
         };
+        self.fall_silent("realpath", calls);
         if let Some(answer) = answer {
             return Ok(Name {
                 id,
@@ -553,8 +795,10 @@ impl russh_sftp::server::Handler for FsHandler {
         path: String,
         _attrs: FileAttributes,
     ) -> Result<Status, Self::Error> {
+        self.wait_if_late("mkdir").await;
         self.log(format!("mkdir {path}"));
         std::fs::create_dir(self.real(&path)).map_err(|e| io_status(&e))?;
+        self.fall_silent("mkdir", 0);
         Ok(status(id))
     }
 
@@ -564,6 +808,7 @@ impl russh_sftp::server::Handler for FsHandler {
     }
 
     async fn remove(&mut self, id: u32, filename: String) -> Result<Status, Self::Error> {
+        self.wait_if_late("remove").await;
         self.log(format!("remove {filename}"));
         let refuse_open = self.knobs.lock().unwrap().refuse_remove_open;
         if refuse_open
@@ -595,6 +840,17 @@ impl russh_sftp::server::Handler for FsHandler {
             return Err(StatusCode::PermissionDenied);
         }
         std::fs::remove_file(self.real(&filename)).map_err(|e| io_status(&e))?;
+        let delay = {
+            let mut knobs = self.knobs.lock().unwrap();
+            if let Some(on_removed) = &mut knobs.on_removed {
+                on_removed(&filename);
+            }
+            knobs.remove_delay
+        };
+        self.fall_silent("remove", 0);
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         Ok(status(id))
     }
 
@@ -604,15 +860,56 @@ impl russh_sftp::server::Handler for FsHandler {
         oldpath: String,
         newpath: String,
     ) -> Result<Status, Self::Error> {
+        self.wait_if_late("rename").await;
         self.log(format!("rename {oldpath} {newpath}"));
+        if let Some(code) = self.knobs.lock().unwrap().rename_status {
+            return Err(code);
+        }
         let to = self.real(&newpath);
+        if let Some(bytes) = self.knobs.lock().unwrap().appears_before_rename.take() {
+            std::fs::write(&to, bytes).unwrap();
+        }
         if self.knobs.lock().unwrap().rename_refuses_existing
             && std::fs::symlink_metadata(&to).is_ok()
         {
             return Err(StatusCode::Failure);
         }
         std::fs::rename(self.real(&oldpath), to).map_err(|e| io_status(&e))?;
+        self.fall_silent("rename", 0);
         Ok(status(id))
+    }
+
+    /// posix-rename, as OpenSSH does it: rename(2).
+    async fn extended(
+        &mut self,
+        id: u32,
+        request: String,
+        data: Vec<u8>,
+    ) -> Result<Packet, Self::Error> {
+        if request != "posix-rename@openssh.com" {
+            self.log(request);
+            return Err(StatusCode::OpUnsupported);
+        }
+        if !self.knobs.lock().unwrap().posix_rename {
+            return Err(StatusCode::OpUnsupported);
+        }
+        self.wait_if_late("posix-rename").await;
+        let paths: HardlinkExtension = russh_sftp::de::from_bytes(&mut data.into()).unwrap();
+        self.log(format!("posix-rename {} {}", paths.oldpath, paths.newpath));
+        {
+            let knobs = self.knobs.lock().unwrap();
+            if let Some(code) = knobs.posix_rename_status {
+                return Err(code);
+            }
+            // Who may not remove a file may not put another one in its place.
+            if knobs.remove_refused.contains(&paths.newpath) {
+                return Err(StatusCode::PermissionDenied);
+            }
+        }
+        std::fs::rename(self.real(&paths.oldpath), self.real(&paths.newpath))
+            .map_err(|e| io_status(&e))?;
+        self.fall_silent("posix-rename", 0);
+        Ok(status(id).into())
     }
 }
 

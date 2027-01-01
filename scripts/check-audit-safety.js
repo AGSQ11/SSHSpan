@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /*
  * Safety and lifecycle regression checks for the renderer, driven through the
- * REAL page (index.html + app.js + terminal.js + sftp.js + assistant.js +
- * mcp.js + the vendored xterm) in headless Chromium, against a stub Tauri IPC.
+ * REAL page (index.html + app.js + terminal.js + sftp-list.js + sftp.js +
+ * assistant.js + mcp.js + the vendored xterm) in headless Chromium, against a stub Tauri IPC.
  *
  * Nothing here re-implements production logic. The stub only answers invoke()
  * the way the Rust side would (and records what was asked); every behaviour
@@ -72,7 +72,7 @@ const {
 // installed (like the MCP contract block in check-renderer-ui.js).
 
 const RENDERER = rendererDir();
-const RENDERER_JS = ['app.js', 'terminal.js', 'sftp.js', 'mcp.js', 'assistant.js'];
+const RENDERER_JS = ['app.js', 'terminal.js', 'sftp-list.js', 'sftp.js', 'mcp.js', 'assistant.js'];
 
 /**
  * Drop comments, string and template literals and regex literals, so prose
@@ -222,6 +222,18 @@ async function scenarioConfirmContract(browser, server) {
     await answerConfirm(page, 'ok');
     check('handlers from an earlier question do not answer the next one',
       await settled(page, () => window.__e, null, 800), true);
+
+    // A second yes (opts.other) has a button and an answer of its own.
+    const buttons = () => page.locator('#confirmModal footer button:visible').allTextContents();
+    await page.evaluate(() => { window.__other = confirmModal('Two ways', 'which one?', 'Go', { other: 'Go alone' }); });
+    yes('a question with two ways to say yes', await waitVisible(page, '#confirmModal'));
+    check('has a third button, and Cancel has the focus', [await buttons(), await focusIs(page, 'confirmCancelBtn')], [['Cancel', 'Go alone', 'Go'], true]);
+    await page.click('#confirmOtherBtn');
+    check('its answer is told from the yes', await settled(page, () => window.__other, null, 800), 'other');
+    await page.evaluate(() => { window.__plain = confirmModal('One way', 'again', 'Go'); });
+    yes('the next question', await waitVisible(page, '#confirmModal'));
+    check('has two again', await buttons(), ['Cancel', 'Go']);
+    await answerConfirm(page, 'cancel');
 
     // If something hides the dialog without answering it, that must neither
     // wedge every later question nor leave its caller waiting for ever.
@@ -611,7 +623,18 @@ async function scenarioAutoLockSettings(browser, server) {
       return { title: r.querySelector('.settings-row-title').textContent, sub: r.querySelector('.settings-row-sub').textContent };
     });
     yes('the copy warns that SSH sessions are closed', /ssh sessions/i.test(row.sub) && /clos/i.test(row.sub), row.sub);
-    yes('the copy warns that transfers are paused', /transfers/i.test(row.sub) && /paus/i.test(row.sub), row.sub);
+    check('what becomes of the transfers is a setting of its own, right below', await page.evaluate(() =>
+      [...document.querySelectorAll('#settingsRows .settings-row-title')].map((n) => n.textContent).slice(0, 2)), ['Lock the vault when idle', KEEP_ON]);
+    const keep = settingsRow(page, KEEP_ON);
+    yes('its copy says that without it a lock pauses them', /off, a lock pauses/.test(await keep.locator('.settings-row-sub').textContent()));
+    check('it is on when nothing is stored', await keep.locator('input').isChecked(), true);
+    for (const value of ['false', 'true']) {
+      await keep.locator('.toggle-box').click();
+      await page.waitForTimeout(80);
+      check(`a click saves "${value}"`, [(await app.calls('settings_set')).at(-1).args, await keep.locator('input').isChecked()], [{ key: 'sftpRunWhileLocked', value }, value === 'true']);
+      await page.evaluate(() => switchView('settings'));
+      check('and it is shown again', await settingsRow(page, KEEP_ON).locator('input').isChecked(), value === 'true');
+    }
     yes('the copy says 0 turns it off', /\b0\b/.test(row.sub) && /off/i.test(row.sub), row.sub);
     yes('the copy says remote output is not activity', /output/i.test(row.sub), row.sub);
 
@@ -982,17 +1005,19 @@ async function scenarioModals(browser, server) {
   });
 }
 
-/// The SFTP delete, chmod, conflict and edit-conflict dialogs have no Escape
-/// handler of their own: the central one closes them, and so does a vault
-/// lock, and each settles whatever it was holding.
+/// The SFTP delete, chmod and edit-conflict dialogs and the question about a file that
+/// exists have no Escape handler of their own: the central one closes them, and so does a
+/// vault lock, and each settles whatever it was holding.
 async function scenarioSftpDialogs(browser, server) {
   const modalId = { delete: 'deleteModal', chmod: 'chmodModal', conflict: 'conflictModal', editConflict: 'editConflictModal' };
   const opener = {
     delete: () => { window.__yes = 0; sftpConfirmDelete('Delete 1 item?', () => { window.__yes += 1; }); },
     chmod: () => { openChmodDialog('tm', ['/srv/a.txt'], { name: 'a.txt' }); },
     conflict: () => {
-      window.__batch = resolveBatchConflicts('tm', 'upload',
-        [{ local: '/home/u/a.txt', remote: '/srv/a.txt', destEntry: { size: 1, modifiedMs: 1 } }]);
+      wireQueueEvents();
+      window.__emit('sftp-queue', { jobs: [{ id: 1, batch: 1, kind: 'upload', state: 'asking', localPath: '/home/u/a.txt', remotePath: '/srv/a.txt', serverId: 's1', serverName: 'files',
+        question: { id: 2, size: 1, modifiedMs: 1000, sourceSize: 2, sourceModifiedMs: 2000, linkTo: null, replaceable: true, changed: false } }] });
+      sftpQuestionOpen({ id: 1 });
     },
     // A file open in an editor changed on the server (A7-19, RU6a contract).
     editConflict: () => {
@@ -1010,14 +1035,13 @@ async function scenarioSftpDialogs(browser, server) {
         });
         await page.evaluate(opener[kind]);
         yes(`${kind}: the dialog opens`, await waitVisible(page, '#' + modalId[kind]));
+        // A new question takes no Escape for a moment. A lock it always takes.
+        if (kind === 'conflict' && how === 'escape') await page.waitForFunction(() => document.querySelector('#conflictModal form').dataset.takes === 'all');
         await page.keyboard.press(how === 'escape' ? 'Escape' : 'Control+l');
         await page.waitForTimeout(150);
         yes(`${kind}: ${how} closes it`, !(await app.open(modalId[kind])));
         if (kind === 'delete') check(`delete: ${how} deletes nothing`, await page.evaluate(() => window.__yes), 0);
-        if (kind === 'conflict') {
-          check(`conflict: ${how} cancels the whole batch (the awaiting transfer is released)`,
-            await settled(page, () => window.__batch, null, 800), null);
-        }
+        if (kind === 'conflict') check(`conflict: ${how} answers nothing`, await app.count('sftp_queue_answer'), 0);
         if (kind === 'editConflict') check(`editConflict: ${how} settles nothing on the server`, await app.count('sftp_edit_resolve'), 0);
         if (how === 'escape') {
           yes(`${kind}: and the page behind it is untouched (the vault is still unlocked)`, await page.evaluate(() => state.unlocked));
@@ -1177,6 +1201,7 @@ const buttonState = (page, id) => page.evaluate((i) => {
   return { disabled: b.disabled, ariaBusy: b.getAttribute('aria-busy'), label: b.textContent.trim() };
 }, id);
 
+const KEEP_ON = 'Keep transferring files when the vault locks';
 /// A Settings row by its title, as the page renders it.
 const settingsRow = (page, title) => page.locator('#settingsRows .settings-row').filter({
   has: page.locator('.settings-row-title', { hasText: title }),
@@ -1476,9 +1501,8 @@ async function scenarioSettingsRevert(browser, server) {
 
     await settingsRow(page, 'When an upload would overwrite a file').locator('select').selectOption('overwrite');
     await page.waitForTimeout(80);
-    check('A5-32 a refused conflict default goes back, and the transfer code keeps the old one',
-      [await settingsRow(page, 'When an upload would overwrite a file').locator('select').inputValue(),
-        await page.evaluate(() => window.sftpConflictDefaults.sftpConflictUpload)], ['ask', 'ask']);
+    check('A5-32 a refused choice for a file that exists goes back',
+      await settingsRow(page, 'When an upload would overwrite a file').locator('select').inputValue(), 'ask');
 
     await settingsRow(page, 'Interface scale').locator('select').selectOption('150');
     await page.waitForTimeout(80);
@@ -1515,7 +1539,7 @@ async function scenarioLockGates(browser, server) {
   };
   await withApp(browser, server, opts, 'lock gates', async (app) => {
     const { page } = app;
-    const GATED = ['Lock the vault when idle', 'Confirm before deleting a key', 'Confirm multi-line pastes into the terminal', 'Check GitHub for new releases'];
+    const GATED = ['Lock the vault when idle', KEEP_ON, 'Confirm before deleting a key', 'Confirm multi-line pastes into the terminal', 'Check GitHub for new releases'];
     const gatedRows = async () => {
       const out = [];
       for (const t of GATED) {
@@ -1559,7 +1583,7 @@ async function scenarioLockGates(browser, server) {
     yes('A6-08 with the reason', /unlock the vault/i.test(lockedOther.clear[1]), lockedOther.clear[1]);
     check('A6-08 every Forget is disabled, with the reason',
       lockedOther.forget.map(([d, t]) => d && /unlock the vault/i.test(t)), [true]);
-    check('A2-14 locked: the four security settings are disabled and say why', await gatedRows(),
+    check('A2-14 locked: the security settings are disabled and say why', await gatedRows(),
       GATED.map(() => ({ disabled: true, hint: true })));
     check('A2-14 the other settings stay usable',
       [await settingsRow(page, 'Interface scale').locator('select').isDisabled(),
@@ -1596,6 +1620,35 @@ async function scenarioLockGates(browser, server) {
       { add: false, addTitle: 'New top-level category', menus: [[false, 'Category actions']], drag: [true] });
     check('no page errors', app.errors, []);
   });
+}
+
+/// The bandwidth limit has three controls. A lock switches them off as one, and each has
+/// the state of its own again after it.
+async function scenarioLockedBandwidth(browser, server) {
+  for (const [stored, open] of [['1048576', [true, true, true]], ['0', [true, false, false]]]) {
+    await withApp(browser, server, { settings: { sftpMaxBps: stored } }, 'the bandwidth limit behind a lock', async (app) => {
+      const { page } = app;
+      await page.evaluate(() => switchView('settings'));
+      const row = settingsRow(page, 'Bandwidth limit');
+      /// Whether Unlimited, the number and the unit can be used, and the reason if not.
+      const now = async () => [await row.locator('input, select').evaluateAll((all) => all.map((n) => n.matches(':enabled'))),
+        await row.locator('.settings-row-locked').evaluateAll((all) => all.filter((n) => !n.hidden).map((n) => n.textContent).join())];
+      const vault = async (unlocked) => {
+        await page.evaluate((u) => { window.__backend.unlocked = u; return refreshVaultStatus(); }, unlocked);
+        await page.evaluate(() => { document.getElementById('vaultModal').hidden = true; });
+      };
+      check(`(set-up) a limit of ${stored}`, await now(), [open, '']);
+      await vault(false);
+      check('locked: none of them can be used, and the row says why', await now(), [[false, false, false], 'Unlock the vault to change this.']);
+      const tag = await row.locator('.settings-combo-tag').boundingBox();
+      await page.mouse.click(tag.x + tag.width / 2, tag.y + tag.height / 2);
+      await page.waitForTimeout(80);
+      check('a click on Unlimited does nothing', [await app.count('settings_set'), await row.locator('input[type="checkbox"]').isChecked()], [0, stored === '0']);
+      await vault(true);
+      check('unlocked: each is as it was', await now(), [open, '']);
+      check('no page errors', app.errors, []);
+    });
+  }
 }
 
 /// A2-18 / RU1 C1: changing the master password re-seals every record and can
@@ -1910,6 +1963,7 @@ const SCENARIOS = [
   ['settings: the values in effect are shown', scenarioSettingsDefaults],
   ['settings: a refused save puts the control back', scenarioSettingsRevert],
   ['lock: controls the backend refuses while locked are disabled', scenarioLockGates],
+  ['lock: the bandwidth limit', scenarioLockedBandwidth],
   ['master password change: busy, not dismissable, safe across a lock', scenarioPasswordChange],
   ['audit CSV: formula cells are neutralised', scenarioAuditCsv],
   ['create dialog: names the real KDF', scenarioCreateCopy],

@@ -14,8 +14,7 @@ use tokio::io::AsyncWriteExt;
 use std::sync::Arc as StdArc;
 
 use crate::sftp::{
-    edit_temp_dir, staged_file_name, EditRegistry, EditWatch, KeepaliveRegistry, SftpRegistry,
-    STAGE_FILE_MAX_AGE,
+    edit_temp_dir, staged_file_name, EditRegistry, EditWatch, SftpRegistry, STAGE_FILE_MAX_AGE,
 };
 use crate::ssh_client::SessionRegistry;
 use crate::AppState;
@@ -1466,7 +1465,8 @@ fn edit_stage_path(
 ///
 /// SECURITY: `terminal_connect` and `server_test` both check this; no `sftp_*`
 /// command did. Locking is the app's answer to an unattended machine, and it
-/// promises to end remote access - but an SFTP channel lives on its own russh
+/// promises to end remote access for whoever is at the screen (files that are in
+/// the queue already go on) - but an SFTP channel lives on its own russh
 /// channel, so it survived the shell teardown and every listing, download,
 /// upload and delete kept working against a "locked" vault.
 fn require_unlocked(app: &AppHandle) -> CmdResult<()> {
@@ -1479,7 +1479,7 @@ fn require_unlocked(app: &AppHandle) -> CmdResult<()> {
 fn sftp_from_session(
     app: &AppHandle,
     session_id: &str,
-) -> Result<Arc<russh_sftp::client::SftpSession>, CmdError> {
+) -> Result<Arc<crate::sftp::session::SftpSession>, CmdError> {
     // Single choke point: every command that reaches the remote filesystem
     // resolves its session here, so the gate belongs here rather than in ~40
     // command bodies where one would eventually be missed.
@@ -1505,7 +1505,12 @@ pub(crate) fn sftp_error_detail(e: russh_sftp::client::error::Error) -> String {
             // A message that just repeats the code name ("Failure") adds nothing.
             let code_name = status.status_code.to_string();
             if msg.is_empty() || msg == code_name {
-                format!("SFTP server returned {code_name} (code {code}) with no further detail")
+                if status.status_code == russh_sftp::protocol::StatusCode::Failure {
+                    // The name tells no reason, so say that none was given.
+                    format!("SFTP server returned {code_name} (code {code}) with no further detail")
+                } else {
+                    format!("{code_name} (code {code})")
+                }
             } else {
                 format!("{code_name} (code {code}): {msg}")
             }
@@ -1566,8 +1571,8 @@ pub async fn sftp_open(app: AppHandle, session_id: String) -> CmdResult<serde_js
     // lands while the subsystem request is in flight leaves a live channel
     // registered in the locked vault, usable again after the next unlock.
     let generation = crate::commands::capture_vault_generation(&app)?;
-    let sftp_tx = app
-        .state::<StdArc<SessionRegistry>>()
+    let shells = app.state::<StdArc<SessionRegistry>>();
+    let sftp_tx = shells
         .get_sftp_tx(&session_id)
         .ok_or_else(|| CmdError("No such session.".into()))?;
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1584,8 +1589,12 @@ pub async fn sftp_open(app: AppHandle, session_id: String) -> CmdResult<serde_js
         .await
         .unwrap_or_else(|_| "/".to_string());
     crate::commands::require_generation_current(&app, generation)?;
-    app.state::<SftpRegistry>()
-        .insert(session_id.clone(), Arc::new(sftp));
+    if !app
+        .state::<SftpRegistry>()
+        .insert(session_id, sftp, &shells)
+    {
+        return Err(CmdError("Session closed before SFTP opened.".into()));
+    }
     Ok(serde_json::json!({ "ok": true, "cwd": cwd }))
 }
 
@@ -1635,7 +1644,7 @@ pub async fn sftp_list_dir(
 /// The entries of the remote folder `path` for [`sftp_list_dir`]: folders
 /// first, then files, each alphabetical (case-insensitive).
 async fn list_entries(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     path: &str,
 ) -> CmdResult<Vec<SftpEntry>> {
     let mut entries: Vec<SftpEntry> = Vec::new();
@@ -1725,41 +1734,206 @@ pub async fn sftp_mkdir(
 
 /// Create the remote folder `path` ([`sftp_mkdir`]). Like every remote error
 /// here, a failure is said once through [`describe_sftp_error`]: a bare SFTP
-/// failure used to read "mkdir failed: Failure: Failure".
-async fn remote_mkdir(sftp: &russh_sftp::client::SftpSession, path: &str) -> CmdResult<()> {
-    sftp.create_dir(path)
-        .await
-        .map_err(|e| describe_sftp_error("mkdir", e))
+/// failure used to read "mkdir failed: Failure: Failure". That is all that a server
+/// says of a name that is taken, so then the name is looked at.
+async fn remote_mkdir(sftp: &crate::sftp::session::SftpSession, path: &str) -> CmdResult<()> {
+    use russh_sftp::client::error::Error::Status;
+    match sftp.create_dir(path).await {
+        Ok(()) => Ok(()),
+        Err(Status(_)) if matches!(remote_entry(sftp, path).await, Ok(Some(_))) => {
+            Err(already_exists(path))
+        }
+        Err(e) => Err(describe_sftp_error("mkdir", e)),
+    }
 }
 
+/// How many files of a folder are deleted at once, where no other user can swap it.
+const DELETE_AT_ONCE: usize = 32;
+/// How often the page hears how far a delete is, at most.
+const DELETE_TOLD_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// A delete on the server that runs.
+struct RemoteDelete<'a> {
+    sftp: &'a crate::sftp::session::SftpSession,
+    /// Whether the user has stopped it.
+    stopped: &'a (dyn Fn() -> bool + Sync),
+    /// Hears how many entries are gone.
+    tell: &'a (dyn Fn(u64) + Sync),
+    deleted: std::sync::atomic::AtomicU64,
+    /// The first request without an answer, and why. It ends the delete: the next one would only
+    /// wait as long again. When it was a REMOVE, more can be gone than was counted.
+    unanswered: std::sync::OnceLock<String>,
+    /// The uid of the user who is logged in, when it is known.
+    user: std::sync::OnceLock<u32>,
+}
+
+impl<'a> RemoteDelete<'a> {
+    fn new(
+        sftp: &'a crate::sftp::session::SftpSession,
+        stopped: &'a (dyn Fn() -> bool + Sync),
+        tell: &'a (dyn Fn(u64) + Sync),
+    ) -> Self {
+        Self {
+            sftp,
+            stopped,
+            tell,
+            deleted: 0.into(),
+            unanswered: Default::default(),
+            user: Default::default(),
+        }
+    }
+
+    fn is_over(&self) -> bool {
+        (self.stopped)() || self.unanswered.get().is_some()
+    }
+
+    /// The answer to `request`, or what to tell when there is none or the server has refused.
+    fn heard<T>(
+        &self,
+        request: &str,
+        answer: Result<T, russh_sftp::client::error::Error>,
+    ) -> Result<T, String> {
+        answer.map_err(|e| {
+            let refused = matches!(e, russh_sftp::client::error::Error::Status(_));
+            let why = format!("{request}: {}", sftp_error_detail(e));
+            if !refused {
+                self.unanswered.get_or_init(|| why.clone());
+            }
+            why
+        })
+    }
+
+    fn deleted(&self) -> u64 {
+        self.deleted.load(Ordering::SeqCst)
+    }
+
+    fn gone(&self, entries: u64) {
+        self.deleted.fetch_add(entries, Ordering::SeqCst);
+        (self.tell)(self.deleted());
+    }
+
+    /// REMOVE: a file goes, and a link itself. A folder stays.
+    async fn unlink(&self, path: &str) -> Result<(), String> {
+        let removed = self.sftp.remove_file(path).await;
+        self.heard(&format!("rm {path}"), removed)?;
+        self.gone(1);
+        Ok(())
+    }
+
+    async fn real(&self, path: &str) -> Result<String, String> {
+        let real = self.sftp.canonicalize(path).await;
+        self.heard(&format!("REALPATH {path} failed"), real)
+    }
+
+    /// [`still_resolves_to`] of a delete.
+    async fn still_resolves_to(&self, path: &str, real: &str) -> Result<(), String> {
+        must_be(path, real, &self.real(path).await?)
+    }
+
+    /// Whether only root and the user who is logged in can swap what is in `folder`, by its owner
+    /// and its mode.
+    fn is_ours(&self, folder: &russh_sftp::protocol::FileAttributes) -> bool {
+        let (Some(uid), Some(mode)) = (folder.uid, folder.permissions) else {
+            return false;
+        };
+        classify_attrs(folder) == Some(EntryKind::Dir)
+            && (uid == 0 || self.user.get() == Some(&uid))
+            && mode & 0o022 == 0
+    }
+
+    /// The attributes of the folder `real`, a REALPATH, if no other user can swap it for something
+    /// else. Who can write in a folder above it can. The user who is logged in is taken to be the
+    /// owner of the folder where a login begins.
+    async fn out_of_reach(&self, real: &str) -> Option<russh_sftp::protocol::FileAttributes> {
+        let above = real.match_indices('/').map(|(at, _)| &real[..at.max(1)]);
+        let asked: Vec<_> = above.chain([real, "."]).map(String::from).collect();
+        let answers = self.sftp.symlink_metadata_of(&asked).await;
+        let mut folders = Vec::new();
+        for (path, answer) in asked.iter().zip(answers) {
+            folders.push(self.heard(&format!("stat {path}"), answer).ok());
+        }
+        if let Some(uid) = folders.pop().flatten().and_then(|login| login.uid) {
+            let _ = self.user.set(uid);
+        }
+        let folder = folders.pop().flatten()?;
+        let is_ours = |above: &Option<_>| above.as_ref().is_some_and(|above| self.is_ours(above));
+        (real.starts_with('/') && folders.iter().all(is_ours)).then_some(folder)
+    }
+}
+
+/// What is told of something that is not done: what had failed `before`, if anything, and `why`.
+fn after(before: Option<String>, why: String) -> String {
+    match before {
+        Some(before) => format!("{before} ({why})"),
+        None => why,
+    }
+}
+
+/// Delete one entry of the server, a folder with everything in it. The page gives each call a
+/// `delete_id`: it hears of a long one by `sftp-delete` events with how many entries are gone, and
+/// ends it with [`sftp_remove_cancel`]. The answer says how many are gone at the end, and with
+/// `atLeast` that the server left a request without an answer, so it can be more. When it is not
+/// `ok`, `error` is the first thing that failed, or empty when nothing did and the user has stopped
+/// it.
 #[tauri::command]
 pub async fn sftp_remove(
     app: AppHandle,
     session_id: String,
     path: String,
     is_dir: bool,
+    delete_id: String,
 ) -> CmdResult<serde_json::Value> {
+    use tauri::Emitter;
     let sftp = sftp_from_session(&app, &session_id)?;
-    remote_remove(&sftp, &path, is_dir).await?;
+    let stopped = || app.state::<SftpRegistry>().is_delete_stopped(&delete_id);
+    let told = std::sync::Mutex::new(std::time::Instant::now());
+    let tell = |deleted| {
+        let mut told = told.lock().unwrap();
+        if told.elapsed() >= DELETE_TOLD_EVERY {
+            *told = std::time::Instant::now();
+            let event = serde_json::json!({ "deleteId": delete_id, "deleted": deleted });
+            let _ = app.emit("sftp-delete", event);
+        }
+    };
+    let run = RemoteDelete::new(&sftp, &stopped, &tell);
+    let error = remove_entry(&run, &path, is_dir).await.err();
+    Ok(serde_json::json!({
+        "ok": error.is_none(),
+        "deleted": run.deleted(),
+        "atLeast": run.unanswered.get().is_some(),
+        "error": error,
+    }))
+}
+
+/// Stop the delete `delete_id` ([`sftp_remove`]): what is on its way still goes, and nothing after
+/// it.
+#[tauri::command]
+pub fn sftp_remove_cancel(app: AppHandle, delete_id: String) -> CmdResult<serde_json::Value> {
+    app.state::<SftpRegistry>().stop_delete(delete_id);
     Ok(serde_json::json!({ "ok": true }))
 }
 
 /// Delete the remote file `path`, or the folder `path` with everything in it
-/// ([`sftp_remove`]).
-async fn remote_remove(
-    sftp: &russh_sftp::client::SftpSession,
-    path: &str,
-    is_dir: bool,
-) -> CmdResult<()> {
-    if is_dir {
+/// ([`sftp_remove`]). An empty error: the user has stopped it, and nothing had failed. A request
+/// without an answer ends it, so that is told too when something else had failed before.
+async fn remove_entry(run: &RemoteDelete<'_>, path: &str, is_dir: bool) -> Result<(), String> {
+    if (run.stopped)() {
+        return Err(String::new());
+    }
+    let removed = if is_dir {
         // Recursive delete: rmdir only succeeds on an EMPTY directory, so a
         // folder with contents must be emptied depth-first first.
-        remove_remote_tree(sftp, path).await.map_err(CmdError)
+        remove_tree(run, path).await
     } else {
-        sftp.remove_file(path)
-            .await
-            .map_err(|e| describe_sftp_error("rm", e))
-    }
+        let removed = run.sftp.remove_file(path).await;
+        run.heard("rm failed", removed).map(|()| run.gone(1))
+    };
+    removed.map_err(|first| match run.unanswered.get() {
+        Some(why) if !first.contains(why) => {
+            after(Some(first).filter(|first| !first.is_empty()), why.clone())
+        }
+        _ => first,
+    })
 }
 
 /// Delete the remote folder `path` and everything in it (the recursive
@@ -1767,15 +1941,14 @@ async fn remote_remove(
 /// folder must not empty the folder it points to (READDIR follows a link).
 /// LSTAT says what `path` is; on a server that leaves the type bits out it
 /// is walked only when it resolves to itself (see [`resolves_to_itself`]).
-fn remove_remote_tree<'a>(
-    sftp: &'a russh_sftp::client::SftpSession,
+fn remove_tree<'a>(
+    run: &'a RemoteDelete<'a>,
     path: &'a str,
 ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
     Box::pin(async move {
-        let md = sftp
-            .symlink_metadata(path)
-            .await
-            .map_err(|e| format!("stat {path}: {}", sftp_error_detail(e)))?;
+        let sftp = run.sftp;
+        let md = sftp.symlink_metadata(path).await;
+        let md = run.heard(&format!("stat {path}"), md)?;
         let is_link = match classify_attrs(&md) {
             Some(kind) => kind == EntryKind::Symlink,
             None => !matches!(
@@ -1784,16 +1957,16 @@ fn remove_remote_tree<'a>(
             ),
         };
         if is_link {
-            return sftp
-                .remove_file(path)
-                .await
-                .map_err(|e| format!("rm {path}: {}", sftp_error_detail(e)));
+            return run.unlink(path).await;
         }
-        let real = sftp
-            .canonicalize(path)
-            .await
-            .map_err(|e| format!("REALPATH {path} failed: {}", sftp_error_detail(e)))?;
-        remove_tree_below(sftp, path, &real).await
+        let real = run.real(path).await?;
+        let out_of_reach = run.out_of_reach(&real).await;
+        if run.is_over() {
+            return Err(String::new());
+        }
+        // Somebody can still swap a link on the way to it. Its REALPATH has none.
+        let path = out_of_reach.as_ref().map_or(path, |_| &real);
+        remove_tree_below(run, path, &real, out_of_reach.as_ref()).await
     })
 }
 
@@ -1806,17 +1979,24 @@ fn remove_remote_tree<'a>(
 /// REALPATH resolves links, as OpenSSH's does; one round trip stays open
 /// between the check and the change - see docs/SECURITY.md.)
 async fn still_resolves_to(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     path: &str,
     real: &str,
 ) -> Result<(), String> {
-    match sftp.canonicalize(path).await {
-        Ok(now) if now == real => Ok(()),
-        _ => Err(format!(
-            "{path} changed while it was being worked on (it no longer leads to {real}); \
-             nothing more was changed there"
-        )),
+    let now = sftp.canonicalize(path).await;
+    let now = now.map_err(|e| format!("REALPATH {path} failed: {}", sftp_error_detail(e)))?;
+    must_be(path, real, &now)
+}
+
+/// [`still_resolves_to`] when `now` is the REALPATH of `path`.
+fn must_be(path: &str, real: &str, now: &str) -> Result<(), String> {
+    if now == real {
+        return Ok(());
     }
+    Err(format!(
+        "{path} changed while it was being worked on (it no longer leads to {real}); \
+         nothing more was changed there"
+    ))
 }
 
 /// Depth-first recursive delete of a remote directory tree. Children are
@@ -1825,52 +2005,88 @@ async fn still_resolves_to(
 /// An entry whose type the server leaves out is removed by
 /// [`remove_untyped`]: REMOVE first, a folder only if it resolves to itself.
 ///
+/// What the listing calls neither a folder nor leaves open needs no LSTAT:
+/// REMOVE never follows a link and never removes a folder, so a listing that is
+/// wrong or old loses nothing. It goes in groups of [`DELETE_AT_ONCE`], all
+/// requests of one at once, where no other user can swap the folder while they
+/// are on their way. `out_of_reach` says that: it has the attributes of the
+/// folder then, which decide the same for the folders in it, and `path` is
+/// `real`. Elsewhere a group is one file, so that a swap costs one at most.
+///
 /// `real` is the REALPATH `path` had when it was classified as a folder
 /// ([`still_resolves_to`]): checked before the listing and before every
-/// change in the folder, so a folder another user swapped for a link stops
-/// the walk instead of being emptied through the link.
+/// change in the folder, a group being one, so a folder another user swapped
+/// for a link stops the walk instead of being emptied through the link.
+///
+/// When the user stops it, or a request had no answer, it ends before the next
+/// change, with the first error so far or an empty one.
 fn remove_tree_below<'a>(
-    sftp: &'a russh_sftp::client::SftpSession,
+    run: &'a RemoteDelete<'a>,
     path: &'a str,
     real: &'a str,
+    out_of_reach: Option<&'a russh_sftp::protocol::FileAttributes>,
 ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
     Box::pin(async move {
+        let sftp = run.sftp;
         let mut first_err: Option<String> = None;
-        still_resolves_to(sftp, path, real).await?;
-        let mut entries = sftp
-            .read_dir(path)
-            .await
-            .map_err(|e| format!("list {path}: {}", sftp_error_detail(e)))?;
-        while let Some(entry) = entries.next() {
-            let name = entry.file_name().to_string();
-            if name == "." || name == ".." {
-                continue;
+        run.still_resolves_to(path, real).await?;
+        let listed = sftp.read_dir(path).await;
+        let entries = run.heard(&format!("list {path}"), listed)?;
+        let (others, files): (Vec<_>, Vec<_>) = entries.partition(|entry| {
+            matches!(
+                classify_attrs(&entry.metadata()),
+                None | Some(EntryKind::Dir)
+            )
+        });
+        let at_once = out_of_reach.map_or(1, |_| DELETE_AT_ONCE);
+        for group in files.chunks(at_once) {
+            if run.is_over() {
+                return Err(first_err.unwrap_or_default());
             }
-            let child = format!("{}/{}", path.trim_end_matches('/'), name);
-            let md = match sftp.symlink_metadata(&child).await {
+            if let Err(why) = run.still_resolves_to(path, real).await {
+                return Err(after(first_err, why));
+            }
+            let paths = group.iter().map(|e| join_remote(path, &e.file_name()));
+            let group: Vec<_> = paths.collect();
+            let answers = sftp.remove_files(&group).await;
+            run.gone(answers.iter().filter(|answer| answer.is_ok()).count() as u64);
+            for (file, answer) in group.iter().zip(answers) {
+                if let Err(why) = run.heard(&format!("rm {file}"), answer) {
+                    first_err.get_or_insert(why);
+                }
+            }
+        }
+        for entry in others {
+            if run.is_over() {
+                return Err(first_err.unwrap_or_default());
+            }
+            let name = entry.file_name();
+            let child = join_remote(path, &name);
+            let md = sftp.symlink_metadata(&child).await;
+            let md = match run.heard(&format!("stat {child}"), md) {
                 Ok(m) => m,
-                Err(e) => {
+                Err(why) => {
                     // A child that vanishes mid-walk (or is unreadable) should
                     // not abort the whole delete - record and keep going.
-                    if first_err.is_none() {
-                        first_err = Some(format!("stat {child}: {}", sftp_error_detail(e)));
-                    }
+                    first_err.get_or_insert(why);
                     continue;
                 }
             };
             // Right before acting on the entry: the folder is still the one
             // that was classified, so `child` is inside it.
-            still_resolves_to(sftp, path, real).await?;
+            if let Err(why) = run.still_resolves_to(path, real).await {
+                return Err(after(first_err, why));
+            }
             let child_real = join_remote(real, &name);
             let res = match classify_attrs(&md) {
-                Some(EntryKind::Dir) => remove_tree_below(sftp, &child, &child_real).await,
+                Some(EntryKind::Dir) => {
+                    let is_ours = out_of_reach.is_some_and(|folder| run.is_ours(folder));
+                    remove_tree_below(run, &child, &child_real, is_ours.then_some(&md)).await
+                }
                 // Links and everything else are unlinked; a link is never
                 // followed.
-                Some(_) => sftp
-                    .remove_file(&child)
-                    .await
-                    .map_err(|e| format!("rm {child}: {}", sftp_error_detail(e))),
-                None => remove_untyped(sftp, &child, &child_real).await,
+                Some(_) => run.unlink(&child).await,
+                None => remove_untyped(run, &child, &child_real).await,
             };
             if let Err(e) = res {
                 if first_err.is_none() {
@@ -1878,16 +2094,19 @@ fn remove_tree_below<'a>(
                 }
             }
         }
-        still_resolves_to(sftp, path, real).await?;
+        if run.is_over() {
+            return Err(first_err.unwrap_or_default());
+        }
+        if let Err(why) = run.still_resolves_to(path, real).await {
+            return Err(after(first_err, why));
+        }
         // rmdir regardless, so a partially-emptied dir still goes away when it
         // became empty; surface the first child error only if the dir remains.
-        if let Err(e) = sftp.remove_dir(path).await {
-            let e = sftp_error_detail(e);
-            return Err(match first_err {
-                Some(fe) => format!("{fe} (rmdir {path}: {e})"),
-                None => format!("rmdir {path}: {e}"),
-            });
+        let removed = sftp.remove_dir(path).await;
+        if let Err(why) = run.heard(&format!("rmdir {path}"), removed) {
+            return Err(after(first_err, why));
         }
+        run.gone(1);
         Ok(())
     })
 }
@@ -1897,23 +2116,27 @@ fn remove_tree_below<'a>(
 /// simply gone - nothing to tell apart, and READLINK is not needed (it used
 /// to be, so a server without it kept every file). Only when REMOVE fails is
 /// the entry opened as a folder, and since that follows a link, it is
-/// emptied only when it resolves to itself (see [`resolves_to_itself`]);
-/// anything else is left, with REMOVE's error.
+/// emptied only when it resolves to itself (`child_real`, see
+/// [`resolves_to_itself`]); anything else is left, with REMOVE's error.
 async fn remove_untyped(
-    sftp: &russh_sftp::client::SftpSession,
+    run: &RemoteDelete<'_>,
     child: &str,
     child_real: &str,
 ) -> Result<(), String> {
-    let refused = match sftp.remove_file(child).await {
+    let refused = match run.unlink(child).await {
         Ok(()) => return Ok(()),
-        Err(e) => format!("rm {child}: {}", sftp_error_detail(e)),
+        Err(e) => e,
     };
-    if probe_folder(sftp, child).await != EntryKind::Dir {
+    if run.unanswered.get().is_some() {
         return Err(refused);
     }
-    match resolves_to_itself(sftp, child, &mut RealFolder::default()).await {
-        Ok(true) => remove_tree_below(sftp, child, child_real).await,
-        Ok(false) => Err(format!(
+    let listed = run.sftp.read_dir(child).await;
+    if run.heard(&format!("list {child}"), listed).is_err() {
+        return Err(refused);
+    }
+    match run.real(child).await {
+        Ok(real) if real == child_real => remove_tree_below(run, child, child_real, None).await,
+        Ok(_) => Err(format!(
             "{refused} (it leads to a folder somewhere else, which was left alone)"
         )),
         Err(why) => Err(format!("{refused} ({why})")),
@@ -1932,18 +2155,39 @@ pub async fn sftp_rename(
     Ok(serde_json::json!({ "ok": true }))
 }
 
-/// Rename the remote `from` to `to` ([`sftp_rename`]).
+/// Refuse the remote `path` when something is there, also when that is not known.
+async fn remote_name_is_free(
+    sftp: &crate::sftp::session::SftpSession,
+    path: &str,
+) -> CmdResult<()> {
+    match remote_entry(sftp, path).await {
+        Ok(None) => Ok(()),
+        Ok(Some(_)) => Err(already_exists(path)),
+        Err(why) => Err(CmdError(why)),
+    }
+}
+
+fn already_exists(path: &str) -> CmdError {
+    let name = path.rsplit('/').find(|n| !n.is_empty()).unwrap_or(path);
+    CmdError(format!("{name} already exists."))
+}
+
+/// Rename the remote `from` to `to` ([`sftp_rename`]), if nothing is there. OpenSSH refuses a
+/// name that is taken by itself, but on other servers a RENAME replaces what is there. What
+/// comes to `to` between the check and the RENAME such a server still replaces.
 async fn remote_rename(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     from: &str,
     to: &str,
 ) -> CmdResult<()> {
+    remote_name_is_free(sftp, to).await?;
     sftp.rename(from, to)
         .await
         .map_err(|e| describe_sftp_error("rename", e))
 }
 
-/// "Download as...": one remote file to a local path.
+/// "Download as...": one remote file to a local path, as a transfer in the queue. The answer
+/// is that of [`sftp_queue_add`].
 ///
 /// A6-02 (PARTIAL). The renderer picks `local` in the native save dialog
 /// (`system_pick_save_path`), which registers the path in the
@@ -1974,15 +2218,124 @@ pub async fn sftp_download(
     session_id: String,
     remote: String,
     local: String,
+    preserve_ts: Option<bool>, // keep the source mtime
 ) -> CmdResult<serde_json::Value> {
     let sftp = sftp_from_session(&app, &session_id)?;
     let granted = app.state::<super::DialogPathStore>().consume(&local);
     check_download_target(&local, granted, &SensitiveLocations::current())?;
-    download_to(&sftp, &remote, &local).await?;
-    Ok(serde_json::json!({ "ok": true, "local": local }))
+    let preserve_ts = preserve_ts.unwrap_or(false);
+    download_as(
+        &app,
+        &sftp,
+        session_id,
+        &remote,
+        local,
+        preserve_ts,
+        granted,
+    )
+    .await
 }
 
-/// Download `remote` into local path `local`, robust against SFTP servers
+/// What [`sftp_download`] does when its target is allowed. For any runtime, so that a test can
+/// run it. `granted`: the user has picked the target in the save dialog, which asks about a file
+/// that is there. So that very file may be replaced, but not a link, not a file that has changed
+/// by the turn of this one, and none after a restart: the queue asks about all others. It does
+/// not follow the settings, whose "Skip" would swallow a file that the user has named himself.
+pub(crate) async fn download_as<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    sftp: &crate::sftp::session::SftpSession,
+    session_id: String,
+    remote: &str,
+    local: String,
+    preserve_ts: bool,
+    granted: bool,
+) -> CmdResult<serde_json::Value> {
+    let ctx = ItemCtx {
+        server_name: server_name_of(app, &session_id)?,
+        on_exists: OnExists::Ask,
+        preserve_ts,
+        leave_out: LeaveOut::default(),
+        session_id: session_id.clone(),
+    };
+    let collecting = tfq::collecting(app, vec![session_id], false);
+    // Before the server is asked, which can take a while: it must be the file that the dialog
+    // has asked about.
+    let (local, agreed) = super::run_blocking(move || {
+        let local = std::path::Path::new(&local);
+        // As Download spells it: two transfers to one file must know that ([`tfq::written`]).
+        let path = match (local.parent(), local.file_name()) {
+            (Some(dir), Some(name)) => resolved_local_path(dir).join(name),
+            _ => local.to_path_buf(),
+        };
+        let agreed = tfq::agreed_to_replace(&path.display().to_string()).map_err(CmdError)?;
+        Ok((path, agreed))
+    })
+    .await?;
+    let md = file_to_download(sftp, remote).await?;
+    let mut item = ctx.download(remote, local, md.size.unwrap_or(0));
+    item.agreed = agreed.filter(|_| granted);
+    tfq::enqueue_more(app, vec![item], &collecting).map_err(CmdError)?;
+    Ok(serde_json::json!({ "ok": true, "added": 1, "paused": collecting.holds() }))
+}
+
+/// The name of the server of a session, for its transfers.
+fn server_name_of<R: tauri::Runtime>(app: &AppHandle<R>, session_id: &str) -> CmdResult<String> {
+    app.state::<StdArc<SessionRegistry>>()
+        .list()
+        .into_iter()
+        .find(|(id, _, _, _, _)| id == session_id)
+        .map(|(_, name, _, _, _)| name)
+        .ok_or_else(|| CmdError("The connection has ended.".into()))
+}
+
+/// What STAT says of `remote`, which has to be a file. A folder, or a pipe, socket or device
+/// (opening a pipe for reading blocks the server until a writer appears), is refused from its
+/// type before anything is opened - on a server that leaves the type bits out, after asking
+/// (see [`picked_root_kind`]).
+async fn file_to_download(
+    sftp: &crate::sftp::session::SftpSession,
+    remote: &str,
+) -> Result<russh_sftp::protocol::FileAttributes, CmdError> {
+    let md = sftp
+        .metadata(remote)
+        .await
+        .map_err(|e| describe_sftp_error("stat", e))?;
+    match picked_root_kind(sftp, remote, &md).await {
+        EntryKind::Dir => {
+            Err(CmdError(format!(
+                "{remote} is a folder, not a file - download folders with Download, which copies everything in them."
+            )))
+        }
+        EntryKind::Other => {
+            Err(CmdError(format!(
+                "{remote} is not a regular file (a pipe, socket or device), so it cannot be downloaded."
+            )))
+        }
+        // Never opened on a guess: it could be a folder, or a pipe whose
+        // read blocks the server.
+        EntryKind::Unknown => {
+            Err(CmdError(format!(
+                "Could not tell whether {remote} is a file or a folder (the server does not say), so it was not downloaded."
+            )))
+        }
+        EntryKind::File | EntryKind::Symlink => Ok(md),
+    }
+}
+
+/// What [`download_to_hashed`] fetched.
+struct Downloaded {
+    /// SHA-256 of the bytes written - computed while writing them, so a change
+    /// made to the local file right after the rename is not mistaken for them.
+    sha256: String,
+    /// The remote file as the STAT the download was based on saw it.
+    stamp: RemoteStamp,
+    /// Its permission bits (`st_mode & 0o7777`).
+    mode: Option<u32>,
+}
+
+/// Download `remote` into local path `local`, the copy of an edit session, and
+/// say what was downloaded. A server that reports no size is read to its end
+/// (it used to give an empty file). Robust against SFTP servers
 /// that answer a read crossing EOF with SSH_FX_FAILURE instead of a short
 /// read (seen in the wild on some sftp-server bridges/gateways; reproduced
 /// against the dev-sshd fixture in EOF-FAILURE mode - the exact
@@ -1997,73 +2350,20 @@ pub async fn sftp_download(
 ///    read handle with SSH_FX_FAILURE, the data has already landed locally,
 ///    so the transfer is treated as complete (logged, not failed).
 ///
-/// The bytes are staged in `<local>.part` and renamed over `local` only once
-/// the whole file is in (A7-34), like the queue does. This used to write
-/// straight to `local` after unlinking whatever was there, so a failure part
-/// way - a dropped connection after the user confirmed "replace" in the save
-/// dialog - left a truncated file where the original had been. Any failure now
-/// deletes the partial and leaves `local` exactly as it was. (The edit-staging
-/// flow shares this function; its names are fresh, so it just gains the
-/// atomic finish.) The staged copy is fsynced before that rename, so a crash
-/// right after it cannot leave an empty or partial file under the final name.
-///
-/// Only a file is downloaded: a folder, or a pipe, socket or device (opening
-/// a pipe for reading blocks the server until a writer appears), is refused
-/// from its type before anything is opened - on a server that leaves the
-/// type bits out, after asking (see [`picked_root_kind`]).
-pub async fn download_to(
-    sftp: &russh_sftp::client::SftpSession,
-    remote: &str,
-    local: &str,
-) -> Result<(), CmdError> {
-    download_to_hashed(sftp, remote, local).await.map(drop)
-}
-
-/// What [`download_to_hashed`] fetched.
-struct Downloaded {
-    /// SHA-256 of the bytes written - computed while writing them, so a change
-    /// made to the local file right after the rename is not mistaken for them.
-    sha256: String,
-    /// The remote file as the STAT the download was based on saw it.
-    stamp: RemoteStamp,
-    /// Its permission bits (`st_mode & 0o7777`).
-    mode: Option<u32>,
-}
-
-/// [`download_to`], also returning what was downloaded. A server that reports
-/// no size is read to its end (it used to give an empty file).
+/// The bytes are staged in `<local>.sshspan-part` and renamed over `local`
+/// only once the whole file is in (A7-34), like the queue does. Any failure
+/// deletes the partial and leaves `local` exactly as it was. The staged copy
+/// is fsynced before that rename, so a crash right after it cannot leave an
+/// empty or partial file under the final name.
 async fn download_to_hashed(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     remote: &str,
     local: &str,
 ) -> Result<Downloaded, CmdError> {
     use sha2::{Digest, Sha256};
     use tokio::io::AsyncReadExt;
 
-    let md = sftp
-        .metadata(remote)
-        .await
-        .map_err(|e| describe_sftp_error("stat", e))?;
-    match picked_root_kind(sftp, remote, &md).await {
-        EntryKind::Dir => {
-            return Err(CmdError(format!(
-                "{remote} is a folder, not a file - download folders with Download, which copies everything in them."
-            )))
-        }
-        EntryKind::Other => {
-            return Err(CmdError(format!(
-                "{remote} is not a regular file (a pipe, socket or device), so it cannot be downloaded."
-            )))
-        }
-        // Never opened on a guess: it could be a folder, or a pipe whose
-        // read blocks the server.
-        EntryKind::Unknown => {
-            return Err(CmdError(format!(
-                "Could not tell whether {remote} is a file or a folder (the server does not say), so it was not downloaded."
-            )))
-        }
-        EntryKind::File | EntryKind::Symlink => {}
-    }
+    let md = file_to_download(sftp, remote).await?;
     // Unknown size: read to the end (`u64::MAX` = no clamp, no completeness
     // check), like the queue does.
     let size = md.size.unwrap_or(u64::MAX);
@@ -2073,13 +2373,23 @@ async fn download_to_hashed(
         .open(remote)
         .await
         .map_err(|e| describe_sftp_error("open", e))?;
-    let part = crate::sftp::queue::part_path(local);
+    if let Some(size) = md.size {
+        remote_file.read_ahead(size);
+    }
+    let part = tfq::part_path(local);
+    // The queue's rules for what is there: the copy from before is replaced and its
+    // permissions are kept, but not a link, and not a file that turns up during the
+    // download.
+    let dest = tfq::local_target(local, OnExists::Overwrite, tfq::SizeTime::default())
+        .map_err(|e| CmdError(e.to_string()))?
+        .ok_or_else(|| CmdError(format!("{local} was not replaced.")))?;
     // Removes the partial on every early exit; disarmed after the rename.
     let mut part_guard = PartFileGuard(Some(PathBuf::from(&part)));
     // Replace-without-following, not File::create: see create_transfer_file.
     let mut local_file = crate::sftp::create_transfer_file(std::path::Path::new(&part))
         .await
         .map_err(|e| CmdError(format!("local create failed: {e}")))?;
+    tfq::keep_local_mode(&local_file, dest.old.as_ref(), 0o600).await;
 
     // 256 KiB chunks (matches russh-sftp's max_packet_len), each clamped to the
     // remaining bytes. A short read (< requested) means EOF on well-behaved
@@ -2112,6 +2422,7 @@ async fn download_to_hashed(
         .map_err(|e| CmdError(format!("local fsync failed: {e}")))?;
     #[cfg(test)]
     tests::note_download_step(local, "fsync");
+    tfq::keep_local_mode(&local_file, dest.old.as_ref(), 0).await;
     drop(local_file);
 
     if size != u64::MAX && done < size {
@@ -2131,9 +2442,11 @@ async fn download_to_hashed(
     // atomic rename over an existing file on every platform std supports).
     #[cfg(test)]
     tests::note_download_step(local, "rename");
-    tokio::fs::rename(&part, local)
-        .await
-        .map_err(|e| CmdError(format!("local rename failed: {e}")))?;
+    super::run_blocking(move || {
+        tfq::put_local_in_place(std::path::Path::new(&part), done, &dest)
+            .map_err(|e| CmdError(e.to_string()))
+    })
+    .await?;
     part_guard.0 = None;
     Ok(Downloaded {
         sha256: format!("{:x}", hasher.finalize()),
@@ -2143,7 +2456,7 @@ async fn download_to_hashed(
 }
 
 /// Deletes a staged `.part` file when dropped unless disarmed (set to `None`):
-/// every error path out of [`download_to`] leaves nothing behind.
+/// every error path out of [`download_to_hashed`] leaves nothing behind.
 struct PartFileGuard(Option<PathBuf>);
 
 impl Drop for PartFileGuard {
@@ -2528,7 +2841,7 @@ struct EditUpload {
 /// edit session picks it, so it knows which file a failed swap left (see
 /// [`EditSync::upload`]).
 async fn upload_edited_file_as(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     local: &std::path::Path,
     target: &str,
     mode: Option<u32>,
@@ -2656,7 +2969,7 @@ async fn upload_edited_file_as(
 /// [`upload_edited_file_as`] with a fresh temporary name.
 #[cfg(all(test, unix))]
 async fn upload_edited_file(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     local: &std::path::Path,
     target: &str,
     mode: Option<u32>,
@@ -2678,7 +2991,7 @@ fn edit_temp_name(target: &str) -> String {
 /// does not carry the underlying Win32 error number. A permanent refusal is
 /// still reported with the leftover's path.
 async fn remove_edit_temp(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     path: &str,
 ) -> Result<(), russh_sftp::client::error::Error> {
     use russh_sftp::protocol::StatusCode;
@@ -2694,7 +3007,7 @@ async fn remove_edit_temp(
 /// One live edit session: the staged copy, the remote file it syncs back to,
 /// and what the session knows about both.
 pub(crate) struct EditSync {
-    sftp: Arc<russh_sftp::client::SftpSession>,
+    sftp: Arc<crate::sftp::session::SftpSession>,
     session_id: String,
     /// The renderer's handle on this session (events, `sftp_edit_resolve`).
     edit_id: String,
@@ -3276,27 +3589,35 @@ pub async fn sftp_open_for_edit(
     remote: String,
 ) -> CmdResult<serde_json::Value> {
     use tauri::Emitter;
+    let generation = crate::commands::capture_vault_generation(&app)?;
     let sftp = sftp_from_session(&app, &session_id)?;
     let app_for_events = app.clone();
     let emit: Arc<dyn Fn(serde_json::Value) + Send + Sync> = Arc::new(move |payload| {
         let _ = app_for_events.emit("sftp-edit-sync", payload);
     });
-    open_for_edit_in(
-        &app.state::<EditRegistry>(),
+    let edits = app.state::<EditRegistry>();
+    let opened = open_for_edit_in(
+        &edits,
         sftp,
-        session_id,
+        session_id.clone(),
         remote,
         edit_temp_dir(),
         emit,
     )
-    .await
+    .await?;
+    // A lock ends all edits, but this one could come after it.
+    if let Err(locked) = crate::commands::require_generation_current(&app, generation) {
+        edits.stop_all_for_session(&session_id);
+        return Err(locked);
+    }
+    Ok(opened)
 }
 
 /// [`sftp_open_for_edit`] without the `AppHandle`: the registry, the
 /// session's SFTP channel, the folder to stage in and where events go.
 async fn open_for_edit_in(
     edit_registry: &EditRegistry,
-    sftp: Arc<russh_sftp::client::SftpSession>,
+    sftp: Arc<crate::sftp::session::SftpSession>,
     session_id: String,
     remote: String,
     temp_dir: PathBuf,
@@ -3513,7 +3834,7 @@ struct StagedEdit {
 /// bytes it wrote. The path a save writes is `remote` with symbolic links
 /// resolved, so editing through a link updates the file it points at.
 async fn stage_for_edit(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     remote: &str,
     local: &std::path::Path,
 ) -> Result<StagedEdit, String> {
@@ -3668,43 +3989,28 @@ impl Drop for ClosingMark<'_> {
 pub fn sftp_close(app: AppHandle, session_id: String) -> CmdResult<serde_json::Value> {
     app.state::<EditRegistry>()
         .stop_all_for_session(&session_id);
-    app.state::<KeepaliveRegistry>().stop(&session_id);
     app.state::<SftpRegistry>().remove(&session_id);
     Ok(serde_json::json!({ "ok": true }))
 }
 
 // ─── transfer queue ────────────────────────────────────────────────────────
 
+use crate::sftp::leave_out::LeaveOut;
 use crate::sftp::queue::{
-    self as tfq, clear_finished as q_clear, emit_queue, enqueue as q_enqueue, retry_job as q_retry,
-    JobKind, QueuedItem, ResumeMode,
+    self as tfq, clear_finished as q_clear, emit_queue, JobKind, OnExists, QueuedItem,
 };
 
-/// Resolve the resume mode for a queue-add call: explicit argument wins,
-/// otherwise the stored default (`setting.sftpResumeDefault`, itself
-/// defaulting to "ask" - the UI layer resolves Ask before enqueue).
-fn resolve_resume_mode(app: &AppHandle, resume: Option<&str>) -> ResumeMode {
-    let raw = match resume.map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        Some(s) => s.to_string(),
-        None => app
-            .state::<AppState>()
-            .db
-            .get_config("setting.sftpResumeDefault")
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| "ask".to_string()),
+/// Why the name that the user typed for a file cannot be one, where the job writes it: the
+/// rules for the names of downloads, and on a server only that it is a name.
+pub(crate) fn name_refusal(kind: JobKind, name: &str) -> Option<String> {
+    let is_one = match kind {
+        JobKind::Download => is_plain_local_name(name),
+        _ => !matches!(name, "" | "." | "..") && !name.contains(['/', '\0']),
     };
-    ResumeMode::from_str_loose(&raw)
-}
-
-/// Resolve the resume mode for one queued item: the item's own `resume` field
-/// wins, otherwise the batch-wide value. The renderer's conflict dialog decides
-/// per file, so a batch may mix actions.
-fn item_resume(item: &serde_json::Value, batch: ResumeMode) -> ResumeMode {
-    match item.get("resume").and_then(|v| v.as_str()) {
-        Some(s) if !s.trim().is_empty() => ResumeMode::from_str_loose(s),
-        _ => batch,
-    }
+    (!is_one).then(|| match name {
+        "" => "Type a name.".to_string(),
+        _ => format!("{name:?} cannot be used as a file name."),
+    })
 }
 
 /// Expand one picked local path into upload jobs - a file becomes one, a
@@ -3725,28 +4031,38 @@ fn item_resume(item: &serde_json::Value, batch: ResumeMode) -> ResumeMode {
 /// parent's plus its name - and is checked once, and a file is judged by its
 /// folder's resolved path plus its own name, without touching the disk. Only
 /// a linked file is resolved, because it is followed.
-fn expand_upload(
+fn expand_upload<'a>(
     local: &std::path::Path,
     remote: &str,
-    ctx: &ItemCtx,
-    sensitive: &SensitiveLocations,
-) -> Result<(Vec<QueuedItem>, Notes), String> {
+    ctx: &'a ItemCtx,
+    sensitive: &'a SensitiveLocations,
+) -> Result<UploadWalk<'a>, String> {
     let mut walk = UploadWalk {
         ctx,
         sensitive,
         jobs: Vec::new(),
+        folders: Vec::new(),
         notes: Notes::default(),
+        left_out: 0,
     };
     walk.pick(local, remote)?;
-    Ok((walk.jobs, walk.notes))
+    Ok(walk)
 }
+
+/// A folder of an upload or a "Send to" with no file to send in it or below it: its path here, or
+/// on the server that it comes from, and the one on the server. The queue has only files, and these
+/// make the folders above them.
+type LoneFolder = (String, String);
 
 /// One upload pick being expanded (see [`expand_upload`]).
 struct UploadWalk<'a> {
     ctx: &'a ItemCtx,
     sensitive: &'a SensitiveLocations,
     jobs: Vec<QueuedItem>,
+    /// Those above others come first.
+    folders: Vec<LoneFolder>,
     notes: Notes,
+    left_out: usize,
 }
 
 impl UploadWalk<'_> {
@@ -3773,8 +4089,10 @@ impl UploadWalk<'_> {
     /// has no recursion depth to overflow.
     fn folder(&mut self, root: &std::path::Path, remote: &str) {
         let resolved = canonical(root).unwrap_or_else(|_| root.to_path_buf());
-        let mut stack = vec![(root.to_path_buf(), resolved, remote.to_string())];
-        while let Some((dir, dir_resolved, dir_remote)) = stack.pop() {
+        // Each folder that was read, the place of the one above it, and whether a file goes there.
+        let mut read: Vec<(LoneFolder, Option<usize>, bool)> = Vec::new();
+        let mut stack = vec![(root.to_path_buf(), resolved, remote.to_string(), None)];
+        while let Some((dir, dir_resolved, dir_remote, above)) = stack.pop() {
             if let Some(why) = self.sensitive.folder_read_refusal(&dir, &dir_resolved) {
                 self.notes.push(format!(
                     "skipped {} and everything in it: {why}",
@@ -3789,6 +4107,7 @@ impl UploadWalk<'_> {
                     continue;
                 }
             };
+            let (at, files) = (read.len(), self.jobs.len());
             for entry in entries {
                 let entry = match entry {
                     Ok(entry) => entry,
@@ -3798,6 +4117,10 @@ impl UploadWalk<'_> {
                     }
                 };
                 let (path, name) = (entry.path(), entry.file_name());
+                if self.ctx.leave_out.has(&name.to_string_lossy()) {
+                    self.left_out += 1;
+                    continue;
+                }
                 let child_remote = join_remote(&dir_remote, &name.to_string_lossy());
                 // DirEntry::file_type does not follow a link.
                 match entry.file_type() {
@@ -3806,8 +4129,16 @@ impl UploadWalk<'_> {
                             self.skip(&path, &why);
                         }
                     }
+                    // Two such names can be the same as text. The files in it cannot be sent
+                    // either: their jobs have the path as text, which leads nowhere.
+                    Ok(kind) if kind.is_dir() && name.to_str().is_none() => {
+                        self.notes.push(format!(
+                            "skipped {} and everything in it: its name cannot be sent",
+                            path.display()
+                        ));
+                    }
                     Ok(kind) if kind.is_dir() => {
-                        stack.push((path, dir_resolved.join(&name), child_remote));
+                        stack.push((path, dir_resolved.join(&name), child_remote, Some(at)));
                     }
                     Ok(kind) if kind.is_file() => {
                         self.file(&entry, &dir_resolved.join(&name), &child_remote);
@@ -3816,7 +4147,16 @@ impl UploadWalk<'_> {
                     Err(e) => self.skip(&path, &format!("it could not be read ({e})")),
                 }
             }
+            let folder = (dir.display().to_string(), dir_remote);
+            read.push((folder, above, self.jobs.len() > files));
         }
+        for at in (0..read.len()).rev() {
+            if let (_, Some(above), true) = read[at] {
+                read[above].2 = true;
+            }
+        }
+        let lone = read.into_iter().filter(|(_, _, has_file)| !has_file);
+        self.folders.extend(lone.map(|(folder, _, _)| folder));
     }
 
     /// A regular file met by the walk; `resolved` is its folder's resolved
@@ -4079,7 +4419,7 @@ fn classify_attrs(md: &russh_sftp::protocol::FileAttributes) -> Option<EntryKind
 /// (its LSTAT fails, say) is `Unknown` - left alone by every walk - and
 /// carries the reason.
 async fn list_remote_dir(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     dir: &str,
 ) -> Result<Vec<ListedEntry>, String> {
     let entries = sftp.read_dir(dir).await.map_err(sftp_error_detail)?;
@@ -4134,7 +4474,7 @@ struct Untyped {
 /// refused or the entry gone, REALPATH failing, the folder probe refused -
 /// is `Unknown`: left alone, never guessed, and returned with what failed.
 async fn classify_untyped(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     path: &str,
 ) -> (EntryKind, Option<String>) {
     let untyped = classify_untyped_in(sftp, path, &mut RealFolder::default()).await;
@@ -4144,7 +4484,7 @@ async fn classify_untyped(
 /// [`classify_untyped`], with what it found out; the REALPATH of the folder
 /// `path` is in is kept in `parent` for the next entry of that folder.
 async fn classify_untyped_in(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     path: &str,
     parent: &mut RealFolder,
 ) -> Untyped {
@@ -4213,7 +4553,7 @@ struct RealFolder(Option<(String, String)>);
 /// why it could not be checked. The folder's REALPATH is kept in `parent`:
 /// one round trip per folder, not per entry.
 async fn resolves_to_itself(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     path: &str,
     parent: &mut RealFolder,
 ) -> Result<bool, String> {
@@ -4257,7 +4597,7 @@ async fn resolves_to_itself(
 /// when it is known not to be a link and LSTAT reports exactly `written`
 /// bytes: only a positive sign of a link or a folder refuses it.
 pub(crate) async fn regular_file_attrs(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     path: &str,
     written: Option<u64>,
 ) -> Result<russh_sftp::protocol::FileAttributes, String> {
@@ -4265,6 +4605,16 @@ pub(crate) async fn regular_file_attrs(
         .symlink_metadata(path)
         .await
         .map_err(|e| format!("{path} could not be checked ({})", sftp_error_detail(e)))?;
+    if_regular_file(sftp, path, md, written).await
+}
+
+/// [`regular_file_attrs`] for attributes `md` that LSTAT has just reported.
+pub(crate) async fn if_regular_file(
+    sftp: &crate::sftp::session::SftpSession,
+    path: &str,
+    md: russh_sftp::protocol::FileAttributes,
+    written: Option<u64>,
+) -> Result<russh_sftp::protocol::FileAttributes, String> {
     let untyped = match classify_attrs(&md) {
         Some(kind) => Untyped {
             kind,
@@ -4289,10 +4639,43 @@ pub(crate) async fn regular_file_attrs(
     }
 }
 
+/// What is at `path`, and its attributes as LSTAT reports them. `Ok(None)`
+/// only when the server says there is no such file; a check that failed is an
+/// error, never "nothing there". `Unknown` is never a link here: an entry that
+/// cannot be told from one is an error too.
+pub(crate) async fn remote_entry(
+    sftp: &crate::sftp::session::SftpSession,
+    path: &str,
+) -> Result<Option<(EntryKind, russh_sftp::protocol::FileAttributes)>, String> {
+    use russh_sftp::protocol::StatusCode;
+    let md = match sftp.symlink_metadata(path).await {
+        Ok(md) => md,
+        Err(e) if sftp_status(&e, &[StatusCode::NoSuchFile]) => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "{path} could not be checked on the server ({})",
+                sftp_error_detail(e)
+            ))
+        }
+    };
+    if let Some(kind) = classify_attrs(&md) {
+        return Ok(Some((kind, md)));
+    }
+    let untyped = classify_untyped_in(sftp, path, &mut RealFolder::default()).await;
+    if untyped.kind == EntryKind::Unknown && !untyped.not_a_link {
+        // It may be a link, and nothing may be written through one unasked.
+        return Err(format!(
+            "{path} could not be checked on the server ({})",
+            untyped.why.unwrap_or_default()
+        ));
+    }
+    Ok(Some((untyped.kind, md)))
+}
+
 /// What LSTAT says `path` is (`None` when nothing is there), with
 /// [`classify_untyped`] for a server that leaves the type bits out.
 pub(crate) async fn lstat_kind(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     path: &str,
 ) -> Option<EntryKind> {
     let md = sftp.symlink_metadata(path).await.ok()?;
@@ -4313,7 +4696,7 @@ fn readlink_says_not_a_link(e: &russh_sftp::client::error::Error) -> bool {
 
 /// Whether `path` opens as a folder (following a link, like STAT); see
 /// [`folder_probe_kind`].
-async fn probe_folder(sftp: &russh_sftp::client::SftpSession, path: &str) -> EntryKind {
+async fn probe_folder(sftp: &crate::sftp::session::SftpSession, path: &str) -> EntryKind {
     folder_probe_kind(sftp.read_dir(path).await.map(drop))
 }
 
@@ -4335,7 +4718,7 @@ fn folder_probe_kind(outcome: Result<(), russh_sftp::client::error::Error>) -> E
 }
 
 /// Whether an SFTP error is a status reply with one of `codes`.
-fn sftp_status(
+pub(crate) fn sftp_status(
     e: &russh_sftp::client::error::Error,
     codes: &[russh_sftp::protocol::StatusCode],
 ) -> bool {
@@ -4413,6 +4796,7 @@ struct DownloadPlan {
     dirs: Vec<PlannedDir>,
     files: Vec<PlannedFile>,
     notes: Notes,
+    left_out: usize,
 }
 
 /// A local folder a download plan creates.
@@ -4552,25 +4936,17 @@ fn unknown_kind_note(remote: &str, why: Option<&str>) -> String {
     }
 }
 
-/// Everything about one `sftp_queue_add` item that is not a path.
+/// Everything about the items of one `sftp_queue_add` call that is not a path.
 struct ItemCtx {
     session_id: String,
     server_name: String,
-    resume: ResumeMode,
+    on_exists: OnExists,
     preserve_ts: bool,
+    /// Not sent with a folder that has them. What the user picked is not looked at.
+    leave_out: LeaveOut,
 }
 
 impl ItemCtx {
-    /// The item's settings for `item` of `batch`.
-    fn new(item: &serde_json::Value, batch: &BatchCtx<'_>) -> Self {
-        Self {
-            session_id: batch.session_id.to_string(),
-            server_name: batch.server_name.to_string(),
-            resume: item_resume(item, batch.resume),
-            preserve_ts: batch.preserve_ts,
-        }
-    }
-
     fn job(&self, kind: JobKind, local: &std::path::Path, remote: &str, size: u64) -> QueuedItem {
         QueuedItem {
             kind,
@@ -4580,7 +4956,8 @@ impl ItemCtx {
             remote_path: remote.to_string(),
             size,
             target: None,
-            resume: Some(self.resume),
+            on_exists: self.on_exists,
+            agreed: None,
             // Honoured for downloads too: the queue stamps the remote mtime
             // onto the finished file (A7-36).
             preserve_ts: Some(self.preserve_ts),
@@ -4600,7 +4977,10 @@ impl ItemCtx {
 #[derive(Default)]
 struct ExpandedDownload {
     items: Vec<QueuedItem>,
+    /// The folders that are new here and get no file, neither in them nor below them.
+    folders: Vec<String>,
     notes: Notes,
+    left_out: usize,
 }
 
 /// `root` + `rel`, each component re-checked by [`safe_join_under`] so a
@@ -4630,34 +5010,24 @@ fn join_local(root: &std::path::Path, rel: &[String]) -> Option<PathBuf> {
 /// (Its tests need the unix-only in-process SFTP server.)
 #[cfg(all(test, unix))]
 async fn expand_download(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     remote: &str,
     root: &std::path::Path,
     ctx: &ItemCtx,
-    local_name: Option<&str>,
 ) -> Result<ExpandedDownload, String> {
-    expand_download_with(
-        sftp,
-        remote,
-        root,
-        ctx,
-        local_name,
-        &SensitiveLocations::current(),
-    )
-    .await
+    expand_download_with(sftp, remote, root, ctx, &SensitiveLocations::current()).await
 }
 
 /// [`expand_download`] with the sensitive locations given.
 #[cfg(all(test, unix))]
 async fn expand_download_with(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     remote: &str,
     root: &std::path::Path,
     ctx: &ItemCtx,
-    local_name: Option<&str>,
     sensitive: &SensitiveLocations,
 ) -> Result<ExpandedDownload, String> {
-    let prepared = prepare_download(sftp, remote, local_name).await?;
+    let prepared = prepare_download(sftp, remote, &ctx.leave_out).await?;
     let mut out = ExpandedDownload::default();
     if let Some(why) = materialize_download(prepared, root, ctx, sensitive, &mut out) {
         out.notes.push(why);
@@ -4685,9 +5055,9 @@ enum Prepared {
 /// bits out a folder was queued as one file) and walk it if it is a folder.
 /// Touches nothing locally.
 async fn prepare_download(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     remote: &str,
-    local_name: Option<&str>,
+    leave_out: &LeaveOut,
 ) -> Result<Prepared, String> {
     let md = sftp
         .metadata(remote)
@@ -4699,11 +5069,8 @@ async fn prepare_download(
         EntryKind::File | EntryKind::Symlink => {
             // The name comes from the user-picked remote path (not a ReadDir
             // entry), but is sanitized anyway - the path string still
-            // originates from the server's view of the filesystem. A
-            // renderer-supplied `local_name` (the download-rename conflict
-            // action) replaces the basename and goes through the same
-            // checks, so a rename cannot escape the destination either.
-            let name = local_name.unwrap_or_else(|| remote.rsplit('/').next().unwrap_or("file"));
+            // originates from the server's view of the filesystem.
+            let name = remote.rsplit('/').next().unwrap_or("file");
             Ok(Prepared::File {
                 remote: remote.to_string(),
                 size: md.size.unwrap_or(0),
@@ -4720,10 +5087,18 @@ async fn prepare_download(
                     "skipped {remote}: {raw_dir:?} cannot be used as a local folder name"
                 )));
             };
-            let plan = plan_download(remote, &root_name, |dir| async move {
-                list_remote_dir(sftp, &dir).await
-            })
-            .await?;
+            // What is left out is no part of the walk: it does not count for its limit either.
+            let left_out = std::sync::atomic::AtomicUsize::new(0);
+            let count = &left_out;
+            let list = |dir: String| async move {
+                let mut entries = list_remote_dir(sftp, &dir).await?;
+                let all = entries.len();
+                entries.retain(|entry| !leave_out.has(&entry.name));
+                count.fetch_add(all - entries.len(), Ordering::SeqCst);
+                Ok(entries)
+            };
+            let mut plan = plan_download(remote, &root_name, list).await?;
+            plan.left_out = left_out.into_inner();
             Ok(Prepared::Folder(plan))
         }
         // Reading a FIFO blocks the server until a writer appears.
@@ -4784,10 +5159,12 @@ fn materialize_download(
         }
     }
     out.notes.extend(plan.notes);
+    out.left_out = plan.left_out;
 
     // The walk is within its caps; now (and only now) touch the disk.
     // `made`: each folder created, with its resolved path.
     let mut made: std::collections::HashMap<PathBuf, PathBuf> = std::collections::HashMap::new();
+    let mut new: Vec<PathBuf> = Vec::new();
     let mut rejected: Vec<PathBuf> = Vec::new();
     for dir in &plan.dirs {
         let Some(path) = join_local(root, &dir.rel) else {
@@ -4804,6 +5181,7 @@ fn materialize_download(
             rejected.push(path);
             continue;
         }
+        let was_there = path.exists();
         let created = std::fs::create_dir_all(&path);
         // create_dir_all may have been steered through a symlinked directory
         // (planted locally, or created by another queued job): re-anchor at
@@ -4813,6 +5191,9 @@ fn materialize_download(
             .filter(|real| super::path_starts_with(real, root));
         match (created, real) {
             (Ok(()), Some(real)) => {
+                if !was_there {
+                    new.push(path.clone());
+                }
                 made.insert(path, real);
             }
             _ => {
@@ -4841,6 +5222,18 @@ fn materialize_download(
             None => out.items.push(ctx.download(&file.remote, path, file.size)),
         }
     }
+    let mut with_files = std::collections::HashSet::new();
+    for item in &out.items {
+        let above = std::path::Path::new(&item.local_path).ancestors().skip(1);
+        for dir in above {
+            if !with_files.insert(dir) {
+                break; // and so are those above it
+            }
+        }
+    }
+    let lone = new.iter().filter(|dir| !with_files.contains(dir.as_path()));
+    out.folders
+        .extend(lone.map(|dir| dir.display().to_string()));
     None
 }
 
@@ -4848,8 +5241,8 @@ fn materialize_download(
 /// touching the disk: its folder was checked in full and resolved when it was
 /// made (`made`: folder -> resolved folder), so the file's resolved path is
 /// that folder plus the file's own name. (A link already sitting at the
-/// file's path is replaced, never written through: the queue writes a fresh
-/// `<name>.part` without following links and renames it over the name.)
+/// file's path is never written through: the queue follows only a link that the user
+/// was asked about.)
 fn file_write_refusal(
     path: &std::path::Path,
     made: &std::collections::HashMap<PathBuf, PathBuf>,
@@ -4873,11 +5266,10 @@ fn file_write_refusal(
 /// Give every download of one `sftp_queue_add` batch a local path no other job
 /// of the batch writes to (A7-57). Two remote names can map to ONE local path:
 /// `back:up` and `back_up` both sanitize to `back_up`, and `README` / `readme`
-/// are the same file on a case-insensitive filesystem. The jobs then share one
-/// `<name>.part` and run concurrently, so one file is silently lost or the
-/// interleaved writers produce a corrupt file that still passes the size check.
-/// The later job is renamed `name (1).ext` (then `(2)`...), and each rename is
-/// reported.
+/// are the same file on a case-insensitive filesystem. The queue runs such jobs
+/// one after the other, and the second would find its name taken. So the later
+/// job is renamed `name (1).ext` (then `(2)`...), and each
+/// rename is reported.
 ///
 /// Case is folded on EVERY platform: whether the destination is
 /// case-insensitive cannot be told from the OS (a Linux download folder can be
@@ -4894,33 +5286,17 @@ fn dedupe_local_targets(items: &mut [QueuedItem]) -> Vec<String> {
         }
         let original = item.local_path.clone();
         let renamed = (1u32..)
-            .map(|n| numbered_local_name(&original, n))
+            .map(|n| tfq::numbered(JobKind::Download, &original, n))
             .find(|candidate| taken.insert(key(candidate)))
             .expect("an unbounded counter always yields a free name");
         notes.push(format!(
             "{original} was saved as {renamed}: another download of this batch has the same local name"
         ));
         item.local_path = renamed;
+        // The settings do not mean a file that has this name, which nobody has chosen.
+        item.on_exists = item.on_exists.once_used();
     }
     notes
-}
-
-/// `dir/name.ext` → `dir/name (n).ext` (`.bashrc` → `.bashrc (1)`,
-/// `x.tar.gz` → `x.tar (1).gz`).
-fn numbered_local_name(path: &str, n: u32) -> String {
-    let p = std::path::Path::new(path);
-    let stem = p
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let name = match p.extension() {
-        Some(ext) => format!("{stem} ({n}).{}", ext.to_string_lossy()),
-        None => format!("{stem} ({n})"),
-    };
-    match p.parent() {
-        Some(dir) => dir.join(name).display().to_string(),
-        None => name,
-    }
 }
 
 /// What a recursive chmod did.
@@ -5045,6 +5421,7 @@ where
 /// Add transfers to the background queue. `items` is a list of
 /// `{local, remote}` pairs plus a direction; directories are expanded
 /// recursively. Requires a destination directory for downloads.
+/// `paused` in the answer: the files wait for Resume.
 #[tauri::command]
 pub async fn sftp_queue_add(
     app: AppHandle,
@@ -5052,8 +5429,8 @@ pub async fn sftp_queue_add(
     direction: String,             // "upload" | "download"
     items: Vec<serde_json::Value>, // [{local, remote}] - remote for downloads may be a dir
     dest_dir: Option<String>,      // local dir for downloads
-    resume: Option<String>, // "overwrite" | "resume" | "ask" (default: setting.sftpResumeDefault)
-    preserve_ts: Option<bool>, // keep the source mtime: remote on uploads, local on downloads
+    preserve_ts: Option<bool>,     // keep the source mtime: remote on uploads, local on downloads
+    paused: Option<bool>,          // add only, do not start
 ) -> CmdResult<serde_json::Value> {
     require_unlocked(&app)?;
     // Parse explicitly and reject anything else.
@@ -5079,62 +5456,36 @@ pub async fn sftp_queue_add(
             )))
         }
     };
-    // Ask/Overwrite/Resume - resolved once here, threaded into every
-    // expanded job. An item may override it (`resume` on the item object):
-    // the renderer resolves conflicts per file in its dialog, so a batch can
-    // legitimately contain "skip this one, resume that one". Without the
-    // per-item read the batch-wide value won and every dialog decision was
-    // silently flattened to it.
-    //
-    // The default comes from the settings (a database read) and the
-    // protected locations are resolved once for the whole batch (filesystem
-    // work): both off the async runtime.
-    let (batch_resume, sensitive) = {
-        let (app, resume) = (app.clone(), resume.clone());
-        tokio::task::spawn_blocking(move || {
-            (
-                resolve_resume_mode(&app, resume.as_deref()),
-                SensitiveLocations::current(),
-            )
-        })
+    let server_name = server_name_of(&app, &session_id)?;
+    // All that a lock of the vault takes away, before anything is waited for: the files of a
+    // folder that is still being read at the lock go on like those in the list.
+    let hold = paused.unwrap_or(false);
+    let collecting = tfq::collecting(&app, vec![session_id.clone()], hold);
+    let browse = sftp_from_session(&app, &session_id);
+    // The protected locations are resolved once for the whole batch
+    // (filesystem work, off the async runtime).
+    let sensitive = tokio::task::spawn_blocking(SensitiveLocations::current)
         .await
-        .map_err(|e| CmdError(format!("Could not prepare the transfer: {e}")))?
-    };
+        .map_err(|e| CmdError(format!("Could not prepare the transfer: {e}")))?;
     let preserve_ts = preserve_ts.unwrap_or(false);
-    let server_name = app
-        .state::<StdArc<SessionRegistry>>()
-        .list()
-        .into_iter()
-        .find(|(id, _, _, _, _)| id == &session_id)
-        .map(|(_, name, _, _, _)| name)
-        .unwrap_or_default();
 
-    let batch = BatchCtx {
-        session_id: &session_id,
-        server_name: &server_name,
-        resume: batch_resume,
+    let ctx = ItemCtx {
+        session_id,
+        server_name,
+        on_exists: tfq::choice_in_settings(&app, kind),
         preserve_ts,
+        leave_out: LeaveOut::in_settings(&app),
     };
-    let expansion = match kind {
+    let mut expansion = match kind {
         JobKind::Upload => {
             // A local walk of possibly thousands of files: a blocking task.
-            let (session_id, server_name) = (session_id.clone(), server_name.clone());
             let sensitive = Arc::clone(&sensitive);
-            tokio::task::spawn_blocking(move || {
-                let batch = BatchCtx {
-                    session_id: &session_id,
-                    server_name: &server_name,
-                    resume: batch_resume,
-                    preserve_ts,
-                };
-                expand_upload_batch(&items, &batch, &sensitive)
-            })
-            .await
-            .map_err(|e| CmdError(format!("Could not prepare the upload: {e}")))?
-            .map_err(CmdError)?
+            tokio::task::spawn_blocking(move || expand_upload_batch(&items, &ctx, &sensitive))
+                .await
+                .map_err(|e| CmdError(format!("Could not prepare the upload: {e}")))?
         }
         JobKind::Download => {
-            let sftp = sftp_from_session(&app, &session_id)?;
+            let sftp = browse.as_ref().map_err(|e| CmdError(e.0.clone()))?;
             let dest = dest_dir
                 .map(PathBuf::from)
                 .unwrap_or_else(crate::sftp::edit_temp_dir);
@@ -5143,7 +5494,7 @@ pub async fn sftp_queue_add(
             // BEFORE any directory is created - dest_dir must not be able to
             // aim the batch at the vault directory or at `~/.ssh`.
             validate_sftp_local_path_with(&dest.to_string_lossy(), LocalAccess::Write, &sensitive)?;
-            expand_download_batch(&sftp, &items, &dest, &batch, Arc::clone(&sensitive))
+            expand_download_batch(sftp, &items, &dest, ctx, Arc::clone(&sensitive))
                 .await
                 .map_err(CmdError)?
         }
@@ -5151,34 +5502,120 @@ pub async fn sftp_queue_add(
         JobKind::ServerCopy => unreachable!("guarded above"),
     };
 
+    // Every item failed: the call fails, with each item's reason.
+    if let Some(failure) = batch_failure(&expansion.outcomes) {
+        return Err(CmdError(failure));
+    }
+    let jobs = std::mem::take(&mut expansion.jobs);
+    let count = jobs.len();
+    if count > 0 || !expansion.folders.is_empty() {
+        tfq::enqueue_more(&app, jobs, &collecting).map_err(CmdError)?;
+    }
+    let mut made = std::mem::take(&mut expansion.made);
+    let (folders, notes) = (&expansion.folders, &mut expansion.notes);
+    match browse {
+        Ok(sftp) => {
+            let q = app.state::<tfq::TransferQueue>();
+            made.extend(
+                create_folders(&q, &collecting, &sftp, folders, "Upload", notes)
+                    .await
+                    .map_err(|why| CmdError(why.into()))?,
+            );
+        }
+        Err(CmdError(why)) => {
+            for (local, _) in folders {
+                notes.push(format!("skipped {local}: {why}"));
+            }
+        }
+    }
     // Things the expansion skipped (symbolic links, unreadable folders, names
     // that cannot be used locally, renamed collisions). Always present; an
     // empty array means a clean expansion.
     let warnings = expansion.warnings();
-    let BatchExpansion { jobs, outcomes, .. } = expansion;
-    // Every item failed: the call fails, with each item's reason.
-    if let Some(failure) = batch_failure(&outcomes) {
-        return Err(CmdError(failure));
-    }
-    let count = jobs.len();
-    if count == 0 {
-        return Ok(serde_json::json!({
-            "ok": true, "added": 0, "warnings": warnings, "items": outcomes,
-        }));
-    }
-    q_enqueue(&app, jobs);
     Ok(serde_json::json!({
-        "ok": true, "added": count, "warnings": warnings, "items": outcomes,
+        "ok": true, "added": count, "folders": made, "paused": collecting.holds(),
+        "leftOut": expansion.left_out, "warnings": warnings, "items": expansion.outcomes,
     }))
 }
 
-/// What every item of one `sftp_queue_add` call shares.
-struct BatchCtx<'a> {
-    session_id: &'a str,
-    server_name: &'a str,
-    /// The batch-wide resume mode; an item may override it.
-    resume: ResumeMode,
-    preserve_ts: bool,
+/// Create the folders of an upload or a "Send to" that no file brings along ([`LoneFolder`]), but
+/// not while the files of its `collection` are on hold: nothing happens on the server before
+/// Resume, and the queue cannot hold a folder. Those that are new now; `notes` says of the others
+/// why they are missing, and that `action` creates them. An error after Cancel all, as in
+/// [`tfq::enqueue_more`].
+async fn create_folders(
+    q: &tfq::TransferQueue,
+    collection: &tfq::Collection,
+    sftp: &crate::sftp::session::SftpSession,
+    folders: &[LoneFolder],
+    action: &str,
+    notes: &mut Notes,
+) -> Result<Vec<String>, &'static str> {
+    use russh_sftp::client::error::Error;
+    let mut made = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
+    for (at, (local, remote)) in folders.iter().enumerate() {
+        if missing.iter().any(|above| remote.starts_with(above)) {
+            continue;
+        }
+        let why = if collection.holds() {
+            format!(
+                "it has no files to send, and only files can wait in the queue. {action} creates \
+                 the folder."
+            )
+        } else {
+            let mut silent = false;
+            let is_new = match sftp.create_dir(remote).await {
+                Ok(()) => Ok(true),
+                Err(Error::Status(_)) => create_refused_folder(sftp, remote).await,
+                Err(e) => {
+                    silent = true;
+                    let why = sftp_error_detail(e);
+                    Err(format!("no answer from the server ({why})"))
+                }
+            };
+            // That took a while, and the user can have cancelled all.
+            q.still_wanted(collection)?;
+            match is_new {
+                Ok(true) => {
+                    made.push(remote.clone());
+                    continue;
+                }
+                Ok(false) => continue,
+                // Each of the others would wait for an answer as long.
+                Err(why) if silent => {
+                    let others = match folders.len() - at - 1 {
+                        0 => String::new(),
+                        n => format!(" and {n} more"),
+                    };
+                    notes.push(format!("skipped {local}{others}: {why}"));
+                    break;
+                }
+                Err(why) => why,
+            }
+        };
+        notes.push(format!("skipped {local}: {why}"));
+        missing.push(format!("{remote}/"));
+    }
+    Ok(made)
+}
+
+/// The server has refused to create the folder `path`. False when it is there already: it stays
+/// as it is, and so does anything else with this name. Else those above it are created first.
+async fn create_refused_folder(
+    sftp: &crate::sftp::session::SftpSession,
+    path: &str,
+) -> Result<bool, String> {
+    match remote_entry(sftp, path).await? {
+        Some((EntryKind::Dir, _)) => return Ok(false),
+        Some((EntryKind::Symlink, _)) => {
+            return Err("a link on the server has this name".to_string())
+        }
+        Some(_) => return Err("a file on the server has this name".to_string()),
+        None => tfq::ensure_remote_dir(sftp, path).await,
+    }
+    let made = sftp.create_dir(path).await;
+    made.map(|()| true).map_err(sftp_error_detail)
 }
 
 /// Whether one picked item was queued.
@@ -5265,10 +5702,16 @@ impl BatchExpansion {
 #[derive(Default)]
 struct BatchExpansion {
     jobs: Vec<QueuedItem>,
+    /// Of an upload: they are not in the queue ([`create_folders`]).
+    folders: Vec<LoneFolder>,
+    /// Of a download: the paths of those that are new here and have no file to come.
+    made: Vec<String>,
     /// Why each failed item failed, one sentence per item.
     errors: Vec<String>,
     /// What the walks left out.
     notes: Notes,
+    /// How many of [`ItemCtx::leave_out`] they met. A folder is one.
+    left_out: usize,
     outcomes: Vec<ItemOutcome>,
 }
 
@@ -5302,9 +5745,9 @@ fn item_paths(item: &serde_json::Value) -> (&str, &str) {
 /// local folders): run it off the async runtime.
 fn expand_upload_batch(
     items: &[serde_json::Value],
-    batch: &BatchCtx<'_>,
+    ctx: &ItemCtx,
     sensitive: &SensitiveLocations,
-) -> Result<BatchExpansion, String> {
+) -> BatchExpansion {
     let mut out = BatchExpansion::default();
     for item in items {
         let (local, remote) = item_paths(item);
@@ -5325,26 +5768,30 @@ fn expand_upload_batch(
             out.fail(local, e);
             continue;
         }
-        let ctx = ItemCtx::new(item, batch);
-        match expand_upload(std::path::Path::new(local), remote, &ctx, sensitive) {
-            Ok((jobs, notes)) => out.queued(local, jobs, notes),
+        match expand_upload(std::path::Path::new(local), remote, ctx, sensitive) {
+            Ok(walk) => {
+                out.queued(local, walk.jobs, walk.notes);
+                out.folders.extend(walk.folders);
+                out.left_out += walk.left_out;
+            }
             Err(why) => out.fail(local, format!("{local}: {why}")),
         }
     }
-    Ok(out)
+    out
 }
 
 /// The local half of [`expand_download_batch`] (blocking filesystem work):
 /// create `dest` only if some item has something to download, anchor every
 /// local path at its canonical form, and turn each prepared item into jobs.
 fn materialize_download_batch(
-    prepared: Vec<(String, ItemCtx, Result<Prepared, String>)>,
+    prepared: Vec<(String, Result<Prepared, String>)>,
     dest: &std::path::Path,
+    ctx: &ItemCtx,
     sensitive: &SensitiveLocations,
 ) -> Result<BatchExpansion, String> {
     let wanted = prepared
         .iter()
-        .any(|(_, _, r)| matches!(r, Ok(Prepared::File { .. }) | Ok(Prepared::Folder(_))));
+        .any(|(_, r)| matches!(r, Ok(Prepared::File { .. }) | Ok(Prepared::Folder(_))));
     // Anchor every queued local path at the canonical destination: the
     // remote names are joined onto this root and the result is verified to
     // stay under it.
@@ -5360,16 +5807,20 @@ fn materialize_download_batch(
         None
     };
     let mut out = BatchExpansion::default();
-    for (remote, ctx, result) in prepared {
+    for (remote, result) in prepared {
         match (result, &root) {
             (Err(e), _) => out.fail(&remote, e),
             (Ok(Prepared::Skip(why)), _) => out.fail(&remote, why),
             (Ok(prepared), Some(root)) => {
                 let mut expanded = ExpandedDownload::default();
                 // A refused item made nothing: no jobs, no notes.
-                match materialize_download(prepared, root, &ctx, sensitive, &mut expanded) {
+                match materialize_download(prepared, root, ctx, sensitive, &mut expanded) {
                     Some(why) => out.fail(&remote, why),
-                    None => out.queued(&remote, expanded.items, expanded.notes),
+                    None => {
+                        out.made.extend(expanded.folders);
+                        out.left_out += expanded.left_out;
+                        out.queued(&remote, expanded.items, expanded.notes);
+                    }
                 }
             }
             // `wanted` was true for every File/Folder, so a root exists.
@@ -5381,10 +5832,10 @@ fn materialize_download_batch(
 
 /// Expand the download items of one `sftp_queue_add` call into `dest`.
 async fn expand_download_batch(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     items: &[serde_json::Value],
     dest: &std::path::Path,
-    batch: &BatchCtx<'_>,
+    ctx: ItemCtx,
     sensitive: Arc<SensitiveLocations>,
 ) -> Result<BatchExpansion, String> {
     // The remote half for EVERY item first: one picked folder that cannot be
@@ -5392,34 +5843,27 @@ async fn expand_download_batch(
     // items before it had been created. Now it is that item's error, nothing
     // local is made for it, and the destination itself is only created once
     // there is something to put in it.
-    let mut prepared: Vec<(String, ItemCtx, Result<Prepared, String>)> = Vec::new();
+    let mut prepared: Vec<(String, Result<Prepared, String>)> = Vec::new();
     for item in items {
         let (_, remote) = item_paths(item);
         if remote.is_empty() {
             continue;
         }
-        // Download-side rename: the renderer resolves a conflict to a
-        // free local name and passes it here. Only the FILE case can
-        // use it (a directory expands into many names).
-        let local_name = item
-            .get("localName")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty());
-        let result = prepare_download(sftp, remote, local_name).await;
-        prepared.push((remote.to_string(), ItemCtx::new(item, batch), result));
+        let result = prepare_download(sftp, remote, &ctx.leave_out).await;
+        prepared.push((remote.to_string(), result));
     }
     // The local half - creating folders, checking every local path - is
     // filesystem work: off the async runtime, in one blocking task.
     let dest = dest.to_path_buf();
     let mut out = tokio::task::spawn_blocking(move || {
-        materialize_download_batch(prepared, &dest, &sensitive)
+        materialize_download_batch(prepared, &dest, &ctx, &sensitive)
     })
     .await
     .map_err(|e| format!("preparing the download failed: {e}"))??;
     // Two remote names can map to one local path (sanitising `back:up`
     // and `back_up`, or `README` / `readme` on a case-insensitive disk,
-    // which any destination might be): the jobs would share one `.part`
-    // and clobber each other (A7-57).
+    // which any destination might be): the second job would find its name
+    // taken (A7-57).
     for note in dedupe_local_targets(&mut out.jobs) {
         out.notes.push(note);
     }
@@ -5428,48 +5872,99 @@ async fn expand_download_batch(
 
 #[tauri::command]
 pub fn sftp_queue_list(app: AppHandle) -> CmdResult<serde_json::Value> {
-    let _ = &app;
+    require_unlocked(&app)?;
     emit_queue(&app);
     Ok(serde_json::json!({ "ok": true }))
 }
 
-#[tauri::command]
-pub fn sftp_queue_cancel(app: AppHandle, job_id: u64) -> CmdResult<serde_json::Value> {
-    tfq::cancel_job(&app, job_id);
-    Ok(serde_json::json!({ "ok": true }))
-}
+// The commands that change jobs take any number of them, and run on a worker thread
+// (`async`): on the main one the window would wait for the save of all the rows. All of them
+// refuse while the vault is locked, because the files can go on then.
 
-#[tauri::command]
-pub fn sftp_queue_retry(app: AppHandle, job_id: u64) -> CmdResult<serde_json::Value> {
+/// Cancel transfers that are not over. With `remove` they leave the list; without it
+/// they are listed as cancelled.
+#[tauri::command(async)]
+pub fn sftp_queue_cancel(
+    app: AppHandle,
+    job_ids: Vec<u64>,
+    remove: bool,
+) -> CmdResult<serde_json::Value> {
     require_unlocked(&app)?;
-    q_retry(&app, job_id);
+    tfq::cancel_jobs(&app, &job_ids, remove);
     Ok(serde_json::json!({ "ok": true }))
 }
 
-/// Suspend one transfer without losing its place: an active job winds down at
-/// the next chunk boundary and its `.part` is left where it stands, so
-/// resuming continues rather than restarting. Distinct from cancel, which
-/// abandons the partial.
-#[tauri::command]
-pub fn sftp_queue_pause(app: AppHandle, job_id: u64) -> CmdResult<serde_json::Value> {
-    tfq::pause_job(&app, job_id);
-    Ok(serde_json::json!({ "ok": true }))
-}
-
-#[tauri::command]
-pub fn sftp_queue_resume(app: AppHandle, job_id: u64) -> CmdResult<serde_json::Value> {
+/// Cancel every transfer that is not over and take it off the list. Files that a
+/// "Send to" still finds in its folder do not come any more.
+#[tauri::command(async)]
+pub fn sftp_queue_cancel_all(app: AppHandle) -> CmdResult<serde_json::Value> {
     require_unlocked(&app)?;
-    tfq::resume_job(&app, job_id);
+    tfq::cancel_all(&app);
     Ok(serde_json::json!({ "ok": true }))
 }
 
-#[tauri::command]
+/// Take transfers that are over off the list.
+#[tauri::command(async)]
+pub fn sftp_queue_remove(app: AppHandle, job_ids: Vec<u64>) -> CmdResult<serde_json::Value> {
+    require_unlocked(&app)?;
+    tfq::remove_jobs(&app, &job_ids);
+    Ok(serde_json::json!({ "ok": true }))
+}
+
+#[tauri::command(async)]
+pub fn sftp_queue_retry(app: AppHandle, job_ids: Vec<u64>) -> CmdResult<serde_json::Value> {
+    require_unlocked(&app)?;
+    tfq::retry_jobs(&app, &job_ids);
+    Ok(serde_json::json!({ "ok": true }))
+}
+
+/// The page's answer to "this file already exists".
+fn answer_word(word: &str) -> Result<OnExists, String> {
+    OnExists::parse(word)
+        .filter(|choice| *choice != OnExists::Ask)
+        .ok_or_else(|| format!("Unknown action {word:?} for a file that already exists."))
+}
+
+/// Answer the question about a file that exists already (see [`tfq::answer`]).
+#[tauri::command(async)]
+pub fn sftp_queue_answer(
+    app: AppHandle,
+    question_id: u64,
+    on_exists: String,
+    new_name: Option<String>, // with "rename"
+    rest: bool,               // also for the other files of this transfer
+) -> CmdResult<serde_json::Value> {
+    require_unlocked(&app)?;
+    let on_exists = answer_word(&on_exists).map_err(CmdError)?;
+    tfq::answer(&app, question_id, on_exists, new_name.as_deref(), rest).map_err(CmdError)?;
+    Ok(serde_json::json!({ "ok": true }))
+}
+
+/// Suspend transfers without losing their place: the worker of an active job stops
+/// and its `.part` is left where it stands, so resuming continues rather than
+/// restarting. Distinct from cancel, which abandons the partial.
+#[tauri::command(async)]
+pub fn sftp_queue_pause(app: AppHandle, job_ids: Vec<u64>) -> CmdResult<serde_json::Value> {
+    require_unlocked(&app)?;
+    tfq::pause_jobs(&app, Some(&job_ids));
+    Ok(serde_json::json!({ "ok": true }))
+}
+
+#[tauri::command(async)]
+pub fn sftp_queue_resume(app: AppHandle, job_ids: Vec<u64>) -> CmdResult<serde_json::Value> {
+    require_unlocked(&app)?;
+    tfq::resume_jobs(&app, Some(&job_ids));
+    Ok(serde_json::json!({ "ok": true }))
+}
+
+#[tauri::command(async)]
 pub fn sftp_queue_pause_all(app: AppHandle) -> CmdResult<serde_json::Value> {
+    require_unlocked(&app)?;
     tfq::pause_all(&app);
     Ok(serde_json::json!({ "ok": true }))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn sftp_queue_resume_all(app: AppHandle) -> CmdResult<serde_json::Value> {
     require_unlocked(&app)?;
     tfq::resume_all(&app);
@@ -5483,13 +5978,19 @@ pub fn sftp_queue_set_rate_limit(
     app: AppHandle,
     bytes_per_sec: u64,
 ) -> CmdResult<serde_json::Value> {
+    require_unlocked(&app)?;
     tfq::set_rate_limit(&app, bytes_per_sec);
     Ok(serde_json::json!({ "ok": true }))
 }
 
-#[tauri::command]
-pub fn sftp_queue_clear_finished(app: AppHandle) -> CmdResult<serde_json::Value> {
-    q_clear(&app);
+/// Clear one list of ended transfers: `list` is "failed" or "done".
+#[tauri::command(async)]
+pub fn sftp_queue_clear_finished(
+    app: AppHandle,
+    list: tfq::EndedList,
+) -> CmdResult<serde_json::Value> {
+    require_unlocked(&app)?;
+    q_clear(&app, list);
     Ok(serde_json::json!({ "ok": true }))
 }
 
@@ -5516,6 +6017,19 @@ pub async fn sftp_server_copy(
     target_dir: String,
 ) -> CmdResult<serde_json::Value> {
     require_unlocked(&app)?;
+    server_copy(app, from_session_id, remote, target_session_id, target_dir).await
+}
+
+/// What [`sftp_server_copy`] does when the vault is unlocked. For any runtime, so that
+/// a test can run it.
+pub(crate) async fn server_copy<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    from_session_id: String,
+    remote: String,
+    target_session_id: String,
+    target_dir: String,
+) -> CmdResult<serde_json::Value> {
+    let on_exists = tfq::choice_in_settings(&app, JobKind::ServerCopy);
     if from_session_id == target_session_id {
         return Err(CmdError(
             "Source and target are the same connection.".into(),
@@ -5541,6 +6055,12 @@ pub async fn sftp_server_copy(
         return Err(CmdError("Target session not found.".into()));
     };
 
+    // The files are queued while the folder is still being read, also after a lock.
+    let collecting = tfq::collecting(
+        &app,
+        vec![from_session_id.clone(), target_session_id.clone()],
+        false,
+    );
     // Open a fresh channel to the source to stat + walk (mirrors expand_download).
     let sftp = crate::sftp::queue::open_transfer_channel(&app, &from_session_id)
         .await
@@ -5553,33 +6073,39 @@ pub async fn sftp_server_copy(
     let base_target = format!("{}/{}", target_dir.trim_end_matches('/'), name);
 
     if is_dir {
+        let to_session_id = target_session_id.clone();
         // Stream the walk: enqueue per-file jobs in batches as the tree is
         // scanned so transfers start immediately (workers run in parallel with
         // the walk) instead of waiting for a full scan of a huge tree. The
         // command returns after the scan completes; scan errors surface here
         // while already-queued jobs keep running.
-        let visited = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
-        let scanned = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let enqueue = |batch: Vec<QueuedItem>| q_enqueue(&app, batch);
+        let found = SendWalk {
+            leave_out: LeaveOut::in_settings(&app),
+            ..SendWalk::default()
+        };
+        let enqueue = |batch: Vec<QueuedItem>| {
+            tfq::enqueue_more(&app, batch, &collecting)
+                .map_err(|why| format!("The rest of {remote} is not sent. {why}"))
+        };
         let walk = expand_server_copy(
             &enqueue,
             &sftp,
-            remote,
+            remote.clone(),
             base_target.clone(),
             from_session_id,
             source_server,
             target_session_id,
             target_server,
-            visited,
-            scanned.clone(),
+            on_exists,
+            &found,
         );
         // Progress-aware bound, not a flat wall-clock cap: a large tree on a
         // slow-but-advancing source (e.g. mailcow-dockerized) must not be
         // killed just because the whole scan takes longer than a fixed
-        // ceiling. The walk streams batches into the queue; `scanned` only
-        // advances on each enqueue, so a STALLED scan stops advancing it. Poll
-        // for progress: abort only when no new files have been enqueued for
-        // SCAN_STALL_WINDOW, otherwise let a long scan run.
+        // ceiling. The walk streams batches into the queue; `found` only
+        // advances on each enqueue and each folder without files, so a STALLED
+        // scan stops advancing it. Poll for progress: abort only when nothing
+        // new was found for SCAN_STALL_WINDOW, otherwise let a long scan run.
         const SCAN_STALL_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
         tokio::pin!(walk);
         let mut last_count = 0usize;
@@ -5588,7 +6114,7 @@ pub async fn sftp_server_copy(
             tokio::select! {
                 res = &mut walk => break Some(res),
                 _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {
-                    let n = scanned.load(std::sync::atomic::Ordering::SeqCst);
+                    let n = found.count();
                     if n != last_count {
                         last_count = n;
                         stalled_since = None; // progress made; reset the stall clock
@@ -5602,10 +6128,10 @@ pub async fn sftp_server_copy(
             }
         };
         match walk_result {
-            Some(Ok(())) => {}
+            Some(Ok(_)) => {}
             Some(Err(e)) => return Err(CmdError(e)),
             None => {
-                let n = scanned.load(std::sync::atomic::Ordering::SeqCst);
+                let n = found.files();
                 return Err(CmdError(if n > 0 {
                     format!(
                         "Folder scan stalled after {n} file(s) (source server unresponsive); \
@@ -5616,17 +6142,32 @@ pub async fn sftp_server_copy(
                 }));
             }
         }
-        let n = scanned.load(std::sync::atomic::Ordering::SeqCst);
-        if n == 0 {
-            return Err(CmdError(
-                "Nothing to send (empty or unreadable folder).".into(),
-            ));
+        let folders = std::mem::take(&mut *found.folders.lock().unwrap());
+        let (mut made, mut notes) = (Vec::new(), found.skipped(&remote));
+        if !folders.is_empty() {
+            enqueue(Vec::new()).map_err(CmdError)?; // an error if all was cancelled meanwhile
+            match tfq::open_transfer_channel(&app, &to_session_id).await {
+                Ok(target) => {
+                    let q = app.state::<tfq::TransferQueue>();
+                    let create =
+                        create_folders(&q, &collecting, &target, &folders, "Send to", &mut notes);
+                    made = create.await.map_err(|why| CmdError(why.into()))?;
+                }
+                Err(why) => {
+                    for (from, _) in &folders {
+                        notes.push(format!("skipped {from}: {why}"));
+                    }
+                }
+            }
         }
-        return Ok(serde_json::json!({ "ok": true, "target": base_target, "count": n }));
+        return Ok(serde_json::json!({
+            "ok": true, "target": base_target, "added": found.files(), "folders": made,
+            "leftOut": found.left_out.load(Ordering::SeqCst), "paused": collecting.holds(), "warnings": notes.into_vec(),
+        }));
     }
 
     // Single file: enqueue one job (worker stats it on a fresh channel).
-    q_enqueue(
+    tfq::enqueue_more(
         &app,
         vec![QueuedItem {
             kind: JobKind::ServerCopy,
@@ -5635,7 +6176,8 @@ pub async fn sftp_server_copy(
             local_path: String::new(), // no user-visible local path; worker stages a temp file
             remote_path: remote,
             size: 0, // stat'd by the worker on a fresh channel
-            resume: None,
+            on_exists,
+            agreed: None,
             preserve_ts: None, // preserve not threaded through Send to (yet)
             target: Some(tfq::ServerCopyTarget {
                 session_id: target_session_id,
@@ -5643,14 +6185,66 @@ pub async fn sftp_server_copy(
                 remote_path: base_target.clone(),
             }),
         }],
-    );
-    Ok(serde_json::json!({ "ok": true, "target": base_target, "count": 1 }))
+        &collecting,
+    )
+    .map_err(CmdError)?;
+    Ok(serde_json::json!({ "ok": true, "target": base_target, "added": 1 }))
+}
+
+/// Where the walk of a "Send to" ends: so many files and folders without files.
+const MAX_SENT: usize = 10_000;
+
+/// What the walk of a "Send to" has found so far.
+#[derive(Default)]
+struct SendWalk {
+    /// The folders that it has entered.
+    visited: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// How many files are queued.
+    files: std::sync::atomic::AtomicUsize,
+    /// Those above others come first.
+    folders: std::sync::Mutex<Vec<LoneFolder>>,
+    /// Not sent, and how many of them there were. A folder is one.
+    leave_out: LeaveOut,
+    left_out: std::sync::atomic::AtomicUsize,
+    /// What else is not sent.
+    notes: std::sync::Mutex<Notes>,
+    /// It has found as much as it may, and did not look at the rest.
+    cut_off: std::sync::atomic::AtomicBool,
+}
+
+impl SendWalk {
+    /// What is not sent of `root`, but for the names to leave out. That there is a rest comes
+    /// first, because only so many notes are kept.
+    fn skipped(&self, root: &str) -> Notes {
+        let mut notes = Notes::default();
+        if self.cut_off.load(Ordering::SeqCst) {
+            notes.push(format!(
+                "{root} has more than {MAX_SENT} files and empty folders. The rest is not sent."
+            ));
+        }
+        notes.extend(std::mem::take(&mut *self.notes.lock().unwrap()));
+        notes
+    }
+
+    fn queued(&self, files: usize) {
+        self.files.fetch_add(files, Ordering::SeqCst);
+    }
+
+    fn files(&self) -> usize {
+        self.files.load(Ordering::SeqCst)
+    }
+
+    /// The files, and the folders without any: a tree of nothing but folders has an end too.
+    fn count(&self) -> usize {
+        self.files() + self.folders.lock().unwrap().len()
+    }
 }
 
 /// Recursively expand a remote directory into per-file ServerCopy jobs,
 /// ENQUEUING them in batches as the walk proceeds so transfers start
 /// immediately and overlap the scan (a full scan-then-enqueue of a huge tree
-/// reads as a frozen "Sending..." on a slow link). Returns the count scanned.
+/// reads as a frozen "Sending..." on a slow link). Returns whether there is a
+/// file in it or below it. A folder without one goes to `found.folders`.
 ///
 /// Child names come from the source server's directory listing
 /// (attacker-influenceable on a hostile source), so each segment is sanitized
@@ -5661,83 +6255,91 @@ pub async fn sftp_server_copy(
 /// - Symlinks are classified from the listing and skipped, never followed (a
 ///   followed link can point to an ancestor → infinite recursion).
 /// - A path-prefix visited-set breaks directory cycles that survive the above.
-/// - A hard cap on scanned files prevents a pathological tree from flooding
-///   the queue.
+/// - A hard cap on files and folders without files prevents a pathological tree
+///   from flooding the queue and the target.
+/// - An error of `enqueue` ends the walk: the user cancelled all transfers, or the
+///   connection closed.
 #[allow(clippy::too_many_arguments)]
 fn expand_server_copy<'a>(
-    enqueue: &'a (dyn Fn(Vec<QueuedItem>) + Send + Sync),
-    sftp: &'a russh_sftp::client::SftpSession,
+    enqueue: &'a (dyn Fn(Vec<QueuedItem>) -> Result<(), String> + Send + Sync),
+    sftp: &'a crate::sftp::session::SftpSession,
     remote_dir: String,
     target_base: String,
     from_session_id: String,
     source_server: String,
     target_session_id: String,
     target_server: String,
-    visited: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
-    scanned: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
+    on_exists: OnExists,
+    found: &'a SendWalk,
+) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
     Box::pin(async move {
-        const MAX_EXPANDED: usize = 10_000;
         const FLUSH_EVERY: usize = 64; // enqueue this many files at a time
                                        // Cycle guard: don't re-enter a directory we've already walked.
         {
-            let mut seen = visited.lock().unwrap();
+            let mut seen = found.visited.lock().unwrap();
             if !seen.insert(remote_dir.clone()) {
                 log::warn!("[sshspan-sftp] send-to: cycle detected at {remote_dir}, skipping");
-                return Ok(());
+                return Ok(false);
             }
         }
+        let place = found.folders.lock().unwrap().len();
+        let mut has_file = false;
         let mut entries = sftp
             .read_dir(&remote_dir)
             .await
             .map_err(|e| format!("list {remote_dir}: {e}"))?;
         let mut batch: Vec<QueuedItem> = Vec::new();
         while let Some(entry) = entries.next() {
-            if scanned.load(std::sync::atomic::Ordering::SeqCst) >= MAX_EXPANDED {
-                log::warn!("[sshspan-sftp] send-to: hit {MAX_EXPANDED} file cap, truncating walk");
+            if found.count() >= MAX_SENT {
+                found.cut_off.store(true, Ordering::SeqCst);
+                has_file = true; // not known: it must not arrive as an empty one
                 break;
             }
             let name = entry.file_name();
             if name == "." || name == ".." {
                 continue;
             }
-            let Some(safe) = sanitize_remote_name(&name) else {
-                log::warn!(
-                    "[sshspan-sftp] send-to: skipping unsafe remote name {name:?} under {remote_dir}"
-                );
+            if found.leave_out.has(&name) {
+                found.left_out.fetch_add(1, Ordering::SeqCst);
                 continue;
-            };
+            }
             // The source is read under its REAL name; only the target gets
             // the sanitized one. (The source path used the sanitized name, so
             // any name that needed sanitizing - `back:up` - was read from a
             // file that does not exist.)
             let child_remote = join_remote(&remote_dir, &name);
+            let skip = |why: String| found.notes.lock().unwrap().push(why);
+            let Some(safe) = sanitize_remote_name(&name) else {
+                skip(format!("skipped {child_remote}: its name cannot be sent"));
+                continue;
+            };
             let child_target = format!("{}/{}", target_base.trim_end_matches('/'), safe);
             // Classify from the listing's own attributes (symlink-aware): no
             // per-file stat round-trip, except on a server that leaves the
             // type bits out (see `classify_untyped`) - every entry there used
             // to be copied as a file, folders and links included.
             let md = entry.metadata();
-            let kind = match classify_attrs(&md) {
-                Some(kind) => kind,
-                None => classify_untyped(sftp, &child_remote).await.0,
+            let (kind, why) = match classify_attrs(&md) {
+                Some(kind) => (kind, None),
+                None => classify_untyped(sftp, &child_remote).await,
             };
             match kind {
                 EntryKind::Dir | EntryKind::File => {}
-                // Never followed.
                 EntryKind::Symlink => {
-                    log::debug!("[sshspan-sftp] send-to: skipping symlink {child_remote}");
+                    skip(format!(
+                        "skipped {child_remote}: symbolic links are not followed"
+                    ));
                     continue;
                 }
                 // A pipe's read blocks the source server; a device is no file.
                 EntryKind::Other => {
-                    log::info!("[sshspan-sftp] send-to: skipping special file {child_remote}");
+                    skip(format!(
+                        "skipped {child_remote}: not a regular file or folder"
+                    ));
                     continue;
                 }
                 EntryKind::Unknown => {
-                    log::warn!(
-                        "[sshspan-sftp] send-to: skipping {child_remote}: could not tell whether it is a file or a folder"
-                    );
+                    skip(unknown_kind_note(&child_remote, why.as_deref()));
                     continue;
                 }
             }
@@ -5745,10 +6347,10 @@ fn expand_server_copy<'a>(
                 // Flush pending files before recursing so ordering stays
                 // breadth-friendly and the queue keeps filling.
                 if !batch.is_empty() {
-                    scanned.fetch_add(batch.len(), std::sync::atomic::Ordering::SeqCst);
-                    enqueue(std::mem::take(&mut batch));
+                    found.queued(batch.len());
+                    enqueue(std::mem::take(&mut batch))?;
                 }
-                expand_server_copy(
+                has_file |= expand_server_copy(
                     enqueue,
                     sftp,
                     child_remote,
@@ -5757,12 +6359,13 @@ fn expand_server_copy<'a>(
                     source_server.clone(),
                     target_session_id.clone(),
                     target_server.clone(),
-                    visited.clone(),
-                    scanned.clone(),
+                    on_exists,
+                    found,
                 )
                 .await?;
             } else {
                 // A regular file.
+                has_file = true;
                 batch.push(QueuedItem {
                     kind: JobKind::ServerCopy,
                     session_id: from_session_id.clone(),
@@ -5770,7 +6373,8 @@ fn expand_server_copy<'a>(
                     local_path: String::new(),
                     remote_path: child_remote,
                     size: md.size.unwrap_or(0),
-                    resume: None,
+                    on_exists,
+                    agreed: None,
                     preserve_ts: None,
                     target: Some(tfq::ServerCopyTarget {
                         session_id: target_session_id.clone(),
@@ -5779,16 +6383,20 @@ fn expand_server_copy<'a>(
                     }),
                 });
                 if batch.len() >= FLUSH_EVERY {
-                    scanned.fetch_add(batch.len(), std::sync::atomic::Ordering::SeqCst);
-                    enqueue(std::mem::take(&mut batch));
+                    found.queued(batch.len());
+                    enqueue(std::mem::take(&mut batch))?;
                 }
             }
         }
         if !batch.is_empty() {
-            scanned.fetch_add(batch.len(), std::sync::atomic::Ordering::SeqCst);
-            enqueue(batch);
+            found.queued(batch.len());
+            enqueue(batch)?;
         }
-        Ok(())
+        if !has_file {
+            let lone = (remote_dir, target_base);
+            found.folders.lock().unwrap().insert(place, lone);
+        }
+        Ok(has_file)
     })
 }
 
@@ -5796,7 +6404,7 @@ fn expand_server_copy<'a>(
 /// (one job) - settled like any picked path (see [`picked_root_kind`]); a
 /// pipe, socket or device, or a path whose type cannot be told, is refused.
 async fn server_copy_root_is_dir(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     remote: &str,
 ) -> Result<bool, String> {
     let md = sftp
@@ -5846,7 +6454,7 @@ type SearchEmit = Arc<dyn Fn(serde_json::Value) + Send + Sync>;
 
 /// Everything one search walk shares across its recursion.
 struct SearchRun {
-    sftp: Arc<russh_sftp::client::SftpSession>,
+    sftp: Arc<crate::sftp::session::SftpSession>,
     emit: SearchEmit,
     session_id: String,
     /// Echoed in EVERY event of this search so the renderer can tell
@@ -6033,6 +6641,57 @@ pub fn sftp_search_cancel(
 
 // ─── bookmarks (per-server, settings-backed) ──────────────────────────────
 
+/// A folder of a server that the user goes back to, with one on this computer
+/// if both sides were open.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Bookmark {
+    name: String,
+    remote_path: String,
+    local_path: Option<String>,
+}
+
+/// Whether the list `new` may take the place of `old`. The page sends all of
+/// it, so one that was added and one that was edited are checked alike. What
+/// is saved already is not looked at: an older version checked nothing, and
+/// such a list could not be changed any more.
+fn check_bookmarks(new: &[Bookmark], old: &[Bookmark]) -> Result<(), String> {
+    let mut kept = old.to_vec();
+    for b in new {
+        if let Some(at) = kept.iter().position(|o| o == b) {
+            kept.remove(at);
+            continue;
+        }
+        if b.name.trim().is_empty() {
+            return Err("A bookmark needs a name.".into());
+        }
+        let named = |list: &[Bookmark]| list.iter().filter(|o| o.name == b.name).count();
+        if named(new) > named(old).max(1) {
+            return Err(format!("A bookmark named \"{}\" is there already.", b.name));
+        }
+        if !b.remote_path.starts_with('/') {
+            return Err("The remote folder of a bookmark must start with /.".into());
+        }
+        // Full on any system: the vault may have come from another one.
+        let full = |p: &str| {
+            let c = p.as_bytes();
+            c[0] == b'/'
+                || p.starts_with(r"\\")
+                || (c.len() > 2
+                    && c[0].is_ascii_alphabetic()
+                    && c[1] == b':'
+                    && matches!(c[2], b'/' | b'\\'))
+        };
+        if b.local_path
+            .as_deref()
+            .is_some_and(|p| !p.is_empty() && !full(p))
+        {
+            return Err("The local folder of a bookmark must be a full path.".into());
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn sftp_bookmarks_list(app: AppHandle, server_id: String) -> CmdResult<serde_json::Value> {
     let key = format!("sftp.bookmarks.{server_id}");
@@ -6052,15 +6711,21 @@ pub fn sftp_bookmarks_list(app: AppHandle, server_id: String) -> CmdResult<serde
 pub fn sftp_bookmarks_save(
     app: AppHandle,
     server_id: String,
-    bookmarks: serde_json::Value,
+    bookmarks: Vec<Bookmark>,
 ) -> CmdResult<serde_json::Value> {
     // A Quick connect that was not saved leaves nothing in the database.
     if crate::quick_connect::is_ephemeral_id(&server_id) {
         return Err("Save this server to keep bookmarks for it.".into());
     }
     let key = format!("sftp.bookmarks.{server_id}");
+    let state = app.state::<AppState>();
+    let old = state.db.get_config(&key).map_err(|e| e.to_string())?;
+    let old = old
+        .and_then(|s| serde_json::from_str::<Vec<Bookmark>>(&s).ok())
+        .unwrap_or_default();
+    check_bookmarks(&bookmarks, &old)?;
     let json = serde_json::to_string(&bookmarks).map_err(|e| e.to_string())?;
-    app.state::<AppState>()
+    state
         .db
         .set_config(&key, &json)
         .map_err(|e| e.to_string())?;
@@ -6085,8 +6750,32 @@ fn local_owner_bits(_md: &std::fs::Metadata) -> (Option<u32>, Option<u32>, Optio
     (None, None, None)
 }
 
+/// The drives of this computer (`C:\`), with which the local folder tree begins; none
+/// where there are no drive letters. It asks the system for the letters and touches no
+/// drive: a network drive could begin a sign-in, and one without a disk would wait.
+#[cfg(windows)]
+fn local_drives() -> Vec<String> {
+    drive_roots(unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() })
+}
+
+#[cfg(not(windows))]
+fn local_drives() -> Vec<String> {
+    Vec::new()
+}
+
+/// `letters`: a bit for each drive, the lowest for A.
+#[cfg(any(windows, test))]
+fn drive_roots(letters: u32) -> Vec<String> {
+    ('A'..='Z')
+        .enumerate()
+        .filter(|(bit, _)| letters & (1 << bit) != 0)
+        .map(|(_, letter)| format!("{letter}:\\"))
+        .collect()
+}
+
 /// List a local directory for the dual-pane local view. Uses the same entry
 /// shape as the remote listing so the renderer can share its table renderer.
+/// `drives`: see [`local_drives`].
 ///
 /// Async with the filesystem work in `spawn_blocking` (A7-48): a plain `fn`
 /// command runs on the MAIN thread, so listing a huge directory or an
@@ -6157,6 +6846,7 @@ fn local_list_blocking(path: String) -> CmdResult<serde_json::Value> {
         "entries": entries,
         "path": dir.display().to_string(),
         "home": home,
+        "drives": local_drives(),
     }))
 }
 
@@ -6252,6 +6942,19 @@ fn lock_local_names() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Refuse the local `path` when something is there, also when that is not known. A link that
+/// leads nowhere is something: `exists` says no to it.
+fn local_name_is_free(path: &std::path::Path) -> CmdResult<()> {
+    match tfq::local_entry(path) {
+        Ok(None) => Ok(()),
+        Ok(Some(_)) => {
+            let name = path.file_name().unwrap_or(path.as_os_str());
+            Err(already_exists(&name.to_string_lossy()))
+        }
+        Err(why) => Err(CmdError(why)),
+    }
+}
+
 /// Create a directory on the LOCAL filesystem (dual-pane counterpart to
 /// `sftp_mkdir`, which only ever creates remote directories). Async, with
 /// the path checks and the mkdir on the blocking pool: file I/O -
@@ -6261,17 +6964,16 @@ pub async fn sftp_local_mkdir(app: AppHandle, path: String) -> CmdResult<serde_j
     super::run_blocking(move || {
         let dir = validate_local_mutation(&app, &path)?;
         let _names = lock_local_names();
-        if dir.exists() {
-            return Err(CmdError(format!("Already exists: {}", dir.display())));
-        }
+        local_name_is_free(&dir)?;
         std::fs::create_dir(&dir).map_err(|e| CmdError(format!("Could not create folder: {e}")))?;
         Ok(serde_json::json!({ "ok": true }))
     })
     .await
 }
 
-/// Rename or move a LOCAL file/directory. Both endpoints are validated, so a
-/// rename cannot be used to move a file INTO the app data directory either.
+/// Rename a LOCAL file/directory in its folder, or with `moves` move it into another one under the
+/// name that it has: a drag onto a local folder, or "Move to...". A typed name never sets it. Both
+/// endpoints are validated, so neither can be used to move a file INTO the app data directory.
 /// Async, with the path checks and the rename on the blocking pool: file
 /// I/O - a slow or network drive included - ran on the main thread.
 #[tauri::command]
@@ -6279,10 +6981,12 @@ pub async fn sftp_local_rename(
     app: AppHandle,
     from: String,
     to: String,
+    moves: Option<bool>,
 ) -> CmdResult<serde_json::Value> {
     require_unlocked(&app)?;
     super::run_blocking(move || {
-        local_rename_with(&from, &to, &SensitiveLocations::current(), &|| {})
+        let moves = moves.unwrap_or(false);
+        local_rename_with(&from, &to, moves, &SensitiveLocations::current(), &|| {})
     })
     .await
 }
@@ -6294,20 +6998,36 @@ pub async fn sftp_local_rename(
 fn local_rename_with(
     from: &str,
     to: &str,
+    moves: bool,
     sensitive: &SensitiveLocations,
     checked: &dyn Fn(),
 ) -> CmdResult<serde_json::Value> {
     let (src, dst) = validate_local_rename_with(from, to, sensitive)?;
+    if !moves && src.parent() != dst.parent() {
+        return Err("A new name cannot have a path in it.".into());
+    }
+    if moves && src.file_name() != dst.file_name() {
+        return Err("A move does not change the name.".into());
+    }
     let _names = lock_local_names();
-    if !src.exists() {
+    if src.symlink_metadata().is_err() {
         return Err(CmdError(format!("Not found: {}", src.display())));
     }
-    if dst.exists() {
-        return Err(CmdError(format!("Already exists: {}", dst.display())));
-    }
+    local_name_is_free(&dst)?;
     checked();
-    std::fs::rename(&src, &dst).map_err(|e| CmdError(format!("Rename failed: {e}")))?;
+    std::fs::rename(&src, &dst).map_err(|e| CmdError(local_rename_failed(&src, &e)))?;
     Ok(serde_json::json!({ "ok": true }))
+}
+
+/// Why a local rename failed. No system renames from one disk to another: nothing was moved then.
+fn local_rename_failed(src: &std::path::Path, e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::CrossesDevices {
+        let name = src.file_name().unwrap_or(src.as_os_str()).to_string_lossy();
+        return format!(
+            "{name} was not moved: that folder is on another disk. Use the file manager."
+        );
+    }
+    format!("Rename failed: {e}")
 }
 
 /// Delete a LOCAL file or directory. Directories are removed recursively, so
@@ -6401,7 +7121,7 @@ pub async fn sftp_get_permissions(
 }
 
 async fn chmod_one(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     path: &str,
     mode: u32,
 ) -> Result<(), String> {
@@ -6421,7 +7141,7 @@ async fn chmod_one(
 /// to get a silent root-only chmod that ignored the files/dirs scope, and a
 /// folder it downloaded as if it were a file.
 async fn picked_root_kind(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     path: &str,
     stat: &russh_sftp::protocol::FileAttributes,
 ) -> EntryKind {
@@ -6468,7 +7188,7 @@ pub async fn sftp_chmod(
 
 /// [`sftp_chmod`] on an open SFTP session.
 async fn chmod_path(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     path: &str,
     mode: u32,
     recursive: bool,
@@ -6550,8 +7270,7 @@ async fn chmod_path(
 
 // ─── new empty file ────────────────────────────────────────────────────────
 
-/// Create an empty remote file (fails if it already exists is NOT enforced -
-/// opening with TRUNCATE on an existing path would wipe it, so we stat first).
+/// Create an empty remote file, never in the place of something.
 #[tauri::command]
 pub async fn sftp_touch(
     app: AppHandle,
@@ -6559,17 +7278,25 @@ pub async fn sftp_touch(
     path: String,
 ) -> CmdResult<serde_json::Value> {
     let sftp = sftp_from_session(&app, &session_id)?;
-    if sftp.metadata(&path).await.is_ok() {
-        return Err(CmdError(format!("{path} already exists.").into()));
-    }
+    remote_touch(&sftp, &path).await?;
+    Ok(serde_json::json!({ "ok": true, "path": path }))
+}
+
+/// Create the empty remote file `path` ([`sftp_touch`]). The server refuses a name that is
+/// taken too (EXCLUDE): a file that comes after the check is not emptied.
+async fn remote_touch(sftp: &crate::sftp::session::SftpSession, path: &str) -> CmdResult<()> {
+    use russh_sftp::protocol::OpenFlags;
+    remote_name_is_free(sftp, path).await?;
     let f = sftp
-        .create(&path)
+        .open_with_flags(
+            path,
+            OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE,
+        )
         .await
         .map_err(|e| describe_sftp_error("create", e))?;
     f.close()
         .await
-        .map_err(|e| describe_sftp_io_error("close", e))?;
-    Ok(serde_json::json!({ "ok": true, "path": path }))
+        .map_err(|e| describe_sftp_io_error("close", e))
 }
 
 // ─── filesystem usage (statvfs@openssh.com) ───────────────────────────────
@@ -6715,7 +7442,7 @@ pub async fn sftp_dir_size(
 /// both the source and destination legs on their own channels).
 ///
 /// Reads are clamped to the file's stated size in 256 KiB chunks - the same
-/// clamp [`download_to`] uses - so the final read never crosses EOF (some
+/// clamp [`download_to_hashed`] uses - so the final read never crosses EOF (some
 /// SFTP servers answer an over-read with SSH_FX_FAILURE instead of a short
 /// read, which would otherwise fail a hash on the very last chunk). A server
 /// that states no size gets the file read to its end - in the same chunks,
@@ -6727,7 +7454,7 @@ pub async fn sftp_dir_size(
 /// cancelled queue job stops hashing promptly instead of running to
 /// completion first.
 pub(crate) async fn remote_sha256(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     path: &str,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<String, CmdError> {
@@ -6745,6 +7472,10 @@ pub(crate) async fn remote_sha256(
         .open(path)
         .await
         .map_err(|e| describe_sftp_error("open", e))?;
+
+    if let Some(size) = size {
+        remote_file.read_ahead(size);
+    }
 
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
@@ -6765,7 +7496,7 @@ pub(crate) async fn remote_sha256(
         hasher.update(&buf[..n]);
         done += n as u64;
     }
-    // Same tolerant-close reasoning as `download_to`: the hash is already
+    // Same tolerant-close reasoning as `download_to_hashed`: the hash is already
     // computed from the bytes actually read, so a CLOSE failure on an
     // otherwise-complete read is a warning, not a failure.
     if let Err(e) = remote_file.close().await {
@@ -6778,7 +7509,7 @@ pub(crate) async fn remote_sha256(
 /// size, where [`remote_sha256`]'s size clamp cannot work), or `None` once it
 /// is larger than `cap` bytes.
 async fn remote_sha256_capped(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &crate::sftp::session::SftpSession,
     path: &str,
     cap: u64,
 ) -> Result<Option<String>, String> {
@@ -6809,45 +7540,6 @@ async fn remote_sha256_capped(
         log::debug!("[sshspan-sftp] close after comparing {path}: {e}");
     }
     Ok(digest)
-}
-
-// ─── keep-alive ────────────────────────────────────────────────────────────
-
-/// Start a 30 s keep-alive loop for the session's SFTP channel: a cheap
-/// canonicalize round-trip keeps NAT/firewall state alive. The loop exits
-/// silently once the SFTP session leaves the registry.
-#[tauri::command]
-pub async fn sftp_keepalive_start(
-    app: AppHandle,
-    session_id: String,
-) -> CmdResult<serde_json::Value> {
-    // Registry already holds a live session - verify it exists.
-    let sftp = sftp_from_session(&app, &session_id)?;
-    let app_for_loop = app.clone();
-    let sid = session_id.clone();
-    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let stopped_loop = stopped.clone();
-    let _handle = tauri::async_runtime::spawn(async move {
-        while !stopped_loop.load(Ordering::SeqCst) {
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-            if stopped_loop.load(Ordering::SeqCst) {
-                break;
-            }
-            // Still the registered session? If it was replaced/closed, stop.
-            let current = match app_for_loop.state::<SftpRegistry>().get(&sid) {
-                Some(s) => s,
-                None => break,
-            };
-            if !Arc::ptr_eq(&current, &sftp) {
-                break;
-            }
-            if sftp.canonicalize(".").await.is_err() {
-                break;
-            }
-        }
-    });
-    app.state::<KeepaliveRegistry>().insert(session_id, stopped);
-    Ok(serde_json::json!({ "ok": true }))
 }
 
 #[cfg(test)]
@@ -7254,8 +7946,9 @@ mod tests {
         ItemCtx {
             session_id: "sess".to_string(),
             server_name: "srv".to_string(),
-            resume: ResumeMode::Resume,
+            on_exists: OnExists::Overwrite,
             preserve_ts,
+            leave_out: LeaveOut::default(),
         }
     }
 
@@ -7309,7 +8002,7 @@ mod tests {
         let local = LocalDir::new();
         let root = std::fs::canonicalize(&local.0).unwrap();
 
-        let expanded = expand_download(&sftp, "/pics", &root, &download_ctx(true), None)
+        let expanded = expand_download(&sftp, "/pics", &root, &download_ctx(true))
             .await
             .expect("a dangling link must not fail the folder");
 
@@ -7333,12 +8026,11 @@ mod tests {
         assert!(!root.join("pics").join("loop").exists());
         assert!(!root.join("pics").join("out").exists());
         assert!(!root.join("pics").join("a.jpg").exists());
-        // Honoured for downloads now (A7-36), and the resume mode is threaded.
-        assert!(expanded.items.iter().all(|i| i.preserve_ts == Some(true)));
+        // Honoured for downloads now (A7-36), and the answer is threaded.
         assert!(expanded
             .items
             .iter()
-            .all(|i| i.resume == Some(ResumeMode::Resume)));
+            .all(|i| i.preserve_ts == Some(true) && i.on_exists == OnExists::Overwrite));
         let notes = expanded.notes.into_vec().join("\n");
         for skipped in ["loop", "dangling", "out"] {
             assert!(notes.contains(skipped), "{skipped} not reported: {notes}");
@@ -7359,7 +8051,7 @@ mod tests {
         let local = LocalDir::new();
         let root = std::fs::canonicalize(&local.0).unwrap();
 
-        let err = expand_download(&sftp, "/huge", &root, &download_ctx(false), None)
+        let err = expand_download(&sftp, "/huge", &root, &download_ctx(false))
             .await
             .err()
             .expect("over the cap");
@@ -7383,7 +8075,7 @@ mod tests {
         let local = LocalDir::new();
         let root = std::fs::canonicalize(&local.0).unwrap();
 
-        let err = expand_download(&sftp, "/locked", &root, &download_ctx(false), None)
+        let err = expand_download(&sftp, "/locked", &root, &download_ctx(false))
             .await
             .err()
             .expect("an unreadable picked folder must fail");
@@ -7408,7 +8100,7 @@ mod tests {
         let local = LocalDir::new();
         let root = std::fs::canonicalize(&local.0).unwrap();
 
-        let expanded = expand_download(&sftp, "/d", &root, &download_ctx(false), None)
+        let expanded = expand_download(&sftp, "/d", &root, &download_ctx(false))
             .await
             .expect("a subfolder that cannot be listed is not fatal");
 
@@ -7437,7 +8129,7 @@ mod tests {
         let local = LocalDir::new();
         let root = std::fs::canonicalize(&local.0).unwrap();
 
-        let expanded = expand_download(&sftp, "/picked", &root, &download_ctx(false), None)
+        let expanded = expand_download(&sftp, "/picked", &root, &download_ctx(false))
             .await
             .unwrap();
 
@@ -7452,29 +8144,23 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn expand_download_single_file_uses_the_rename_and_threads_preserve_ts() {
+    async fn expand_download_single_file_threads_preserve_ts() {
         let (sftp, fx) = crate::sftp::testkit::serve().await;
         fx.write("/a.txt", b"abc");
         let local = LocalDir::new();
         let root = std::fs::canonicalize(&local.0).unwrap();
 
-        let expanded = expand_download(&sftp, "/a.txt", &root, &download_ctx(true), Some("b.txt"))
+        let expanded = expand_download(&sftp, "/a.txt", &root, &download_ctx(true))
             .await
             .unwrap();
 
         assert_eq!(expanded.items.len(), 1);
         assert_eq!(
             expanded.items[0].local_path,
-            root.join("b.txt").display().to_string()
+            root.join("a.txt").display().to_string()
         );
         assert_eq!(expanded.items[0].size, 3);
         assert_eq!(expanded.items[0].preserve_ts, Some(true));
-        // A rename can never leave the destination.
-        let escaped = expand_download(&sftp, "/a.txt", &root, &download_ctx(false), Some("../x"))
-            .await
-            .unwrap();
-        assert!(escaped.items.is_empty());
-        assert_eq!(escaped.notes.total, 1);
     }
 
     /// Only the root is `stat`ed, so a root that does not exist is still an
@@ -7485,7 +8171,7 @@ mod tests {
         let (sftp, _fx) = crate::sftp::testkit::serve().await;
         let local = LocalDir::new();
         let root = std::fs::canonicalize(&local.0).unwrap();
-        let err = expand_download(&sftp, "/nope", &root, &download_ctx(false), None)
+        let err = expand_download(&sftp, "/nope", &root, &download_ctx(false))
             .await
             .err()
             .expect("missing root");
@@ -7503,7 +8189,8 @@ mod tests {
             remote_path: "/r".into(),
             size: 1,
             target: None,
-            resume: None,
+            on_exists: OnExists::Ask,
+            agreed: None,
             preserve_ts: None,
         }
     }
@@ -7532,7 +8219,8 @@ mod tests {
         names.into_iter().map(|name| dl(&in_d(name))).collect()
     }
 
-    /// `back:up` and `back_up` both sanitize to `back_up`: two jobs, one `.part`.
+    /// `back:up` and `back_up` both sanitize to `back_up`: two jobs, one partial
+    /// file.
     #[test]
     fn colliding_sanitized_names_get_a_numbered_local_name() {
         // The premise: two DIFFERENT remote names with one local name. (`a:b`
@@ -7545,6 +8233,40 @@ mod tests {
         assert_eq!(locals(&items), all_in_d(["back_up", "back_up (1)", "c"]));
         assert_eq!(notes.len(), 1);
         assert!(notes[0].contains(&in_d("back_up (1)")), "{notes:?}");
+        // The settings do not say what becomes of a file that has the other name already. But
+        // "Rename" and "Skip" replace none, and do not ask.
+        for (choice, second) in [
+            (OnExists::Overwrite, OnExists::Ask),
+            (OnExists::Newer, OnExists::Ask),
+            (OnExists::Rename, OnExists::Rename),
+            (OnExists::Skip, OnExists::Skip),
+        ] {
+            let mut items = dls_in_d(["back_up", "back_up"]);
+            for item in &mut items {
+                item.on_exists = choice;
+            }
+            dedupe_local_targets(&mut items);
+            assert_eq!([items[0].on_exists, items[1].on_exists], [choice, second]);
+        }
+    }
+
+    /// The words that the page may answer with. An unknown one replaces nothing. Whether a
+    /// file is a link says the question, and not the page.
+    #[test]
+    fn an_answer_is_one_of_six_words() {
+        for (word, choice) in [
+            ("overwrite", OnExists::Overwrite),
+            ("newer", OnExists::Newer),
+            ("sizeDiffers", OnExists::SizeDiffers),
+            ("newerOrSize", OnExists::NewerOrSize),
+            ("rename", OnExists::Rename),
+            ("skip", OnExists::Skip),
+        ] {
+            assert_eq!(answer_word(word), Ok(choice));
+        }
+        for word in ["", "ask", "overwriteLink", "Overwrite", "resume", " skip"] {
+            assert!(answer_word(word).is_err(), "{word:?}");
+        }
     }
 
     /// README / readme are ONE file on a case-insensitive disk, and "the
@@ -7749,7 +8471,7 @@ mod tests {
         fx.mkdir("/shared/storage");
         fx.symlink("../shared/storage", "/t/storage");
         let before = fx.mode("/shared/storage");
-        let sftp_ref: &russh_sftp::client::SftpSession = &sftp;
+        let sftp_ref: &crate::sftp::session::SftpSession = &sftp;
 
         let outcome = chmod_walk(
             "/t",
@@ -7785,7 +8507,7 @@ mod tests {
     /// link to `/outside` (0755), on a server that leaves the type bits out.
     #[cfg(unix)]
     async fn untyped_tree() -> (
-        russh_sftp::client::SftpSession,
+        crate::sftp::session::SftpSession,
         crate::sftp::testkit::Fixture,
     ) {
         let (sftp, fx) = crate::sftp::testkit::serve().await;
@@ -8499,7 +9221,7 @@ mod tests {
     /// `synced_content` hashes to (`None`: unknown).
     #[cfg(unix)]
     async fn edit_sync_with(
-        sftp: russh_sftp::client::SftpSession,
+        sftp: crate::sftp::session::SftpSession,
         local: &std::path::Path,
         target: &str,
         mode: Option<u32>,
@@ -8519,7 +9241,7 @@ mod tests {
     /// [`edit_sync_with`] whose saves settle after `window` (80 ms there).
     #[cfg(unix)]
     async fn edit_sync_settling_in(
-        sftp: russh_sftp::client::SftpSession,
+        sftp: crate::sftp::session::SftpSession,
         local: &std::path::Path,
         target: &str,
         mode: Option<u32>,
@@ -8624,7 +9346,7 @@ mod tests {
     /// [`edit_sync_with`] for a session that knows nothing about the content.
     #[cfg(unix)]
     async fn edit_sync(
-        sftp: russh_sftp::client::SftpSession,
+        sftp: crate::sftp::session::SftpSession,
         local: &std::path::Path,
         target: &str,
         mode: Option<u32>,
@@ -8679,6 +9401,10 @@ mod tests {
         assert!(
             !ops.iter().any(|op| op.starts_with("open /srv/deploy.sh ")),
             "the live file must never be opened for writing: {ops:?}"
+        );
+        assert!(
+            ops.last().unwrap().starts_with("posix-rename "),
+            "it is there all the time: {ops:?}"
         );
     }
 
@@ -9421,10 +10147,26 @@ mod tests {
         assert!(registry.find("edit-c").is_none());
     }
 
+    /// A lock of the vault ends every edit. One that is still being opened then comes after
+    /// that, and does not stay either. The command needs the app, so this looks at its text.
+    #[test]
+    fn a_file_that_is_being_opened_at_a_lock_is_not_edited_behind_it() {
+        let source = include_str!("sftp.rs");
+        let open = source.split("pub async fn sftp_open_for_edit(").nth(1);
+        let open = open.unwrap().split("\n}\n").next().unwrap();
+        let steps = [
+            "let generation = crate::commands::capture_vault_generation(&app)?;",
+            ".await?;",
+            "crate::commands::require_generation_current(&app, generation)",
+            "edits.stop_all_for_session(&session_id);",
+        ];
+        assert!(steps.map(|step| open.find(step).expect(step)).is_sorted());
+    }
+
     /// An `EditSync` with no baseline and no events, for registry tests.
     #[cfg(unix)]
     fn bare_sync(
-        sftp: russh_sftp::client::SftpSession,
+        sftp: crate::sftp::session::SftpSession,
         session: &str,
         edit_id: &str,
         path: &std::path::Path,
@@ -9838,6 +10580,15 @@ mod tests {
 
     // ─── local pane commands off the main thread (A7-48) ─────────────────────
 
+    #[test]
+    fn the_drives_are_the_letters_that_the_system_says() {
+        assert_eq!(drive_roots(0), Vec::<String>::new());
+        assert_eq!(drive_roots(0b1100), ["C:\\", "D:\\"]);
+        assert_eq!(drive_roots(1 | 1 << 25), ["A:\\", "Z:\\"]);
+        // Windows always has the drive it is on.
+        assert_eq!(local_drives().is_empty(), !cfg!(windows));
+    }
+
     /// The commands became `async` (the blocking filesystem work runs in
     /// `spawn_blocking`); what they return must not have changed.
     #[tokio::test]
@@ -9867,6 +10618,7 @@ mod tests {
         assert_eq!(v["entries"][2]["size"], 5);
         assert_eq!(v["entries"][0]["isDir"], true);
         assert_eq!(v["path"], dir.display().to_string());
+        assert_eq!(v["drives"], serde_json::json!(local_drives()));
         assert!(
             local_list_in(&vault, dir.join("missing").display().to_string())
                 .await
@@ -9923,13 +10675,86 @@ mod tests {
         }
     }
 
+    // ─── bookmarks ───────────────────────────────────────────────────────────
+
+    /// A bookmark that is added and one that is edited go through the same
+    /// checks, and one that an older version saved is left alone.
+    #[test]
+    fn a_bookmark_that_is_new_or_changed_is_checked() {
+        let b = |name: &str, remote: &str, local: Option<&str>| Bookmark {
+            name: name.into(),
+            remote_path: remote.into(),
+            local_path: local.map(String::from),
+        };
+        let www = b("www", "/var/www", None);
+        for local in [
+            None,
+            Some(""),
+            Some("/home/me"),
+            Some(r"C:\Users\me"),
+            Some("D:/x"),
+            Some(r"\\nas\share"),
+        ] {
+            let new = [www.clone(), b("two", "/", local)];
+            assert_eq!(check_bookmarks(&new, &[]), Ok(()), "{local:?}");
+        }
+        for (new, why) in [
+            (b(" ", "/a", None), "A bookmark needs a name."),
+            (
+                b("www", "/a", None),
+                "A bookmark named \"www\" is there already.",
+            ),
+            (www.clone(), "A bookmark named \"www\" is there already."),
+            (
+                b("a", "a", None),
+                "The remote folder of a bookmark must start with /.",
+            ),
+            (
+                b("a", "", None),
+                "The remote folder of a bookmark must start with /.",
+            ),
+            (
+                b("a", "/a", Some("me/x")),
+                "The local folder of a bookmark must be a full path.",
+            ),
+            (
+                b("a", "/a", Some("C:x")),
+                "The local folder of a bookmark must be a full path.",
+            ),
+        ] {
+            let saved = [www.clone()];
+            assert_eq!(
+                check_bookmarks(&[www.clone(), new.clone()], &saved),
+                Err(why.into())
+            );
+            assert_eq!(
+                check_bookmarks(&[new, www.clone()], &[b("old", "/old", None), www.clone()])
+                    .map_err(|e| e.contains("bookmark")),
+                Err(true)
+            );
+        }
+
+        // Two of one name from before: they can be moved, removed and changed,
+        // but no third one comes.
+        let odd = b("", "home", Some("x"));
+        let old = [www.clone(), b("www", "/srv", None), odd.clone()];
+        let moved = [odd, old[1].clone(), www.clone()];
+        assert_eq!(check_bookmarks(&moved, &old), Ok(()));
+        assert_eq!(check_bookmarks(&old[1..], &old), Ok(()));
+        for other in [b("srv", "/srv", None), b("www", "/new", None)] {
+            assert_eq!(check_bookmarks(&[www.clone(), other], &old), Ok(()));
+        }
+        let third = [&old[..], &[b("www", "/x", None)]].concat();
+        assert!(check_bookmarks(&third, &old).is_err());
+    }
+
     // ─── search ids and cancellation (A7-21) ─────────────────────────────────
 
     /// A search run over `sftp` whose events land in the returned list.
     /// `on_match` runs inside the emit callback for every non-final event.
     #[cfg(unix)]
     fn search_run(
-        sftp: russh_sftp::client::SftpSession,
+        sftp: crate::sftp::session::SftpSession,
         search_id: Option<&str>,
         needle: &str,
         cancel: Arc<std::sync::atomic::AtomicBool>,
@@ -10078,7 +10903,7 @@ mod tests {
         assert_eq!(events[0]["cancelled"], true);
     }
 
-    // ─── "Download as..." must not destroy what it replaces (A7-34) ──────────
+    // ─── the download of an edited file must not destroy what it replaces (A7-34) ───
 
     /// A scratch local directory, removed on drop.
     #[cfg(unix)]
@@ -10099,6 +10924,17 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// [`super::download_to_hashed`], without what it says of the file.
+    #[cfg(unix)]
+    async fn download_to(
+        sftp: &crate::sftp::session::SftpSession,
+        remote: &str,
+        local: &str,
+    ) -> Result<(), CmdError> {
+        let done = super::download_to_hashed(sftp, remote, local).await;
+        done.map(drop)
     }
 
     /// The scenario of the finding: the user picks an EXISTING file in the save
@@ -10123,7 +10959,7 @@ mod tests {
             "the file being replaced was damaged"
         );
         assert!(
-            !std::path::Path::new(&format!("{dest}.part")).exists(),
+            !std::path::Path::new(&tfq::part_path(&dest)).exists(),
             "the partial must be cleaned up"
         );
     }
@@ -10147,7 +10983,7 @@ mod tests {
             std::fs::read(&dest).unwrap() == b"ORIGINAL",
             "the file being replaced was damaged"
         );
-        assert!(!std::path::Path::new(&format!("{dest}.part")).exists());
+        assert!(!std::path::Path::new(&tfq::part_path(&dest)).exists());
     }
 
     #[cfg(unix)]
@@ -10165,7 +11001,65 @@ mod tests {
             .expect("download");
 
         assert!(std::fs::read(&dest).unwrap() == payload, "wrong content");
-        assert!(!std::path::Path::new(&format!("{dest}.part")).exists());
+        assert!(!std::path::Path::new(&tfq::part_path(&dest)).exists());
+    }
+
+    /// A download over a file keeps that file's permissions, and the
+    /// user's own `<name>.part` beside it, as the queue does.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_download_to_edit_keeps_the_old_permissions_and_a_users_part_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let (sftp, fx) = crate::sftp::testkit::serve().await;
+        fx.write("/run.sh", b"new");
+        let local = LocalDir::new();
+        let dest = local.file("run.sh");
+        std::fs::write(&dest, b"old").unwrap();
+        std::fs::set_permissions(&dest, PermissionsExt::from_mode(0o755)).unwrap();
+        let own = local.file("run.sh.part");
+        std::fs::write(&own, b"the user's").unwrap();
+
+        download_to(&sftp, "/run.sh", &dest)
+            .await
+            .expect("download");
+
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+        let mode = std::fs::metadata(&dest).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o755);
+        assert_eq!(std::fs::read(&own).unwrap(), b"the user's");
+    }
+
+    /// The save dialog asks about the file that is there, not about one that
+    /// turns up during the download, and it does not say that a file is a link:
+    /// both stay as they are.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_download_to_edit_replaces_no_link_and_nothing_that_turns_up() {
+        let (sftp, fx) = crate::sftp::testkit::serve().await;
+        fx.write("/big.bin", &vec![7u8; 3 * 1024 * 1024]);
+        let local = LocalDir::new();
+        let dest = local.file("big.bin");
+        let part = tfq::part_path(&dest);
+        let (result, ()) = tokio::join!(download_to(&sftp, "/big.bin", &dest), async {
+            while !std::path::Path::new(&part).exists() {
+                tokio::task::yield_now().await;
+            }
+            std::fs::write(&dest, b"theirs").unwrap();
+        });
+        let why = result.unwrap_err().to_string();
+        assert!(why.contains("already exists"), "{why}");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"theirs");
+        assert!(!std::path::Path::new(&part).exists());
+
+        let link = local.file("link");
+        std::os::unix::fs::symlink("big.bin", &link).unwrap();
+        let why = download_to(&sftp, "/big.bin", &link)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(why.contains("is a link to "), "{why}");
+        assert!(std::path::Path::new(&link).is_symlink());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"theirs");
     }
 
     // ─── sensitive local locations (A6-02) ───────────────────────────────────
@@ -10473,10 +11367,7 @@ mod tests {
             russh_sftp::protocol::StatusCode::PermissionDenied,
             "Permission denied",
         );
-        assert_eq!(
-            sftp_error_detail(e),
-            "SFTP server returned Permission denied (code 3) with no further detail"
-        );
+        assert_eq!(sftp_error_detail(e), "Permission denied (code 3)");
         let e = status_err(
             russh_sftp::protocol::StatusCode::NoSuchFile,
             "/home/x/telus: no such file",
@@ -10827,46 +11718,30 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// The conflict dialog decides per file, so one batch can mix actions. The
-    /// backend used to read only the batch-wide `resume`, which flattened every
-    /// per-file choice to the same value.
+    /// The name that the user types for a file: on this computer the rules for the names of
+    /// downloads, on a server only that it stays in its folder.
     #[test]
-    fn item_resume_overrides_batch_value() {
-        let with = |v: serde_json::Value| item_resume(&v, ResumeMode::Overwrite);
-        assert_eq!(
-            with(serde_json::json!({ "remote": "/a", "resume": "resume" })),
-            ResumeMode::Resume
-        );
-        assert_eq!(
-            with(serde_json::json!({ "remote": "/a", "resume": "skip" })),
-            ResumeMode::Overwrite
-        );
-        // Absent, empty, and non-string all fall back to the batch value.
-        assert_eq!(
-            with(serde_json::json!({ "remote": "/a" })),
-            ResumeMode::Overwrite
-        );
-        assert_eq!(
-            with(serde_json::json!({ "remote": "/a", "resume": "" })),
-            ResumeMode::Overwrite
-        );
-        assert_eq!(
-            with(serde_json::json!({ "remote": "/a", "resume": 7 })),
-            ResumeMode::Overwrite
-        );
-        // And a missing per-item value inherits the batch value.
-        assert_eq!(
-            item_resume(&serde_json::json!({ "remote": "/a" }), ResumeMode::Resume),
-            ResumeMode::Resume
-        );
+    fn a_typed_name_is_one_name() {
+        let refused = |kind, name| name_refusal(kind, name).is_some();
+        for name in ["", ".", "..", "a/b", "../x", "/x", "a\0"] {
+            for kind in [JobKind::Upload, JobKind::ServerCopy, JobKind::Download] {
+                assert!(refused(kind, name), "{kind:?} {name:?}");
+            }
+        }
+        for name in ["con.txt", "a:b", "a\\b", "a.", " a", "C:x"] {
+            assert!(refused(JobKind::Download, name), "{name:?}");
+            assert!(!refused(JobKind::Upload, name), "{name:?}");
+        }
+        for name in ["a (1).txt", ".bashrc", "\u{e4} b"] {
+            assert!(!refused(JobKind::Download, name), "{name:?}");
+        }
     }
 
-    /// A renderer-supplied rename must not escape the download destination.
-    /// `safe_join_under` is the boundary `expand_download` applies to the
-    /// `localName` it now accepts, so prove it rejects traversal rather than
-    /// trusting the renderer to send a bare basename.
+    /// The name of a download must not leave the folder that the user chose.
+    /// `safe_join_under` is the boundary `expand_download` applies to it, so
+    /// prove it rejects traversal.
     #[test]
-    fn download_rename_cannot_escape_destination() {
+    fn a_download_name_cannot_escape_the_destination() {
         let root = std::path::PathBuf::from("/tmp/sshspan-dest");
         assert!(safe_join_under(&root, &root, "../escape.txt").is_none());
         assert!(safe_join_under(&root, &root, "nested/../../escape.txt").is_none());
@@ -10956,10 +11831,9 @@ mod tests {
         let base = canonical(&local);
         let s = sensitive_fixture(&base);
 
-        let expanded =
-            expand_download_with(&sftp, "/srv/home", &base, &download_ctx(false), None, &s)
-                .await
-                .unwrap();
+        let expanded = expand_download_with(&sftp, "/srv/home", &base, &download_ctx(false), &s)
+            .await
+            .unwrap();
 
         let locals: Vec<PathBuf> = expanded
             .items
@@ -10990,15 +11864,13 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         let s = sensitive_fixture(&base);
 
-        for (remote, rename) in [("/srv/.bashrc", None), ("/srv/a.txt", Some(".bashrc"))] {
-            let expanded =
-                expand_download_with(&sftp, remote, &home, &download_ctx(false), rename, &s)
-                    .await
-                    .unwrap();
-            assert!(expanded.items.is_empty(), "{remote} {rename:?}");
-            let notes = expanded.notes.into_vec().join("\n");
-            assert!(notes.contains(remote), "{notes}");
-        }
+        let remote = "/srv/.bashrc";
+        let expanded = expand_download_with(&sftp, remote, &home, &download_ctx(false), &s)
+            .await
+            .unwrap();
+        assert!(expanded.items.is_empty());
+        let notes = expanded.notes.into_vec().join("\n");
+        assert!(notes.contains(remote), "{notes}");
     }
 
     /// A queued download is written much later than it was checked (resumed
@@ -11194,7 +12066,7 @@ mod tests {
         let local = LocalDir::new();
         let root = canonical(&local);
 
-        let expanded = expand_download(&sftp, "/t", &root, &download_ctx(false), None)
+        let expanded = expand_download(&sftp, "/t", &root, &download_ctx(false))
             .await
             .unwrap();
 
@@ -11208,7 +12080,7 @@ mod tests {
         assert!(root.join("t").join("d").is_dir());
     }
 
-    /// "Download as..." and the edit flow need a FILE: a folder is refused
+    /// "Download as..." and the edit flow ([`file_to_download`]) need a FILE: a folder is refused
     /// with a plain message (typed and untyped server alike) instead of a
     /// failed read, and a file on an untyped server still downloads.
     #[cfg(unix)]
@@ -11273,14 +12145,15 @@ mod tests {
     /// The Send-to walk took every entry that was not a folder or a link for a
     /// file: a pipe was queued (its read blocks the source server), and a name
     /// the target needed sanitized was read from the SANITIZED name on the
-    /// source - a file that does not exist there.
+    /// source - a file that does not exist there. What is skipped has a note.
     #[cfg(unix)]
     #[tokio::test]
     async fn ru6a_send_to_skips_special_files_and_reads_each_entry_from_its_real_name() {
         let (sftp, fx) = crate::sftp::testkit::serve().await;
         fx.write("/t/f", b"1");
-        // (Not `a:b`: a letter and a colon read as a drive and are skipped.)
         fx.write("/t/back:up", b"2");
+        // A letter and a colon read as a drive.
+        fx.write("/t/a:b", b"4");
         fx.write("/t/d/g", b"3");
         fx.mkdir("/outside");
         fx.symlink("../outside", "/t/ln");
@@ -11289,13 +12162,21 @@ mod tests {
             .status()
             .unwrap()
             .success());
-        let got = send_to_walk(&sftp, "/t").await;
+        let (got, skipped) = send_to_walk(&sftp, "/t").await;
         assert_eq!(
             got,
             vec![
                 ("/t/back:up".to_string(), "/dest/t/back_up".to_string()),
                 ("/t/d/g".to_string(), "/dest/t/d/g".to_string()),
                 ("/t/f".to_string(), "/dest/t/f".to_string()),
+            ]
+        );
+        assert_eq!(
+            skipped,
+            [
+                "skipped /t/a:b: its name cannot be sent",
+                "skipped /t/ln: symbolic links are not followed",
+                "skipped /t/pipe: not a regular file or folder",
             ]
         );
     }
@@ -11306,8 +12187,10 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn ru6a_send_to_walks_folders_of_a_server_without_file_types() {
-        let (sftp, _fx) = untyped_tree().await;
-        let got = send_to_walk(&sftp, "/t").await;
+        let (sftp, fx) = untyped_tree().await;
+        fx.write("/t/secret", b"z");
+        fx.knobs.lock().unwrap().lstat_refused = vec!["/t/secret".into()];
+        let (got, skipped) = send_to_walk(&sftp, "/t").await;
         assert_eq!(
             got,
             vec![
@@ -11315,29 +12198,79 @@ mod tests {
                 ("/t/f".to_string(), "/dest/t/f".to_string()),
             ]
         );
+        assert_eq!(
+            skipped,
+            [
+                "skipped /t/ln: symbolic links are not followed",
+                "skipped /t/secret: could not tell whether it is a file or a folder \
+                 (LSTAT failed: Permission denied (code 3))",
+            ]
+        );
         // ...and the picked root is recognised as a folder.
         assert_eq!(server_copy_root_is_dir(&sftp, "/t").await, Ok(true));
         assert_eq!(server_copy_root_is_dir(&sftp, "/t/f").await, Ok(false));
     }
 
+    /// The user cancelled all transfers while a folder was read for "Send to": the
+    /// walk ends with the first files that the queue does not take.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_send_to_walk_ends_when_the_queue_takes_no_more() {
+        let (sftp, fx) = crate::sftp::testkit::serve().await;
+        for folder in 1..=5 {
+            fx.write(&format!("/t/{folder}/f"), b"1");
+        }
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let enqueue = |_: Vec<QueuedItem>| {
+            // The second one is refused.
+            match calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => Ok(()),
+                _ => Err("cancelled".to_string()),
+            }
+        };
+        assert_eq!(
+            walk_to(&sftp, "/t", &enqueue, &SendWalk::default()).await,
+            Err("cancelled".into())
+        );
+        assert_eq!(calls.into_inner(), 2);
+    }
+
     /// `expand_server_copy` from `root` to `/dest/<name>`: (source, target)
-    /// pairs of the queued jobs, sorted.
+    /// pairs of the queued jobs, and the notes, both sorted.
     #[cfg(unix)]
     async fn send_to_walk(
-        sftp: &russh_sftp::client::SftpSession,
+        sftp: &crate::sftp::session::SftpSession,
         root: &str,
-    ) -> Vec<(String, String)> {
+    ) -> (Vec<(String, String)>, Vec<String>) {
         let queued: Arc<std::sync::Mutex<Vec<(String, String)>>> = Arc::default();
         let sink = queued.clone();
         let enqueue = move |batch: Vec<QueuedItem>| {
             sink.lock().unwrap().extend(batch.into_iter().map(|item| {
+                assert_eq!(item.on_exists, OnExists::Newer, "the folder's rule");
                 let target = item.target.map(|t| t.remote_path).unwrap_or_default();
                 (item.remote_path, target)
-            }))
+            }));
+            Ok(())
         };
+        let found = SendWalk::default();
+        walk_to(sftp, root, &enqueue, &found).await.unwrap();
+        let mut got = queued.lock().unwrap().clone();
+        got.sort();
+        let mut skipped = found.skipped(root).into_vec();
+        skipped.sort();
+        (got, skipped)
+    }
+
+    #[cfg(unix)]
+    async fn walk_to(
+        sftp: &crate::sftp::session::SftpSession,
+        root: &str,
+        enqueue: &(dyn Fn(Vec<QueuedItem>) -> Result<(), String> + Send + Sync),
+        found: &SendWalk,
+    ) -> Result<bool, String> {
         let name = root.rsplit('/').next().unwrap();
         expand_server_copy(
-            &enqueue,
+            enqueue,
             sftp,
             root.to_string(),
             format!("/dest/{name}"),
@@ -11345,14 +12278,31 @@ mod tests {
             "Source".into(),
             "tgt".into(),
             "Target".into(),
-            Arc::default(),
-            Arc::default(),
+            OnExists::Newer,
+            found,
         )
         .await
-        .unwrap();
-        let mut got = queued.lock().unwrap().clone();
-        got.sort();
-        got
+    }
+
+    /// What the walk does not look at any more, because it has found so much, is not known to be
+    /// empty. A note says once that there is more.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_folder_that_a_send_to_cuts_off_is_not_an_empty_one() {
+        let (sftp, fx) = crate::sftp::testkit::serve().await;
+        for dir in ["/t/a", "/t/b", "/t/c"] {
+            fx.mkdir(dir);
+        }
+        for (before, folders) in [(9_997, 4), (9_998, 2), (10_000, 0)] {
+            let found = SendWalk::default();
+            found.queued(before);
+            let has_file = walk_to(&sftp, "/t", &|_| Ok(()), &found).await;
+            assert_eq!(has_file, Ok(folders < 4), "{before}");
+            assert_eq!(found.folders.lock().unwrap().len(), folders, "{before}");
+            let more = "/t has more than 10000 files and empty folders. The rest is not sent.";
+            let notes = found.skipped("/t").into_vec();
+            assert_eq!(notes, vec![more; usize::from(folders < 4)], "{before}");
+        }
     }
 
     /// A recursive delete on a server without type bits unlinked folders as
@@ -11394,12 +12344,96 @@ mod tests {
     // ─── Per-item results ───────────────────────────────────────
 
     #[cfg(unix)]
-    fn batch() -> BatchCtx<'static> {
-        BatchCtx {
-            session_id: "sess",
-            server_name: "srv",
-            resume: ResumeMode::Overwrite,
+    fn batch() -> ItemCtx {
+        batch_with(OnExists::Ask)
+    }
+
+    #[cfg(unix)]
+    fn batch_with(on_exists: OnExists) -> ItemCtx {
+        ItemCtx {
+            session_id: "sess".into(),
+            server_name: "srv".into(),
+            on_exists,
             preserve_ts: false,
+            leave_out: LeaveOut::default(),
+        }
+    }
+
+    /// A folder that was sent before goes again: only the files the rule finds
+    /// changed move, and the others say why they did not. Both directions.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_folder_sent_again_moves_only_what_the_rule_finds_changed() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let everywhere = SensitiveLocations::current();
+        // Both trees hold three files; two of them changed at the source, one
+        // of these without a new size.
+        let fill = |root: &std::path::Path, changed: bool| {
+            for (name, text, secs) in [
+                ("a.txt", if changed { "A" } else { "a" }, 200),
+                ("css/b.css", if changed { "bb" } else { "b" }, 200),
+                ("css/c.css", "c", 100),
+            ] {
+                let path = root.join(name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, text).unwrap();
+                let file = std::fs::File::options().write(true).open(&path).unwrap();
+                let secs = if changed { secs } else { 100 };
+                file.set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+                    .unwrap();
+            }
+        };
+        let read = |root: &std::path::Path| {
+            ["a.txt", "css/b.css", "css/c.css"]
+                .map(|name| std::fs::read_to_string(root.join(name)).unwrap())
+        };
+        for (word, moved) in [
+            ("newer", ["A", "bb", "c"]),
+            ("sizeDiffers", ["a", "bb", "c"]),
+            ("newerOrSize", ["A", "bb", "c"]),
+        ] {
+            let old = ["a", "b", "c"];
+            let skipped: Vec<bool> = moved.iter().zip(old).map(|(m, o)| *m == o).collect();
+            let (sftp, fx) = crate::sftp::testkit::serve().await;
+            let local = LocalDir::new();
+
+            fill(&local.0.join("site"), true);
+            fill(&fx.path("/up"), false);
+            let item = serde_json::json!({ "local": local.0.join("site"), "remote": "/up" });
+            let rule = batch_with(OnExists::parse(word).unwrap());
+            let mut jobs = expand_upload_batch(&[item], &rule, &everywhere).jobs;
+            jobs.sort_by(|a, b| a.remote_path.cmp(&b.remote_path));
+            let mut notes = Vec::new();
+            for job in &jobs {
+                let from = std::path::Path::new(&job.local_path);
+                let note = tfq::upload_file(&sftp, from, &job.remote_path, job.on_exists)
+                    .await
+                    .unwrap();
+                notes.push(note.is_some_and(|n| n.starts_with("Skipped - ")));
+            }
+            assert_eq!(read(&fx.path("/up")), moved, "upload, {word}");
+            assert_eq!(notes, skipped, "upload, {word}");
+
+            fill(&fx.path("/site"), true);
+            let dest = local.0.join("down");
+            fill(&dest.join("site"), false);
+            let item = serde_json::json!({ "remote": "/site" });
+            let mut jobs =
+                expand_download_batch(&sftp, &[item], &dest, rule, Arc::clone(&everywhere))
+                    .await
+                    .unwrap()
+                    .jobs;
+            jobs.sort_by(|a, b| a.remote_path.cmp(&b.remote_path));
+            let mut notes = Vec::new();
+            for job in &jobs {
+                let to = std::path::Path::new(&job.local_path);
+                let note = tfq::download_file(&sftp, &job.remote_path, to, job.on_exists)
+                    .await
+                    .unwrap();
+                notes.push(note.is_some_and(|n| n.starts_with("Skipped - ")));
+            }
+            assert_eq!(read(&dest.join("site")), moved, "download, {word}");
+            assert_eq!(notes, skipped, "download, {word}");
         }
     }
 
@@ -11422,15 +12456,10 @@ mod tests {
             serde_json::json!({ "remote": "/b" }),
         ];
 
-        let out = expand_download_batch(
-            &sftp,
-            &items,
-            &dest,
-            &batch(),
-            SensitiveLocations::current(),
-        )
-        .await
-        .expect("one bad item must not fail the batch");
+        let out =
+            expand_download_batch(&sftp, &items, &dest, batch(), SensitiveLocations::current())
+                .await
+                .expect("one bad item must not fail the batch");
 
         let mut remotes: Vec<&str> = out.jobs.iter().map(|j| j.remote_path.as_str()).collect();
         remotes.sort();
@@ -11473,15 +12502,10 @@ mod tests {
             serde_json::json!({ "remote": "/missing" }),
         ];
 
-        let out = expand_download_batch(
-            &sftp,
-            &items,
-            &dest,
-            &batch(),
-            SensitiveLocations::current(),
-        )
-        .await
-        .expect("item failures are results, not a failed call");
+        let out =
+            expand_download_batch(&sftp, &items, &dest, batch(), SensitiveLocations::current())
+                .await
+                .expect("item failures are results, not a failed call");
 
         assert!(out.jobs.is_empty());
         assert!(out.outcomes.iter().all(|o| o.status == ItemStatus::Error));
@@ -11518,8 +12542,7 @@ mod tests {
             serde_json::json!({ "local": path("home/missing.txt"), "remote": "/up/m.txt" }),
         ];
 
-        let out = expand_upload_batch(&items, &batch(), &s)
-            .expect("one refused pick must not fail the batch");
+        let out = expand_upload_batch(&items, &batch(), &s);
 
         let sources: Vec<&str> = out.jobs.iter().map(|j| j.local_path.as_str()).collect();
         assert_eq!(sources, vec![path("home/docs/a.txt").as_str()]);
@@ -11671,7 +12694,7 @@ mod tests {
         let root = canonical(&local);
         std::fs::create_dir_all(root.join("r")).unwrap();
         std::os::unix::fs::symlink(&outside.0, root.join("r/link")).unwrap();
-        let expanded = expand_download(&sftp, "/r", &root, &download_ctx(false), None)
+        let expanded = expand_download(&sftp, "/r", &root, &download_ctx(false))
             .await
             .unwrap();
         assert!(expanded.items.is_empty());
@@ -11711,20 +12734,20 @@ mod tests {
     #[tokio::test]
     async fn ru6a_a_refused_download_target_has_its_own_error_result() {
         let (sftp, fx) = crate::sftp::testkit::serve().await;
-        fx.write("/a", b"a");
+        fx.write("/.bashrc", b"a");
         fx.write("/b", b"b");
         let local = LocalDir::new();
         let base = canonical(&local);
         let dest = base.join("home");
         let items = vec![
-            serde_json::json!({ "remote": "/a", "localName": ".bashrc" }),
+            serde_json::json!({ "remote": "/.bashrc" }),
             serde_json::json!({ "remote": "/b" }),
         ];
         let out = expand_download_batch(
             &sftp,
             &items,
             &dest,
-            &batch(),
+            batch(),
             Arc::new(sensitive_fixture(&base)),
         )
         .await
@@ -11774,7 +12797,7 @@ mod tests {
             .unwrap()
             .lstat_refused
             .push("/t/d".to_string());
-        let sftp_ref: &russh_sftp::client::SftpSession = &sftp;
+        let sftp_ref: &crate::sftp::session::SftpSession = &sftp;
 
         let plan = plan_download("/t", "t", |dir| async move {
             list_remote_dir(sftp_ref, &dir).await
@@ -11880,7 +12903,7 @@ mod tests {
         })];
 
         reset_resolutions();
-        let out = expand_upload_batch(&items, &batch(), &s).unwrap();
+        let out = expand_upload_batch(&items, &batch(), &s);
         let spent = resolutions();
 
         assert_eq!(out.jobs.len(), 2_000);
@@ -11934,7 +12957,7 @@ mod tests {
             &sftp,
             &items,
             &local.0.join("dl"),
-            &batch(),
+            batch(),
             SensitiveLocations::current(),
         )
         .await
@@ -12064,7 +13087,7 @@ mod tests {
             serde_json::json!({ "local": path("linked"), "remote": "/up/linked" }),
         ];
 
-        let out = expand_upload_batch(&items, &batch(), &s).unwrap();
+        let out = expand_upload_batch(&items, &batch(), &s);
 
         let mut sources: Vec<&str> = out.jobs.iter().map(|j| j.local_path.as_str()).collect();
         sources.sort();
@@ -12099,6 +13122,321 @@ mod tests {
             all.contains("link to a folder") && all.contains("id_ed25519"),
             "{all}"
         );
+    }
+
+    /// Files bring the folders above them along. A folder without a file in it or below it does
+    /// not come by itself, be it empty or were all its files left out, so the walk names it. A
+    /// folder that may not be read is left out with all that is in it.
+    #[cfg(unix)]
+    #[test]
+    fn an_upload_names_the_folders_that_no_file_brings_along() {
+        let local = LocalDir::new();
+        let base = canonical(&local);
+        for dir in ["empty", "docs", "deep/er/still", "left", "config"] {
+            std::fs::create_dir_all(base.join("home/site").join(dir)).unwrap();
+        }
+        std::fs::write(base.join("home/site/docs/b.txt"), b"b").unwrap();
+        std::os::unix::fs::symlink("nowhere", base.join("home/site/left/link")).unwrap();
+        std::fs::create_dir_all(base.join("home/none")).unwrap();
+        let s = sensitive_fixture(&base);
+        let pick = |name: &str| {
+            let path = base.join("home").join(name).display().to_string();
+            serde_json::json!({ "local": path, "remote": format!("/up/{name}") })
+        };
+
+        let out = expand_upload_batch(&[pick("site"), pick("none")], &batch(), &s);
+
+        let mut folders: Vec<_> = out.folders.iter().map(|(_, to)| to.as_str()).collect();
+        let place = |of: &str| folders.iter().position(|f| *f == of).expect(of);
+        assert!(place("/up/site/deep") < place("/up/site/deep/er"));
+        assert!(place("/up/site/deep/er") < place("/up/site/deep/er/still"));
+        folders.sort();
+        let want = [
+            "/up/none",
+            "/up/site/config",
+            "/up/site/deep",
+            "/up/site/deep/er",
+            "/up/site/deep/er/still",
+            "/up/site/empty",
+            "/up/site/left",
+        ];
+        assert_eq!(folders, want);
+        assert_eq!(out.jobs.len(), 1);
+        assert!(out.outcomes.iter().all(|o| o.status == ItemStatus::Queued));
+
+        // The folder of the app's own data, which may not be read.
+        let out = expand_upload_batch(&[pick("site")], &batch(), &{
+            let mut places = fixture_locations(&base);
+            places.app_data_dir = Some(base.join("home/site/config"));
+            places.resolve()
+        });
+        assert!(out.folders.iter().all(|(_, to)| to != "/up/site/config"));
+        let left_out = |w: &String| w.contains("config and everything in it");
+        assert!(out.warnings().iter().any(left_out));
+    }
+
+    /// A folder is sent without the names to leave out, be they files, folders or links, and says
+    /// how many there were. One that loses all that is in it arrives as an empty folder. What the
+    /// user has picked himself is sent, whatever its name.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_folder_goes_without_the_names_to_leave_out() {
+        let (sftp, fx) = crate::sftp::testkit::serve().await;
+        let local = LocalDir::new();
+        let base = canonical(&local);
+        let home = base.join("home");
+        for file in [
+            "site/a.txt",
+            "site/node_modules/deep/x.js",
+            "site/.git/HEAD",
+            "site/src/b.txt",
+            "site/src/Node_Modules/x.js",
+            "site/only/c.swp",
+            "node_modules/m.js",
+            "node_modules/node_modules/x.js",
+            "c.swp",
+        ] {
+            fx.write(&format!("/{file}"), b"x");
+            std::fs::create_dir_all(home.join(file).parent().unwrap()).unwrap();
+            std::fs::write(home.join(file), b"x").unwrap();
+        }
+        fx.symlink("/site/a.txt", "/site/latest.swp");
+        std::os::unix::fs::symlink("nowhere", home.join("site/latest.swp")).unwrap();
+        let picks = ["site", "node_modules", "c.swp"];
+        let names = r#"{"on":true,"names":["node_modules",".git","*.swp"]}"#;
+        let ctx = || ItemCtx {
+            leave_out: LeaveOut::read(names).unwrap(),
+            ..batch()
+        };
+        let sent = ["c.swp", "node_modules/m.js", "site/a.txt", "site/src/b.txt"];
+        let below = |root: &str, paths: Vec<String>| {
+            let mut names: Vec<String> = paths
+                .iter()
+                .map(|p| p.strip_prefix(root).expect(p).to_string())
+                .collect();
+            names.sort();
+            names
+        };
+
+        let items = picks.map(|name| {
+            let path = home.join(name).display().to_string();
+            serde_json::json!({ "local": path, "remote": format!("/up/{name}") })
+        });
+        let up = expand_upload_batch(&items, &ctx(), &sensitive_fixture(&base));
+        let to = up.jobs.iter().map(|j| j.remote_path.clone()).collect();
+        assert_eq!(below("/up/", to), sent);
+        assert_eq!(up.left_out, 6);
+        let lone = up.folders.iter().map(|(_, to)| to.clone()).collect();
+        assert_eq!(below("/up/", lone), ["site/only"]);
+        assert_eq!(up.warnings(), Vec::<String>::new());
+
+        let dest = base.join("down");
+        let root = format!("{}/", dest.display());
+        let items = picks.map(|name| serde_json::json!({ "remote": format!("/{name}") }));
+        let get =
+            |ctx| expand_download_batch(&sftp, &items, &dest, ctx, SensitiveLocations::current());
+        let down = get(ctx()).await.unwrap();
+        let to = down.jobs.iter().map(|j| j.local_path.clone()).collect();
+        assert_eq!(below(&root, to), sent);
+        assert_eq!(down.left_out, 6);
+        assert_eq!(below(&root, down.made.clone()), ["site/only"]);
+        assert_eq!(down.warnings(), Vec::<String>::new());
+        let asked = fx.ops();
+        assert!(!asked.iter().any(|op| op.contains("/site/node_modules")));
+        assert!(!dest.join("site/node_modules").exists());
+
+        let all = get(batch()).await.unwrap();
+        assert_eq!((all.jobs.len(), all.left_out), (9, 0));
+
+        // The command, which needs a window, takes the names of the settings and says how many.
+        let code = include_str!("sftp.rs");
+        let add = code.split("pub async fn sftp_queue_add(").nth(1).unwrap();
+        let add = add.split("\n}\n").next().unwrap();
+        assert!(add.contains("leave_out: LeaveOut::in_settings(&app),"));
+        assert!(add.contains(r#""leftOut": expansion.left_out,"#));
+    }
+
+    /// A download makes its folders before its files. It names the new ones that no file will
+    /// follow, as an upload does.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_download_names_the_new_folders_without_files() {
+        let (sftp, fx) = crate::sftp::testkit::serve().await;
+        for dir in ["/site/empty", "/site/deep/er", "/site/there", "/none"] {
+            fx.mkdir(dir);
+        }
+        fx.write("/site/docs/more/b.txt", b"b");
+        let local = LocalDir::new();
+        let dest = canonical(&local);
+        std::fs::create_dir_all(dest.join("site/there")).unwrap();
+        let items = ["/site", "/none"].map(|remote| serde_json::json!({ "remote": remote }));
+
+        let get =
+            || expand_download_batch(&sftp, &items, &dest, batch(), SensitiveLocations::current());
+        let out = get().await.unwrap();
+
+        let mut made = out.made.clone();
+        let place = |of: &str| made.iter().position(|f| f.ends_with(of)).expect(of);
+        assert!(place("site/deep") < place("site/deep/er"));
+        made.sort();
+        let want = ["none", "site/deep", "site/deep/er", "site/empty"];
+        assert_eq!(made, want.map(|f| dest.join(f).display().to_string()));
+        assert!(made.iter().all(|f| std::path::Path::new(f).is_dir()));
+        assert_eq!(out.jobs.len(), 1);
+        assert_eq!(get().await.unwrap().made, Vec::<String>::new(), "again");
+    }
+
+    /// Such folders are made on the server. One that exists stays as it is, a file or a link with
+    /// its name is not touched, and the note says why the folder is missing. While the files wait
+    /// for Resume nothing happens there.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_upload_makes_its_empty_folders_on_the_server() {
+        let (sftp, fx) = crate::sftp::testkit::serve().await;
+        fx.write("/up/there/old.txt", b"old");
+        fx.write("/up/file", b"theirs");
+        fx.mkdir("/elsewhere");
+        fx.symlink("/elsewhere", "/up/link");
+        let folders = |names: &[&str]| -> Vec<(String, String)> {
+            let both = |n: &&str| (format!("/home/me/{n}"), format!("/up/{n}"));
+            names.iter().map(both).collect()
+        };
+        let all = folders(&[
+            "new",
+            "new/below",
+            "there",
+            "not/there/yet",
+            "file",
+            "file/below",
+            "link",
+        ]);
+
+        let app = app_with_queue();
+        let q = app.state::<tfq::TransferQueue>();
+        let collection = |hold| tfq::collecting(app.handle(), Vec::new(), hold);
+
+        let mut notes = Notes::default();
+        let before = fx.ops().len();
+        let made = create_folders(&q, &collection(true), &sftp, &all, "Upload", &mut notes).await;
+        assert_eq!(made, Ok(Vec::new()));
+        assert_eq!(fx.ops().len(), before, "nothing was asked of the server");
+        let waits = "it has no files to send, and only files can wait in the queue. Upload \
+                     creates the folder.";
+        assert_eq!(notes.to_vec()[0], format!("skipped /home/me/new: {waits}"));
+        assert_eq!(notes.to_vec().len(), 5, "none for a folder in one of them");
+
+        let mut notes = Notes::default();
+        let made = create_folders(&q, &collection(false), &sftp, &all, "Upload", &mut notes).await;
+        let made = made.unwrap();
+        assert_eq!(made, ["/up/new", "/up/new/below", "/up/not/there/yet"]);
+        assert!(made.iter().all(|folder| fx.path(folder).is_dir()));
+        assert_eq!(
+            notes.into_vec(),
+            [
+                "skipped /home/me/file: a file on the server has this name",
+                "skipped /home/me/link: a link on the server has this name",
+            ]
+        );
+        assert_eq!(fx.read("/up/file"), b"theirs");
+        assert!(fx.path("/up/link").is_symlink());
+        assert_eq!(fx.read("/up/there/old.txt"), b"old");
+
+        // Files first: when all was cancelled meanwhile, or the connection is gone, that ends the
+        // command, and no folder is made either.
+        let code = include_str!("sftp.rs");
+        let add = code.split("pub async fn sftp_queue_add(").nth(1).unwrap();
+        let add = add.split("\n}\n").next().unwrap();
+        let at = |text| add.find(text).expect(text);
+        assert!(at("tfq::enqueue_more(&app, jobs, &collecting)") < at("create_folders("));
+    }
+
+    fn app_with_queue() -> tauri::App<tauri::test::MockRuntime> {
+        let app = tauri::test::mock_app();
+        app.manage(tfq::TransferQueue::new());
+        app
+    }
+
+    /// They are made one after the other, which takes a while with a distant server. Cancel all
+    /// and Pause all count from the next one on.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_all_and_pause_all_stop_the_empty_folders_too() {
+        let ever = std::time::Duration::from_secs(60);
+        for cancel in [true, false] {
+            let (sftp, fx) = crate::sftp::testkit::serve().await;
+            fx.mkdir("/up");
+            let app = app_with_queue();
+            let q = app.state::<tfq::TransferQueue>();
+            let collection = tfq::collecting(app.handle(), Vec::new(), false);
+            let folder = |n| (format!("/home/me/{n}"), format!("/up/{n}"));
+            let folders: Vec<_> = (0..4).map(folder).collect();
+            let mut notes = Notes::default();
+            fx.knobs.lock().unwrap().late = vec![("mkdir", ever)];
+
+            let meanwhile = async {
+                while !fx.knobs.lock().unwrap().late.is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                match cancel {
+                    true => tfq::cancel_all(app.handle()),
+                    false => tfq::pause_all(app.handle()),
+                }
+                fx.knobs.lock().unwrap().hurry = true;
+            };
+            let create = create_folders(&q, &collection, &sftp, &folders, "Upload", &mut notes);
+            let (made, ()) = tokio::join!(create, meanwhile);
+
+            assert_eq!(fx.ops(), ["mkdir /up/0"], "cancel: {cancel}");
+            if cancel {
+                let why = "Cancel all removed these files too, while they were looked up.";
+                assert_eq!(made, Err(why));
+            } else {
+                assert_eq!(made, Ok(vec!["/up/0".to_string()]));
+                assert_eq!(notes.to_vec().len(), 3, "{notes:?}");
+            }
+        }
+    }
+
+    /// Each folder would wait for a silent server as long as the first one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_silent_server_is_asked_for_one_empty_folder_only() {
+        let (sftp, fx) = crate::sftp::testkit::serve().await;
+        sftp.set_timeout(1);
+        fx.knobs.lock().unwrap().silent_from = Some(("mkdir", 0));
+        let app = app_with_queue();
+        let q = app.state::<tfq::TransferQueue>();
+        let collection = tfq::collecting(app.handle(), Vec::new(), false);
+        let folder = |n| (format!("/home/me/{n}"), format!("/{n}"));
+        let folders: Vec<_> = (0..4).map(folder).collect();
+        for (folders, who) in [(&folders[..], "0 and 3 more"), (&folders[3..], "3")] {
+            let mut notes = Notes::default();
+            let made = create_folders(&q, &collection, &sftp, folders, "Upload", &mut notes).await;
+            assert_eq!(made, Ok(Vec::new()));
+            let why = "no answer from the server (Timeout)";
+            assert_eq!(notes.into_vec(), [format!("skipped /home/me/{who}: {why}")]);
+        }
+    }
+
+    /// The name goes to the server as text. Two that are no text could become one there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_whose_name_is_no_text_is_not_uploaded() {
+        use std::os::unix::ffi::OsStrExt;
+        let local = LocalDir::new();
+        let base = canonical(&local);
+        for name in [&b"bad\xff"[..], b"bad\xfe/below", b"good"] {
+            let name = std::ffi::OsStr::from_bytes(name);
+            std::fs::create_dir_all(base.join("home/site").join(name)).unwrap();
+        }
+        let path = base.join("home/site").display().to_string();
+        let pick = serde_json::json!({ "local": path, "remote": "/up/site" });
+        let out = expand_upload_batch(&[pick], &batch(), &sensitive_fixture(&base));
+        let folders: Vec<_> = out.folders.iter().map(|(_, to)| to.as_str()).collect();
+        assert_eq!(folders, ["/up/site", "/up/site/good"]);
+        let note =
+            format!("skipped {path}/bad\u{fffd} and everything in it: its name cannot be sent");
+        assert_eq!(out.warnings(), [note.clone(), note]);
     }
 
     /// More places where a written file runs at login or when a
@@ -12319,7 +13657,7 @@ mod tests {
     async fn untyped_tree_with_links(
         readlink: russh_sftp::protocol::StatusCode,
     ) -> (
-        russh_sftp::client::SftpSession,
+        crate::sftp::session::SftpSession,
         crate::sftp::testkit::Fixture,
     ) {
         let (sftp, fx) = crate::sftp::testkit::serve().await;
@@ -12432,6 +13770,352 @@ mod tests {
         }
     }
 
+    /// A delete that nobody watches or stops.
+    #[cfg(unix)]
+    async fn remote_remove(
+        sftp: &crate::sftp::session::SftpSession,
+        path: &str,
+        is_dir: bool,
+    ) -> CmdResult<()> {
+        let run = RemoteDelete::new(sftp, &|| false, &|_| ());
+        remove_entry(&run, path, is_dir).await.map_err(CmdError)
+    }
+
+    #[cfg(unix)]
+    async fn remove_remote_tree(
+        sftp: &crate::sftp::session::SftpSession,
+        path: &str,
+    ) -> Result<(), String> {
+        remote_remove(sftp, path, true).await.map_err(|e| e.0)
+    }
+
+    /// `/t/a` with 100 files. Nobody else can write there or above.
+    #[cfg(unix)]
+    async fn hundred_files() -> (
+        crate::sftp::session::SftpSession,
+        crate::sftp::testkit::Fixture,
+    ) {
+        let (sftp, fx) = crate::sftp::testkit::serve().await;
+        for i in 0..100 {
+            fx.write(&format!("/t/a/f{i}"), b"x");
+        }
+        for folder in ["/", "/t", "/t/a"] {
+            set_mode(&fx, folder, 0o755);
+        }
+        (sftp, fx)
+    }
+
+    #[cfg(unix)]
+    fn files_in(fx: &crate::sftp::testkit::Fixture, folder: &str) -> usize {
+        std::fs::read_dir(fx.path(folder)).unwrap().count()
+    }
+
+    /// One look at the folder for each group of files, and none at a file whose kind the
+    /// listing tells. It was one of each for every file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_files_of_a_folder_are_deleted_with_few_other_requests() {
+        let (sftp, fx) = hundred_files().await;
+        assert_eq!(remove_remote_tree(&sftp, "/t/a").await, Ok(()));
+        assert!(!fx.exists("/t/a"));
+        let knobs = fx.knobs.lock().unwrap();
+        // LSTAT: what it is, and at once itself, the 2 folders above it, and where a login begins.
+        // REALPATH: what it is, before the listing, before each of the 4 groups and at the end.
+        let asked = (knobs.lstat_calls, knobs.realpath_calls, knobs.ops.len());
+        assert_eq!(asked, (5, 7, 100), "LSTAT, REALPATH, REMOVE");
+    }
+
+    /// Groups are for folders that no other user can swap. Who can write in a folder above one can.
+    /// There each file has a REALPATH before it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sec_files_go_one_by_one_where_another_user_can_swap_their_folder() {
+        use crate::sftp::testkit::Fixture;
+        let own = |fx: &Fixture, owners: &[(&str, Option<u32>)]| {
+            let owners = owners.iter().map(|(path, uid)| (path.to_string(), *uid));
+            fx.knobs.lock().unwrap().owners.extend(owners);
+        };
+        const ROOT: Option<u32> = Some(0);
+        const OTHER: Option<u32> = Some(1001);
+        // What differs from a tree of the user 1000, who is logged in.
+        type Case<'a> = (&'a str, &'a dyn Fn(&Fixture), bool);
+        let cases: [Case; 13] = [
+            ("nothing", &|_| (), true),
+            ("root's", &|fx| own(fx, &[("/", ROOT), ("/t", ROOT)]), true),
+            (
+                "anyone can write in the folder itself",
+                &|fx| set_mode(fx, "/t/a", 0o777),
+                true,
+            ),
+            (
+                "another user's itself",
+                &|fx| own(fx, &[("/t/a", OTHER)]),
+                true,
+            ),
+            (
+                "root's, and nobody knows who asks",
+                &|fx| own(fx, &[("/", ROOT), ("/t", ROOT), (".", None)]),
+                true,
+            ),
+            (
+                "nobody knows who asks",
+                &|fx| own(fx, &[(".", None)]),
+                false,
+            ),
+            ("another user's", &|fx| own(fx, &[("/t", OTHER)]), false),
+            (
+                "another user's, further up",
+                &|fx| own(fx, &[("/", OTHER)]),
+                false,
+            ),
+            ("a group can write", &|fx| set_mode(fx, "/t", 0o775), false),
+            (
+                "all can write, further up",
+                &|fx| set_mode(fx, "/", 0o757),
+                false,
+            ),
+            ("as /tmp is", &|fx| set_mode(fx, "/t", 0o1777), false),
+            (
+                "no owners",
+                &|fx| own(fx, &[("/", None), ("/t", None), (".", None)]),
+                false,
+            ),
+            (
+                "nobody may look",
+                &|fx| fx.knobs.lock().unwrap().lstat_refused.push("/".into()),
+                false,
+            ),
+        ];
+        for (what, change, in_groups) in cases {
+            let (sftp, fx) = hundred_files().await;
+            own(
+                &fx,
+                &[("/", Some(1000)), ("/t", Some(1000)), (".", Some(1000))],
+            );
+            change(&fx);
+            assert_eq!(remove_remote_tree(&sftp, "/t/a").await, Ok(()), "{what}");
+            assert!(!fx.exists("/t/a"), "{what}");
+            let asked = fx.knobs.lock().unwrap().realpath_calls;
+            assert_eq!(asked, if in_groups { 7 } else { 103 }, "{what}");
+        }
+    }
+
+    /// Below a folder that others can write in, files go one by one, and that costs no request
+    /// more: the folder was looked at anyway.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sec_who_can_write_in_a_folder_counts_for_those_in_it() {
+        for (mode, realpaths) in [(0o755, 12), (0o777, 50)] {
+            let (sftp, fx) = hundred_files().await;
+            for i in 0..40 {
+                fx.write(&format!("/t/a/b/f{i}"), b"x");
+            }
+            set_mode(&fx, "/t/a", mode);
+            assert_eq!(remove_remote_tree(&sftp, "/t/a").await, Ok(()));
+            let knobs = fx.knobs.lock().unwrap();
+            let asked = (knobs.lstat_calls, knobs.realpath_calls);
+            assert_eq!(asked, (6, realpaths), "{mode:o}");
+        }
+    }
+
+    /// Another user sees the first file go, and swaps the folder for a link, or a link on the way to
+    /// it for another one. Nothing goes where that leads.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sec_recursive_delete_loses_nothing_to_a_swap_at_its_first_file() {
+        for (picked, swapped, target) in [
+            ("/t/a", "/t/a", "../outside/a"),
+            ("/shared/link/a", "/shared/link", "../outside"),
+        ] {
+            let (sftp, fx) = hundred_files().await;
+            for i in 0..100 {
+                fx.write(&format!("/outside/a/f{i}"), b"keep");
+            }
+            fx.symlink("../t", "/shared/link");
+            set_mode(&fx, swapped.rsplit_once('/').unwrap().0, 0o777);
+            let (at, moved) = (fx.path(swapped), fx.path("/moved"));
+            let mut is_first = true;
+            fx.knobs.lock().unwrap().on_removed = Some(Box::new(move |_| {
+                if std::mem::take(&mut is_first) {
+                    std::fs::rename(&at, &moved).unwrap();
+                    std::os::unix::fs::symlink(target, &at).unwrap();
+                }
+            }));
+
+            let deleted = remove_remote_tree(&sftp, picked).await;
+
+            assert_eq!(files_in(&fx, "/outside/a"), 100, "{picked}");
+            if swapped == picked {
+                let why = deleted.unwrap_err();
+                assert!(why.starts_with("/t/a changed while it was"), "{why}");
+                assert_eq!(files_in(&fx, "/moved"), 99);
+            } else {
+                assert_eq!(deleted, Ok(()), "what was picked is where it was");
+                assert!(!fx.exists("/t/a"));
+            }
+        }
+    }
+
+    /// The server falls silent. The first request without an answer ends the delete: nobody waits
+    /// for another one. What is told says so, after what had failed before.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_delete_ends_at_the_first_request_without_an_answer() {
+        // The mode of the folder above, where the server falls silent, and then: how many REMOVEs and
+        // REALPATHs it got, and how many files were counted. The first REMOVE fails: it has no
+        // answer, or is refused when a REALPATH has none later.
+        for (mode, from, removes, realpaths, counted) in [
+            (0o755, ("remove", 0), 32, 3, 0),
+            (0o777, ("remove", 0), 1, 3, 0),
+            (0o755, ("realpath", 4), 32, 4, 31),
+            (0o777, ("realpath", 5), 2, 5, 1),
+        ] {
+            let (sftp, fx) = hundred_files().await;
+            set_mode(&fx, "/t", mode);
+            {
+                let mut knobs = fx.knobs.lock().unwrap();
+                knobs.silent_from = Some(from);
+                knobs.remove_refusals_left = usize::from(from.0 == "realpath");
+            }
+            sftp.set_timeout(1);
+            let deletion = RemoteDelete::new(&sftp, &|| false, &|_| ());
+            let took = std::time::Instant::now();
+
+            let why = remove_entry(&deletion, "/t/a", true).await.unwrap_err();
+
+            let took = took.elapsed().as_millis();
+            assert!(took < 1900, "{from:?}: {took} ms");
+            let ops = fx.ops();
+            assert_eq!(ops.len(), removes, "{from:?}");
+            assert_eq!(
+                fx.knobs.lock().unwrap().realpath_calls,
+                realpaths,
+                "{from:?}"
+            );
+            assert_eq!(deletion.deleted(), counted, "{from:?}");
+            assert!(deletion.unanswered.get().is_some(), "so it can be more");
+            let first = ops[0].replace("remove", "rm");
+            let want = match from.0 {
+                "remove" => format!("{first}: Timeout"),
+                _ => format!("{first}: Permission denied (code 3) (REALPATH /t/a failed: Timeout)"),
+            };
+            assert_eq!(why, want, "{from:?}");
+        }
+    }
+
+    /// The folder is swapped when a group is done: the next one does not begin.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sec_recursive_delete_stops_between_two_groups_of_files() {
+        let (sftp, fx) = hundred_files().await;
+        for i in 0..100 {
+            fx.write(&format!("/outside/f{i}"), b"keep");
+        }
+        let (folder, mut gone) = (fx.path("/t/a"), 0);
+        fx.knobs.lock().unwrap().on_removed = Some(Box::new(move |_| {
+            gone += 1;
+            if gone == DELETE_AT_ONCE {
+                std::fs::rename(&folder, folder.with_extension("moved")).unwrap();
+                std::os::unix::fs::symlink("../outside", &folder).unwrap();
+            }
+        }));
+
+        let why = remove_remote_tree(&sftp, "/t").await.unwrap_err();
+
+        assert!(why.contains("/t/a changed while it was"), "{why}");
+        assert_eq!(files_in(&fx, "/outside"), 100);
+        assert_eq!(files_in(&fx, "/t/a.moved"), 100 - DELETE_AT_ONCE);
+    }
+
+    /// Files that the server keeps do not hold up the others, and the first one is named.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_that_cannot_be_deleted_does_not_hold_up_its_group() {
+        let (sftp, fx) = hundred_files().await;
+        let kept = ["/t/a/f7", "/t/a/f8", "/t/a/f70"];
+        fx.knobs.lock().unwrap().remove_refused = kept.map(String::from).into();
+        let gone = std::sync::atomic::AtomicU64::new(0);
+        let tell = |n| gone.store(n, Ordering::SeqCst);
+        let deletion = RemoteDelete::new(&sftp, &|| false, &tell);
+
+        let why = remove_entry(&deletion, "/t/a", true).await.unwrap_err();
+
+        let ops = fx.ops();
+        let first = ops
+            .iter()
+            .filter_map(|op| op.strip_prefix("remove "))
+            .find(|path| kept.contains(path))
+            .unwrap();
+        let begins = format!("rm {first}: Permission denied");
+        assert!(why.starts_with(&begins), "{why}");
+        assert!(why.contains("(rmdir /t/a: "), "{why}");
+        assert!(kept.iter().all(|path| fx.exists(path)));
+        assert_eq!(files_in(&fx, "/t/a"), 3);
+        assert_eq!(gone.into_inner(), 97);
+    }
+
+    /// Stop: what is on its way goes, and nothing after it. No error is told then.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_delete_that_is_stopped_ends_after_the_files_on_their_way() {
+        let (sftp, fx) = hundred_files().await;
+        fx.write("/t/b/f", b"x");
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (stops, mut gone) = (stop.clone(), 0);
+        fx.knobs.lock().unwrap().on_removed = Some(Box::new(move |_| {
+            gone += 1;
+            if gone == DELETE_AT_ONCE + 1 {
+                stops.store(true, Ordering::SeqCst);
+            }
+        }));
+        let stopped = || stop.load(Ordering::SeqCst);
+        let deletion = RemoteDelete::new(&sftp, &stopped, &|_| ());
+
+        let ended = remove_entry(&deletion, "/t/a", true).await;
+        assert_eq!(ended, Err(String::new()));
+        assert_eq!(deletion.deleted(), 2 * DELETE_AT_ONCE as u64);
+        assert_eq!(files_in(&fx, "/t/a"), 100 - 2 * DELETE_AT_ONCE);
+
+        for (path, is_dir) in [("/t/b/f", false), ("/t/b", true), ("/t", true)] {
+            let ended = remove_entry(&deletion, path, is_dir).await;
+            assert_eq!(ended, Err(String::new()), "{path}");
+        }
+        assert!(fx.exists("/t/b/f"));
+    }
+
+    /// The kinds that a listing tells can be wrong. What it calls a file and is a folder stays,
+    /// with all in it, and that is said. What it calls a folder is looked at, so a link to one
+    /// is unlinked and not emptied, and so is what it does not tell.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_listing_that_lies_loses_nothing() {
+        let (sftp, fx) = crate::sftp::testkit::serve().await;
+        fx.write("/keep/precious", b"keep me");
+        fx.write("/t/d/f", b"x");
+        fx.write("/t/untold/f", b"x");
+        fx.write("/t/f", b"x");
+        fx.symlink("../keep", "/t/link");
+        fx.symlink("../keep", "/t/other");
+        let mut kinds = vec![
+            ("/t/link".into(), 0o040000),
+            ("/t/other".into(), 0),
+            ("/t/untold".into(), 0),
+            ("/t/d".into(), 0o100000),
+        ];
+        fx.knobs.lock().unwrap().listed_as = kinds.clone();
+
+        let why = remove_remote_tree(&sftp, "/t").await.unwrap_err();
+
+        assert!(why.starts_with("rm /t/d: "), "{why}");
+        assert!(fx.exists("/t/d/f"));
+        assert_eq!(files_in(&fx, "/t"), 1);
+
+        kinds.pop();
+        fx.knobs.lock().unwrap().listed_as = kinds;
+        assert_eq!(remove_remote_tree(&sftp, "/t").await, Ok(()));
+        assert_eq!(fx.read("/keep/precious"), b"keep me");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn sec_recursive_chmod_stops_at_a_folder_swapped_for_a_link() {
@@ -12487,7 +14171,7 @@ mod tests {
                 ],
                 "{readlink:?}"
             );
-            let sftp_ref: &russh_sftp::client::SftpSession = &sftp;
+            let sftp_ref: &crate::sftp::session::SftpSession = &sftp;
             let plan = plan_download("/t", "t", |dir| async move {
                 list_remote_dir(sftp_ref, &dir).await
             })
@@ -12727,7 +14411,7 @@ mod tests {
                 let from = base.join(name).display().to_string();
                 let (to, sensitive, checked) = (target.clone(), sensitive.clone(), checked.clone());
                 std::thread::spawn(move || {
-                    local_rename_with(&from, &to, &sensitive, &|| {
+                    local_rename_with(&from, &to, false, &sensitive, &|| {
                         let (count, both) = &*checked;
                         let mut past = count.lock().unwrap();
                         *past += 1;
@@ -12749,7 +14433,7 @@ mod tests {
             "{results:?}"
         );
         let refused = results.iter().find_map(|r| r.as_ref().err()).unwrap();
-        assert!(refused.0.starts_with("Already exists"), "{}", refused.0);
+        assert_eq!(refused.0, "taken.txt already exists.");
         let moved = std::fs::read_to_string(base.join("taken.txt")).unwrap();
         let left = if moved == "from a" { "b.txt" } else { "a.txt" };
         assert!(base.join(left).exists(), "the refused rename moved nothing");
@@ -13650,16 +15334,20 @@ mod tests {
     #[tokio::test]
     async fn rw_b5_remote_errors_name_the_status_once() {
         let (sftp, fx) = crate::sftp::testkit::serve().await;
-        fx.mkdir("/exists");
         fx.write("/a", b"a");
-        fx.write("/b", b"b");
         fx.write("/full/kept", b"k");
         fx.knobs.lock().unwrap().remove_refused = vec!["/full/kept".into()];
         let errors = [
-            ("mkdir", remote_mkdir(&sftp, "/exists").await.unwrap_err().0),
+            (
+                "mkdir",
+                remote_mkdir(&sftp, "/missing/new").await.unwrap_err().0,
+            ),
             (
                 "rename",
-                remote_rename(&sftp, "/a", "/b").await.unwrap_err().0,
+                remote_rename(&sftp, "/a", "/missing/b")
+                    .await
+                    .unwrap_err()
+                    .0,
             ),
             (
                 "remove",
@@ -13683,6 +15371,205 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ── A rename, a move or a new file replaces nothing ────────────────
+
+    /// A server whose RENAME replaces, with everything that can be at a name: a file, an
+    /// empty folder, a link that leads nowhere and one that leads to a file.
+    #[cfg(unix)]
+    async fn taken_names() -> (
+        crate::sftp::session::SftpSession,
+        crate::sftp::testkit::Fixture,
+        [&'static str; 4],
+    ) {
+        let (sftp, fx) = crate::sftp::testkit::serve().await;
+        fx.knobs.lock().unwrap().rename_refuses_existing = false;
+        fx.write("/a", b"a");
+        fx.write("/d/file", b"kept");
+        fx.mkdir("/d/folder");
+        fx.symlink("nowhere", "/d/dangling");
+        fx.symlink("file", "/d/link");
+        (sftp, fx, ["/d/file", "/d/folder", "/d/dangling", "/d/link"])
+    }
+
+    /// What is at each of the names, and that nothing else came.
+    #[cfg(unix)]
+    fn taken_names_are_untouched(fx: &crate::sftp::testkit::Fixture) {
+        assert_eq!(fx.read("/d/file"), b"kept");
+        assert!(fx.path("/d/folder").is_dir());
+        let leads_to = |link| std::fs::read_link(fx.path(link)).unwrap();
+        assert_eq!(leads_to("/d/dangling"), std::path::Path::new("nowhere"));
+        assert_eq!(leads_to("/d/link"), std::path::Path::new("file"));
+        assert_eq!(std::fs::read_dir(fx.path("/d")).unwrap().count(), 4);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_remote_rename_replaces_nothing_on_a_server_whose_rename_does() {
+        let (sftp, fx, taken) = taken_names().await;
+        fx.mkdir("/folder");
+        for from in ["/a", "/folder"] {
+            for to in taken {
+                let refused = remote_rename(&sftp, from, to).await;
+                let name = to.rsplit('/').next().unwrap();
+                assert_eq!(
+                    refused.unwrap_err().0,
+                    format!("{name} already exists."),
+                    "{from} to {to}"
+                );
+                assert!(fx.exists(from), "{from} to {to}");
+                taken_names_are_untouched(&fx);
+            }
+        }
+        // Not checked is not free.
+        fx.knobs.lock().unwrap().lstat_refused = vec!["/d/file".into()];
+        let refused = remote_rename(&sftp, "/a", "/d/file").await.unwrap_err().0;
+        assert!(refused.contains("could not be checked"), "{refused}");
+        assert_eq!(
+            (fx.read("/a"), fx.read("/d/file")),
+            (b"a".into(), b"kept".into())
+        );
+        assert!(!fx.ops().iter().any(|op| op.contains("rename")));
+
+        remote_rename(&sftp, "/a", "/d/free").await.unwrap();
+        assert_eq!(fx.read("/d/free"), b"a");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_new_remote_file_replaces_nothing() {
+        let (sftp, fx, taken) = taken_names().await;
+        for path in taken {
+            let refused = remote_touch(&sftp, path).await.unwrap_err().0;
+            let name = path.rsplit('/').next().unwrap();
+            assert_eq!(refused, format!("{name} already exists."));
+            taken_names_are_untouched(&fx);
+        }
+        // The server does not say what is there: that file was emptied.
+        {
+            let mut knobs = fx.knobs.lock().unwrap();
+            knobs.lstat_refused = vec!["/d/file".into()];
+            knobs.stat_refused = vec!["/d/file".into()];
+        }
+        let refused = remote_touch(&sftp, "/d/file").await.unwrap_err().0;
+        assert!(refused.contains("could not be checked"), "{refused}");
+        taken_names_are_untouched(&fx);
+
+        // It comes between the check and the OPEN.
+        fx.knobs.lock().unwrap().swap_for_link_on_open = Some(("/late".into(), "a".into()));
+        assert!(remote_touch(&sftp, "/late").await.is_err());
+        assert_eq!(fx.read("/a"), b"a");
+
+        remote_touch(&sftp, "/d/free").await.unwrap();
+        assert_eq!(fx.read("/d/free"), b"");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_new_remote_folder_says_that_its_name_is_taken() {
+        let (sftp, fx, taken) = taken_names().await;
+        for path in taken {
+            let refused = remote_mkdir(&sftp, path).await.unwrap_err().0;
+            let name = path.rsplit('/').next().unwrap();
+            assert_eq!(refused, format!("{name} already exists."));
+        }
+        taken_names_are_untouched(&fx);
+        remote_mkdir(&sftp, "/d/free").await.unwrap();
+        assert!(fx.path("/d/free").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_local_rename_replaces_nothing() {
+        let local = LocalDir::new();
+        let base = canonical(&local);
+        let sensitive = sensitive_fixture(&base);
+        let at = |name: &str| base.join(name).display().to_string();
+        std::fs::write(at("a"), "a").unwrap();
+        std::fs::write(at("file"), "kept").unwrap();
+        std::fs::create_dir(at("folder")).unwrap();
+        std::os::unix::fs::symlink("nowhere", at("dangling")).unwrap();
+        for to in ["file", "folder", "dangling"] {
+            let refused = local_rename_with(&at("a"), &at(to), false, &sensitive, &|| {});
+            assert_eq!(refused.unwrap_err().0, format!("{to} already exists."));
+        }
+        // A name with a path in it would move the file.
+        let refused = local_rename_with(&at("a"), &at("folder/a"), false, &sensitive, &|| {});
+        assert_eq!(
+            refused.unwrap_err().0,
+            "A new name cannot have a path in it."
+        );
+        // In a file there is no name to check.
+        let refused = local_name_is_free(&base.join("file/x")).unwrap_err().0;
+        assert!(refused.contains("could not be checked"), "{refused}");
+        assert_eq!(std::fs::read_to_string(at("a")).unwrap(), "a");
+        assert_eq!(std::fs::read_to_string(at("file")).unwrap(), "kept");
+        assert!(std::fs::read_link(at("dangling")).is_ok());
+
+        // A link that leads nowhere has a name like any other.
+        local_rename_with(&at("dangling"), &at("free"), false, &sensitive, &|| {}).unwrap();
+        assert!(std::fs::read_link(at("free")).is_ok());
+    }
+
+    /// A move keeps every rule of a rename, for both of its ends.
+    #[cfg(unix)]
+    #[test]
+    fn a_local_move_keeps_the_name_and_replaces_nothing() {
+        let local = LocalDir::new();
+        let base = canonical(&local);
+        for dir in ["home/.ssh", "home/docs/folder", "folder/sub", "taken/a"] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        let sensitive = sensitive_fixture(&base);
+        let at = |name: &str| base.join(name).display().to_string();
+        let mv = |from: &str, to: &str| {
+            local_rename_with(&at(from), &at(to), true, &sensitive, &|| {}).map_err(|e| e.0)
+        };
+        std::fs::write(at("a"), "a").unwrap();
+        std::fs::write(at("home/docs/a"), "kept").unwrap();
+        std::fs::write(at("home/.ssh/key"), "key").unwrap();
+        std::os::unix::fs::symlink(base.join("home/.ssh"), at("way-in")).unwrap();
+        std::os::unix::fs::symlink(base.join("folder/sub"), at("way-back")).unwrap();
+        std::os::unix::fs::symlink("nowhere", at("dangling")).unwrap();
+        assert_eq!(mv("a", "home/docs/a").unwrap_err(), "a already exists.");
+        assert_eq!(mv("a", "taken/a").unwrap_err(), "a already exists.");
+        assert_eq!(
+            mv("folder", "home/docs/folder").unwrap_err(),
+            "folder already exists.",
+            "an empty folder is not replaced either"
+        );
+        assert_eq!(
+            mv("a", "folder/b").unwrap_err(),
+            "A move does not change the name."
+        );
+        for dir in ["home/.ssh", "way-in"] {
+            assert!(mv("a", &format!("{dir}/a")).is_err(), "into {dir}");
+            assert!(mv(&format!("{dir}/key"), "folder/key").is_err(), "{dir}");
+        }
+        assert!(
+            mv("home", "folder/home").is_err(),
+            "it holds a protected folder"
+        );
+        for to in ["folder/folder", "folder/sub/folder", "way-back/folder"] {
+            assert!(mv("folder", to).is_err(), "{to} is in the folder itself");
+        }
+        assert!(base.join("folder/sub").is_dir());
+        assert_eq!(std::fs::read_to_string(at("a")).unwrap(), "a");
+        assert_eq!(std::fs::read_to_string(at("home/docs/a")).unwrap(), "kept");
+
+        mv("a", "folder/a").unwrap();
+        assert_eq!(std::fs::read_to_string(at("folder/a")).unwrap(), "a");
+        assert!(!base.join("a").exists());
+        // The link itself, not what it leads to.
+        mv("dangling", "folder/dangling").unwrap();
+        assert!(std::fs::read_link(at("folder/dangling")).is_ok());
+        // Between two disks: no error of the system, and nothing half done.
+        let other_disk = std::io::Error::from(std::io::ErrorKind::CrossesDevices);
+        assert_eq!(
+            local_rename_failed(std::path::Path::new("/x/a.txt"), &other_disk),
+            "a.txt was not moved: that folder is on another disk. Use the file manager."
+        );
     }
 
     // ── A remote file of unknown size is hashed to its end ─────────────

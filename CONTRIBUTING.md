@@ -132,8 +132,8 @@ Static checks (no browser):
   too) or in a `catch (...)` clause included). Quoted keys are read, so are calls with spaces, line
   breaks or `?.` before
   the `(`, comments and the text of strings are never taken for code, and its summary says "every
-  argument name was checked" only when no site is listed (none is, today: 147 call sites are
-  read against 110 commands).
+  argument name was checked" only when no site is listed (none is, today: 176 call sites are
+  read against 123 commands).
 - `check-vendor.js`: vendored xterm/addon versions and hashes against
   `src/renderer/vendor/VENDOR.md`;
 - `check-mcp-contract.js`: what an argument-name check cannot see in the renderer's MCP calls:
@@ -152,7 +152,9 @@ Static checks (no browser):
   corrected, and on an error turned into text by hand in the shapes it knows (`e.message ||
   String(e)` and its forms, `e && e.message ? e.message : ...`, a sentence built with a bare
   `e.message`): `errText` in `app.js` is the shared way, and the check cannot prove that no other
-  shape exists. Run it as `node scripts/check-renderer-hygiene.js` or `npm run check:hygiene`.
+  shape exists. In `styles.css` it fails on two forms that WebKit gets wrong and Chromium does not:
+  a length in px in the condition of an `@container` rule, and `user-select` without its `-webkit-`
+  twin. Run it as `node scripts/check-renderer-hygiene.js` or `npm run check:hygiene`.
 
 Suites. Each prints one `ok` or `FAIL` line per check and exits non-zero on any failure. They
 share `scripts/lib/renderer-harness.js`, which serves the renderer over HTTP.
@@ -166,19 +168,24 @@ browser checks
 and say so; `test:assistant` refuses to run.
 
 - `npm run test:ui` (`check-renderer-ui.js`): the key list's grouped view, the connect host
-  picker, the SFTP local pane and queue grouping, the UX refactor and the session surface;
+  picker, the SFTP local pane and the table of transfers, the UX refactor and the session surface;
 - `npm run test:safety` (`check-audit-safety.js`): confirmations (a static scan fails on a native
   `confirm(`, and the second click of a double-click is no yes), the idle auto-lock on a fake
   clock, vault dialogs and secret hygiene, native paste review, backups through Rust, settings
   and lock gates, the audit export's busy state;
-- `npm run test:sftp` (`check-sftp-ui.js`): the file browser - navigation, selection, the transfer
-  queue, conflicts, chmod, shortcuts, drops, edit conflicts (one question per file, vault locks
-  and closed tabs), the layout at 880x560, 1100x720 and 1600x1000 (the More menu, the transfer
-  panel's height, the splitters, table cells), spelled-out names, pointer-based drag and drop with
-  its menu alternatives, one `sftp_open` per tab, settings that revert, listings refreshed after
-  a change, "Stop editing" and the backend's guard (an Edit of a file whose stop is deciding is
+- `npm run test:sftp` (`check-sftp-ui.js`): the file browser - navigation, selection, both file
+  lists (keyboard, typing to a name, the filter bar, hidden files, names to leave out, "..",
+  sorting, sending the selection, links, 20,000 files), the panel's keys and where they are named, the transfers (their
+  order, what an event changes, clicks and focus while rows move, several at once, Pause and Resume,
+  "Add to queue", "Download as...", counts, the message at the end, long paths), the question about a file that exists, chmod, shortcuts, drops, edit conflicts (one question
+  per file, vault locks and closed tabs), the layout at 880x560, 1100x720 and 1600x1000 (the More menu, the transfer
+  panel's height, the splitters, table cells), the layout that is remembered, the columns, the folder trees, spelled-out names, pointer-based drag and drop with
+  its menu alternatives, selecting by dragging, scrolling at the edges, lists that change under a
+  drag, files from the desktop, moves on this computer, one `sftp_open` per tab, settings that revert, listings refreshed after a
+  change, "Stop editing" and the backend's guard (an Edit of a file whose stop is deciding is
   refused), the backend's texts in the edit flow shown spelled out, the SFTP menus from the
-  keyboard, search caps and "Send to";
+  keyboard, the results of a search (their list, the file shown in its folder, caps), the bookmarks
+  and their dialog, the keys of the tabs from the files, and "Send to";
 - `npm run test:polish` (`check-ui-polish.js`): keyboard behavior, ARIA roles and names, menus, the
   palette, the audit log and settings, plus static checks for dead CSS and JavaScript, for
   `errText` and the shared path join, and that no IPC call site is left unchecked
@@ -195,6 +202,7 @@ and say so; `test:assistant` refuses to run.
 - `npm run test:servers` (`check-servers-ui.js`): saved passwords (including the password a changed
   server needs again), a new server in a filtered list, the key-file warning after a save, the
   connect lifecycle and status line, key compatibility, paste, chords and focus in a real xterm,
+  the tabs (a middle click, Ctrl+Tab, their order),
   Quit, the lock questions and gates, the updater dialog, Bitwarden results (the last result, the
   approval token, a changed list, a list too long to review), the Bitwarden destination question
   ("Not confirmed", "Allow syncing...", where the focus goes) and the backend's Bitwarden texts
@@ -222,8 +230,10 @@ timeout.
 - `rust`: `cargo fmt --check`, Clippy (correctness group) and `cargo test` on Linux, then the
   ignored test `openssh_server_negotiates_the_expected_key_exchange` against Ubuntu 24.04's
   OpenSSH server, started in the job (the test's comment lists the variables it reads);
-- `renderer`: the syntax, globals, vendor, MCP-contract and comment-hygiene checks and the eight
-  suites;
+- `renderer`: the syntax, globals, vendor, MCP-contract and comment-hygiene checks and seven of the
+  eight suites;
+- `renderer-files`: the eighth, `check-sftp-ui.js`, in four parts side by side (`--part 1/4`),
+  because it takes longer than the others together;
 - `ipc-arg-names`: `check-ipc-args.js`;
 - `cargo-audit`: dependency advisories (three advisories are ignored deliberately, each with the
   reasoning in `ci.yml`), then a check that `Cargo.lock` holds `curve25519-dalek` only at 4.1.3 or

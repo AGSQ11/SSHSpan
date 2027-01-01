@@ -31,9 +31,354 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the client to Ubuntu 24.04's OpenSSH 9.6p1 on every pull request, through the app's own connect
   code, and fails unless the two agree to `sntrup761x25519-sha512@openssh.com`, run a command,
   rekey and run another.
+- **A new Files screen.** In Files and Split the files get the window: local files on the left,
+  remote files on the right, both at full height. The sidebar is a thin rail of icons with a dot
+  while sessions are live and the lock with its time. The session tabs and Shell, Files and Split
+  share one line. Servers in the rail, Ctrl+2 or + open the server list as a drawer over the files,
+  with the category tree beside it. The buttons are one line of icons in four groups, with labels
+  as soon as all of them have room in the font of your system, and a pressed button means on. The
+  activity log is above the lists. Rows are lower, so the default window shows 17 of them on each
+  side below the folder trees, and 21 without them. Keys, Settings and Shell look as before.
+- **A folder tree above each list.** One click opens a folder, and the tree, the path box and the
+  list always show the same place. The arrow expands a folder and leaves the list where it is; a
+  double-click does both. On Windows the local tree begins with the drives. At first a tree has the
+  way to the folder of the list. A folder that was not read yet is pale, and none is read before you
+  open or expand it, so a network drive that you do not touch asks for no sign-in. The arrow keys
+  move, Right and Left expand and close, Enter opens, and typing goes to a name. The menu, F2 and
+  Delete work on the folder in the tree, and files can be dropped on it. F5 also reads the folders
+  that you have open in the trees. The new Trees button shows or hides both trees, and their lower
+  edge changes their height; both are kept after a restart. In Split and in low windows they are off
+  until you switch them on.
+- **Accounts that give files but no shell.** Files works now with an account for SFTP only, such as one
+  with `ForceCommand internal-sftp` or `/usr/sbin/nologin`. The connection ended with the shell that the
+  server refused, so Files could not be used at all. Connect goes to the files by itself, and Shell has
+  what the server said.
+- **`exit` stops no transfer.** When the shell ends while files run or wait for their turn, the
+  connection stays open for them until you disconnect. With no file on its way it ends with the shell, as
+  before.
+- **Open files.** This new item in the menu of a server shows its files at once. You can work with the
+  local ones while it connects. If the server is open already, you go to that tab.
+- **The files of a saved server open where you left them**, on both sides: in the local and the
+  remote folder you last used there. If a folder is gone, that side opens in its start folder, and
+  a message says so. When you delete the server, its two folders are forgotten too.
+- **Files and Split stay when the connection ends.** The tab went back to the shell. Now a line says
+  "Disconnected" and why, and has a Reconnect button. The local side goes on working. Reconnect
+  brings back Files, Split or Shell, and both folders.
+- **The activity log says what happens.** It has the connection and why it ended, each folder of the
+  server that you open, and the start and the end of each transfer with its size and time, such as
+  "Upload finished: /home/alex/index.php, 41.2 KB in 0:03". Files that you take off the queue have one
+  line for all of them, such as "Removed 12 transfers from the queue". A failure is red, with the path
+  and the reason; an action on the server that failed was only a message before. You can scroll up,
+  select and copy while lines come. Right-click has Copy, Copy all and Clear log. The status line of
+  the terminal says why a connection ended too.
+- **The layout of Files and Split is the same after a restart**: the border between the two sides,
+  the heights of the transfers, the activity log and the terminal, what you switched off with Log and
+  Queue, and the column that each side is sorted by. The activity log has a border now: drag its lower
+  edge, or use the arrow keys, for more or fewer lines. In Split it has a height of its own. A height
+  that you set in a large window gives way in a small one, the log first, so that the lists stay of
+  use, and it comes back in the large window. If the layout cannot be saved, a message says why, and
+  the screen stays as it is.
+- **Columns that you can change**, in both file lists. Drag the border of a title for another width,
+  double-click it to fit the content. Right-click on the titles shows, hides and moves columns, and
+  "Default columns" goes back. F8 does all of this from the keyboard. Name cannot be hidden and stays
+  wide enough to read: a list that is too narrow scrolls sideways. The widths, the order and the
+  choice are kept for each side after a restart. When the window gets another size, Name takes the
+  difference.
+- **A Type column and icons by kind of file.** Type says "Folder", "Link" or for example "PHP file".
+  Text, pictures, sound and film, archives and code have an icon each.
+- **The same path box on both sides.** Type a path, or open the drop-down: it has the folders above
+  the present one, the recent folders of this tab, and Copy path; on the local side also the home
+  folder. Down opens it from the keyboard. Escape puts the path back. Of a long path the end is in
+  view, which tells two release folders apart.
+- **A status line under each list.** It says what is in the folder or selected, such as "48 files, 11
+  folders and 1 link. Total size: 2.76 GB", and how many entries the Hidden button, the names to leave
+  out or the filter bar do not show.
+- **Queue and Filter buttons.** Queue closes the list of transfers and opens it again. Closed, its
+  line with the tabs stays and still says how many failed, run and wait. Filter opens the filter bar
+  of the list used last, whose title is blue. There is a Pause button too, which becomes Resume when
+  transfers are only paused.
+- **One list of transfers that you can read.** Each file is one row: the local path, an arrow, the
+  remote path, size, speed and time left, a bar with the percent, and its buttons. Running files are
+  on top, and those that you paused after they had begun are right under them. Then come the waiting
+  ones in the order in which they will run, and the other paused ones last. Of a long path the
+  folders are cut first, so you can read the name of the file. With more than one server there is a
+  column for it. In a narrow window you see only the remote path, and the tooltip of the arrow has
+  the other one. The default window shows five whole transfers, and three in Split.
+- **Every transfer is in the list**, also when there are thousands. It ended after 100 rows, and a line
+  said how many more there were. Only the rows in view are drawn, as in the file lists, so the window
+  stays quick with 10,000 of them.
+- **What failed, and why.** The line under the transfers has three tabs with their counts: Queued
+  files, Failed transfers and Successful transfers. Failed is red when a file failed, and its rows
+  show the reason and the time. The successful ones show the time and how long the transfer took, or
+  in amber what the server did not keep of a replaced file.
+- **Work with several transfers at once.** Select them as in the file lists: click, Ctrl+click,
+  Shift+click, the arrow keys, Ctrl+A. This works in all three tabs. The menu (right click, the Menu
+  key or Shift+F10) then pauses, resumes, retries or removes all of them and says how many. Delete
+  removes them too. In the queue a question comes first when there is more than one file, or when the
+  file has begun. A file whose row is out of view, or had only just come under the pointer, is named
+  in a question too. Removed files leave the list. The X on a row keeps its file under Failed, where
+  Retry starts it again.
+- **Cancel all and Retry all.** Cancel all stops every transfer and takes it off the list, after a
+  question. If a folder is still being read for an upload, a download or "Send to", its other files do
+  not come any more, and a message says so.
+  Retry all is in the tab of the failed transfers. It leaves out what you cancelled, and files whose
+  server is not connected, which a message counts. A running file that was cancelled says "Stopping"
+  until it has stopped.
+- **Add to queue.** This new item in the menus of both file lists and both trees puts files and
+  folders in the queue without starting them. They say "Paused, not started" and wait, also after a
+  restart, until you press Resume all, or Ctrl+P when no file runs or waits for its turn, or resume
+  some of them. A file that you send in another way does not start them. Whether an existing file is
+  replaced is still decided when the turn of a file comes, by the choice that the settings had when
+  you added it.
+- **"Download as..." is a transfer like the others.** It is in the list with its progress, can be
+  paused, resumed and cancelled, waits for a lost connection and goes on after it, keeps the time of
+  the file with "Keep file times", and obeys the bandwidth limit. A file that the save dialog has asked
+  about is replaced without another question, but only if it is still the same file. If it has
+  changed, or another one or a link is there, SSHSpan asks. It now waits its turn behind the files
+  that are queued already, and "Transfers finished" is its message too. "Download as..." now opens a
+  channel of its own on the server, as Download does.
+- **SSHSpan asks about a file that exists when its turn comes.** Uploads, downloads and "Send to"
+  start at once, without a question before. A file whose name is taken waits in the queue, and the
+  others go on. That holds for the files inside a folder too, and for a file that appears during the
+  transfer. The dialog asks about one file at a time and shows both files with path, size and date.
+  A tick box does the same for the other files that you added together with this one, if they exist
+  too. Rename takes the next free number, or the name that you type. "Ask later" leaves the files in
+  the queue: the line under the transfers says how many wait and opens the questions again. If the
+  existing file has changed since the question, SSHSpan asks again before it replaces that file.
+  Closing the dialog used to cancel the whole transfer.
+- **A lost connection no longer fails its transfers.** All files that ran or waited on it used to land
+  in the failed ones. Now they say "Waits for connection" in their places, and go on by themselves
+  from where they were when the server is connected again, in the same tab or in another one. You can
+  pause, cancel or remove them meanwhile, and files that you had paused stay paused. SSHSpan does not
+  reconnect by itself: a message says it when the list of transfers is not in view. Files that wait
+  when the vault locks still wait after the unlock, unless you have switched off "Keep transferring
+  files when the vault locks".
+- **How much is left.** The same line says how many files run, how fast, how much is left of all of
+  them and for how long, such as "4 active, 27.9 MB/s, 716.3 MB left, under 1 min".
+- **One message when all transfers are over**, such as "Transfers finished: 14 files, 2 failed.". A
+  file that stays paused does not hold it back, and the message says how many there are. While files
+  wait for your answer and you have the list in view, it comes after the last answer.
+- **Disconnect asks first in Files and Split**, because the shell of the tab ends too and Files does
+  not show it. In Shell it asks while transfers run or files are open for editing. It says how many
+  transfers will pause and how many open files will no longer be saved, and so do the questions before
+  a tab is closed and before Restart session.
+- **F5 refreshes the file lists.** It lists the remote folder again, and the local one when its pane
+  is open. It works in Files, and in Split when the focus is not in the terminal. The selection, the
+  filter bar, the scroll position and the focused row stay. A link that was broken is checked again
+  the next time you open it. In the terminal F5 still goes to the shell. The Refresh button, and
+  Refresh in the remote folder's menu, do the same as F5.
+- **A slow folder shows that it is loading.** When a listing takes longer than a moment,
+  "Loading..." appears over that list, for the remote and the local side separately. The old rows
+  stay until the new ones are there.
+- **An empty folder says so.** A folder with only hidden items gives their number, and a filter that
+  matches nothing says that.
+- **Rename in the row.** F2, or Rename in the menu, makes the name an input, in both file lists. The
+  name of a folder is selected, and of a file the part before the last dot. Enter or a click
+  elsewhere saves, and Escape gives up. A refresh, sorting, a wider column, or a change to another
+  window takes nothing of what you typed. If the name is taken, the input stays and is marked. Then
+  the file is selected under its new name, also when the order has moved it. On the server you can
+  type a path, such as "old/a.txt": it moves the file. Names with characters that do not show still
+  open a dialog, and so do the trees.
+- **The menus of both file lists are complete, and in the same order.** New in the menu of a file or
+  folder: Open, New folder, "New folder and open it" and Refresh, and on the server New file. What
+  cannot be done with the selected items is grey. Copy path and Copy URL take all selected items, one
+  per line. A high menu uses the height of the window before it scrolls.
+- **"New folder and open it"** goes into the folder that it makes. It is also in the menu beside the
+  files and in the trees. After "New folder" and "New file" the new one is selected.
+- **Both file lists work with the keyboard.** The arrow keys, Home, End, Page Up and Page Down
+  move, with Shift they select a range, and with Ctrl they move without selecting; Ctrl+Space then
+  adds or removes a row, and Ctrl+A selects all. Enter opens a folder or sends what is selected to
+  the other side. Alt+Right only opens, and Alt+Down only sends. Backspace, Alt+Up and Alt+Left go
+  to the parent folder, F2 renames, and the Menu key or Shift+F10 opens the menu. Delete deletes and
+  always asks first. Each list is one Tab stop, and the row the keyboard is on is framed and told to
+  screen readers.
+- **A filter bar for each file list.** Ctrl+F opens it under the list, also from the folder's menu.
+  The list then shows only names that contain the text, or with Invert only the others, and the bar
+  counts them. Enter or the down arrow goes to the first match. Escape or the close button brings
+  the full list back. The bar and its text stay when you open another folder. Selecting, deleting,
+  renaming and sending act only on rows that are shown.
+- **Names to leave out**, such as `node_modules` and `.git`. The new button "Leave out", beside Filter,
+  opens a list of names with a switch: one name on each line, `*` for any text and `?` for one
+  character, without regard to case. Suggestions go in with a click. While it is on, the button is
+  pressed, files and folders with these names show in neither list nor tree, and a folder that you
+  upload, download, add to the queue or send to another server goes without them. A message and the
+  activity log say how many were left out. The list is for all servers and is off until you make one.
+  What you pick yourself is always sent. Delete, move, permissions, the folder size and the search act
+  on everything.
+- **The results of a search are a list like the file lists**, with Name, Folder, Size and Modified. It
+  has all of them, up to 500; before it ended after 50. It sorts, and the arrow keys, typing to a
+  name and selecting several work as in the files. Enter or a double-click opens the folder and
+  selects the file there, also when it is hidden or left out. A click opened only the folder. New is
+  a menu: "Open its folder", Download, "Add to queue" and "Copy path".
+- **Edit bookmarks.** The menu of the star has a new last item, "Edit bookmarks...": rename a
+  bookmark, change its remote and its local folder, move it up or down, or remove it. A right click
+  in the menu removed one without a question, which nothing on the screen said. That is gone. A name
+  that is taken is refused. For a Quick connect that is not saved the menu says why there are no
+  bookmarks.
+- **Keys and the mouse for the tabs.** Ctrl+Tab and Ctrl+Shift+Tab go to the next and the previous
+  tab, from the terminal and from the files; the shell does not get them. A middle click closes a
+  tab, with the question of its close button. Drag a tab to another place, or move it with
+  Ctrl+Shift+Page Up and Page Down. In the terminal these two scrolled and in a file list they added
+  a page to the selection: Shift+Page Up and Page Down still scroll and select.
+- **A new tab starts with the local folder of the tab that was in front**, unless its server remembers
+  one.
+- **More keys.** Ctrl+O compares the two lists (by size, by time, off), F3 opens the search bar, and
+  Ctrl+P pauses all transfers, or resumes all when none runs or waits. They work in Files, and in
+  Split when the focus is not in the terminal, but not in a text field. The menus and the tooltips
+  of the file browser show the keys, and the README lists them. On a Mac, Cmd works as Ctrl.
+- **F7 goes to the other file list, and F6 to the path boxes in turn.** Both work in Files, and in
+  Split when the focus is not in the terminal.
+- **Compare lines up both lists.** Equal names stand on one line on both sides, with a blank row
+  where a side has none, and both lists scroll together. Only what differs has a mark: `+` only
+  here, `>` newer, `<` older, `≠` different, and the line under each list counts them. By time, up
+  to a minute counts as the same, and files of the same time are compared by size. Of folders and
+  links only the name counts. The lists are in the order of the names meanwhile; your own order
+  comes back when Compare goes off. In More, "Hide identical files" leaves only what is not the
+  same, also after a restart, and "Select what differs" selects what is newer, different or only
+  there in the list used last, but not what is older. Without "Keep file times" a file just sent
+  counts as newer where it arrived.
+- **Synchronized browsing offers to create a missing folder**, or to open the other one without
+  Sync. It used to switch itself off.
+- **".." is the first row of a folder**, on both sides. Enter or a double-click on it goes up. It is
+  not an entry, so it is never counted, selected, dragged, sent or filtered away. Files that you drop
+  on it go into the folder above. After going up, also from the path box, the list shows the folder
+  you came from.
+- **Select files by dragging across their rows**, in both file lists. Ctrl adds them to the
+  selection, and Escape brings back the one before.
+- **Lists and trees scroll while you drag at their edges**, faster the longer you stay there. A
+  folder of a tree opens when you rest on it for a second. The folders of the trees can be dragged
+  too. A line at the pointer says what a drop does there.
+- **Move files on this computer.** Drag them onto a local folder, onto ".." or onto a folder of the
+  tree, which asks first, or use "Move to..." in the menu. A move keeps the names, replaces nothing,
+  and is refused when the folder is on another disk. The menus of both trees have "Move to..." too.
+- **Drop files on the transfers** to add them to the queue without starting them, for the folders that
+  are shown.
+- **Files from the desktop show where they go.** The folder under the pointer is marked, "..", the
+  folders of the tree and the transfers included, and a line at the bottom of the files names it.
+- **Both lists sort the same way.** Click a column title, and click again to reverse; another column
+  keeps the direction. Names sort with numbers in order (image2 before image10) and without regard
+  to case. Folders come first, and last when the order is reversed. The local list could not be
+  sorted, and the remote one kept folders first and put image10 before image2.
+
+- **Overwrite only what changed.** For a file that exists you can now also choose "Overwrite if
+  newer", "Overwrite if size differs" or "Overwrite if newer or size differs". The choices are in
+  the dialog, for uploads, downloads and "Send to", and in both "would overwrite a file" settings.
+  Each file is compared when its turn comes, also inside a folder, so sending a site again with
+  "Overwrite if newer" sends only what changed. A file that is left alone is listed as done with the
+  reason. Newer means later by at least one whole second. If a time or size that the choice needs is
+  unknown, or the existing file changes during the transfer, SSHSpan asks.
 
 ### Changed
 
+- **Split shows the files above and the terminal below**, both at full width. They were side by
+  side, which left neither enough room. The bar between them is dragged up and down, and the arrow
+  keys move it.
+- **The local files are open from the start.** The Local button, which was called Dual, closes them,
+  and that is remembered. If you had closed them before, they stay closed.
+- **"Set as default local directory" is gone.** The local side opens in the folder you last
+  used. A folder that you had set opens the first time. For a folder of your choice save a bookmark,
+  which opens both sides with one click.
+- **Synchronized browsing ends with the connection**, because you can still change the folder of the
+  local side. After Reconnect a message says that it is off.
+- **The path box replaces the clickable path** of the remote side. The folders above are the first
+  items of its drop-down, and Backspace, Alt+Up or a double-click on ".." go up one folder.
+- **Some buttons of the file browser are under More now**: Upload, New folder, New file, Keep file
+  times (it was "Keep times"), and the columns. More also leads to the speed
+  limit and to the command palette. The parent folder and Copy current path are in the menu of the
+  remote folder, as in the local one.
+- **The transfers are not grouped by server and folder any more.** The path is in each row. There is
+  no line about paused files of a server that is not connected: their rows say it, and the tooltip
+  says what to do.
+- **Shift+click in a file list selects the range and nothing else.** It added the range to what was
+  selected, so a second Shift+click could not make it smaller. Ctrl+Shift+click adds one.
+- **"Clear finished" clears only the tab that is open.** Clearing the successful transfers leaves
+  the failed and cancelled ones, which have their own "Clear failed". The transfer that ended last
+  is on top, where the first one was.
+- **The buttons of a transfer take no click for half a second after another row has moved to its
+  place**, so that you do not cancel the wrong file. They are dim until then. When your own click has
+  moved the row there, it takes a quarter of a second. A list that you have scrolled stays where it
+  is while files end.
+- **Large files are much faster with a distant server.** SSHSpan asked for one block of a file and
+  waited for it before it asked for the next one. Now several are on their way at once, and an upload
+  sends more at once too. On a slow line there are fewer, so that the terminal and the file lists stay
+  usable. With 50 ms to the server and back, a file of 32 MB came in about 2 seconds instead of 13,
+  and went there in less than 2 instead of 3.
+- **Many small files are much faster with a distant server too.** Each file opened a channel of its
+  own, and an upload asked the server about every folder above it. Now a file takes over the channel
+  of one that is done, and folders are made when they turn out to be missing. With 50 ms to the server
+  and back, 200 files of 4 KB came in 6 seconds instead of 71, and went there in 18 seconds instead
+  of 83. Channels that nobody needs are closed after 5 seconds, and at once with the connection.
+- **A folder on the server is deleted much faster.** Each file took three round trips, one file after
+  the other. Now 32 go at once where no other user can change the folders above. Elsewhere the files
+  still go one by one, so that nobody can put another folder in the place of yours meanwhile, with two
+  round trips each. With 50 ms to the server and back, 520 small files took 83 seconds and take 2.5
+  now, or 55 one by one, and 5,000 took 13 minutes and take 19 seconds.
+- **Folders of a server open with half the round trips.** With 50 ms to the server and back that is
+  0.1 seconds instead of 0.2. The files of a large folder are found sooner too, for a download or by
+  the search.
+- **Thousands of transfers are saved in one step.** Each file was saved on its own, so adding,
+  pausing or resuming 5,000 of them, or locking the vault meanwhile, took seconds. The window takes
+  them in 500 at a time, so it no longer stands still for a moment when there are many. "Send to"
+  sent it the whole list again for every 64 files that it found.
+- **File transfers go on when the vault locks.** A lock used to pause them, so a long upload stopped
+  15 minutes after the last key press. Now files in the queue go on over the connection that is open,
+  and it closes after the last one. Terminals end and the vault is locked as before. The locked
+  window says only how many files are left or wait, and after the unlock a message says what became
+  of them. If the connection is lost meanwhile, the files wait until you unlock and connect again.
+  The question and the warning before a lock say whether the transfers go on.
+  This takes back a part of an older security fix, on purpose: the queue reads and writes files while
+  the vault is locked. No command can use the connection then, and none can change the queue or the
+  bandwidth limit. What stays in memory is listed under
+  [Accepted risks and limitations](https://github.com/AGSQ11/SSHSpan/blob/main/docs/SECURITY.md#accepted-risks-and-limitations).
+  To have every lock pause the transfers again, switch off "Keep transferring files when the vault
+  locks" in Settings.
+- **Quit in the tray asks first while files are being transferred**, also when the vault is locked. It
+  paused them without a word.
+- **Disconnect pauses the transfers of the connection**, and so does closing the tab. The
+  waiting ones used to fail, and the running ones kept the connection open until they were done. A
+  file that is just being put in its place is finished first. Resume continues the others after you
+  connect again.
+- **Retry goes on from the partial file**, and so do the automatic retries. They started at zero. They
+  still do when the check with SHA-256 failed.
+- **The activity log has no "queued" lines any more.** Each file has a line when it starts. The
+  message after you queue files still says how many there are, such as "3 files queued for upload."
+- **Files does less work while transfers run.** Each number that changed laid out the whole screen
+  again. A batch of many small files is quicker, also with the log open.
+- **Dates in the file lists are short**, such as 2026-12-20 09:14. The tooltip has the seconds.
+  Sizes are right aligned. A link shows no size, because it is only the length of a name.
+- **Permissions, owner and type show where there is room.** In a narrow list the type goes first,
+  then the owner, then the permissions. A column that you ticked stays, and so does the one that the
+  list is sorted by, unless you untick it. If you had hidden permissions and owner, they stay
+  hidden, and Type is hidden on the remote side too.
+- **The question before a delete says more:** how many files and how many folders, that everything in
+  the folders goes too, whether it is on the server or on this computer, and that it cannot be undone.
+- **Copy URL has the user name**, and the characters of the path that a URL cannot have are encoded.
+  An IPv6 address is in brackets, and port 22 is left out.
+- **"Recurse" is in the permissions dialog only when there is a folder.**
+- **The free space is what your account can use**, as `df` shows it. It included the part that a
+  server keeps for root. It is under the remote list, and the total is in its tooltip.
+- **Typing in the remote file list no longer filters it.** It now goes to the next name that begins
+  with what you type, in both lists. Characters typed within a second are one text, and the same
+  letter again steps through its names. All rows stay. To filter, press Ctrl+F. Backspace now always
+  goes to the parent folder.
+- **Ctrl+Y turns synchronized browsing on and off. It was the key for comparing**, which is now
+  Ctrl+O. Ctrl+Shift+B, the old key for synchronized browsing, does nothing.
+- **Hidden files are shown until you hide them**, on both sides. The remote list hid them at first,
+  and the local list could not. The Hidden button now changes both lists in all tabs and is saved.
+  It is the same setting as "Show hidden files in the file browser". If you turned that off before,
+  it stays off.
+- **The comparison counts and marks only what the two lists show**, with the Hidden button. A filter
+  bar filters both lists while they are compared. Identical files have no colour, and the counts are
+  under the lists, not in the activity log, which has a line only when you switch the comparison on
+  or change it.
+- **Enter and a double-click send everything selected**, folders included. They sent one file. One
+  selected folder still opens, and a double-click on a row that is not selected acts on that row
+  alone.
+- **A file that is not selected is dragged by its name or icon.** The rest of its row selects now. A
+  selected file is dragged by any part of its row, as before.
+- **Links on the server stand with the folders.** The listing does not say what a link leads to, so
+  each may be a folder.
+- **"Don't ask again" for deletes covers the menu only.** The Delete key asks every time.
 - **A changed host key asks instead of refusing.** When a pinned host presents another key - a
   reinstalled server, or one whose key was replaced - Connect and Test now show a native warning,
   as PuTTY does, instead of refusing until the pin was removed under Settings > Known hosts. The
@@ -51,6 +396,278 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stored pin always hard-fails no longer holds, because the user can now accept it. A rotation
   PMXSpan announced keeps its own question, and an unpinned host whose key differs from PMXSpan's
   proposal is still refused.
+- **Check both "would overwrite a file" settings after this update.** The tick box in the "Target
+  file already exists" dialog used to save its action as the default for every later transfer, so
+  an "Overwrite" chosen for one batch may still be stored. Look at Settings, "When an upload would
+  overwrite a file" and "When a download would overwrite a file". The dialog now saves nothing; the
+  defaults are changed only in Settings.
+- **"Resume" is no longer an answer for an existing file.** It replaced the whole file unless a
+  partial file of SSHSpan's own was there. It is gone from the dialog and from both settings; a
+  stored "Resume" now asks. Pausing and resuming a transfer works as before. The setting "Default
+  transfer mode when no conflict is detected" had no effect and is removed.
+- **"Rename (auto)" gives a number to files, not to folders.** An uploaded folder whose name was
+  taken became "site (1)". Now a folder goes into the one that exists, and only the files that exist
+  there get a number, such as "index (1).php". A folder that was downloaded went there too, but
+  replaced them.
+- **Partial files are named `<name>.sshspan-part`.** A transfer that was paused before this update
+  starts over once and leaves its old `<name>.part` where it is. If its target exists, SSHSpan asks,
+  because the old version did not store the choice.
+
+### Fixed
+
+- **No transfer replaces a file you were not asked about.** An upload or download replaced files
+  inside a transferred folder, files in a folder that could not be listed, files whose name was
+  changed to fit this computer, and files that appeared during a transfer, or while a transfer that
+  had started was paused. "Send to" never asked. The queue now checks the destination before the
+  first byte and again at the end. Such a file stays, and SSHSpan asks about it. Skip no longer
+  leaves out a whole folder: its files that exist stay, and the others are added.
+- **"Rename" gives the next free number, also when files run at the same time.** When another
+  transfer had just taken "name (1)", the file could end as "name (1) (1)".
+- **A rename, a move and a new file are refused when the name is taken.** On a server whose rename
+  replaces, unlike that of OpenSSH, a file with the new name was lost without a question. "New file"
+  could empty a file when the server did not say what is there, and it wrote through a link that
+  leads nowhere. A rename on this computer replaced such a link. All of them now say "<name> already
+  exists", or that the name could not be checked, and change nothing.
+- **Empty folders arrive with an upload and with "Send to"**, as they do with a download. Only files
+  were sent, so a folder without any was missing on the server, and nothing said so. It is created
+  now, also when all its files were left out, and the activity log names it. If there are no files at
+  all, a message says how many folders were created, for a download too, which said nothing. "Send to"
+  said "Nothing to send". It now also names the links and special files that it skips, and says when a
+  folder has more than the 10,000 files that it sends. A folder that is there already stays as it is.
+  If a file or a link has the name, it stays too, and a message says why the folder is missing. "Add to
+  queue" changes nothing on the server before Resume, so it says that such a folder needs Upload. A
+  folder whose name is not valid text, which Linux allows, is left out of an upload, and a message says
+  so.
+- **A long file list that is scrolled down and becomes much shorter shows its files.** It was empty
+  until you scrolled.
+- **A link that leads nowhere can be renamed on this computer.** It said "Not found".
+- **A path as the new name of a file on this computer is refused.** It moved the file without a word.
+- **"New folder" on the server says when the name is taken.** It said "Failure (code 4)".
+- **What you type replaces the name that a dialog suggests**, as in New folder, New file and Bookmark.
+  It was added to it, so a folder "photos" was made as "new-folderphotos". The ending of a file name
+  stays.
+- **A long delete on the server says "Deleting ..." until it ends.** The message went after 4 seconds,
+  and nothing showed that the delete still ran. The line under the list says how many entries are
+  deleted so far, and has a Stop. A message then says how many are gone and what is still there. The
+  activity log has a line when a delete begins and one when it ends. When a folder could not be
+  deleted as a whole, the message counts what is gone of it; it said "0 deleted". When the server
+  stops answering, the delete of a folder ends after 10 seconds, and the message says "at least",
+  because more can be gone. It says so too, and not that the folder has changed.
+- **The reason of a failed transfer is no longer cut before "Permission denied".** Words about the
+  protocol filled the column.
+- **"Resume all" and "Retry all" name the server to connect** when no file can go on without it.
+- **Split gives the keyboard to the files when the tab has no shell**, or its session has ended. The
+  terminal had it and took nothing.
+- **The tooltip of a paused file no longer asks for a reconnect** when its server is connected again.
+- **The end of an answer of the assistant no longer takes the keyboard** from where you type.
+- **Enter applies the permissions dialog.** It did nothing. Half a number, such as 64, is not applied
+  any more: Apply took the boxes of before.
+- **What you send, move or delete by the menu or by dragging goes in the order of the list**, not in
+  that of your clicks.
+- **A folder that comes under the pointer by itself gets nothing.** When a list changed just before
+  you let go, the files went into a folder that you had not chosen. Now nothing is done, and a message
+  says so.
+- **Files dropped on the local side, the activity log or the terminal are not uploaded.** Now only the
+  server side and the transfers take files from the desktop, and a message says so.
+- **On Linux with a screen scale of 2, a file from the desktop goes into the folder under the
+  pointer.** It went into another one.
+- **A drag ends when no button is pressed any more.** When a menu of the system had taken the release,
+  the next click counted as the drop.
+- **An overwrite keeps the permissions of the file it replaces.** A 755 script became 644. The owner
+  and group are kept too where the server allows it; otherwise the transfer succeeds and its row
+  says what was not kept. "Download as..." keeps the permissions of the local file.
+- **Overwriting a link updates the file it leads to.** The link was replaced by a plain file. This
+  happens only when the dialog said that the target is a link and where it leads. An "Overwrite" in
+  Settings or for the other files does not cover a link, and SSHSpan asks. So it does for "Download
+  as..." onto a link, because the save dialog does not say that it is one.
+- **Your own `<name>.part` is left alone.** A transfer of `<name>`, "Download as..." included,
+  deleted it.
+- **A failed SHA-256 check no longer costs the old file.** The check ran after the old file was
+  replaced and then deleted the new one. It now runs on the partial file first.
+- **A server that refuses renames no longer costs the old file.** An overwrite, and saving a file
+  opened for editing, deleted the old file and then could not put the new one in its place.
+- **"Keep file times" gives an upload the time of the version that was sent.** A file that was saved
+  again during its upload left the time of that save on the older copy.
+- **An unknown action for an existing file is refused.** The backend read it as "Overwrite".
+- **A download that goes on after a pause notices a replaced file.** If the file was replaced on the
+  server meanwhile, the finished copy was the start of the old one joined to the end of the new one.
+  The last 64 KiB of the partial file are now compared with the source, and the download starts over
+  when they differ.
+- **A file that you save again while its transfer is paused or waits is sent from the start.** The
+  same mix could happen in all directions when only an earlier part of the file had changed. The
+  transfer now starts over when the size or the time of its source is another one.
+- **A transfer does not go on from the partial file of another one.** When a transfer to the same
+  name had begun while the first one was paused, the first one went on from the other's partial
+  file, and the finished copy could be the start of one file joined to the end of the other. It now
+  starts over.
+- **The transfer list shows the last state of every transfer.** Now and then, a transfer that had
+  ended stayed listed as queued or active, or "Clear finished" brought back what it had cleared.
+- **A finished transfer is not listed as paused after a restart.** An older state could replace its
+  saved one, for example when it ended while many others were added or resumed. Resume then sent it
+  again, with "Overwrite" also over a file that was changed since. What "Clear finished" removed
+  could come back in the same way.
+- **A transfer that starts is shown as running at once.** It was listed as queued until its first
+  progress.
+- **Ctrl+P starts the transfers again while a file is still stopping.** A running file needs a moment
+  to stop, and one in its last step goes to its end. Until then the button still said Pause, and
+  Ctrl+P paused again. Such a file now counts as paused at once: it says "Pausing", and Resume takes
+  its pause back. A file in its last step still says "Finishing" or "Checking the copy", and ends by
+  itself.
+- **"Pause all" also holds the files of a folder that is still being read** for an upload, a download
+  or "Send to". The files that were found after it ran. The line under the list says "Looking for
+  files" meanwhile, and Pause all, Ctrl+P and Cancel all can be pressed before the first file is in
+  the list. "Resume all" lets them run again.
+- **Paused files of a Quick connect that was not saved say that they must be sent again.** They told
+  you to reconnect, but nothing could resume them once their tab was closed or the vault was locked.
+  They are now listed under Failed transfers.
+- **Paused files can be resumed after "Save this server..."** of a Quick connect, as long as its
+  connection lives. The button was off.
+- **A paused transfer can be resumed right after a reconnect.** Its button stayed off until
+  something else changed in the list, and stayed on when the connection closed.
+- **A paused "Send to" names the server that is missing.** When only the server that gets the file was
+  not connected, it told you to reconnect to the other one. When both are missing it names both.
+- **A paused transfer stays in the list when more than 100 wait.** It could fall out of the rows that
+  are drawn, and then only "Resume all" started it again.
+- **A cancelled transfer says so.** It kept the note of its last retry.
+- **A cancelled transfer does not come back as paused.** It did when the app was closed before the
+  transfer had stopped, or when Cancel came right after Pause.
+- **An upload on a line that went silent no longer hangs for ever**, for example after a change of the
+  Wi-Fi. It stayed active, took one of the places for running transfers and could not be paused or
+  cancelled. Pause, Cancel and Disconnect now stop a transfer at once, and a connection without a sign
+  of life counts as lost after two minutes. For an upload on Windows and macOS the system decides when.
+- **A server that refuses SFTP is not waited for.** Files gave up after 10 seconds, and the connection
+  could stay open after Disconnect.
+- **An upload no longer hangs when the SFTP process of the server ends.** It waited until you stopped
+  it. Now it is tried again, like after other faults of the connection.
+- **A busy shell no longer blocks the whole connection.** When it printed much while a transfer
+  started, or while a long text was pasted, everything else on the connection could stop.
+- **An upload or a "Send to" whose last answer was lost is not listed as failed.** The file was
+  complete, but the next attempt said that it already existed. Or it did not find its partial file,
+  because the server had put that in its place late.
+- **What a command of the file browser says behind a lock is shown after the unlock.** A delete, a
+  move, a "Download as..." or a folder that was still being read for a transfer when the vault locked
+  showed its result over the locked window, with the path.
+- **A delete of several items on this computer stops when its tab closes**, by the lock or by you, as
+  a delete on the server does. The message says how many are left.
+- **A shell ends with its session, also when something else still uses the connection.** While a
+  "Download as..." ran, and for up to 30 seconds after the file browser was used, the shell stayed on
+  the server after a lock or a Disconnect. It went on with the lines that had been pasted into it.
+- **A connection ends with its session, also when Files was open.** After a lock, a Disconnect or a
+  closed tab it stayed open for up to 30 seconds longer. When a tab closed while Files was still
+  opening, it could stay open until the next lock.
+- **A file that was just being opened for editing when the vault locked is not opened any more.** It
+  opened behind the lock, and what was saved in it went to the server.
+- **Quitting during a "Send to" leaves no copy of the file behind.** It could stay in the temp folder
+  for a day.
+- **An upload that the server had refused in part could end with wrong bytes** when it was paused and
+  resumed. It now goes on before the part that may be missing.
+- **A replaced file could disappear when the server was slow.** SSHSpan waited ten seconds for the
+  server to remove the old file, and then listed the transfer as failed. A retry put the new file in
+  place, and the server could still remove it after that. SSHSpan now waits until the server has
+  answered. This holds for files that you save from your editor too.
+- **A file is there all the time while it is replaced.** An upload, a "Send to" and the save of an
+  edited file removed the old file just before the new one got its name. A visitor of a website could
+  get "not found" in between, and a connection that broke just then left the name empty. On servers
+  that offer posix-rename, as OpenSSH does (on Windows from version 8.6), the new file now takes the
+  place of the old one in one step. Other servers work as before.
+- **No key reloads the window.** F5 and Ctrl+R, also with Shift or Ctrl, are the webview's reload
+  keys, and a reload drops every open tab. They are stopped in every view. So are the webview's keys
+  for find, print, downloads and caret browsing. In a focused terminal they go to the shell as
+  before.
+- **A file that is open in your editor when the connection ends is named.** What you save after that
+  does not go to the server, and nothing said so. A message and the activity log say it now.
+- **The list of servers shows a session that is open** when another tab of the same server has lost
+  its connection. It said "Not connected", and offered Connect.
+- **A tab shows the new address of a server** when you changed it and then reconnect.
+- **The address in the header is green only while there is a connection.** It was always green. Now it
+  is grey for a tab without one, and for a server that you have only selected.
+- **The terminal says each time with which status the shell ended.** Many servers send the status
+  after the end of the output, and the session did not wait for it. So "[process exited with status
+  0]" was often missing after `exit`. Others send the status first, and then the end of a long output
+  was missing.
+- **Reconnect and Restart keep the last lines of the terminal.** The new session was written over the
+  top of the screen, also over the line that says why the last one had ended.
+- **Text in the activity log can be selected while files run.** Each new line took the selection away
+  and scrolled to the end.
+- **A folder that cannot be opened is named.** The message gave only the reason. It now names the
+  folder too, and the activity log has a line for it.
+- **The local path box shows the folder that is listed.** A path that was typed but not entered
+  stayed in it.
+- **Icons no longer cover the column titles** when a file list scrolls.
+- **Many search results stay readable.** More than about six were squeezed into the box.
+- **Large local folders open fast.** The local list drew every row, again after each refresh: 20,000
+  files took more than three seconds. It now draws the rows in view, as the remote list does.
+- **File lists keep their place on Linux.** The system webview put a list back to its top whenever
+  its rows were drawn again. So a refresh lost the place, and a remote folder of more than 300
+  entries could not be scrolled at all.
+- **A linked local folder can be opened.** Links had no mark, and a double-click tried to upload
+  the folder, which the upload refuses. A link is now marked, a linked folder opens, and a linked
+  file is uploaded. Uploads still follow no link to a folder.
+- **A download that opens the local pane waits for its folder.** It waited 0.6 seconds, too long for
+  a quick folder and too short for a slow one, which gave an error.
+- **A local rename stays in its folder.** If another folder opened while the prompt was up, the
+  rename looked for the file there. A new folder was made there, too.
+- **A menu stays with the folder it was opened in.** If another folder opened while the menu was up,
+  items took the file of the same name there: in the local list Delete, Upload and the others, in
+  the remote one Rename, Move to, Calculate size and the items of the folder menu. The local menu
+  now does nothing and says so. The remote one acts on the file it was opened on.
+- **A slow link no longer takes you back.** A remote link that was still being looked up opened after
+  the folder you went to meanwhile. So did a folder with synchronized browsing on. A file it leads to
+  goes to the local folder that was open when you chose it.
+- **A reconnected tab shows no old files.** The files of the session before stayed on screen until
+  the folder of the new one was listed, and an action took the file of the same name there. The path
+  of the folder before stayed too, while uploads went to another one. The tab now goes back to that
+  folder.
+- **New files show in every tab of their server.** A tab was listed again after its own transfers,
+  but not after those of another tab, where a file can go on after a lost connection. A tab without
+  a connection shows those that come to this computer.
+- **Files is not empty when it opened behind another tab.** If you changed to another tab while it
+  was opening, no folder was listed until F5.
+- **The local files do not need the first remote folder.** If the server refused to list that one,
+  the local side stayed empty too.
+- **Synchronized browsing is on only while both sides are in step.** Choosing a folder above in the
+  path moved one side alone; now both go up. When only one side goes to another folder, by a typed
+  path, a recent folder, a bookmark or a search result, it is switched off, with a message.
+- **Synchronized browsing keeps both sides together.** When the local folder was slow and you went
+  on meanwhile, or when it could not be read, the two sides ended in folders that do not belong
+  together. Now both change at the same moment, or neither does.
+- **Tab leaves the remote list with one press.** Each file was a stop.
+- **A click beside the files clears the selection in the remote list**, as in the local one. With
+  Ctrl, Cmd or Shift it changes nothing, for you may have missed a row.
+- **Escape closes the filter and nothing else.** It left Maximize as well.
+- **A filter stays when the folder is listed again.** A finished transfer took it off, also while you
+  were typing.
+- **Renaming a file whose name ends in a space.** Confirmed without a change, the prompt dropped the
+  space and renamed the file. It now sends nothing then, and otherwise the name exactly as typed. A
+  name of nothing but spaces is not accepted.
+- **A local rename shows at once.** If the folder could not be listed after it, the old name stayed
+  on screen and the next action looked for a file that was gone.
+- **Screen readers read both files in the "already exists" dialog**, and say it when the dialog goes
+  on to the next file.
+- **A bookmark leaves no old files in the local pane.** If the pane was closed, the files of the
+  folder before stayed on screen until the new folder was listed, and an action took the file of
+  the same name in the new folder.
+- **Up in the local pane goes to the right folder.** A Linux or macOS folder name with a backslash
+  was split there.
+- **At the root, Up does nothing.** With synchronized browsing on, it still moved the other side.
+- **A remote folder opens at its top**, not where the folder before it was scrolled to.
+- **Enter on an unchanged path opens nothing.** It could open another folder when a name in the path
+  had a space at its end or a line break in it.
+- **A typed local path with ".." works.** `/home/me/..` stayed as typed, and going up from there
+  went into the wrong folder. A path that is not a full one is now refused; it was looked for in the
+  folder the program was started in.
+- **Split is gone after a lock or after the last tab was closed.** Its bar stayed on the empty page.
+- **The focus returns after Ctrl+K.** Closing the command palette left the keyboard nowhere.
+- **Maximize leaves the keyboard in the file list.** In Split it went to the shell, and so did what
+  you typed next. In Files nothing had it when it was in the assistant, which Maximize hides.
+- **On Linux the file lists select files, not text.** Dragging a file or Shift+click marked names and
+  dates as selected text. A click in the path box selects the whole path there too.
+- **The transfers are below the files in every tab.** From the second tab on they were above the
+  buttons.
+- **A failed transfer is counted while others run.** The head line named failures only when nothing
+  else was listed as active, queued or paused.
+- **Icons keep thin lines at a larger interface scale on Linux.** The lines grew twice as fast as
+  the icons, so at 200% Pause was a solid block.
 
 ### Security
 
@@ -75,6 +692,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ignores RUSTSEC-2026-0620, with the reasoning in `ci.yml`. The ignore covers every version of
   the crate, so CI also checks that `Cargo.lock` holds no version other than 4.1.3 or 5.1.0 and
   later. The unused direct dependency `x25519-dalek` is removed.
+- **The D-Bus library of the Linux version.** `zbus` 5.19.0 -> 5.19.3 (RUSTSEC-2026-0724, -0740,
+  -0752) and `zvariant` 5.15.0 -> 5.15.3 (RUSTSEC-2026-0741). A message from another program on the
+  same D-Bus could cut SSHSpan off from it, use up memory or stop the answers. SSHSpan uses D-Bus
+  only to notice that it already runs.
 
 ## [1.11.1] - 2026-11-28
 

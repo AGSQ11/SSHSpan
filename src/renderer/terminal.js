@@ -15,7 +15,6 @@
  *   tabRecord(tabId).sessionId    - the session that is really open for it
  *   fitActiveTerminal()           - refit the active tab (resize/maximize)
  *   terminalResetActive()         - clear the active terminal
- *   terminalSetStatus(text)       - bottom status strip (app.js decides what)
  *   session end calls window.onSessionClosed(tabId) (implemented in app.js).
  */
 
@@ -36,8 +35,11 @@ let activeTabId = null;
 /// The backend's own closing line, sent on a session's channel as one message
 /// when the session ends (ssh_client). When it arrives the renderer adds none
 /// of its own: every ended session used to say "[connection closed]" twice
-/// (A3-34 #5).
-const BACKEND_CLOSED_LINE = '\r\n\x1b[1;33m[connection closed]\x1b[0m\r\n';
+/// (A3-34 #5). "lost": the connection broke, and nobody had ended the session.
+const BACKEND_CLOSED_LINE = /^\r\n\x1b\[1;33m\[connection (closed|lost)\]\x1b\[0m\r\n$/;
+/// The line before it when the shell ended by itself: its status is the reason that
+/// the activity log gives (onSessionClosed, app.js).
+const BACKEND_EXIT_LINE = /^\r\n\x1b\[1;31m\[process exited with status (\d+)\]\x1b\[0m\r\n$/;
 
 /// Why an attempt's late result is thrown away: its tab closed, it was
 /// cancelled, or a newer connect on the same tab replaced it.
@@ -187,13 +189,14 @@ function wireTerminalWheelPolicy(rec, host, term) {
 // ─── keys ───────────────────────────────────────────────────────────────────
 
 /// Chords the app handles itself, in app.js's document keydown handler: the
-/// session surfaces (Ctrl+Shift+1/2/3), maximize/restore (Ctrl+Shift+M) and
-/// the assistant (Ctrl+Shift+A). xterm has to leave them alone so they reach
+/// session surfaces (Ctrl+Shift+1/2/3), maximize/restore (Ctrl+Shift+M),
+/// the assistant (Ctrl+Shift+A) and the tabs (tabKey). xterm has to leave them alone so they reach
 /// it - Ctrl+Shift+2 is Ctrl+@ on a US layout, which xterm turned into a NUL
 /// for the shell and swallowed (A2-53). Matched on the physical key.
 const TERMINAL_APP_CHORDS = new Set(['Digit1', 'Digit2', 'Digit3', 'KeyM', 'KeyA']);
 
 function isAppChord(event) {
+  if (tabKey(event)) return true;
   return (event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey && TERMINAL_APP_CHORDS.has(event.code);
 }
 
@@ -591,7 +594,7 @@ function createTabTerminal(tabId) {
     term, fitAddon, hostEl: host,
     sessionId: null, pollHandle: null, dataSub: null,
     attempt: 0, connecting: false, sessionEnded: false,
-    closedLineSeen: false, closedLineWritten: false,
+    endedBy: null, closedLineWritten: false,
     fitFrame: 0, resizeObserver: null,
   };
   sshTabs.set(tabId, record);
@@ -609,7 +612,8 @@ function createTabTerminal(tabId) {
 }
 
 /// Activate a tab: show its host, hide the others, refit, focus.
-function showTabTerminal(tabId) {
+/// Without `keyboard` it does not take the focus.
+function showTabTerminal(tabId, keyboard = true) {
   activeTabId = tabId;
   for (const [id, rec] of sshTabs) {
     rec.hostEl.style.display = (id === tabId) ? 'block' : 'none';
@@ -619,7 +623,7 @@ function showTabTerminal(tabId) {
     const origin = terminalFocusOrigin();
     setTimeout(() => {
       fitTerminal(rec);
-      if (activeTabId === tabId) terminalFocus(rec, origin);
+      if (keyboard && activeTabId === tabId) terminalFocus(rec, origin);
     }, 60);
   }
 }
@@ -684,11 +688,6 @@ function terminalResetActive() {
   requestAnimationFrame(() => { try { rec.fitAddon && rec.fitAddon.fit(); } catch (e) {} });
 }
 
-function terminalSetStatus(text) {
-  const s = document.getElementById('termStrip');
-  if (s) s.textContent = text;
-}
-
 /// Open the SSH session for a tab. Resolves with the sessionId; rejects with
 /// the backend's message spelled out (errSpelled, app.js - it can quote the
 /// host), or with CONNECT_ABANDONED when the attempt was closed, cancelled or
@@ -725,8 +724,11 @@ function terminalConnectInTab(tabId, server, opts) {
     rec.sessionEnded = false;
     rec.sessionId = null;
     rec.connecting = true;
-    rec.closedLineSeen = false;
+    rec.endedBy = null; // 'closed' | 'lost', from the closing line
     rec.closedLineWritten = false;
+    rec.exitStatus = null;
+    rec.hasShell = true; // until the session goes on without it (onShellGone, app.js)
+    rec.typed = false;
     rec.sentCols = undefined;
     rec.sentRows = undefined;
 
@@ -734,9 +736,11 @@ function terminalConnectInTab(tabId, server, opts) {
     // output (A3-36). The old session's terminal modes are reset softly (no
     // RIS: that wipes the scrollback): back to the main screen, DECSTR,
     // bracketed paste and mouse reporting off. A line marks where the new
-    // session starts.
+    // session starts. ESC 7 comes first, because 1049l takes the cursor back to
+    // where it was saved: on the main screen that was its first cell, and the new
+    // session wrote over the last lines.
     if (attempt > 1) {
-      try { t.write('\x1b[?1049l\x1b[!p\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l'); } catch (e) {}
+      try { t.write('\x1b7\x1b[?1049l\x1b[!p\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l'); } catch (e) {}
       // The host spelled out (spellOut, app.js), as the tab and the status
       // line show it; in the trace, too, it carries no control of its own.
       terminalNotice(rec, `--- reconnecting to ${spellOut(server.host)}:${server.port || 22} ---`, '90');
@@ -752,9 +756,13 @@ function terminalConnectInTab(tabId, server, opts) {
       // terminal after a restart (A3-13).
       if (!current()) return;
       if (typeof text !== 'string' || text.length === 0) return;
-      if (text === BACKEND_CLOSED_LINE) {
+      const closing = BACKEND_CLOSED_LINE.exec(text);
+      if (closing) {
         if (rec.closedLineWritten) return;
-        rec.closedLineSeen = true;
+        rec.endedBy = closing[1];
+      } else {
+        // The last words count: a program can print such a line too, and run on.
+        rec.exitStatus = BACKEND_EXIT_LINE.exec(text)?.[1] ?? null;
       }
       trackMouseReporting(rec, text);
       try { t.write(text); } catch (e) {}
@@ -790,6 +798,7 @@ function terminalConnectInTab(tabId, server, opts) {
     const encoder = new TextEncoder();
     const dataSub = t.onData(async (data) => {
       if (!rec.sessionId) return;
+      rec.typed = true;
       try {
         await tcore.invoke('terminal_send', {
           sessionId: rec.sessionId,
@@ -815,7 +824,7 @@ function terminalConnectInTab(tabId, server, opts) {
       dropSubscription();
       // The backend says it on the channel as the session ends; only when
       // that line never came does the tab say it itself.
-      if (!rec.closedLineSeen) {
+      if (!rec.endedBy) {
         rec.closedLineWritten = true;
         terminalNotice(rec, '[connection closed]');
       }
@@ -846,7 +855,7 @@ function terminalConnectInTab(tabId, server, opts) {
         try { window.onHostKeyVerifiedByPmxspan(tabId); } catch (e) { /* the notice is lost, the session is not */ }
       }
       trace(tabId, `[sshspan] session established (id=${sessionId.slice(0, 8)}...)`);
-      sendTerminalSize(rec, true);
+      sendTerminalSize(rec, true); // it also tells the backend that the tab has the session
 
       // Close detection via the backend's session registry. Each attempt's
       // poll clears only its own interval: a stale one used to clear the
@@ -859,8 +868,12 @@ function terminalConnectInTab(tabId, server, opts) {
         }
         try {
           const res = await tcore.invoke('terminal_list', {});
-          const stillThere = (res.active || []).some(s => s.sessionId === sessionId);
-          if (!stillThere) teardown(sessionId);
+          const now = (res.active || []).find(s => s.sessionId === sessionId);
+          if (!now) teardown(sessionId);
+          else if (now.hasShell === false && rec.hasShell && rec.sessionId === sessionId) {
+            rec.hasShell = false;
+            window.onShellGone?.(tabId);
+          }
         } catch (e) { teardown(sessionId); }
       }, 1200);
       rec.pollHandle = handle;
@@ -910,7 +923,6 @@ window.setTabSession = setTabSession;
 window.fitActiveTerminal = fitActiveTerminal;
 window.fitActiveTerminalAndFocus = fitActiveTerminalAndFocus;
 window.terminalResetActive = terminalResetActive;
-window.terminalSetStatus = terminalSetStatus;
 window.tabRecord = tabRecord;
 window.terminalConnectInTab = terminalConnectInTab;
 window.terminalCancelConnect = terminalCancelConnect;
