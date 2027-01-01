@@ -230,8 +230,10 @@ timeout.
 - `rust`: `cargo fmt --check`, Clippy (correctness group) and `cargo test` on Linux, then the
   ignored test `openssh_server_negotiates_the_expected_key_exchange` against Ubuntu 24.04's
   OpenSSH server, started in the job (the test's comment lists the variables it reads);
-- `renderer`: the syntax, globals, vendor, MCP-contract and comment-hygiene checks and the eight
-  suites;
+- `renderer`: the syntax, globals, vendor, MCP-contract and comment-hygiene checks and seven of the
+  eight suites;
+- `renderer-files`: the eighth, `check-sftp-ui.js`, in four parts side by side (`--part 1/4`),
+  because it takes longer than the others together;
 - `ipc-arg-names`: `check-ipc-args.js`;
 - `cargo-audit`: dependency advisories (three advisories are ignored deliberately, each with the
   reasoning in `ci.yml`), then a check that `Cargo.lock` holds `curve25519-dalek` only at 4.1.3 or

@@ -84,7 +84,8 @@
  *
  * Run with `npm run test:sftp`. Needs playwright (see check-renderer-ui.js);
  * without it this skips with exit 0. `--only <text>` runs the scenarios whose
- * title contains <text>; SSHSPAN_RENDERER_DIR points the run at another copy
+ * title contains <text>, and `--part 2/4` every fourth one from the second on, so that CI can
+ * run four parts at the same time; SSHSPAN_RENDERER_DIR points the run at another copy
  * of the renderer (a pristine `git archive` of an older commit, to watch these
  * checks fail where they should).
  */
@@ -22872,11 +22873,15 @@ const SCENARIOS = [
 ];
 
 (async () => {
-  const only = process.argv.includes('--only') ? process.argv[process.argv.indexOf('--only') + 1] : null;
+  const option = (name) => (process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] : null);
+  const only = option('--only');
+  const [nth, parts] = (option('--part') || '1/1').split('/').map(Number);
+  if (!(Number.isInteger(nth) && Number.isInteger(parts) && nth >= 1 && nth <= parts)) throw new Error('--part takes the number of a part and how many there are, such as 2/4.');
   const server = await serve(rendererDir());
   const browser = await chromium.launch();
   try {
-    for (const [title, fn] of SCENARIOS) {
+    for (const [i, [title, fn]] of SCENARIOS.entries()) {
+      if (i % parts !== nth - 1) continue;
       if (only && !title.toLowerCase().includes(String(only).toLowerCase())) continue;
       console.log(title);
       await part(title, () => fn(browser, server));
