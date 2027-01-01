@@ -692,6 +692,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ignores RUSTSEC-2026-0620, with the reasoning in `ci.yml`. The ignore covers every version of
   the crate, so CI also checks that `Cargo.lock` holds no version other than 4.1.3 or 5.1.0 and
   later. The unused direct dependency `x25519-dalek` is removed.
+- **The D-Bus library of the Linux version.** `zbus` 5.19.0 -> 5.19.3 (RUSTSEC-2026-0724, -0740,
+  -0752) and `zvariant` 5.15.0 -> 5.15.3 (RUSTSEC-2026-0741). A message from another program on the
+  same D-Bus could cut SSHSpan off from it, use up memory or stop the answers. SSHSpan uses D-Bus
+  only to notice that it already runs.
 
 ## [1.11.1] - 2026-11-28
 
