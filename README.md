@@ -245,14 +245,16 @@ which lists every accepted risk; the status of every audit finding is in the
 - **PMXSpan: what is attested by whom.** A `connect` link or bundle comes from whatever program
   started SSHSpan with it; SSHSpan validates its form but cannot tell PMXSpan from another local
   program. That is why a received host key is only ever a proposal checked against the live key,
-  why a key that differs is refused rather than trusted, and why nothing is saved without the
-  dialog. A proposal stored by an import applies to its `host:port` until that host is pinned;
-  proposals are machine-local and not in backups. An origin (`origin_*` columns) is stored as
-  PMXSpan named it, is in backups, and is not synced to Bitwarden.
+  why a key that differs from it is never trusted on PMXSpan's word, and why nothing is saved
+  without the dialog. A proposal stored by an import applies to its `host:port` until that host is
+  pinned; proposals are machine-local and not in backups. An origin (`origin_*` columns) is stored
+  as PMXSpan named it, is in backups, and is not synced to Bitwarden.
 - **What the tests do not exercise.** The renderer suites run in headless Chromium against stubbed
-  IPC. Native dialogs, the tray, WebView2 and WebKitGTK rendering, screen readers, and real SSH,
-  SFTP, Bitwarden and MCP servers were not exercised. The Rust library and integration tests have
-  also run natively on Windows 11, from test executables cross-built in WSL (see
+  IPC. Native dialogs, the tray, WebView2 and WebKitGTK rendering, screen readers, and real SFTP,
+  Bitwarden and MCP servers were not exercised. A real SSH server is exercised by one CI check
+  only, which connects to OpenSSH, runs a command and rekeys (see
+  [docs/SECURITY.md](docs/SECURITY.md#ssh-key-exchange)). The Rust library and integration tests
+  have also run natively on Windows 11, from test executables cross-built in WSL (see
   [CONTRIBUTING.md](CONTRIBUTING.md)). The `windows-latest` CI job passed on a runner for the
   first time on 2026-10-17, at `38e586e` (743 library, 47 integration and 20 MCP integration tests,
   natively); its first run had failed five tests that assumed Unix paths or a single ACL entry,
@@ -408,11 +410,15 @@ two shots no longer match a view you can navigate to.
   restart sessions, clear/reset terminal, visual or sound bell, keyboard compatibility
   settings, and optional SSH keepalive.
 - **Host-key pinning** - the first connection to a host asks for explicit confirmation in a
-  native backend dialog; the backend refuses unpinned hosts without it (a
-  `StrictHostKeyChecking=yes` equivalent). The one exception is a key PMXSpan proposed for
-  that host beforehand: when the host presents exactly that key it is pinned without a dialog
-  (see "Host keys from PMXSpan are proposals, never pins" below). Pins are scoped to
-  `host:port`, and any later fingerprint change is refused and recorded in the audit log.
+  native backend dialog; the backend refuses unpinned hosts without it. The one exception is a
+  key PMXSpan proposed for that host beforehand: when the host presents exactly that key it is
+  pinned without a dialog (see "Host keys from PMXSpan are proposals, never pins" below). Pins
+  are scoped to `host:port`. When a pinned host later presents another key - after a reinstall,
+  say - Connect and Test show a native warning with the stored and the presented key (type and
+  SHA256 fingerprint), as PuTTY does: "Don't connect" is the default button on Windows and macOS
+  (GTK on Linux sets none), and only a click on "Accept new key" replaces the pin, so Settings >
+  Known hosts > Forget is no longer needed for it. Every answer is recorded in the audit log, and
+  a connect with no one to ask is refused.
 - **Shell, Files or Split** - a session shows the terminal, the file browser, or both side
   by side; the control is labelled with the surface you are on, not the one you would
   switch to.
@@ -423,10 +429,11 @@ two shots no longer match a view you can navigate to.
 - Test button per server (open -> authenticate -> close, with latency); it asks for a password
   when none is saved.
 - **Connect lifecycle** - connecting times out after 20 seconds and authentication after 30
-  (time spent in the host-key dialog does not count); a changed host key and a declined
-  first-trust prompt have different messages; closing or cancelling a tab mid-connect
-  disconnects the session that arrives late; Reconnect and Restart keep the tab's key and
-  scrollback.
+  (time spent in a host-key dialog does not count); a changed host key refused as a possible
+  man-in-the-middle and a declined host-key dialog or warning have different messages; closing or
+  cancelling a tab mid-connect disconnects the session that arrives late; Reconnect and Restart
+  keep the tab's key and scrollback. Once connected, the terminal names the key exchange agreed at
+  connect and whether it is post-quantum ([docs/SECURITY.md](docs/SECURITY.md#ssh-key-exchange)).
 - **Links and paste** - every link in the terminal asks first and shows the real site; links
   that hide their address behind a user name or password are refused; only http and https open.
   Pasted text is stripped of control characters (a tab, carriage return and line feed stay) and
@@ -467,9 +474,10 @@ contract is `INTEGRATION-SPEC.md` (v1).
   equals one PMXSpan reported is pinned without a dialog (marked `imported:pmxspan`, "Host key
   verified against PMXSpan"); an unpinned host presenting another key is refused with both
   fingerprints, and "Check this key" offers the usual first-use dialog as a second step; a pinned
-  host whose key changed is offered a replacement only when PMXSpan reports a rebuild and the new
-  key is the one it read - the native dialog shows both fingerprints and the time; otherwise the
-  changed-key refusal applies as always.
+  host whose key changed gets PMXSpan's rotation question when PMXSpan reports a rebuild and the
+  new key is the one it read - the native dialog shows both fingerprints and the time; otherwise
+  the changed-key warning applies as for any server, and when PMXSpan reported other keys for
+  the host it lists them and says the presented key matches none of them.
 - **To PMXSpan.** Servers that came from PMXSpan carry a small PMXSpan badge, the server dialog
   says "Managed in PMXSpan: <cluster> / <guest or node>", and their menu has "Manage in PMXSpan"
   (opens the guest or node page). A key's menu and detail pane have "Add to PMXSpan...", which
@@ -799,7 +807,8 @@ process/module layout, IPC table and schema are in [`docs/ARCHITECTURE.md`](docs
 
 Private keys are encrypted at rest (AES-256-GCM with a per-record Argon2id-derived key) and
 decrypted only in-process in Rust. The master password is never persisted - only an Argon2id
-verification hash. Host keys are pinned on first use after an explicit native trust prompt.
+verification hash. Host keys are pinned on first use after an explicit native trust prompt, and
+a changed host key replaces the pin only after a native warning that shows both keys.
 See [docs/SECURITY.md](docs/SECURITY.md) and [docs/PRIVACY.md](docs/PRIVACY.md), and the
 [2026-10-09 audit report](docs/audit/2026-10-09/REPORT.md) for what has and has not been fixed.
 

@@ -1154,3 +1154,154 @@ Host existing-server
 }
 
 use std::fs;
+
+// ═════════════════════════════════════════════════════════════════════════════
+//  Key exchange with a real OpenSSH server
+// ═════════════════════════════════════════════════════════════════════════════
+
+use sshspan::db::ServerRecord;
+use sshspan::ssh_client::{
+    open_authenticated, ConnectParams, Deadlines, HostKeyPolicy, HostTrustPrompt, TerminalHandler,
+};
+
+/// The real connect path - key exchange, host-key check and public-key
+/// sign-in through `open_authenticated` - against an OpenSSH server run for
+/// the purpose, and the key exchange it recorded for the terminal; then a
+/// command, a rekey and a second command on the same connection. Ignored
+/// unless asked for (`--ignored`), and it fails when one of these is not
+/// set:
+///
+/// - `SSHSPAN_INTEROP_HOST` and `SSHSPAN_INTEROP_PORT`: the server;
+/// - `SSHSPAN_INTEROP_USER`: an account that accepts the key below;
+/// - `SSHSPAN_INTEROP_KEY`: the path of that key, an OpenSSH private key
+///   without a passphrase;
+/// - `SSHSPAN_INTEROP_EXPECT_KEX`: the key exchange the server must agree
+///   to, for example `mlkem768x25519-sha256`.
+///
+/// The server's host key is trusted on first use in a throwaway database, as
+/// a user's "Trust" in the dialog would do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs a real OpenSSH server: set the SSHSPAN_INTEROP_* variables"]
+async fn openssh_server_negotiates_the_expected_key_exchange() {
+    fn var(name: &str) -> String {
+        std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"))
+    }
+    let host = var("SSHSPAN_INTEROP_HOST");
+    let port: u16 = var("SSHSPAN_INTEROP_PORT")
+        .parse()
+        .expect("SSHSPAN_INTEROP_PORT is not a port number");
+    let username = var("SSHSPAN_INTEROP_USER");
+    let key_path = var("SSHSPAN_INTEROP_KEY");
+    let key_pem = fs::read_to_string(&key_path)
+        .unwrap_or_else(|e| panic!("SSHSPAN_INTEROP_KEY ({key_path}) cannot be read: {e}"));
+    let expected = var("SSHSPAN_INTEROP_EXPECT_KEX");
+
+    let db_path = std::env::temp_dir().join(format!(
+        "sshspan-interop-{}.db",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let db = Database::open_at(db_path.clone()).unwrap();
+    let now = chrono::Utc::now();
+    let params = ConnectParams {
+        server: ServerRecord {
+            id: "interop".into(),
+            name: "interop".into(),
+            host,
+            port,
+            username: username.clone(),
+            key_id: None,
+            pem_path: None,
+            auth_method: "publickey".into(),
+            saved_password: None,
+            category_id: None,
+            color: None,
+            last_connected_at: None,
+            created_at: now,
+            updated_at: now,
+            bitwarden_id: None,
+            bitwarden_revision_ts: None,
+            bitwarden_updated_at: None,
+        },
+        username,
+        auth_method: "publickey".into(),
+        key_pem: Some(zeroize::Zeroizing::new(key_pem)),
+        password: None,
+        host_keys: HostKeyPolicy::default(),
+    };
+    let trust: HostTrustPrompt = std::sync::Arc::new(|_: &str, _: u16, _: &str, _: bool| true);
+    let outcome = open_authenticated(&params, &db, trust, Deadlines::INTERACTIVE).await;
+    let negotiated = params.host_keys.negotiated_kex.lock().unwrap().clone();
+    drop(db);
+    let _ = fs::remove_file(&db_path);
+
+    let session = outcome.unwrap_or_else(|e| panic!("the connect failed: {e}"));
+    eprintln!("negotiated key exchange: {negotiated:?}");
+    assert_eq!(negotiated.as_deref(), Some(expected.as_str()));
+    assert_eq!(
+        run_command(&session, "echo ok").await,
+        ("ok\n".to_string(), Some(0))
+    );
+
+    // A rekey runs the key exchange again and records it again: the slot
+    // holds a stand-in until then. The same method is agreed, and the
+    // connection still carries traffic afterwards.
+    let recorded = params.host_keys.negotiated_kex.clone();
+    *recorded.lock().unwrap() = Some("before-rekey".into());
+    session.rekey_soon().await.expect("the rekey was not sent");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while recorded.lock().unwrap().as_deref() == Some("before-rekey") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no key exchange completed within 20 seconds of the rekey"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let after_rekey = recorded.lock().unwrap().clone();
+    eprintln!("key exchange after the rekey: {after_rekey:?}");
+    assert_eq!(after_rekey.as_deref(), Some(expected.as_str()));
+    assert_eq!(
+        run_command(&session, "echo ok").await,
+        ("ok\n".to_string(), Some(0))
+    );
+}
+
+/// Run `command` in a new session channel and return what it wrote to
+/// standard output and its exit status.
+async fn run_command(
+    session: &russh::client::Handle<TerminalHandler>,
+    command: &str,
+) -> (String, Option<u32>) {
+    // A server that never confirms the channel, or keeps sending a little at
+    // a time or without end, must still fail the test rather than hang it or
+    // fill memory: opening the channel, starting the command and the whole
+    // read share one deadline, and the output has a size cap.
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let mut channel = session
+            .channel_open_session()
+            .await
+            .unwrap_or_else(|e| panic!("no channel for {command:?}: {e}"));
+        channel
+            .exec(true, command)
+            .await
+            .unwrap_or_else(|e| panic!("{command:?} was not started: {e}"));
+        let (mut output, mut status) = (Vec::new(), None);
+        while let Some(message) = channel.wait().await {
+            match message {
+                russh::ChannelMsg::Data { data } => {
+                    output.extend_from_slice(&data);
+                    assert!(
+                        output.len() <= 64 * 1024,
+                        "{command:?}: more than 64 KiB of output"
+                    );
+                }
+                russh::ChannelMsg::ExitStatus { exit_status } => status = Some(exit_status),
+                _ => {}
+            }
+        }
+        (String::from_utf8_lossy(&output).into_owned(), status)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("{command:?}: opening the channel, starting it and reading its output took over 30 seconds")
+    })
+}

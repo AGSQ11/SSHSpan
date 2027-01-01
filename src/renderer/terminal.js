@@ -781,10 +781,10 @@ function terminalConnectInTab(tabId, server, opts) {
       skipProposedHostKeys: !!(opts && opts.skipProposedHostKeys),
     };
 
-    // Host-key consent (StrictHostKeyChecking semantics) is owned by the
-    // backend: when the host is unpinned - or a backup-imported pin has not
-    // been confirmed yet - the Rust handler raises a NATIVE dialog showing
-    // the fingerprint before the decision. The renderer deliberately has no
+    // Host-key consent is owned by the backend: when the host is unpinned,
+    // a backup-imported pin has not been confirmed yet or the pinned key
+    // changed, the Rust handler raises a NATIVE dialog showing the
+    // fingerprints before the decision. The renderer deliberately has no
     // consent flag to pass: a compromised page cannot mint trust.
 
     const encoder = new TextEncoder();

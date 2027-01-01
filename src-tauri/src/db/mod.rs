@@ -3043,8 +3043,9 @@ impl Database {
 
     /// Upgrade a pin that was imported from a backup to a confirmed
     /// first-use pin. Only succeeds for rows still marked `imported` whose
-    /// stored key equals the presented one - a differing key is a mismatch
-    /// the caller must hard-fail on, never upgrade.
+    /// stored key equals the presented one - a differing key is never
+    /// upgraded here: it is the caller's changed-key case (the warning, or a
+    /// refusal when no one can be asked).
     pub fn confirm_imported_known_host(&self, host: &str, presented_key: &str) -> Result<bool> {
         block(async {
             let result = sqlx::query(
@@ -3092,8 +3093,8 @@ impl Database {
     }
 
     /// Replace the pin of `host` - only while it is still `old_key` - with
-    /// `new_key` (a rotation the user accepted). False when the pin changed
-    /// meanwhile or is gone.
+    /// `new_key` (a rotation, or a changed key, the user accepted). False
+    /// when the pin changed meanwhile or is gone.
     pub fn replace_known_host(
         &self,
         host: &str,

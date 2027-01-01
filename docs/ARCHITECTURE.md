@@ -529,10 +529,14 @@ passes it to `key_import`.
 The renderer passes a server id and an `ipc::Channel<String>`. Rust loads the server, unseals its
 credential (the saved password only for the server's own account, under the rotation guard and
 on the blocking pool), performs host-key verification through a native trust dialog,
-authenticates, opens a PTY/shell, and stores a `SessionHandle`. Connecting has a 20-second limit
-and authentication a 30-second limit, with time spent in the trust dialog excluded, and a
-timed-out handshake shuts its socket down. A changed host key and a declined first-trust prompt
-are distinct errors. Fingerprints are shown as `SHA256:` unpadded base64. Terminal bytes are
+authenticates, opens a PTY/shell, and stores a `SessionHandle`. A pinned host that presents
+another key gets the native changed-key warning (`native_changed_key_prompt`, installed by
+`resolve_on_blocking_pool` for Connect and Test only), raised in the handshake like the trust
+dialog; "Accept new key" replaces the pin by compare-and-swap, and without the warning the key is
+refused. Connecting has a 20-second limit and authentication a 30-second limit, with time spent
+in a host-key dialog excluded, and a timed-out handshake shuts its socket down. A changed host key
+refused without a question and a declined dialog are distinct errors. Fingerprints are shown as
+`SHA256:` unpadded base64. Terminal bytes are
 decoded with a per-session UTF-8 carry so a character split across packets survives, and stream
 over the channel; input returns by `terminal_send`. The SSH library zeroizes the password it
 takes, but builds the authentication packets in a buffer it clears without wiping and frees
@@ -589,7 +593,9 @@ with the ephemeral record instead. `verify_host_key` (`ssh_client`) takes them f
 connection's `HostKeyPolicy`, else from `proposed_host_keys`, and applies INTEGRATION-SPEC 2.1;
 `skipProposedHostKeys` on `terminal_connect` sets them aside after a mismatch, which leads to the
 normal first-use dialog. The rotation question is a native dialog raised in the handshake like
-the trust dialog, and its time is excluded from the connect deadline.
+the trust dialog, and its time is excluded from the connect deadline. Any other changed key on a
+pinned host gets the changed-key warning, which lists the proposed keys when the presented key
+is none of them.
 
 `pmxspan_manage_server` and `pmxspan_add_key` build the URL in Rust (`handoff::manage_url`,
 `handoff::add_key_url` over `keys::sanitize_public_line`) and call `launch_in`: the user path

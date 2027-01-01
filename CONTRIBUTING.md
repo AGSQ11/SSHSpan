@@ -219,12 +219,15 @@ Do not quote an 80% figure or any other number unless a coverage tool produced i
 `.github/workflows/ci.yml` runs on every pull request and every push to `main`; every job has a
 timeout.
 
-- `rust`: `cargo fmt --check`, Clippy (correctness group) and `cargo test` on Linux;
+- `rust`: `cargo fmt --check`, Clippy (correctness group) and `cargo test` on Linux, then the
+  ignored test `openssh_server_negotiates_the_expected_key_exchange` against Ubuntu 24.04's
+  OpenSSH server, started in the job (the test's comment lists the variables it reads);
 - `renderer`: the syntax, globals, vendor, MCP-contract and comment-hygiene checks and the eight
   suites;
 - `ipc-arg-names`: `check-ipc-args.js`;
-- `cargo-audit`: dependency advisories (one advisory is ignored deliberately, with the reasoning in
-  the workflow);
+- `cargo-audit`: dependency advisories (three advisories are ignored deliberately, each with the
+  reasoning in `ci.yml`), then a check that `Cargo.lock` holds `curve25519-dalek` only at 4.1.3 or
+  5.1.0 and later, the versions the RUSTSEC-2026-0620 ignore is meant for;
 - `windows`: the static renderer checks (the same list as `renderer`, plus `check-ipc-args.js`),
   then `cargo test` on `windows-latest` (the suites run on Linux only: they drive the same files
   in the same browser). The job is `continue-on-error` - its failure does not fail the workflow -
