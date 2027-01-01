@@ -1016,8 +1016,10 @@ mod tests {
         assert!(whole >= 15 && parts >= 40, "{whole} {parts}");
     }
 
-    /// Several blocks are on their way at once, but only of a file whose end is known.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    /// Several blocks are on their way at once, but only of a file whose end is known. The server
+    /// waits before each answer. The clock goes on only when nobody has anything to do, so that is
+    /// not taken for a slow line.
+    #[tokio::test(start_paused = true)]
     async fn only_a_file_with_a_known_end_is_read_ahead() {
         for (known, limits, at_once) in [
             (true, None, 8..=8),
