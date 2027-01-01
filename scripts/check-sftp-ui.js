@@ -9574,7 +9574,8 @@ async function scenarioDrawer(browser, server) {
     await ways[3][1]();
     await soon('so does a category in the command palette', inMax, [false, true]);
     await page.click('#serverCol .crumb-clear');
-    await page.dblclick('.server-row[data-id="s2"] .server-name');
+    // At its start: Connect and "..." lie over the end of the name, in a wide font from its middle.
+    await page.dblclick('.server-row[data-id="s2"] .server-name', { position: { x: 12, y: 9 } });
     await soon('a double-click on a server closes it and opens a session, in Shell', async () => [await page.evaluate(() => [state.sessions.size, state.sessions.get(state.activeTabId).serverId]), await frameOf(page), await focusOf(page)],
       [[2, 's2'], IN_APP, 'xterm-helper-textarea']);
 
@@ -11719,7 +11720,10 @@ async function scenarioLogSelect(browser, server) {
     await page.evaluate(() => getSelection().removeAllRanges());
     await page.mouse.move(box.x + 60, box.y + 12);
     await page.mouse.down();
-    await page.mouse.move(box.x + 70, box.y - 4, { steps: 3 });
+    // Some letters first: a browser that has none selected when the mouse leaves does not scroll.
+    await page.mouse.move(box.x + 100, box.y + 12, { steps: 3 });
+    check('(set-up) it has not scrolled yet', [await top(), (await selected()).length > 1], [170, true]);
+    await page.mouse.move(box.x + 110, box.y - 4, { steps: 3 });
     await settle(page, 400);
     yes('pulled out of the log it scrolls', (await top()) < 170, await top());
     await page.mouse.up();
@@ -16725,6 +16729,8 @@ async function scenarioColumnFit(browser, server) {
     const { page } = app;
     await resize(page, 1100, 720);
     await connect(page);
+    // Only the arrow: where the system smooths letters in colour, the edges of the words are blue too.
+    await page.addStyleTag({ content: '.sftp-table th { color: transparent !important; }' });
     /// How many points of a title are blue: its arrow is.
     const blue = async (side, key) => {
       const png = (await page.locator(titleOf(side, key)).screenshot()).toString('base64');
