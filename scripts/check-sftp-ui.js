@@ -10152,6 +10152,11 @@ async function scenarioSameHeight(browser, server) {
       await resize(page, w, h);
       plain[w] = await starts(`${w}x${h}`);
     }
+    // The fonts of a row can differ more elsewhere, so here that of the permissions is very small.
+    const tiny = await page.addStyleTag({ content: '.sftp-table td.sftp-permcell { font-size: 4px !important; }' });
+    await drawn(page);
+    check('the rows are 23 px high whatever the font of the permissions is', [await page.isVisible('.sftp-remote .sftp-permcell'), (await listsOf(page)).map((l) => l.heights)], [true, [[23], [23]]]);
+    await tiny.evaluate((n) => n.remove());
     await page.evaluate(([t, p]) => refreshSftpPanel(t, { path: p }), [id, long]);
     check('(set-up) a path of 300 characters', [await page.evaluate((t) => state.sessions.get(t).sftpPath, id), long.length], [long, 300]);
     for (const [w, h] of WINDOWS) {
@@ -12666,7 +12671,7 @@ async function scenarioTransferPaths(browser, server) {
       ];
     })));
     const deep = '/srv/customers/example-shop/releases/2026-12-24/public/assets/images/products/large/';
-    const windows = 'C:\\Users\\alex\\Documents\\customers\\example-shop\\releases\\2026-12-24\\public\\assets\\';
+    const windows = 'C:\\Users\\alex\\Documents\\customers\\example-shop\\releases\\2026-12-24\\public\\assets\\images\\products\\large\\';
     for (const [w, h] of WINDOWS) {
       await resize(page, w, h);
       await tellAll(page, FILE(1, 'queued'));
@@ -16740,7 +16745,7 @@ async function scenarioColumnFit(browser, server) {
         g.drawImage(img, 0, 0);
         const px = g.getImageData(0, 0, img.width, img.height).data;
         let n = 0;
-        for (let i = 0; i < px.length; i += 4) if (px[i + 2] - px[i] > 80) n++;
+        for (let i = 0; i < px.length; i += 4) if (px[i + 2] - px[i] > 40) n++; // the title itself has 24
         return n;
       }, png);
     };

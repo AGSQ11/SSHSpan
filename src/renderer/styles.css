@@ -1903,7 +1903,8 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
 :is(.sftp-up, .sftp-blank) td:empty::before { content: '\a0'; }
 .sftp-table td:first-child { color: var(--text); font-size: 13px; }
 .sftp-table td.sftp-foldercell { direction: rtl; text-align: left; }
-.sftp-table td.sftp-permcell { font-family: var(--mono); font-size: 11px; }
+/* Its lines are lower: on the base line of the name another font can need more than 23px. */
+.sftp-table td.sftp-permcell { font-family: var(--mono); font-size: 11px; line-height: 17px; }
 .sftp-entry, .sftp-up, .sftp-node { cursor: pointer; -webkit-user-select: none; user-select: none; }
 /* While a list has the focus (sftp-list.js) its current row, which the
    keyboard is on, has a frame, in the transfers too. A ring around the list itself
