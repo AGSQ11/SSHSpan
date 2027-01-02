@@ -38,7 +38,7 @@ minisign signature before they run and a missing or invalid signature refuses th
   connection, and while the vault is locked. Distant servers are several times faster, and accounts
   that allow only SFTP work. SSH gets a post-quantum key exchange with OpenSSH 8.5 to 9.8 too, and a
   changed host key asks instead of refusing. Dependency security updates. Some things behave in
-  another way than before: see "Changed" in [every change](CHANGELOG.md#1120---2027-01-01).
+  another way than before: see "Changed" in [every change](CHANGELOG.md#1120---2027-01-02).
 - **v1.11.1** - The Linux AppImage works again: it could not be run by an unprivileged user at
   all (the inner launcher shipped mode 0770 and its directories 0700, root-owned - the AppImage
   catalog's automated test caught this), and it required glibc 2.39 so Ubuntu 22.04 could not
