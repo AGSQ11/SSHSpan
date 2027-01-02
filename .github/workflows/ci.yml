@@ -567,6 +567,35 @@ jobs:
           node scripts/check-mcp-contract.js
           node scripts/check-renderer-hygiene.js
 
+      # The release workflow unpacks this archive to sign the installers, and
+      # that step runs at tag time only: a runner image without unzip stopped
+      # the 1.12.0 release there. The same archive and the same command here
+      # show such a change on a pull request. Nothing is signed, so the step
+      # needs no secret. Keep the version, the checksum and the tar and find
+      # lines the same as in release.yml.
+      - name: Unpack the release signing tool
+        shell: bash
+        env:
+          MINISIGN_VERSION: '0.12'
+          MINISIGN_SHA256_WIN64: '37b600344e20c19314b2e82813db2bfdcc408b77b876f7727889dbd46d539479'
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/minisign-dl" \
+            "https://github.com/jedisct1/minisign/releases/download/${MINISIGN_VERSION}/minisign-${MINISIGN_VERSION}-win64.zip"
+          # A bare filename: with a backslash in it, sha256sum escapes the line.
+          actual="$(cd "$RUNNER_TEMP" && sha256sum minisign-dl | cut -d' ' -f1)"
+          if [ "$actual" != "$MINISIGN_SHA256_WIN64" ]; then
+            echo "::error::minisign download checksum mismatch (expected $MINISIGN_SHA256_WIN64, got $actual)."
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/minisign-bin"
+          /c/Windows/System32/tar.exe -xf "$RUNNER_TEMP/minisign-dl" -C "$RUNNER_TEMP/minisign-bin"
+          minisign_bin="$(find "$RUNNER_TEMP/minisign-bin" -type f -name 'minisign*' | grep -E 'x86_64.*/(minisign|minisign.exe)$' | head -n1)"
+          if [ -z "$minisign_bin" ]; then
+            echo "::error::Could not locate the x86_64 minisign binary in the extracted archive."; exit 1
+          fi
+          "$minisign_bin" -v
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:

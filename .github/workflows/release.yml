@@ -367,7 +367,9 @@ jobs:
             # Archives contain minisign-<ver>-<os>/<arch>/minisign[.exe];
             # keep the inner directory tree and call the right binary below.
             *.tar.gz) tar -xzf "$RUNNER_TEMP/minisign-dl" -C "$RUNNER_TEMP/minisign-bin" ;;
-            *.zip)    unzip -oq "$RUNNER_TEMP/minisign-dl" -d "$RUNNER_TEMP/minisign-bin" ;;
+            # Windows' own tar (bsdtar) reads zip files. Git Bash's tar cannot,
+            # and the runner image dropped unzip in December 2026.
+            *.zip)    /c/Windows/System32/tar.exe -xf "$RUNNER_TEMP/minisign-dl" -C "$RUNNER_TEMP/minisign-bin" ;;
           esac
           minisign_bin="$(find "$RUNNER_TEMP/minisign-bin" -type f -name 'minisign*' | grep -E 'x86_64.*/(minisign|minisign.exe)$' | head -n1)"
           if [ -z "$minisign_bin" ]; then
