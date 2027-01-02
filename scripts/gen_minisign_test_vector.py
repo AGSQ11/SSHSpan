@@ -68,7 +68,7 @@ def make_sig(data: bytes, tc_body: bytes = b"sshspan-updater-test") -> str:
 def release_comment(tag: str) -> bytes:
     """The trusted comment the release workflow signs every installer with.
 
-    release.yml runs `minisign -t "SSHSpan release ${GITHUB_REF_NAME}"`, and the
+    release.yml runs `minisign -t "SSHSpan release ${RELEASE_TAG}"`, and the
     updater (release_trusted_comment in updater.rs) requires exactly
     "SSHSpan release v<version>" for the release the download URL names, so a
     validly signed older build cannot be installed as a newer one.

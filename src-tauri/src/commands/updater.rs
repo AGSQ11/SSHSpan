@@ -43,10 +43,11 @@ const MAX_SIGNATURE_BYTES: u64 = 4 * 1024;
 /// What that protects against, honestly: an installer or `.minisig` swapped
 /// in an already-published release, a hostile mirror or proxy, and a genuine
 /// older signed build re-published under a newer tag. What it does NOT: the
-/// release workflow signs whatever a pushed `v*` tag builds, so whoever can
-/// push tags or change the workflow (a repository or token compromise), or
-/// read the Actions secret, can produce validly signed installers. After such
-/// a compromise the key must be rotated (below) and the release re-cut.
+/// release workflow signs whatever `main` or a pushed `v*` tag builds, so
+/// whoever can change `main`, push tags or change the workflow (a repository
+/// or token compromise), or read the Actions secret, can produce validly
+/// signed installers. After such a compromise the key must be rotated (below)
+/// and the release re-cut.
 ///
 /// Key provisioned 2026-09-12 (key id D67C45BA942239D8). The secret key is
 /// NOT in the repository - it lives in the `MINISIGN_SECRET_KEY` Actions
@@ -73,8 +74,8 @@ fn minisign_key_provisioned(key: &str) -> bool {
 }
 
 /// The trusted comment the release workflow signs each installer with:
-/// `minisign -t "SSHSpan release ${GITHUB_REF_NAME}"` in release.yml, where
-/// the ref name is the `v<version>` tag that triggered the build.
+/// `minisign -t "SSHSpan release ${RELEASE_TAG}"` in release.yml, where
+/// `RELEASE_TAG` is the `v<version>` tag of the release.
 fn release_trusted_comment(version: &str) -> String {
     format!(
         "SSHSpan release v{}",

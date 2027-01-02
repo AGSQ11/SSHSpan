@@ -1172,13 +1172,15 @@ asset substitution/tampering and hostile mirrors. It does **not** defend against
 repository, release workflow, or `MINISIGN_SECRET_KEY`, because that environment can sign a
 malicious build. The signing key was provisioned on 2026-09-12, so the updater is fail-closed. In
 this repository the release workflow also stops with an error when `MINISIGN_SECRET_KEY` is
-missing, before it attaches any installer, instead of publishing an unsigned release (a fork,
-which has no such secret, builds unsigned with a warning). Two gaps remain: the installers are
-attached, and the release published, in one step and the `.minisig` files in a later one, so a
-failed upload in between leaves a public release without signatures; and no step checks a new
-signature against the public key the app embeds (`MINISIGN_PUBLIC_KEY` in `updater.rs`), so a
-secret key that does not match it signs without an error. Installed copies refuse such a release,
-because the updater fails closed, so either gap means an update outage, not an unverified install.
+missing, before it uploads any installer, instead of publishing an unsigned release (a fork,
+which has no such secret, builds unsigned with a warning). The installers and their `.minisig`
+files go into a draft release, which only people with push access can see, and a missing signature
+fails the build. The last job publishes the draft when both builds have uploaded all their files,
+so a failed build or upload leaves no public release without signatures. One gap remains: no step
+checks a new signature against the public key the app embeds (`MINISIGN_PUBLIC_KEY` in
+`updater.rs`), so a secret key that does not match it signs without an error. Installed copies
+refuse such a release, because the updater fails closed, so this gap means an update outage, not an
+unverified install.
 
 The embedded public key (key id `D67C45BA942239D8`) pairs with the `MINISIGN_SECRET_KEY` Actions
 secret and the maintainer's offline backup. To rotate it, replace both in the same release;
@@ -1378,9 +1380,9 @@ Each is a known, deliberate state, with the reason it was left.
   `fd4765d`, failed one test, because a database read gave up behind a run of writes on the loaded
   runner (since fixed). The job stays `continue-on-error` (A7-56, Partial) until it passes
   consistently. The release workflow's own Windows `cargo test`, with the same manifest step, runs
-  only when a tag is pushed and has not run since that step was added. Drag and drop is emulated in
-  the renderer suites - they remove the HTML5 drag events the Windows webview withholds and drive a
-  real mouse - and no real WebView2 drag was run (A3-23).
+  only for a release; it passed for v1.12.0. Drag and drop is emulated in the renderer suites -
+  they remove the HTML5 drag events the Windows webview withholds and drive a real mouse - and no
+  real WebView2 drag was run (A3-23).
 - **Platform limits.** There is no hardware-backed key storage; keys are as strong as the master
   password and the OS random-number generator. A weak master password can be attacked offline
   against the stored Argon2id verifier. Tauri v2 exposes no OS suspend or lock event, so suspend
