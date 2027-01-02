@@ -438,14 +438,33 @@ fn is_sharing_violation(e: &std::io::Error) -> bool {
     cfg!(windows) && e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
 }
 
+/// The folder [`edit_temp_dir`] works in: `temp`, or `user_temp` when `temp`
+/// is in a system folder.
+///
+/// On Windows the temp folder comes from the environment, and a program that
+/// was started with the variables of the machine instead of the user's has
+/// `C:\Windows\Temp`. All users share that folder, and the SFTP rules refuse
+/// it, so nothing could be opened for editing.
+pub(crate) fn stage_parent(
+    temp: std::path::PathBuf,
+    user_temp: Option<std::path::PathBuf>,
+    in_system_dir: impl Fn(&std::path::Path) -> bool,
+) -> std::path::PathBuf {
+    match user_temp {
+        Some(user_temp) if in_system_dir(&temp) => user_temp,
+        _ => temp,
+    }
+}
+
 /// Default temp dir for edited remote files.
 ///
 /// The directory holds downloaded copies of remote files opened in a system
 /// editor and "Send to" staging copies, which can be secrets (private keys,
 /// config files with credentials). It must therefore not be world-readable:
 /// on Unix it is created with mode 0700 so other local users cannot read
-/// staged file contents. Windows `%TEMP%` is already per-user (ACLs), so no
-/// permission change is needed there.
+/// staged file contents. On Windows it inherits the permissions of the temp
+/// folder, normally the user's own and not the shared `C:\Windows\Temp` (see
+/// [`stage_parent`]).
 ///
 /// Hostile pre-plant defense: on shared-temp filesystems (Linux `/tmp`) a
 /// local attacker can pre-create `sshspan-edit` as a SYMLINK to a directory
@@ -457,7 +476,29 @@ fn is_sharing_violation(e: &std::io::Error) -> bool {
 /// directory (lstat never follows the link). Anything else falls back to a
 /// random per-call directory so the feature still works in that environment.
 pub fn edit_temp_dir() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join("sshspan-edit");
+    // Windows itself says where the local app data folder is, whatever the
+    // environment holds.
+    let user_temp = dirs::data_local_dir()
+        .filter(|_| cfg!(windows))
+        .map(|local| local.join("Temp"));
+    edit_temp_dir_in(
+        std::env::temp_dir(),
+        user_temp,
+        crate::commands::sftp::in_system_dir,
+    )
+}
+
+/// [`edit_temp_dir`] with its folders and its rule as arguments, for the tests.
+fn edit_temp_dir_in(
+    temp: std::path::PathBuf,
+    user_temp: Option<std::path::PathBuf>,
+    in_system_dir: impl Fn(&std::path::Path) -> bool,
+) -> std::path::PathBuf {
+    let parent = stage_parent(temp, user_temp, in_system_dir);
+    // Nothing promises that it exists, and without it the first call would
+    // return another folder than the next one.
+    let _ = std::fs::create_dir_all(&parent);
+    let dir = parent.join("sshspan-edit");
     let usable = match std::fs::create_dir(&dir) {
         Ok(()) => true, // we just created it - it cannot be a symlink
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => reuse_is_safe(&dir),
@@ -466,8 +507,7 @@ pub fn edit_temp_dir() -> std::path::PathBuf {
     let dir = if usable {
         dir
     } else {
-        let fallback =
-            std::env::temp_dir().join(format!("sshspan-edit-{}", uuid::Uuid::new_v4().simple()));
+        let fallback = parent.join(format!("sshspan-edit-{}", uuid::Uuid::new_v4().simple()));
         log::warn!(
             "[sshspan-sftp] {} is missing, not a directory, a symlink, or not owned by us (possible tampering); using fallback {}",
             dir.display(),
@@ -482,8 +522,7 @@ pub fn edit_temp_dir() -> std::path::PathBuf {
     // by whoever does own it. Fall back to a fresh unguessable directory
     // instead of logging and carrying on.
     if restrict_dir(&dir).is_err() {
-        let fallback =
-            std::env::temp_dir().join(format!("sshspan-edit-{}", uuid::Uuid::new_v4().simple()));
+        let fallback = parent.join(format!("sshspan-edit-{}", uuid::Uuid::new_v4().simple()));
         log::warn!(
             "[sshspan-sftp] could not restrict permissions on {}; using fallback {}",
             dir.display(),
@@ -544,7 +583,7 @@ fn effective_uid() -> u32 {
 }
 
 /// Apply owner-only permissions to a staging directory. Unix only; on Windows
-/// the per-user temp directory already carries a user-scoped ACL.
+/// it inherits the ACL of the temp directory (see [`stage_parent`]).
 fn restrict_dir(dir: &std::path::Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -875,6 +914,54 @@ mod tests {
             "unexpected dir: {}",
             dir.display()
         );
+    }
+
+    /// A temp folder in a system folder is left for the user's own, whatever
+    /// is there; any other temp folder stays. Without a folder to go to (that
+    /// is, everywhere but on Windows) the temp folder stays too.
+    #[test]
+    fn stage_parent_leaves_only_a_temp_folder_in_a_system_folder() {
+        use std::path::{Path, PathBuf};
+        let in_system_dir = |p: &Path| p.starts_with("/windows");
+        let own = PathBuf::from("/users/u/local/Temp");
+        let parent = |temp: &str, user_temp: Option<&PathBuf>| {
+            stage_parent(PathBuf::from(temp), user_temp.cloned(), in_system_dir)
+        };
+        assert_eq!(parent("/windows/Temp", Some(&own)), own);
+        assert_eq!(parent("/other/tmp", Some(&own)), Path::new("/other/tmp"));
+        assert_eq!(parent("/windows/Temp", None), Path::new("/windows/Temp"));
+    }
+
+    /// REGRESSION: with a temp folder in a system folder the copies went there.
+    /// Every call returns the same folder in the user's own temp folder, also
+    /// when that one does not exist yet, and the fallback is in there as well.
+    #[test]
+    fn edit_temp_dir_makes_nothing_in_a_system_folder() {
+        let base = std::env::temp_dir().join(format!(
+            "sshspan-stage-system-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let system = base.join("Windows");
+        let temp = system.join("Temp");
+        std::fs::create_dir_all(&temp).unwrap();
+        let own = base.join("user").join("Temp");
+        let stage =
+            || edit_temp_dir_in(temp.clone(), Some(own.clone()), |p| p.starts_with(&system));
+
+        let dir = own.join("sshspan-edit");
+        assert_eq!(stage(), dir);
+        assert!(dir.is_dir());
+        assert_eq!(stage(), dir);
+
+        // A file has the name: the fallback with a random name.
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::write(&dir, b"").unwrap();
+        let fallback = stage();
+        assert!(fallback.is_dir());
+        assert_eq!(fallback.parent(), Some(own.as_path()));
+
+        assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[cfg(unix)]

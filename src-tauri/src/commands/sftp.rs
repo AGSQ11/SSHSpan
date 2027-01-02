@@ -722,6 +722,14 @@ impl SensitiveLocations {
             .then_some(SYSTEM_REFUSAL)
     }
 
+    /// Whether `path`, as written or resolved, is in a system folder.
+    fn in_system_dir(&self, path: &std::path::Path) -> bool {
+        let resolved = resolved_local_path(path);
+        self.system_dirs
+            .iter()
+            .any(|d| d.covers(path) || d.covers(&resolved))
+    }
+
     /// Why `path` is off-limits for `access` by the deny-list, if it is. A
     /// comparison only: pass the path in its literal AND its resolved
     /// spelling (see [`Self::path_refusal`]).
@@ -1296,6 +1304,12 @@ fn local_path_refusal(
     sensitive
         .path_refusal(p, &resolved, access)
         .map(str::to_string)
+}
+
+/// Whether `path` is in a system folder of this machine, by the rule that
+/// refuses local paths: `edit_temp_dir` must not stage there.
+pub(crate) fn in_system_dir(path: &std::path::Path) -> bool {
+    SensitiveLocations::current().in_system_dir(path)
 }
 
 /// A renderer-supplied local path must be absolute and free of `..`.
@@ -11927,6 +11941,80 @@ mod tests {
         let inside_ssh = temp.join("home").join(".ssh");
         std::fs::create_dir_all(&inside_ssh).unwrap();
         assert!(edit_stage_path(&inside_ssh, "3f2a1b9c", "notes.txt", &denied).is_err());
+    }
+
+    /// REGRESSION: with the machine's TEMP (`C:\Windows\Temp`) no file could be
+    /// opened for editing, because the staged copy was in a system folder. The
+    /// folder that `stage_parent` chooses passes the same rules - also when
+    /// only one spelling of the temp folder is in the system folder (a link).
+    /// The rule itself stays, and an account whose own folder is in there
+    /// (SYSTEM) is refused with a message that names the folder.
+    #[cfg(unix)]
+    #[test]
+    fn an_edit_is_staged_outside_the_system_folders() {
+        use crate::sftp::stage_parent;
+        let local = LocalDir::new();
+        let base = canonical(&local);
+        let system = base.join("Windows");
+        let own = base.join("Users/u/AppData/Local/Temp");
+        for dir in [system.join("Temp"), own.clone(), base.join("disk2")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let link_in = base.join("link-in");
+        std::os::unix::fs::symlink(system.join("Temp"), &link_in).unwrap();
+        let link_out = system.join("link-out");
+        std::os::unix::fs::symlink(base.join("disk2"), &link_out).unwrap();
+        let s = Locations {
+            system_dirs: vec![system.clone()],
+            ..fixture_locations(&base)
+        }
+        .resolve();
+        let stage = |dir: &std::path::Path| edit_stage_path(dir, "3f2a1b9c", "notes.log", &s);
+        let parent = |temp: &std::path::Path, user_temp: &std::path::Path| {
+            stage_parent(temp.into(), Some(user_temp.into()), |p| s.in_system_dir(p))
+        };
+
+        for temp in [system.join("Temp"), link_in, link_out] {
+            let refused = stage(&temp).unwrap_err();
+            assert!(refused.contains(SYSTEM_REFUSAL), "{refused}");
+            let chosen = parent(&temp, &own);
+            assert_eq!(chosen, own, "{}", temp.display());
+            stage(&chosen).unwrap_or_else(|e| panic!("{e}"));
+        }
+        let elsewhere = base.join("disk2");
+        assert_eq!(parent(&elsewhere, &own), elsewhere);
+
+        let of_system = system.join("System32/config/systemprofile/AppData/Local/Temp");
+        let refused = stage(&parent(&system.join("Temp"), &of_system)).unwrap_err();
+        assert!(
+            refused.starts_with("notes.log cannot be opened for editing")
+                && refused.contains(&of_system.display().to_string())
+                && refused.contains(SYSTEM_REFUSAL),
+            "{refused}"
+        );
+    }
+
+    /// The same with the real folders and rules of this machine.
+    /// (Compile-checked on windows-gnu; it runs on Windows.)
+    #[cfg(windows)]
+    #[test]
+    fn an_edit_is_staged_in_the_users_own_temp_folder_on_windows() {
+        use std::path::{Path, PathBuf};
+        let s = SensitiveLocations::current();
+        let stage = |dir: &Path| edit_stage_path(dir, "3f2a1b9c", "notes.log", &s);
+        let own = dirs::data_local_dir().unwrap().join("Temp");
+        for temp in [r"C:\WINDOWS\TEMP", r"c:\windows\SystemTemp"] {
+            assert!(stage(Path::new(temp)).is_err(), "{temp}");
+            let chosen =
+                crate::sftp::stage_parent(PathBuf::from(temp), Some(own.clone()), in_system_dir);
+            assert_eq!(chosen, own, "{temp}");
+            stage(&chosen).unwrap_or_else(|e| panic!("{e}"));
+        }
+        for temp in [r"D:\Temp", r"C:\Windows-backup\Temp"] {
+            let temp = PathBuf::from(temp);
+            let chosen = crate::sftp::stage_parent(temp.clone(), Some(own.clone()), in_system_dir);
+            assert_eq!(chosen, temp);
+        }
     }
 
     /// Windows resolves `..` before it looks at the disk (and Linux's mkdir -p
