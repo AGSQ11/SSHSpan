@@ -180,6 +180,7 @@ img.logo {
 
 .sidebar-bottom {
   display: flex; flex-direction: column; gap: 10px;
+  margin-top: auto; /* at the bottom, also where no categories are above it */
   padding-top: 10px;
   border-top: 1px solid var(--line-soft);
 }
@@ -588,7 +589,7 @@ label:focus-within { color: var(--text); }
   letter-spacing: 0.7px; color: var(--text-faint); margin-top: 6px;
 }
 
-.detail-actions { display: flex; gap: 8px; }
+.detail-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 
 /* ==========================================================================
    Import / export bits
@@ -606,10 +607,9 @@ label:focus-within { color: var(--text); }
   border-radius: var(--r-sm);
 }
 
-/* The confirmation's one optional choice (confirmWithOption): its label is a
-   sentence, so it wraps inside the small dialog. */
-.toggle-chip.confirm-option { white-space: normal; align-items: flex-start; margin-top: 10px; }
-.toggle-chip.confirm-option .toggle-box { margin-top: 1px; }
+/* The one optional choice under a question (confirmWithOption, the SFTP
+   delete): a little apart from it. */
+.toggle-chip.confirm-option { margin-top: 10px; }
 
 
 /* ==========================================================================
@@ -622,18 +622,19 @@ label.toggle-chip,
 .server-grid label.toggle-chip { flex-direction: row; }
 .toggle-chip {
   appearance: none; cursor: pointer;
-  align-items: center; gap: 8px;
+  /* A sentence wraps in its box, and the switch stays at its first line. */
+  align-items: flex-start; gap: 8px;
   font-size: 12.5px; color: var(--text-dim); font-weight: 500;
   border: 1px solid var(--line-strong);
   background: var(--bg-elev);
   border-radius: var(--r-sm);
   padding: 8px 11px;
-  white-space: nowrap;
   -webkit-user-select: none; user-select: none;
   transition: border-color 0.12s ease, color 0.12s ease;
 }
 .toggle-chip:hover { border-color: #39445a; color: var(--text); }
 .toggle-chip input { position: absolute; opacity: 0; pointer-events: none; }
+.toggle-chip .toggle-box { margin-top: 1px; }
 .toggle-box {
   width: 30px; height: 17px; flex: none;
   border-radius: 999px; position: relative;
@@ -812,6 +813,7 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
   border-radius: 14px;
   box-shadow: 0 26px 70px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(0,0,0,0.3);
   animation: popIn 0.16s cubic-bezier(0.2, 0.9, 0.3, 1.2);
+  overflow-wrap: break-word; /* names, hosts and paths without a space */
 }
 @keyframes popIn { from { opacity: 0; transform: translateY(6px) scale(0.985); } to { opacity: 1; transform: none; } }
 .modal-sm { width: 420px; }
@@ -821,11 +823,12 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
 #confirmMessage { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .modal-header {
-  display: flex; align-items: center; justify-content: space-between;
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
   padding: 15px 18px;
   border-bottom: 1px solid var(--line);
   flex: none;
 }
+.modal-header > .icon-btn { flex: none; }
 .modal-title { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .modal-title-ico {
   width: 30px; height: 30px; flex: none;
@@ -835,7 +838,7 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
   border: 1px solid rgba(var(--accent-rgb), 0.22);
 }
 .modal-title-ico svg { width: 16px; height: 16px; }
-.modal-header h2 { font-size: 14.5px; font-weight: 650; }
+.modal-header h2 { font-size: 14.5px; font-weight: 650; min-width: 0; }
 
 .modal-body {
   padding: 16px 18px; display: flex; flex-direction: column; gap: 13px;
@@ -1024,7 +1027,6 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
   .topbar { padding: 0 14px; }
   .toolbar input[type="search"] { max-width: none; }
   .toolbar select { width: 100%; }
-  .detail-actions, .bw-actions { flex-wrap: wrap; }
 }
 
 /* ==========================================================================
@@ -1152,7 +1154,7 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
   border: 1px solid var(--line);
   border-radius: 999px;
   font-size: 11.5px; color: var(--text);
-  max-width: 100%;
+  max-width: 100%; overflow-wrap: anywhere;
 }
 .cat-chip.cat-chip-path { cursor: pointer; }
 .cat-chip.cat-chip-path:hover { background: var(--accent-weak); color: var(--accent); }
@@ -1599,8 +1601,10 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
   display: flex;
   flex-direction: column;
   color: var(--text);
-  /* The window less the edges that positionCtxMenuAt leaves; more items scroll. */
-  max-height: calc(100vh - 12px);
+  /* The window less the edges that positionCtxMenuAt leaves; more items scroll,
+     and a longer name wraps. */
+  max-height: calc(100vh - 12px); max-width: calc(100vw - 12px);
+  overflow-wrap: anywhere;
   overflow-y: auto;
 }
 .ctx-item {
@@ -2305,7 +2309,6 @@ tr.load-error-row .ghost-btn { margin-left: 10px; }
 #conflictModal input[type="radio"]:focus { outline: none; box-shadow: none; }
 #conflictModal fieldset input[type="text"] { width: calc(100% - 38px); margin: 2px 8px 4px 30px; }
 #conflictRest { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
-#conflictRest label { white-space: normal; }
 #conflictRest.none { visibility: hidden; }
 #conflictModal .modal-footer .hint { margin-right: auto; }
 #conflictModal :is([data-takes="nothing"], [data-takes="busy"]) :is(fieldset, #conflictRest),
@@ -2787,6 +2790,8 @@ label.opt-row { flex-direction: row; }
   display: flex; flex-direction: column; gap: 6px;
   flex: 1 1 auto; min-height: 0; overflow-y: auto;
 }
+/* A larger interface scale leaves the list no room there: the dialog scrolls. */
+@media (max-height: 460px) { .putty-body .putty-list { flex: none; } }
 .putty-row {
   display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px;
   padding: 7px 10px;
@@ -2838,6 +2843,8 @@ label.putty-pick { flex: 0 1 170px; flex-direction: row; align-items: center; ga
 .settings-nav-item.active svg { opacity: 1; }
 
 .settings-panel { flex: 1; min-width: 0; max-width: 880px; display: flex; flex-direction: column; gap: 18px; }
+/* One section shows at a time; the hidden ones before it need no distance. */
+.settings-section.card { margin-top: 0; }
 .settings-section .card-head { margin-bottom: 0; padding-bottom: 14px; border-bottom: 1px solid var(--line); }
 
 .settings-rows { display: flex; flex-direction: column; }
@@ -3275,9 +3282,13 @@ label.putty-pick { flex: 0 1 170px; flex-direction: row; align-items: center; ga
 .quick-link { border: 1px solid var(--line); border-radius: var(--r-md); padding: 8px 12px; margin-bottom: 12px; }
 .quick-link p { margin: 2px 0; overflow-wrap: anywhere; }
 .quick-match { margin: 0 0 12px; font-weight: 600; }
+/* "Open saved server <name>": the line above the fields has the whole name. */
+#qcOpenSavedBtn { min-width: 0; }
+#qcOpenSavedLabel { overflow: hidden; text-overflow: ellipsis; }
 .quick-save { display: grid; grid-template-columns: 1fr; gap: 10px; }
 .pmx-badge { margin-left: 6px; flex: none; }
-.pmx-category { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+#pmxImportList .putty-target { display: block; } /* text only: it wraps as words do */
+.pmx-category { display: flex; flex-direction: row; align-items: center; gap: 8px; font-size: 12px; }
 .pmx-category input { flex: 1; min-width: 0; }
 .settings-subhead { margin: 12px 0 6px; font-size: 14px; }
 .integration-meta code { overflow-wrap: anywhere; }
@@ -3304,7 +3315,7 @@ label.putty-pick { flex: 0 1 170px; flex-direction: row; align-items: center; ga
 #app.files-mode .nav-item:has(.nav-count.live:not([hidden]))::after {
   content: ""; position: absolute; right: 6px; top: 6px; width: 7px; height: 7px; border-radius: 50%; background: var(--ok);
 }
-#app.files-mode .sidebar-bottom { margin-top: auto; padding-top: 6px; }
+#app.files-mode .sidebar-bottom { padding-top: 6px; }
 #app.files-mode #vaultStatus { flex-direction: column; gap: 3px; padding: 6px 0 4px; background: transparent; }
 #app.files-mode #vaultStatus .vault-text { display: flex; flex: none; }
 /* Room for the longest time, 1439:59. */
