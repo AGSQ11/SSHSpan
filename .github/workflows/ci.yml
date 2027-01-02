@@ -568,7 +568,7 @@ jobs:
           node scripts/check-renderer-hygiene.js
 
       # The release workflow unpacks this archive to sign the installers, and
-      # that step runs at tag time only: a runner image without unzip stopped
+      # that step runs in a release only: a runner image without unzip stopped
       # the 1.12.0 release there. The same archive and the same command here
       # show such a change on a pull request. Nothing is signed, so the step
       # needs no secret. Keep the version, the checksum and the tar and find

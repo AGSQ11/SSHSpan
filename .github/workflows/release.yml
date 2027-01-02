@@ -1,6 +1,12 @@
 name: Release
 
-# Build and publish a GitHub release for every version tag (v1.3, v1.4, ...).
+# Build and publish a GitHub release. There are two ways to start it:
+# - "Run workflow" on main (Actions > Release) releases the version that is in
+#   package.json there; publishing the release makes the tag v<version>;
+# - a pushed version tag (v1.3, v1.4, ...) releases that tag.
+# The files go into a draft release, and the last job publishes it when both
+# builds have passed. So a failed build leaves nothing public and, on main, no
+# tag. What to do then: CONTRIBUTING.md, "Releasing".
 # Windows (NSIS installer + MSI) and Linux (deb + rpm) are built on their
 # native runners via `tauri build`. Release notes are taken from the matching
 # "## [X.Y.Z]" section in CHANGELOG.md when present, and GitHub's automatic
@@ -9,12 +15,126 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
 
 permissions:
   contents: write
 
+# A second run for the same ref waits, and then sees what the first one did.
+concurrency:
+  group: release-${{ github.ref }}
+
 jobs:
+  draft:
+    name: Draft release
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      id: ${{ steps.draft.outputs.id }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Choose the tag
+        id: tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$GITHUB_REF" in
+            refs/tags/v*)
+              tag="$GITHUB_REF_NAME" ;;
+            refs/heads/main)
+              tag="v$(node -p "require('./package.json').version")"
+              # ls-remote prints nothing for a tag that does not exist, and
+              # fails when it could not ask.
+              if ! found="$(git ls-remote origin "refs/tags/$tag")"; then
+                echo "::error::Could not look up whether the tag $tag exists. Nothing was changed; run the workflow again."
+                exit 1
+              fi
+              if [ -n "$found" ]; then
+                echo "::error::The tag $tag exists already. Raise the version first (see Releasing in CONTRIBUTING.md), or run this workflow on the tag $tag if its release is missing."
+                exit 1
+              fi ;;
+            *)
+              echo "::error::Releases are built from main or from a v* tag, not from $GITHUB_REF."
+              exit 1 ;;
+          esac
+          # The installers take their version from tauri.conf.json. The sync step
+          # of the build leaves it alone when package.json has the tag's version.
+          package="$(node -p "require('./package.json').version")"
+          installers="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          if [ "$package" != "$installers" ]; then
+            echo "::error::package.json has version $package, but src-tauri/tauri.conf.json has $installers. Raise the version in every file that carries it (see Releasing in CONTRIBUTING.md)."
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Extract release notes from CHANGELOG
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+          # Anchored literal-string comparison (avoid dynamic-regex quoting:
+          # an escaped "[" in an awk regex opens a character class and never
+          # matches, which silently produced an empty body).
+          awk -v want="## [$VERSION]" '
+            index($0, want) == 1 { flag = 1; next }
+            flag && index($0, "## [") == 1 { exit }
+            flag { print }
+          ' CHANGELOG.md > RELEASE_BODY.md
+          if [ ! -s RELEASE_BODY.md ]; then
+            if [ "$GITHUB_REF" = "refs/heads/main" ]; then
+              echo "::error::CHANGELOG.md has no section \"## [$VERSION]\". Add it first (see Releasing in CONTRIBUTING.md)."
+              exit 1
+            fi
+            echo "Changes in this release - see [CHANGELOG.md](https://github.com/${GITHUB_REPOSITORY}/blob/main/CHANGELOG.md)." > RELEASE_BODY.md
+          fi
+
+      - name: Make the draft release
+        id: draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # The list has the drafts too; a lookup by tag name leaves them out.
+          found="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.tag_name == env.RELEASE_TAG) | if .draft then .id else "published" end')"
+          case "$found" in
+            *published*)
+              echo "::error::The release $RELEASE_TAG is published already, and its files are never replaced. Raise the version and release that one (see Releasing in CONTRIBUTING.md)."
+              exit 1 ;;
+          esac
+          # A failed run leaves its draft behind. This deletes the draft only,
+          # never a git tag.
+          for id in $found; do
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/$id"
+          done
+          options=(--draft --title "$RELEASE_TAG" --notes-file RELEASE_BODY.md --generate-notes)
+          case "$RELEASE_TAG" in
+            *-*) options+=(--prerelease) ;;
+          esac
+          if [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            options+=(--target "$GITHUB_SHA")
+          else
+            # No --target: the tag exists, so GitHub does not use one, and it can
+            # refuse GITHUB_TOKEN a target whose workflow files differ from those
+            # on main.
+            options+=(--verify-tag)
+          fi
+          if ! gh release create "$RELEASE_TAG" "${options[@]}"; then
+            echo "::error::The draft release $RELEASE_TAG could not be made. If a file in .github/workflows changed on main since this run started, start a new run from main."
+            exit 1
+          fi
+          id="$(gh release view "$RELEASE_TAG" --json databaseId --jq .databaseId)"
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
   release:
+    needs: draft
+    env:
+      RELEASE_TAG: ${{ needs.draft.outputs.tag }}
     strategy:
       fail-fast: false
       matrix:
@@ -103,7 +223,7 @@ jobs:
       - name: Sync package version with tag (v1.3 -> 1.3.0)
         shell: bash
         run: |
-          V="${GITHUB_REF_NAME#v}"
+          V="${RELEASE_TAG#v}"
           case "$V" in
             *.*.*) ;;
             *.*)   V="$V.0" ;;
@@ -259,22 +379,6 @@ jobs:
             rm -rf "$work"
           done
 
-      - name: Extract release notes from CHANGELOG
-        shell: bash
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          # Anchored literal-string comparison (avoid dynamic-regex quoting:
-          # an escaped "[" in an awk regex opens a character class and never
-          # matches, which silently produced an empty body).
-          awk -v want="## [$VERSION]" '
-            index($0, want) == 1 { flag = 1; next }
-            flag && index($0, "## [") == 1 { exit }
-            flag { print }
-          ' CHANGELOG.md > RELEASE_BODY.md
-          if [ ! -s RELEASE_BODY.md ]; then
-            echo "Changes in this release - see [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/main/CHANGELOG.md)." > RELEASE_BODY.md
-          fi
-
       # ── Release signing (minisign) ──────────────────────────────────────────
       # Every installer gets a detached minisign signature (`.minisig`) which
       # the in-app updater verifies against the public key embedded in
@@ -289,13 +393,14 @@ jobs:
       # TAMPERED PUBLISHED ASSETS. The GitHub-computed SHA-256 digest cannot,
       # because it comes from the same release that serves the file.
       #
-      # What it does NOT protect against: this job signs whatever a pushed `v*`
-      # tag builds, so anyone who can push a tag or change this workflow (a
-      # repository or token compromise), or who can read the MINISIGN_SECRET_KEY
-      # Actions secret, can produce validly signed malicious installers. The
-      # key is not a defence against a compromised repository. After such a
-      # compromise rotate the key (see MAINTAINER SETUP below and the
-      # MINISIGN_PUBLIC_KEY notes in updater.rs) and re-cut the release.
+      # What it does NOT protect against: this job signs whatever main or a
+      # pushed `v*` tag builds, so anyone who can change main, push a tag or
+      # change this workflow (a repository or token compromise), or who can read
+      # the MINISIGN_SECRET_KEY Actions secret, can produce validly signed
+      # malicious installers. The key is not a defence against a compromised
+      # repository. After such a compromise rotate the key (see MAINTAINER
+      # SETUP below and the MINISIGN_PUBLIC_KEY notes in updater.rs) and re-cut
+      # the release.
       #
       # MAINTAINER SETUP (one-time, done 2026-09-12; see CHANGELOG [1.7.2]):
       #   1. Install minisign (https://jedisct1.github.io/minisign/) and run
@@ -385,7 +490,7 @@ jobs:
           signed=0
           while IFS= read -r -d '' artifact; do
             "$minisign_bin" -S -s "$keyfile" -m "$artifact" \
-              -t "SSHSpan release ${GITHUB_REF_NAME}"
+              -t "SSHSpan release ${RELEASE_TAG}"
             signed=$((signed + 1))
           done < <(find src-tauri/target -type f \
             \( -name '*.exe' -o -name '*.msi' -o -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \) \
@@ -396,25 +501,78 @@ jobs:
           echo "Signed $signed installer(s); .minisig files will be attached to the release."
           echo "signed=true" >> "$GITHUB_OUTPUT"
 
-      - name: Attach artifacts to the GitHub release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
-        with:
-          body_path: RELEASE_BODY.md
-          generate_release_notes: true
-          fail_on_unmatched_files: true
-          prerelease: ${{ contains(github.ref_name, '-') }}
-          files: ${{ matrix.artifacts }}
-      - name: Attach minisign signatures to the GitHub release
-        # Runs only when the signing step actually signed (secret present).
-        # Each matrix leg uploads only the .minisig files it produced; the
-        # other platform's globs do not match on this runner, which the
-        # action tolerates (fail_on_unmatched_files defaults to false here).
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
-        if: steps.minisign_sign.outputs.signed == 'true'
-        with:
-          files: |
-            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe.minisig
-            src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi.minisig
-            src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/deb/*.deb.minisig
-            src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/rpm/*.rpm.minisig
-            src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage.minisig
+      # Each installer goes up with its signature, or the job fails. Only an
+      # unsigned build (a fork without the secret) has no signatures. --clobber
+      # replaces the files of an earlier attempt of this run.
+      - name: Upload the installers to the draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_ID: ${{ needs.draft.outputs.id }}
+          ARTIFACTS: ${{ matrix.artifacts }}
+          SIGNED: ${{ steps.minisign_sign.outputs.signed }}
+        run: |
+          set -euo pipefail
+          files=()
+          # Not quoted, so that the shell expands the patterns. One without a
+          # match stays as it is, and there is no file of that name.
+          for file in $ARTIFACTS; do
+            if [ ! -s "$file" ]; then
+              echo "::error::No installer, or an empty one: $file"
+              exit 1
+            fi
+            files+=("$file")
+            if [ "$SIGNED" != "false" ]; then
+              if [ ! -s "$file.minisig" ]; then
+                echo "::error::No signature for $file"
+                exit 1
+              fi
+              files+=("$file.minisig")
+            fi
+          done
+          # A newer run replaces the draft. Files of this run must not get into
+          # that one: they can come from another commit.
+          id="$(gh release view "$RELEASE_TAG" --json databaseId,isDraft --jq 'select(.isDraft).databaseId')"
+          if [ "$id" != "$RELEASE_ID" ]; then
+            echo "::error::The draft that this run made for $RELEASE_TAG is gone: a newer run replaced it, or it was published. Start a new run."
+            exit 1
+          fi
+          gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
+
+  publish:
+    name: Publish
+    needs: [draft, release]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish the draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.draft.outputs.tag }}
+          RELEASE_ID: ${{ needs.draft.outputs.id }}
+        run: |
+          set -euo pipefail
+          # As above: never publish the draft of another run.
+          id="$(gh release view "$RELEASE_TAG" --json databaseId,isDraft --jq 'select(.isDraft).databaseId')"
+          if [ "$id" != "$RELEASE_ID" ]; then
+            echo "::error::The draft that this run made for $RELEASE_TAG is gone: a newer run replaced it, or it was published. Start a new run."
+            exit 1
+          fi
+          # A tag that was moved or deleted during the build does not name the
+          # commit of these files. GitHub wants the full name refs/tags/... here.
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$RELEASE_TAG" --jq .sha)" || sha=""
+            if [ "$sha" != "$GITHUB_SHA" ]; then
+              echo "::error::The tag $RELEASE_TAG does not name the commit that this run built, or it could not be looked up. Nothing was published. If the tag was moved, use the run of the new commit. If it was not, run the failed job again."
+              exit 1
+            fi
+          fi
+          # Publishing makes the tag when it does not exist. GitHub refuses that
+          # to GITHUB_TOKEN when the workflow files on main have changed since
+          # the released commit, for example while the build ran.
+          if ! gh release edit "$RELEASE_TAG" --draft=false; then
+            echo "::error::The draft release $RELEASE_TAG has all its files but could not be published. If a file in .github/workflows changed on main meanwhile, publish the draft by hand on the Releases page. Otherwise run the failed job again."
+            exit 1
+          fi

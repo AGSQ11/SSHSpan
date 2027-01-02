@@ -72,7 +72,7 @@ library, 47 integration and 20 MCP integration tests); its first run, on pull re
 failed five library tests that assumed Unix paths or a single ACL entry, since fixed. Its next
 run, at `fd4765d`, failed one test, because a database read gave up behind a run of writes on the
 loaded runner (since fixed), so the job stays `continue-on-error` until it passes consistently.
-The release workflow also runs `cargo test` on `windows-latest` at every tag, never on a pull
+The release workflow also runs `cargo test` on `windows-latest` for every release, never on a pull
 request. The library and integration tests have also been run by hand on Windows 11, from test
 executables cross-built in WSL (the next paragraph says what they need beside them); treat any
 other Windows-only claim accordingly.
@@ -239,7 +239,8 @@ timeout.
   reasoning in `ci.yml`), then a check that `Cargo.lock` holds `curve25519-dalek` only at 4.1.3 or
   5.1.0 and later, the versions the RUSTSEC-2026-0620 ignore is meant for;
 - `windows`: the static renderer checks (the same list as `renderer`, plus `check-ipc-args.js`),
-  then `cargo test` on `windows-latest` (the suites run on Linux only: they drive the same files
+  the download and unpacking of the signing tool as the release workflow does it, then
+  `cargo test` on `windows-latest` (the suites run on Linux only: they drive the same files
   in the same browser). The job is `continue-on-error` - its failure does not fail the workflow -
   until it passes consistently on a runner (audit row A7-56); delete that flag then. It passed on
   2026-10-17 at `38e586e` (its first run had failed five library tests, since fixed); its next run,
@@ -371,6 +372,37 @@ edited (status lives in `docs/audit/2026-10-09/README.md`).
 4. For Windows-only, native-dialog, WebView-specific, or packaged-app behavior, report exactly what
    was and was not run natively.
 5. Do not tag, release, bump versions, or open release pull requests unless you are the maintainer.
+
+## Releasing
+
+For the maintainer. `.github/workflows/release.yml` builds, signs and publishes a release.
+
+1. In a pull request, raise the version in `package.json`, `package-lock.json` (two places),
+   `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml` and `src-tauri/Cargo.lock` (the `sshspan`
+   package). Raise all of them: the tag comes from `package.json`, the version of the installers
+   from `tauri.conf.json`. The workflow stops when these two differ, and its tests fail when
+   `Cargo.toml` differs from `tauri.conf.json`. `README.md` names the version under "What's new"
+   and "From a release".
+2. In `CHANGELOG.md`, put the heading `## [X.Y.Z] - YYYY-MM-DD` above the entries of
+   `[Unreleased]`. That section becomes the release notes.
+3. Merge. Then open Actions > Release > Run workflow on GitHub, leave the branch at `main` and
+   press the button.
+
+The installers go into a draft release first. When the Windows and the Linux build have both passed,
+the last job publishes it, which also makes the tag `vX.Y.Z`. A pushed `v*` tag starts the same
+workflow for that tag. Such a run publishes nothing if the tag was moved or deleted meanwhile.
+
+When a job fails, nothing is public, and a release from `main` has no tag yet:
+
+- The runner or the network failed: use "Re-run failed jobs" in that run.
+- The code or the workflow needs a fix: merge the fix and press the button again. The new run
+  replaces the old draft. After a pushed tag, delete that tag first, or move it to the fixed commit.
+- Only Publish failed, and a file in `.github/workflows` changed on `main` since the run started:
+  GitHub does not let the workflow make the tag then. Publish the draft by hand on the Releases
+  page. Do not use "Re-run all jobs": it deletes the finished draft. If the new tag starts another
+  run, that run stops with "published already" and changes nothing.
+
+Published files are never replaced. To correct a release, release a new version.
 
 ## Reporting security issues
 
