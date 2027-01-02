@@ -7,24 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-
-- **"Edit" works on Windows when the temp folder is `C:\Windows\Temp`.** SSHSpan gets that folder
-  when the `TMP` or `TEMP` variable it is started with names it. Every file was then refused:
-  "... cannot be opened for editing: the local copy at C:\WINDOWS\TEMP\... is refused (System
-  directories are off-limits for SFTP transfers.)". The copies for "Edit" and "Send to" are now in the
-  temp folder of your account, `%LOCALAPPDATA%\Temp`. "Send to" kept its copies in `C:\Windows\Temp`,
-  which all users of the computer share. System folders stay off-limits.
-- **Long texts stay in their boxes in dialogs.** In the Delete dialog of the file browser the text of
-  the switch left its box, and the dialog showed a horizontal scrollbar. Such texts now wrap, and so
-  do long names, hosts and paths without spaces, in all dialogs and menus. In "Import from PMXSpan",
-  Category is beside its field, and the list keeps its room at a large interface scale.
-- **The details of a key do not scroll sideways at the default window size.** The buttons below them
-  now wrap. Before, "Add to PMXSpan..." was cut and Delete was outside the window.
-- **The vault button stays at the bottom of the sidebar** in Settings and in a narrow window, and each
-  section of Settings starts at the same height as the list beside it.
-
-## [1.12.0] - 2027-01-01
+## [1.12.0] - 2027-01-02
 
 ### Added
 
@@ -434,6 +417,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **"Edit" works on Windows when the temp folder is `C:\Windows\Temp`.** SSHSpan gets that folder
+  when the `TMP` or `TEMP` variable it is started with names it. Every file was then refused:
+  "... cannot be opened for editing: the local copy at C:\WINDOWS\TEMP\... is refused (System
+  directories are off-limits for SFTP transfers.)". The copies for "Edit" and "Send to" are now in the
+  temp folder of your account, `%LOCALAPPDATA%\Temp`. "Send to" kept its copies in `C:\Windows\Temp`,
+  which all users of the computer share. System folders stay off-limits.
+- **Long texts stay in their boxes in dialogs.** In the Delete dialog of the file browser the text of
+  the switch left its box, and the dialog showed a horizontal scrollbar. Such texts now wrap, and so
+  do long names, hosts and paths without spaces, in all dialogs and menus. In "Import from PMXSpan",
+  Category is beside its field, and the list keeps its room at a large interface scale.
+- **The details of a key do not scroll sideways at the default window size.** The buttons below them
+  now wrap. Before, "Add to PMXSpan..." was cut and Delete was outside the window.
+- **The vault button stays at the bottom of the sidebar** in Settings and in a narrow window, and each
+  section of Settings starts at the same height as the list beside it.
 - **No transfer replaces a file you were not asked about.** An upload or download replaced files
   inside a transferred folder, files in a folder that could not be listed, files whose name was
   changed to fit this computer, and files that appeared during a transfer, or while a transfer that
