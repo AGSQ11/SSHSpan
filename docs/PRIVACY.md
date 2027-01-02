@@ -175,7 +175,7 @@ exact vault path in Settings > General.
 | Vault database | `%APPDATA%\sshspan\SSHSpan\data\sshspan.db` | `~/.local/share/sshspan/sshspan.db` |
 | Managed SSH config | `%APPDATA%\sshspan\SSHSpan\config\ssh\config` | `~/.config/sshspan/ssh/config` |
 | Deployed key pairs | `%USERPROFILE%\.ssh\sshspan_<name>` and `.pub` | `~/.ssh/sshspan_<name>` and `.pub` |
-| Edit-in-editor staging | `%TEMP%\sshspan-edit` | `<temp>/sshspan-edit`; mode 0700 |
+| Edit-in-editor and "Send to" staging | `%TEMP%\sshspan-edit`; if `%TEMP%` is in a system folder, such as `C:\Windows\Temp`, `%LOCALAPPDATA%\Temp\sshspan-edit` | `<temp>/sshspan-edit`; mode 0700 |
 | Updater downloads | `%TEMP%` as `sshspan-<version>-update-*` | `<temp>` as `sshspan-<version>-update-*`; an AppImage update is downloaded beside the running AppImage |
 
 Linux honors XDG directory overrides. Settings are rows in the SQLite `config` table, not a
@@ -261,7 +261,8 @@ persisted so interrupted transfers can be restored as paused after restart.
 - Remove deployed `~/.ssh/sshspan_*` files and managed config stanzas with "Remove deployed copy"
   in the key pane, or manually.
 - To erase all local SSHSpan state after closing the app, remove the platform data/config
-  directories listed above plus the edit staging folder (`<temp>/sshspan-edit*`), any
+  directories listed above plus the edit staging folder (`<temp>/sshspan-edit*`; on Windows it can
+  be in `%LOCALAPPDATA%\Temp`, see the table), any
   `sshspan-<version>-update-*` installers still in the temp folder, the webview profile
   (`org.sshspan.app`, on Windows the WebView2 user-data folder) and any deployed keys, exports, and
   backups you created.

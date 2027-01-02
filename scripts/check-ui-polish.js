@@ -20,6 +20,10 @@
  *     dialogs whose buttons stay on screen, tabs/radios/listbox ARIA, the
  *     command palette's matching and ranking, the audit log filters and
  *     paging, show/hide on every password field;
+ *   - long names, hosts and paths, and the sentence of a switch, stay in their
+ *     boxes in the dialogs, in the smallest window too;
+ *   - at 1100x720 the details of a key do not scroll sideways, and Settings
+ *     keeps the vault button at the bottom of the sidebar;
  *   - toasts over an open dialog: a click on the dialog under a toast reaches
  *     it, and a toast under the pointer or over the focused control turns
  *     see-through (WCAG 2.4.11), while its × still dismisses it;
@@ -595,6 +599,105 @@ async function scenarioDialogs(browser, server) {
   });
 }
 
+// ─── long names and sentences stay in their boxes ───────────────────────────
+
+/// What leaves its place in the dialog or menu on screen: a part that scrolls
+/// sideways, and a text or a button that goes past the edge of its box.
+const outOfPlace = (page) => page.evaluate(() => {
+  const box = [...document.querySelectorAll('.modal, .ctx-menu')].filter((n) => n.getClientRects().length).pop();
+  if (!box) return ['nothing is open'];
+  const seen = (n) => n.getClientRects().length > 0 && !n.matches('option, .sftp-live');
+  const past = (r, b) => r.left < b.left - 0.5 || r.right > b.right + 0.5;
+  const out = past(box.getBoundingClientRect(), { left: 0, right: window.innerWidth }) ? ['it is wider than the window'] : [];
+  for (const n of [box, ...box.querySelectorAll('*')].filter(seen)) {
+    const css = getComputedStyle(n);
+    if (css.overflowX === 'auto' && !n.matches('textarea') && n.scrollWidth > n.clientWidth) out.push(`${n.id || n.className} scrolls sideways`);
+    if (n.matches('button') && past(n.getBoundingClientRect(), box.getBoundingClientRect())) out.push(`the button "${n.textContent.trim()}"`);
+    const text = [...n.childNodes].filter((c) => c.nodeType === Node.TEXT_NODE && c.data.trim());
+    if (!text.length || css.textOverflow === 'ellipsis') continue; // cut with "..."
+    const at = n.closest('button, .toggle-chip, .cat-chip, .conflict-files section, .modal-title, .modal, .ctx-menu').getBoundingClientRect();
+    for (const t of text) {
+      const range = document.createRange();
+      range.selectNodeContents(t);
+      if ([...range.getClientRects()].some((r) => past(r, at))) out.push(`the text "${t.data.trim().slice(0, 30)}"`);
+    }
+  }
+  return out;
+});
+
+/// Every dialog that shows a name, a host or a path, with long ones that have
+/// no place to break.
+const LONG_NAME = 'quarterly_financial_report_2026_final_version_with_all_attachments_and_corrections.tar.gz';
+const LONG_HOST = 'dbreplica01.euwest1.production.internal.examplecompanyname.example.com';
+const LONG_PATH = `/srv/www/${LONG_HOST}/releases/${LONG_NAME}`;
+const DIALOGS = [
+  ['delete', () => sftpConfirmDelete(sftpDeleteQuestion([{ name: LONG_NAME, isDir: true }], 'remote'), () => {})],
+  ['delete key, with its switch', () => { confirmWithOption('Delete key', `Delete key "${LONG_NAME}" from the vault?`, 'Delete', { label: 'Also remove its deployed copy: the key file in ~/.ssh, its .pub and its Host block.' }); }],
+  ['permissions', () => openChmodDialog('t1', [LONG_PATH], true)],
+  ['a name for a bookmark', () => promptModal('Bookmark', `Name for ${LONG_PATH}:`, LONG_NAME, () => {})],
+  ['password', () => askConnectPassword({ username: 'deploy', host: LONG_HOST }, () => {})],
+  ['a file that exists', () => {
+    const question = { id: 1, sourceSize: 2000, sourceModifiedMs: 2e12, size: 1500, modifiedMs: 1e12, linkTo: null, replaceable: true };
+    queueJobs.set(1, { id: 1, batch: 1, kind: 'upload', state: 'asking', serverName: LONG_NAME, localPath: LONG_PATH, remotePath: LONG_PATH, question });
+    sftpQuestionShow(queueJobs.get(1));
+  }],
+  ['an edited file that changed', () => sftpShowEditConflict({ editId: 'e1', sessionId: 's', name: LONG_NAME, remote: LONG_PATH, reason: 'changed' }, '')],
+  ['YOLO mode', () => aiOpenYoloModal('t1', 'ask')],
+  ['a link to a saved server', () => openQuickConnect({
+    link: { host: LONG_HOST, port: 22, user: 'deploy', name: LONG_NAME, fromPmxspan: true, origin: { clusterName: LONG_NAME, vmid: 1 }, hostKeys: [] },
+    match: { id: 's1', name: LONG_NAME },
+  })],
+  ['hosts to import', () => openPmxImport({ cluster: { name: LONG_NAME }, rows: [{ name: LONG_NAME, user: 'deployment_service_account', host: LONG_HOST, port: 22, kind: 'vm', vmid: 1, category: [] }] })],
+  ['deploy', () => { state.deploySelected = new Set(['k1']); return openDeploySheet(); }],
+  ['a menu with a name', () => { openMenu({ x: 9, y: 9 }, [{ label: LONG_PATH + LONG_PATH, icon: 'star', onSelect() {} }]); }],
+];
+
+async function scenarioLongNames(browser, server) {
+  const keys = [Object.assign(KEY('k1', LONG_NAME), { comment: LONG_HOST })];
+  const replies = { sftp_get_permissions: { $reject: `stat failed: Permission denied (${LONG_PATH})` } };
+  // The smallest window, as it is and at an interface scale of 150%.
+  for (const [w, h] of [[880, 560], [587, 373]]) {
+    await withApp(browser, server, { keys, replies }, `long names at ${w}x${h}`, async (app) => {
+      const { page } = app;
+      await page.setViewportSize({ width: w, height: h });
+      // Segoe UI, the font on Windows, is wider than the fonts of a Linux machine.
+      await page.addStyleTag({ content: '* { letter-spacing: 0.03em; }' });
+      await page.evaluate(([name, host, path]) => {
+        Object.assign(window, { LONG_NAME: name, LONG_HOST: host, LONG_PATH: path });
+        state.sessions.set('t1', { tabId: 't1', sessionId: 'sess-t1', serverId: 's1', serverName: name, host, port: 22 });
+      }, [LONG_NAME, LONG_HOST, LONG_PATH]);
+
+      await page.evaluate(() => sftpConfirmDelete(sftpDeleteQuestion([...Array(10)].map((_, i) => ({ name: `release-3.${i}.0-win-x64`, isDir: true })), 'remote'), () => {}));
+      check(`${w}x${h}: the delete question and its switch are whole in the dialog`, await outOfPlace(page), []);
+      check(`${w}x${h}: the switch is beside the first line of its text, which has two`, await page.evaluate(() => {
+        const range = document.createRange();
+        range.selectNodeContents(document.getElementById('deleteSkipLabel'));
+        const [first, ...more] = range.getClientRects();
+        const box = document.querySelector('#deleteModal .toggle-box').getBoundingClientRect();
+        return [more.length, Math.abs(box.top + box.bottom - first.top - first.bottom) < 4];
+      }), [1, true]);
+      await page.keyboard.press('Escape');
+
+      for (const [what, open] of DIALOGS) {
+        await page.evaluate(open);
+        await page.waitForTimeout(80); // an answer of the backend is in it
+        check(`${w}x${h}: ${what}: nothing leaves its box`, await outOfPlace(page), []);
+        // A user and a host are one text, and "Category" is on the line of its field.
+        if (what === 'hosts to import') check(`${w}x${h}: ${what}: a host that wraps goes on under the user, Category is beside its field, and a row has room in the list`, await page.evaluate(() => {
+          const row = document.querySelector('.putty-row');
+          const [target, label, field] = ['.putty-target', '.pmx-category', '.pmx-category input'].map((s) => row.querySelector(s).getBoundingClientRect());
+          const range = document.createRange();
+          range.selectNodeContents(row.querySelector('.putty-target bdi:last-of-type'));
+          const lines = [...range.getClientRects()];
+          return [lines.length === 1 || lines.at(-1).left <= target.left + 1, field.left > label.left + 30, row.parentElement.clientHeight >= row.offsetHeight];
+        }), [true, true, true]);
+        await page.evaluate(() => { closeKeyConnectMenu(); for (const m of document.querySelectorAll('.modal-backdrop')) m.hidden = true; });
+      }
+      check('no page errors', app.errors, []);
+    });
+  }
+}
+
 // ─── toasts over a dialog: clicks reach it, a toast in the way turns see-through
 
 /// Long enough to wrap - two or three lines at the toasts' 560px cap, more in
@@ -1004,6 +1107,16 @@ async function scenarioDetails(browser, server) {
     });
     check('A1-35 a key row\'s comment can be read in full (title)', titles.sub, true);
     check('A1-35 the fingerprint is shown whole: it wraps instead of ending in "..."', [titles.fingerprint, titles.fingerprintWhole], [true, true]);
+    // The last button of the pane, and where the vault button is in this view.
+    const vaultTop = () => page.evaluate(() => document.getElementById('vaultStatus').getBoundingClientRect().top);
+    const inKeys = await vaultTop();
+    await page.click('#keyList .key-row .key-row-main');
+    await page.waitForSelector('#detailPane:not([hidden])');
+    check('the details of a key do not scroll sideways, and Delete is inside them', await page.evaluate(() => {
+      const pane = document.getElementById('detailPane');
+      const del = document.getElementById('detailDeleteBtn').getBoundingClientRect();
+      return [pane.scrollWidth - pane.clientWidth, del.right <= pane.getBoundingClientRect().right];
+    }), [0, true]);
     await page.evaluate(() => switchView('connect'));
     await page.waitForSelector('#serverList .server-name');
     check('A1-35 a server name can be read in full (title)', await page.evaluate(() => {
@@ -1021,6 +1134,10 @@ async function scenarioDetails(browser, server) {
     await page.evaluate(() => { switchView('settings'); showSettingsSection('hosts'); });
     await page.waitForTimeout(200);
     check('A1-08 Settings is not clamped to 780px', await page.evaluate(() => getComputedStyle(document.querySelector('.settings-view')).maxWidth), 'none');
+    check('the vault button is where it is in Keys, and the section starts level with the list beside it', await page.evaluate((top) => {
+      const at = (sel) => document.querySelector(sel).getBoundingClientRect().top;
+      return [at('#vaultStatus') - top, at('.settings-section[data-section="hosts"]') - at('.settings-nav')];
+    }, inKeys), [0, 0]);
     check('A1-08 the known-hosts table fits: Forget is on screen without scrolling sideways', await page.evaluate(() => {
       const wrap = document.querySelector('[data-section="hosts"] .table-wrap');
       const forget = document.querySelector('#knownHostsBody .ghost-btn').getBoundingClientRect();
@@ -1609,6 +1726,7 @@ const SCENARIOS = [
   ['contrast of the file lists', scenarioFilesContrast],
   ['item 5: narrow window - category drawer, vault chip, New key', scenarioNarrow],
   ['item 6: dialogs - buttons stay on screen, Enter submits the key dialog', scenarioDialogs],
+  ['long names and sentences stay in their boxes, in every dialog that shows them', scenarioLongNames],
   ['toasts over a dialog - its buttons take clicks, a toast over the focus or under the pointer turns see-through', scenarioToastsOverDialogs],
   ['item 7: details - settings width, selection bar, full text, dark widgets, field hints', scenarioDetails],
   ['item 8: aria - tabs, radios, palette listbox, labels, reduced motion, hit areas', scenarioAria],
