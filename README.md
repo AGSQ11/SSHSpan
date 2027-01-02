@@ -319,34 +319,32 @@ which lists every accepted risk; the status of every audit finding is in the
 
 ## Screenshots
 
-A quick tour of the desktop UI. All but the file browser predate the UX pass described under
-*What's new* - Deploy is now a sheet over the key list and the audit log is a Settings section, so
-those two shots no longer match a view you can navigate to.
+Taken with sample data.
 
 <table>
   <tr>
-    <td width="50%"><img src="screenshots/keys-view.png" alt="SSHSpan key management view"></td>
-    <td width="50%"><img src="screenshots/ssh-view.png" alt="SSHSpan embedded SSH terminal"></td>
+    <td width="50%"><img src="screenshots/keys-view.png" alt="Keys: SSH keys of three types grouped by category, with the details of the selected key beside the list"></td>
+    <td width="50%"><img src="screenshots/ssh-view.png" alt="Servers: the list of saved servers, two open sessions as tabs, and a shell in the terminal that names its post-quantum key exchange"></td>
   </tr>
   <tr>
-    <td align="center"><strong>Keys and categories</strong><br>Manage encrypted keys in scoped category trees.</td>
-    <td align="center"><strong>Embedded SSH client</strong><br>Connect with a saved server and use the integrated terminal.</td>
+    <td align="center"><strong>Keys and categories</strong><br>Keys in a category tree. The selected key shows its details, and Export has its own tab.</td>
+    <td align="center"><strong>SSH client</strong><br>Saved servers and a tab for each session. The terminal names the key exchange.</td>
   </tr>
   <tr>
-    <td width="50%"><img src="screenshots/sftp-view.png" alt="SSHSpan file browser with local and remote files side by side"></td>
-    <td width="50%"><img src="screenshots/deploy-view.png" alt="SSHSpan SSH deployment view"></td>
+    <td width="50%"><img src="screenshots/sftp-view.png" alt="Files: local and remote files side by side, each with a folder tree, the activity log above and the transfers below"></td>
+    <td width="50%"><img src="screenshots/deploy-view.png" alt="Deploy: a sheet over the key list with the host fields and a preview of the files and the Host block"></td>
   </tr>
   <tr>
-    <td align="center"><strong>SFTP file browser</strong><br>Local and remote files side by side, with a queue for transfers.</td>
-    <td align="center"><strong>SSH deployment</strong><br>Preview and manage generated SSH config entries.</td>
+    <td align="center"><strong>File browser</strong><br>Local and remote files with folder trees, the activity log and the list of transfers.</td>
+    <td align="center"><strong>Deploy</strong><br>A sheet over the key list. It shows what it will write before it writes anything.</td>
   </tr>
   <tr>
-    <td width="50%"><img src="screenshots/audit-view.png" alt="SSHSpan audit log view"></td>
-    <td width="50%"><img src="screenshots/settings-view.png" alt="SSHSpan settings view"></td>
+    <td width="50%"><img src="screenshots/audit-view.png" alt="Settings, Audit log: a table of events with time and detail, with filters, CSV export and Clear log"></td>
+    <td width="50%"><img src="screenshots/settings-view.png" alt="Settings, General: auto-lock, interface scale, confirmations, updates and file transfers"></td>
   </tr>
   <tr>
-    <td align="center"><strong>Audit log</strong><br>Review an append-only record of sensitive vault and connection actions.</td>
-    <td align="center"><strong>Settings</strong><br>Configure transfer concurrency and other desktop preferences.</td>
+    <td align="center"><strong>Audit log</strong><br>A section of Settings. It records key, vault and connection events, with a filter and a CSV export.</td>
+    <td align="center"><strong>Settings</strong><br>Auto-lock, interface scale, confirmations, updates and file transfers.</td>
   </tr>
 </table>
 

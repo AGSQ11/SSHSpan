@@ -93,7 +93,7 @@
       <text x="29" y="26" class="white" font-size="14" font-weight="700">Dual-pane SFTP</text>
     </g>
 
-    <text x="92" y="520" class="muted2" font-size="17">host categories • audit log • Bitwarden sync • no telemetry</text>
+    <text x="92" y="520" class="muted2" font-size="17">server categories • audit log • Bitwarden sync • no telemetry</text>
 
     <rect x="70" y="584" width="560" height="2" rx="1" fill="#29364c"/>
     <rect x="70" y="584" width="160" height="3" rx="1.5" fill="#6ba8ff"/>
@@ -110,8 +110,6 @@
     <circle cx="890" cy="134" r="5.5" fill="#ffc34b"/>
     <circle cx="912" cy="134" r="5.5" fill="#58dc88"/>
     <text x="1175" y="140" text-anchor="middle" class="muted" font-size="16" font-weight="700">SSHSpan</text>
-    <rect x="1444" y="122" width="54" height="24" rx="10" fill="#1d2b40" stroke="#33445f"/>
-    <text x="1471" y="139" text-anchor="middle" class="body" font-size="13" font-weight="700">v1.7</text>
 
     <!-- sidebar -->
     <rect x="840" y="158" width="166" height="382" fill="#0f1620"/>
@@ -123,21 +121,25 @@
     <g font-size="14">
       <text x="895" y="252" class="muted">Keys</text>
       <rect x="853" y="268" width="139" height="38" rx="9" fill="#1b3157"/>
-      <text x="895" y="293" fill="#78b0ff">Hosts</text>
-      <text x="895" y="339" class="muted">Terminal</text>
-      <text x="895" y="385" class="muted">SFTP</text>
-      <text x="895" y="431" class="muted">Audit</text>
-      <text x="895" y="477" class="muted">Settings</text>
+      <text x="895" y="293" fill="#78b0ff">Servers</text>
+      <text x="895" y="339" class="muted">Settings</text>
     </g>
 
     <g fill="none" stroke="#8fa1b9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
       <path d="M870 243c3-5 8-6 11-3 2 2 2 5 0 7-3 4-9 1-11-2zm11 3 8 8"/>
       <rect x="867" y="279" width="16" height="11" rx="2"/><path d="M870 283h10M870 287h10"/>
-      <path d="M870 330l7 7-7 7M882 344h9"/>
-      <path d="M868 374h18v13h-18z"/>
-      <path d="M870 419h14v18h-14zM873 424h8M873 428h8M873 432h8"/>
-      <circle cx="877" cy="466" r="7"/><path d="M877 457v4M877 471v4M868 466h4M882 466h4"/>
+      <circle cx="877" cy="334" r="7"/><path d="M877 325v4M877 339v4M868 334h4M882 334h4"/>
     </g>
+
+    <!-- categories -->
+    <text x="858" y="380" class="muted2" font-size="10.5" font-weight="700" letter-spacing="0.6">SERVER CATEGORIES</text>
+    <rect x="853" y="392" width="139" height="34" rx="9" fill="#20365e" stroke="#31528a"/>
+    <circle cx="869" cy="409" r="5" fill="#ff6f75"/>
+    <text x="882" y="414" class="white" font-size="13" font-weight="700">Production</text>
+    <text x="978" y="414" text-anchor="middle" class="body" font-size="12">3</text>
+    <circle cx="869" cy="445" r="5" fill="#65a6ff"/>
+    <text x="882" y="450" class="muted" font-size="13">Staging</text>
+    <text x="978" y="450" text-anchor="middle" class="muted" font-size="12">4</text>
 
     <!-- status card -->
     <rect x="854" y="486" width="138" height="40" rx="10" fill="#16202c" stroke="#2a3952"/>
@@ -148,45 +150,23 @@
     <text x="887" y="519" class="muted2" font-size="11.5">Local only</text>
 
     <!-- content header -->
-    <text x="1028" y="198" class="white" font-size="25" font-weight="800">Hosts</text>
-    <text x="1028" y="223" class="muted" font-size="13.5">Separate categories. One-click connect.</text>
+    <text x="1028" y="198" class="white" font-size="25" font-weight="800">Servers</text>
+    <text x="1028" y="223" class="muted" font-size="13.5">Saved servers. One-click connect.</text>
 
     <rect x="1380" y="174" width="105" height="38" rx="10" fill="#6ca9ff"/>
-    <text x="1432" y="199" text-anchor="middle" fill="#08111b" font-size="14" font-weight="800">+ New Host</text>
+    <text x="1432" y="199" text-anchor="middle" fill="#08111b" font-size="14" font-weight="800">+ New</text>
 
     <!-- search -->
-    <rect x="1028" y="242" width="280" height="36" rx="9" fill="#161f2b" stroke="#2d3b55"/>
+    <rect x="1028" y="242" width="457" height="36" rx="9" fill="#161f2b" stroke="#2d3b55"/>
     <circle cx="1050" cy="260" r="6.5" fill="none" stroke="#7587a2" stroke-width="2"/>
     <path d="M1055 265l5 5" stroke="#7587a2" stroke-width="2" stroke-linecap="round"/>
-    <text x="1069" y="265" class="muted" font-size="13.5">Search hosts...</text>
+    <text x="1069" y="265" class="muted" font-size="13.5">Search servers...</text>
 
-    <rect x="1320" y="242" width="165" height="36" rx="9" fill="#161f2b" stroke="#2d3b55"/>
-    <text x="1337" y="265" class="body" font-size="13.5">All categories</text>
-    <path d="M1456 255l6 6 6-6" fill="none" stroke="#8ca0bb" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <!-- server cards -->
+    <rect x="1028" y="303" width="457" height="68" rx="14" fill="#171f2b" stroke="#2d3b55"/>
+    <rect x="1028" y="379" width="457" height="68" rx="14" fill="#171f2b" stroke="#2d3b55"/>
 
-    <!-- categories -->
-    <text x="1028" y="313" class="white" font-size="15" font-weight="700">Host Categories</text>
-    <text x="1190" y="313" fill="#8eb8ff" font-size="21">+</text>
-
-    <text x="1044" y="350" class="body" font-size="13.5">All Hosts</text>
-    <rect x="1180" y="334" width="26" height="24" rx="10" fill="#203047"/>
-    <text x="1193" y="351" text-anchor="middle" class="body" font-size="12">12</text>
-
-    <rect x="1028" y="368" width="182" height="38" rx="10" fill="#20365e" stroke="#31528a"/>
-    <circle cx="1046" cy="387" r="5.5" fill="#ff6f75"/>
-    <text x="1060" y="392" class="white" font-size="13.5" font-weight="700">Production</text>
-    <rect x="1178" y="375" width="26" height="24" rx="10" fill="#38507e"/>
-    <text x="1191" y="392" text-anchor="middle" class="body" font-size="12">3</text>
-
-    <circle cx="1046" cy="423" r="5.5" fill="#65a6ff"/>
-    <text x="1060" y="428" class="muted" font-size="13.5">Staging</text>
-    <rect x="1178" y="411" width="26" height="24" rx="10" fill="#203047"/>
-    <text x="1191" y="428" text-anchor="middle" class="body" font-size="12">4</text>
-
-    <!-- host cards -->
-    <rect x="1230" y="303" width="255" height="68" rx="14" fill="#171f2b" stroke="#2d3b55"/>
-    <rect x="1230" y="379" width="255" height="68" rx="14" fill="#171f2b" stroke="#2d3b55"/>
-
+    <g transform="translate(-202 0)">
     <rect x="1248" y="326" width="22" height="22" rx="4" fill="#68a9ff"/>
     <circle cx="1254" cy="333" r="1.8" fill="#0d1624"/>
     <circle cx="1262" cy="333" r="1.8" fill="#0d1624"/>
@@ -202,6 +182,7 @@
 
     <text x="1286" y="405" class="white" font-size="14" font-weight="700">prod-db</text>
     <text x="1286" y="426" class="muted" font-size="12.5">ubuntu • 203.0.113.11</text>
+    </g>
 
     <rect x="1411" y="316" width="52" height="25" rx="12.5" fill="#2a2b35" stroke="#4a4c5e"/>
     <circle cx="1424" cy="328.5" r="5" fill="#ff6f75"/>
@@ -215,8 +196,9 @@
     <rect x="1018" y="461" width="467" height="65" rx="12" fill="url(#terminal)" stroke="#2c3a53"/>
     <rect x="1018" y="461" width="467" height="24" rx="12" fill="#1b2d47"/>
     <rect x="1018" y="473" width="467" height="12" fill="#1b2d47"/>
-    <text x="1040" y="478" fill="#8abaff" font-size="13.5" font-weight="700">Terminal</text>
-    <text x="1110" y="478" class="muted" font-size="13.5">SFTP</text>
+    <text x="1040" y="478" fill="#8abaff" font-size="13.5" font-weight="700">Shell</text>
+    <text x="1092" y="478" class="muted" font-size="13.5">Files</text>
+    <text x="1140" y="478" class="muted" font-size="13.5">Split</text>
 
     <text x="1040" y="505" class="mono" fill="#53e393" font-size="14">user@sshspan:~$</text>
 
@@ -229,6 +211,6 @@
                values="1;1;0;0;1" keyTimes="0;0.45;0.5;0.95;1"/>
     </text>
 
-    <text x="1040" y="521" class="mono" fill="#79b0ff" font-size="11.5">Connected • host key verified • SFTP ready</text>
+    <text x="1040" y="521" class="mono" fill="#79b0ff" font-size="11.5">Connected • host key verified • Files ready</text>
   </g>
 </svg>
